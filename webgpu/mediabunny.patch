@@ -175,7 +175,7 @@ index b5873b8..fce3a9d 100644
 +	expect(await reader.getKeyAt(firstAudio.timestamp - 1)).toBeNull();
 +});
 diff --git a/test/node/mpeg-ts-demuxing.test.ts b/test/node/mpeg-ts-demuxing.test.ts
-index 8c2838c..640de82 100644
+index 8c2838c..8d439fe 100644
 --- a/test/node/mpeg-ts-demuxing.test.ts
 +++ b/test/node/mpeg-ts-demuxing.test.ts
 @@ -12,7 +12,7 @@ import { PacketReader } from '../../src/packet.js';

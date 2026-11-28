@@ -75,7 +75,7 @@ jobs:
           cd "$RUNNER_TEMP/engine"
           git checkout -q "$ENGINE"
           git apply "$GITHUB_WORKSPACE/webgpu/engine.patch"
-          git submodule update --init
+          git submodule update --init --depth 1
           mediabunny=$(git ls-tree "$ENGINE" vendor/mediabunny | awk '{print $3}')
           test "$(git -C vendor/mediabunny rev-parse HEAD)" = "$mediabunny"
           git -C vendor/mediabunny apply "$GITHUB_WORKSPACE/webgpu/mediabunny.patch"
