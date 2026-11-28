@@ -1,0 +1,5 @@
+{"MediaContainer": {"size": 3, "totalSize": 3, "key": "200", "parentTitle": "The Wire", "Metadata": [
+  {"key": "/library/metadata/200/allLeaves", "title": "All episodes", "type": "season"},
+  {"ratingKey": "210", "key": "/library/metadata/210/children", "type": "season", "title": "Season 1", "index": 1, "parentRatingKey": "200", "parentThumb": "/library/metadata/200/thumb/1730000200", "leafCount": 2},
+  {"ratingKey": "209", "key": "/library/metadata/209/children", "type": "season", "title": "Specials", "index": 0, "parentRatingKey": "200", "thumb": "/library/metadata/209/thumb/1730000209"}
+]}}

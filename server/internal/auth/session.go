@@ -1,0 +1,262 @@
+package auth
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base32"
+	"errors"
+	"time"
+
+	"github.com/reeltinee/reeltinee/internal/id"
+)
+
+var b32 = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+
+// Token prefixes say what a token is, for people and secret scanners.
+const (
+	accessPrefix  = "ka_"
+	refreshPrefix = "kr_"
+	devicePrefix  = "kd_"
+)
+
+var (
+	errInvalidToken = errors.New("auth: invalid or expired token")
+	errTokenReused  = errors.New("auth: refresh token reused")
+	errDisabled     = errors.New("auth: account disabled")
+)
+
+// IsAdminSQL is an SQL expression that is 1 when the row u of users is an
+// admin, by flag or by group.
+const IsAdminSQL = isAdminSQL
+
+// isAdminSQL is 1 when user u is an admin, by flag or by group.
+const isAdminSQL = `(u.is_admin OR EXISTS (
+	SELECT 1 FROM group_members gm JOIN groups g ON g.id = gm.group_id
+	WHERE gm.user_id = u.id AND json_extract(g.policy, '$.admin') = 1))`
+
+// Tokens are what a sign-in hands a device.
+type Tokens struct {
+	SessionID      string
+	Access         string
+	AccessExpires  time.Time
+	Refresh        string
+	RefreshExpires time.Time
+}
+
+// newSession describes a session to create.
+type newSession struct {
+	userID, method         string
+	deviceName, deviceKind string
+	authAt                 time.Time
+}
+
+// createSession starts a session in tx and returns its first tokens.
+func (s *Service) createSession(ctx context.Context, tx *sql.Tx, ns newSession) (Tokens, error) {
+	now := s.now()
+	t := Tokens{
+		SessionID:      id.New(),
+		Refresh:        refreshPrefix + id.Token(32),
+		RefreshExpires: now.Add(RefreshTTL),
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO sessions
+		(id, user_id, method, device_name, device_kind, created_at, last_seen_at, expires_at, last_auth_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.SessionID, ns.userID, ns.method, clip(ns.deviceName, 100), clip(ns.deviceKind, 40),
+		now.Unix(), now.Unix(), t.RefreshExpires.Unix(), ns.authAt.Unix())
+	if err != nil {
+		return Tokens{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO refresh_tokens (hash, session_id, issued_at) VALUES (?, ?, ?)`,
+		hashToken(t.Refresh), t.SessionID, now.Unix()); err != nil {
+		return Tokens{}, err
+	}
+	t.Access, t.AccessExpires, err = s.issueAccess(ctx, tx, t.SessionID)
+	return t, err
+}
+
+func (s *Service) issueAccess(ctx context.Context, tx *sql.Tx, sessionID string) (string, time.Time, error) {
+	tok := accessPrefix + id.Token(32)
+	exp := s.now().Add(AccessTTL)
+	_, err := tx.ExecContext(ctx, `INSERT INTO access_tokens (hash, session_id, expires_at) VALUES (?, ?, ?)`,
+		hashToken(tok), sessionID, exp.Unix())
+	return tok, exp, err
+}
+
+// successor is the refresh token that replaces t. Deriving it, rather than
+// drawing a random one, lets a retry inside the grace window be given the
+// same successor without storing it.
+func (s *Service) successor(t string) string {
+	m := hmac.New(sha256.New, s.keys.refresh)
+	m.Write([]byte(t))
+	return refreshPrefix + b32.EncodeToString(m.Sum(nil))
+}
+
+// sessionForRefresh finds the live session a refresh token belongs to, and
+// its user, without changing anything, so an OIDC re-check can run before
+// rotating.
+func (s *Service) sessionForRefresh(ctx context.Context, refresh string) (sid, userID string, err error) {
+	err = s.st.R.QueryRowContext(ctx, `SELECT s.id, s.user_id FROM refresh_tokens r JOIN sessions s ON s.id = r.session_id
+		WHERE r.hash = ? AND s.expires_at > ?`, hashToken(refresh), s.now().Unix()).Scan(&sid, &userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", errInvalidToken
+	}
+	return sid, userID, err
+}
+
+// rotate exchanges a refresh token for new tokens. A rotated token presented
+// again after RefreshGrace ends the session and returns errTokenReused.
+func (s *Service) rotate(ctx context.Context, refresh string) (Tokens, error) {
+	now := s.now()
+	var t Tokens
+	reused := false
+	err := s.st.Tx(ctx, func(tx *sql.Tx) error {
+		var (
+			sid      string
+			rotated  sql.NullInt64
+			expires  int64
+			disabled bool
+			revoked  sql.NullInt64
+		)
+		err := tx.QueryRowContext(ctx, `SELECT r.session_id, r.rotated_at, s.expires_at, u.disabled, u.oidc_revoked_at
+			FROM refresh_tokens r JOIN sessions s ON s.id = r.session_id JOIN users u ON u.id = s.user_id
+			WHERE r.hash = ?`, hashToken(refresh)).Scan(&sid, &rotated, &expires, &disabled, &revoked)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errInvalidToken
+		}
+		if err != nil {
+			return err
+		}
+		if expires <= now.Unix() {
+			return errInvalidToken // Run's cleanup deletes it
+		}
+		if disabled {
+			return errDisabled
+		}
+		if revoked.Valid {
+			return errSessionEnded
+		}
+		next := s.successor(refresh)
+		switch {
+		case !rotated.Valid:
+			if _, err := tx.ExecContext(ctx, `UPDATE refresh_tokens SET rotated_at = ? WHERE hash = ?`,
+				now.Unix(), hashToken(refresh)); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO refresh_tokens (hash, session_id, issued_at) VALUES (?, ?, ?)`,
+				hashToken(next), sid, now.Unix()); err != nil {
+				return err
+			}
+		case now.Sub(time.Unix(rotated.Int64, 0)) <= RefreshGrace && s.isCurrent(ctx, tx, sid, next):
+			// A retry: hand out the same successor again, as long as no one
+			// has used it yet. If someone has, this is a second copy at work.
+		default:
+			reused = true
+			_, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sid)
+			t.SessionID = sid
+			return err
+		}
+		t.SessionID, t.Refresh = sid, next
+		t.RefreshExpires = now.Add(RefreshTTL)
+		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET expires_at = ?, last_seen_at = ? WHERE id = ?`,
+			t.RefreshExpires.Unix(), now.Unix(), sid); err != nil {
+			return err
+		}
+		t.Access, t.AccessExpires, err = s.issueAccess(ctx, tx, sid)
+		return err
+	})
+	if err == nil && reused {
+		// Committed the deletion; now report it.
+		s.log.Warn("refresh token reused; session ended", "session_id", t.SessionID)
+		return Tokens{}, errTokenReused
+	}
+	return t, err
+}
+
+// isCurrent reports whether refresh is session sid's current, unused token.
+func (s *Service) isCurrent(ctx context.Context, tx *sql.Tx, sid, refresh string) bool {
+	var current bool
+	err := tx.QueryRowContext(ctx, `SELECT rotated_at IS NULL FROM refresh_tokens WHERE hash = ? AND session_id = ?`,
+		hashToken(refresh), sid).Scan(&current)
+	return err == nil && current
+}
+
+// authenticate finds the user and session an access token belongs to.
+func (s *Service) authenticate(ctx context.Context, access string) (*User, *Session, error) {
+	now := s.now().Unix()
+	u := &User{}
+	sess := &Session{}
+	var (
+		disabled           bool
+		lastAuth, lastSeen int64
+		oidcChecked        sql.NullInt64
+		revoked            sql.NullInt64
+	)
+	// oidcChecked: when the provider last vouched for the user, NULL if
+	// they have no OIDC identity.
+	err := s.st.R.QueryRowContext(ctx, `SELECT s.id, s.method, s.last_auth_at, s.last_seen_at,
+		(SELECT min(checked_at) FROM identities WHERE user_id = u.id), u.oidc_revoked_at,
+		u.id, u.username, u.display_name, u.email, u.disabled, `+isAdminSQL+`
+		FROM access_tokens a JOIN sessions s ON s.id = a.session_id JOIN users u ON u.id = s.user_id
+		WHERE a.hash = ? AND a.expires_at > ? AND s.expires_at > ?`, hashToken(access), now, now).
+		Scan(&sess.ID, &sess.Method, &lastAuth, &lastSeen, &oidcChecked, &revoked,
+			&u.ID, &u.Username, &u.DisplayName, &u.Email, &disabled, &u.IsAdmin)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, errInvalidToken
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if disabled {
+		return nil, nil, errDisabled
+	}
+	if revoked.Valid {
+		return nil, nil, errSessionEnded
+	}
+	sess.UserID = u.ID
+	sess.LastAuthAt = time.Unix(lastAuth, 0)
+	sess.lastSeen = time.Unix(lastSeen, 0)
+	if oidcChecked.Valid {
+		sess.linked, sess.oidcChecked = true, time.Unix(oidcChecked.Int64, 0)
+	}
+	return u, sess, nil
+}
+
+// touch records that a session was used, at most once a minute.
+func (s *Service) touch(ctx context.Context, sess *Session) {
+	now := s.now()
+	if now.Sub(sess.lastSeen) < lastSeenEvery {
+		return
+	}
+	if _, err := s.st.W.ExecContext(ctx, `UPDATE sessions SET last_seen_at = ? WHERE id = ?`, now.Unix(), sess.ID); err != nil {
+		s.log.Warn("session last seen", "session_id", sess.ID, "err", err)
+	}
+}
+
+// endSession deletes a session, and with it its tokens.
+func (s *Service) endSession(ctx context.Context, sessionID string) error {
+	_, err := s.st.W.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID)
+	return err
+}
+
+// loadUser reads a user for a response.
+func (s *Service) loadUser(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, userID string) (*User, error) {
+	u := &User{}
+	err := q.QueryRowContext(ctx, `SELECT u.id, u.username, u.display_name, u.email, `+isAdminSQL+`
+		FROM users u WHERE u.id = ?`, userID).Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.IsAdmin)
+	return u, err
+}
+
+// clip shortens s to at most n bytes without splitting a character.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && s[n]&0xC0 == 0x80 {
+		n--
+	}
+	return s[:n]
+}

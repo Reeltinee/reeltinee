@@ -1,0 +1,25 @@
+import tailwindcss from '@tailwindcss/vite';
+import { defineConfig } from 'vitest/config';
+
+// The Go server serves dist/ (server/internal/webui). During development,
+// `npm run dev` proxies the API to a server on :8080.
+export default defineConfig({
+  plugins: [tailwindcss()],
+  build: {
+    target: 'es2022',
+    // No inlined assets: everything is a file under /assets, so the CSP
+    // needs no data: or inline sources.
+    assetsInlineLimit: 0,
+    modulePreload: { polyfill: false },
+    // hls.js (about 580 kB, loaded only by the player) is the one big chunk.
+    chunkSizeWarningLimit: 600,
+  },
+  server: {
+    proxy: { '/api': 'http://localhost:8080' },
+  },
+  test: {
+    environment: 'jsdom',
+    include: ['src/**/*.test.{ts,tsx}'],
+    setupFiles: ['src/test/setup.ts'],
+  },
+});

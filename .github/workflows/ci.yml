@@ -1,0 +1,70 @@
+# Builds and tests on every push to main and every pull request: the Go server
+# (with and without the seerr build tag) and the web app. Tests that need FFmpeg
+# skip themselves here; release.yml builds and checks the image.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: Check gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+      - name: Vet
+        run: |
+          go vet ./...
+          go vet -tags seerr ./...
+      - name: Test
+        run: |
+          go test -race -count=1 ./...
+          go test -race -count=1 -tags seerr ./internal/seerr ./cmd/...
+          go test -race -count=1 -tags seerr -run 'Keep|OpenAPI|ClientAPI' ./internal/api
+      - name: Build
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/reeltinee" ./cmd/reeltinee
+          CGO_ENABLED=0 go build -trimpath -tags seerr -o "$RUNNER_TEMP/reeltinee-seerr" ./cmd/reeltinee
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install
+        run: npm ci --no-audit --no-fund
+      - name: Typecheck, lint, build and test
+        run: |
+          npm run typecheck
+          npm run lint
+          npm run build
+          npm test

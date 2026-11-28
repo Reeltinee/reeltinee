@@ -1,0 +1,1268 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/reeltinee/reeltinee/internal/catalog"
+	"github.com/reeltinee/reeltinee/internal/httpapi"
+	"github.com/reeltinee/reeltinee/internal/source"
+)
+
+// The DVR: recording from the guide, through a source's recorder.
+//
+// Recording happens in the recorder (Dispatcharr's DVR, set up on an
+// Xtream or M3U source with a dvr_api_key: see source/dispatcharr); Reeltinee
+// drives it. A recorder is single-tenant, so Reeltinee keeps, per recording,
+// who asked for it and whether it is shared (the recordings table), and
+// applies the server's DVR settings (dvr_settings.go): who may record, who
+// sees what, padding, quotas, overlap limits and retention.
+//
+// Reeltinee lists, plays and deletes only the recordings it scheduled, and
+// those its series rules made; anything else in the recorder (made in
+// Dispatcharr's own UI) is left alone, retention included. Reeltinee follows
+// the recorder's state by syncing with it every minute (dvr_sync.go), and
+// a list shortly after a change syncs first.
+//
+// A finished recording plays like any item: its ref is (its source,
+// "rec:" + the recorder's ID), and POST /api/v1/playback with it goes
+// through the usual probe, direct play or conversion, with resume points
+// kept in Reeltinee's watch state.
+
+// Recording is a recording as a client sees it.
+type Recording struct {
+	ID string `json:"id"`
+	// Item is the ref to play, once the recording has finished with
+	// something to play (POST /api/v1/playback, GET /api/v1/items/{ref}).
+	Item         string      `json:"item,omitempty"`
+	Channel      string      `json:"channel"`
+	ChannelName  string      `json:"channel_name,omitempty"`
+	ChannelImage string      `json:"channel_image,omitempty"`
+	Source       SourceBrief `json:"source"`
+	Title        string      `json:"title"`
+	Subtitle     string      `json:"subtitle,omitempty"`
+	Description  string      `json:"description,omitempty"`
+	// ProgrammeStart and ProgrammeStop are the guide's airing; Start and
+	// Stop what is recorded, padding included.
+	ProgrammeStart time.Time `json:"programme_start"`
+	ProgrammeStop  time.Time `json:"programme_stop"`
+	Start          time.Time `json:"start"`
+	Stop           time.Time `json:"stop"`
+	// State is "scheduled", "recording", "completed", "stopped" (ended
+	// early, kept), "interrupted" (the stream broke off, kept) or
+	// "failed".
+	State string `json:"state"`
+	// Shared is whether everyone who can see the channel sees it (under
+	// the server's visibility setting in force).
+	Shared bool       `json:"shared"`
+	Owner  *UserBrief `json:"owner"`
+	Mine   bool       `json:"mine"`
+	// CanDelete: the caller recorded it, or is an admin.
+	CanDelete bool  `json:"can_delete"`
+	Bytes     int64 `json:"bytes"`
+	// FinishedAt is when it stopped being written; ExpiresAt when the
+	// server's retention deletes it, null if it keeps it.
+	FinishedAt *time.Time `json:"finished_at"`
+	ExpiresAt  *time.Time `json:"expires_at"`
+	// Series is the series rule that made it.
+	Series string `json:"series,omitempty"`
+	// Overlaps counts the other recordings on the same source that run
+	// at the same time; Conflict is true when they and this one are more
+	// than the source's limit, so one of them may not record.
+	Overlaps int  `json:"overlaps"`
+	Conflict bool `json:"conflict"`
+	// The caller's place in it.
+	PositionMs int64 `json:"position_ms,omitempty"`
+	DurationMs int64 `json:"duration_ms,omitempty"`
+	Played     bool  `json:"played,omitempty"`
+}
+
+// RecordingList is GET /api/v1/recordings, newest airing first for
+// finished ones and soonest first for the rest.
+type RecordingList struct {
+	Recordings []Recording `json:"recordings"`
+}
+
+// RecordingSeries is a series rule as a client sees it.
+type RecordingSeries struct {
+	ID          string      `json:"id"`
+	Channel     string      `json:"channel"`
+	ChannelName string      `json:"channel_name,omitempty"`
+	Source      SourceBrief `json:"source"`
+	Title       string      `json:"title"`
+	NewOnly     bool        `json:"new_only"`
+	Shared      bool        `json:"shared"`
+	Owner       *UserBrief  `json:"owner"`
+	Mine        bool        `json:"mine"`
+	CanDelete   bool        `json:"can_delete"`
+	// KeepLast keeps only the newest finished episodes, instead of the
+	// server's retention in days; 0 follows the server.
+	KeepLast   int       `json:"keep_last"`
+	Recordings int       `json:"recordings"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+// RecordingSeriesList is GET /api/v1/recording-series.
+type RecordingSeriesList struct {
+	Series []RecordingSeries `json:"series"`
+}
+
+// ScheduleRequest is POST /api/v1/recordings: the airing of a guide
+// programme on a channel, by the channel's ref and the programme's start
+// as the guide gives it.
+type ScheduleRequest struct {
+	Channel string `json:"channel"`
+	Start   string `json:"start"`
+	// PaddingBeforeMin and PaddingAfterMin override the server's padding
+	// for this recording.
+	PaddingBeforeMin *int `json:"padding_before_min,omitempty"`
+	PaddingAfterMin  *int `json:"padding_after_min,omitempty"`
+	// Shared counts only when the server's visibility is per_recording;
+	// true if absent.
+	Shared *bool `json:"shared,omitempty"`
+	// Series records every airing of the programme on the channel ("all")
+	// or only those the guide marks new ("new") instead of this one.
+	Series string `json:"series,omitempty"`
+	// KeepLast, with Series: keep only the newest this many finished
+	// episodes, instead of the server's retention in days.
+	KeepLast int `json:"keep_last,omitempty"`
+}
+
+// ScheduleResult is POST /api/v1/recordings' answer: the recording, or
+// the series rule, and warnings (other recordings at the same time).
+type ScheduleResult struct {
+	Recording *Recording       `json:"recording,omitempty"`
+	Series    *RecordingSeries `json:"series,omitempty"`
+	Warnings  []DVRWarning     `json:"warnings"`
+}
+
+// DVRWarning is something the caller should know about a recording:
+// Code "overlap" (other recordings run at the same time on the source,
+// each holding one of its connections; Recordings names them).
+type DVRWarning struct {
+	Code       string   `json:"code"`
+	Message    string   `json:"message"`
+	Recordings []string `json:"recordings,omitempty"`
+}
+
+// DVRInfo is GET /api/v1/dvr: the settings in force as they concern the
+// caller. Clients show Record only when CanRecord, and the series choice
+// only when Series.
+type DVRInfo struct {
+	// Enabled: the DVR is on and some source can record.
+	Enabled          bool   `json:"enabled"`
+	CanRecord        bool   `json:"can_record"`
+	Series           bool   `json:"series"`
+	Visibility       string `json:"visibility"`
+	ChooseVisibility bool   `json:"choose_visibility"`
+	PaddingBeforeMin int    `json:"padding_before_min"`
+	PaddingAfterMin  int    `json:"padding_after_min"`
+	RetentionDays    int    `json:"retention_days"`
+	// QuotaRecordings is the caller's cap on scheduled recordings, 0 for
+	// none; Scheduled is how many they have.
+	QuotaRecordings int `json:"quota_recordings"`
+	Scheduled       int `json:"scheduled"`
+}
+
+// ProgrammeRecording marks a guide programme the caller sees a recording
+// of: ID and State are the recording's; a programme a series rule will
+// record, not yet scheduled by the recorder, has State "series" and no ID.
+type ProgrammeRecording struct {
+	ID     string `json:"id,omitempty"`
+	State  string `json:"state"`
+	Series string `json:"series,omitempty"`
+}
+
+// recRow is a recordings row, with the owner's username.
+type recRow struct {
+	ID, SourceID, UpstreamID, ChannelItem, UserID, SeriesID string
+	Shared                                                  bool
+	Title, Subtitle, Description, EPGID                     string
+	ProgStart, ProgStop, Start, Stop                        time.Time
+	State                                                   source.RecordingState
+	Bytes                                                   int64
+	FinishedAt, ComskipAt, CreatedAt                        time.Time
+	Owner                                                   string
+}
+
+const recCols = `r.id, r.source_id, r.upstream_id, r.channel_item, COALESCE(r.user_id, ''), r.shared,
+	COALESCE(r.series_id, ''), r.title, r.subtitle, r.description, r.epg_id, r.programme_start, r.programme_stop,
+	r.start, r.stop, r.state, r.bytes, COALESCE(r.finished_at, 0), COALESCE(r.comskip_at, 0), r.created_at,
+	COALESCE(u.username, '')`
+
+const recFrom = ` FROM recordings r LEFT JOIN users u ON u.id = r.user_id`
+
+func unixOrZero(n int64) time.Time {
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(n, 0)
+}
+
+func scanRec(sc interface{ Scan(...any) error }) (recRow, error) {
+	var (
+		x                                 recRow
+		ps, pe, st, sp, fin, com, created int64
+		state                             string
+	)
+	err := sc.Scan(&x.ID, &x.SourceID, &x.UpstreamID, &x.ChannelItem, &x.UserID, &x.Shared, &x.SeriesID, &x.Title,
+		&x.Subtitle, &x.Description, &x.EPGID, &ps, &pe, &st, &sp, &state, &x.Bytes, &fin, &com, &created, &x.Owner)
+	x.ProgStart, x.ProgStop, x.Start, x.Stop = time.Unix(ps, 0), time.Unix(pe, 0), time.Unix(st, 0), time.Unix(sp, 0)
+	x.State, x.FinishedAt, x.ComskipAt, x.CreatedAt = source.RecordingState(state), unixOrZero(fin), unixOrZero(com), time.Unix(created, 0)
+	return x, err
+}
+
+func (s *Service) queryRecs(ctx context.Context, where string, args ...any) ([]recRow, error) {
+	rows, err := s.st.R.QueryContext(ctx, `SELECT `+recCols+recFrom+` `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []recRow
+	for rows.Next() {
+		x, err := scanRec(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+
+// seriesRow is a recording_series row.
+type seriesRow struct {
+	ID, SourceID, ChannelItem, EPGID, Title, UserID, Owner string
+	NewOnly, Shared                                        bool
+	KeepLast, Recordings                                   int
+	CreatedAt                                              time.Time
+}
+
+func (s *Service) querySeries(ctx context.Context, where string, args ...any) ([]seriesRow, error) {
+	rows, err := s.st.R.QueryContext(ctx, `SELECT x.id, x.source_id, x.channel_item, x.epg_id, x.title, COALESCE(x.user_id, ''),
+		COALESCE(u.username, ''), x.new_only, x.shared, x.keep_last, x.created_at,
+		(SELECT count(*) FROM recordings r WHERE r.series_id = x.id)
+		FROM recording_series x LEFT JOIN users u ON u.id = x.user_id `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []seriesRow
+	for rows.Next() {
+		var x seriesRow
+		var created int64
+		if err := rows.Scan(&x.ID, &x.SourceID, &x.ChannelItem, &x.EPGID, &x.Title, &x.UserID, &x.Owner, &x.NewOnly,
+			&x.Shared, &x.KeepLast, &created, &x.Recordings); err != nil {
+			return nil, err
+		}
+		x.CreatedAt = time.Unix(created, 0)
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+
+// recorders are the loaded sources that can record.
+func (s *Service) recorders() []*loaded {
+	var out []*loaded
+	for _, l := range s.reg.snapshot() {
+		if recorderOf(l) != nil {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// recorderOf is l's recorder, nil if it can't record.
+func recorderOf(l *loaded) source.Recorder {
+	if l == nil || !source.Has(l.src, source.Record) {
+		return nil
+	}
+	rec, _ := l.src.(source.Recorder)
+	return rec
+}
+
+// concurrentLimit is how many recordings may overlap on l; 0 for no limit.
+func concurrentLimit(set DVRSettings, l *loaded) int {
+	if set.MaxConcurrent > 0 {
+		return set.MaxConcurrent
+	}
+	if sl, ok := l.src.(source.StreamLimiter); ok && sl.MaxStreams() > 0 {
+		return max(sl.MaxStreams()-1, 1)
+	}
+	return 0
+}
+
+// dvrView is what one user may do with the DVR.
+type dvrView struct {
+	a   *access
+	set DVRSettings
+	// active: enabled, and some source can record.
+	active bool
+	record bool
+}
+
+func (s *Service) dvrViewFor(ctx context.Context, a *access) (*dvrView, error) {
+	set, err := s.dvrSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	d := &dvrView{a: a, set: set, active: set.Enabled && len(s.recorders()) > 0}
+	if d.active {
+		switch {
+		case a.admin, set.Record == recordEveryone:
+			d.record = true
+		case set.Record == recordPerUser:
+			err = s.st.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM dvr_recorders WHERE user_id = ?)`, a.userID).Scan(&d.record)
+		}
+	}
+	return d, err
+}
+
+// dvrViewOf is the signed-in user's dvrView; on failure it has answered.
+func (s *Service) dvrViewOf(w http.ResponseWriter, r *http.Request) (*dvrView, bool) {
+	a, ok := s.access(w, r)
+	if !ok {
+		return nil, false
+	}
+	d, err := s.dvrViewFor(r.Context(), a)
+	if err != nil {
+		s.internalError(w, r, err)
+		return nil, false
+	}
+	return d, true
+}
+
+// shared is whether x is shared under the visibility in force.
+func (d *dvrView) shared(stored bool) bool {
+	switch d.set.Visibility {
+	case visibilityShared:
+		return true
+	case visibilityPrivate:
+		return false
+	}
+	return stored
+}
+
+// sees reports whether the user sees x: its source is one they see, and
+// they recorded it, or it is shared, or they are an admin.
+func (d *dvrView) sees(sourceID, owner string, stored bool) bool {
+	if _, ok := d.a.sources[sourceID]; !ok {
+		return false
+	}
+	return d.a.admin || (owner != "" && owner == d.a.userID) || d.shared(stored)
+}
+
+func (d *dvrView) mayDelete(owner string) bool {
+	return d.a.admin || (owner != "" && owner == d.a.userID)
+}
+
+// recordable is whether the user may record the channels of v.
+func (d *dvrView) recordable(v visible) bool {
+	return d != nil && d.active && d.set.Enabled && d.record && recorderOf(v.loaded) != nil
+}
+
+// expires is when retention deletes x; zero if it keeps it.
+func expires(set DVRSettings, x recRow, keepLast int) time.Time {
+	if x.FinishedAt.IsZero() || set.RetentionDays == 0 || keepLast > 0 {
+		return time.Time{}
+	}
+	return x.FinishedAt.Add(time.Duration(set.RetentionDays) * 24 * time.Hour)
+}
+
+func timePtr(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	u := t.UTC()
+	return &u
+}
+
+// recJSON describes x for the user; overlaps are the other recordings at
+// the same time on its source, and keepLast its series' keep_last.
+func (s *Service) recJSON(ctx context.Context, d *dvrView, x recRow, overlaps int, keepLast int) Recording {
+	v := d.a.sources[x.SourceID]
+	chRef := source.Ref{Source: x.SourceID, Item: x.ChannelItem}
+	out := Recording{
+		ID: x.ID, Channel: chRef.String(), Source: brief(v), Title: x.Title, Subtitle: x.Subtitle,
+		Description: x.Description, ProgrammeStart: x.ProgStart.UTC(), ProgrammeStop: x.ProgStop.UTC(),
+		Start: x.Start.UTC(), Stop: x.Stop.UTC(), State: string(x.State), Shared: d.shared(x.Shared),
+		Mine: x.UserID != "" && x.UserID == d.a.userID, CanDelete: d.mayDelete(x.UserID), Bytes: x.Bytes,
+		FinishedAt: timePtr(x.FinishedAt), ExpiresAt: timePtr(expires(d.set, x, keepLast)), Series: x.SeriesID,
+		Overlaps: overlaps,
+	}
+	if x.UserID != "" {
+		out.Owner = &UserBrief{ID: x.UserID, Username: x.Owner}
+	}
+	if !x.State.Ended() && v.loaded != nil {
+		if limit := concurrentLimit(d.set, v.loaded); limit > 0 && overlaps+1 > limit {
+			out.Conflict = true
+		}
+	}
+	if e, err := s.cat.Get(ctx, d.a.catalog, catalog.ItemKey{SourceID: v.id, ViewKey: v.scope.ViewKey, ItemID: x.ChannelItem}); err == nil {
+		out.ChannelName, out.ChannelImage = e.Title, s.img.path(v.id, e.Image)
+	}
+	if x.State.Finished() {
+		ref := source.Ref{Source: x.SourceID, Item: source.RecordingItem(x.UpstreamID)}
+		out.Item = ref.String()
+		if p, err := s.watch.Get(ctx, d.a.userID, ref); err == nil {
+			out.PositionMs, out.DurationMs, out.Played = p.At.Milliseconds(), p.Duration.Milliseconds(), p.Played
+		}
+	}
+	return out
+}
+
+// overlapping are the rows in all, other than x, that are not over and
+// run at the same time as x on its source.
+func overlapping(all []recRow, x recRow) []recRow {
+	var out []recRow
+	for _, o := range all {
+		if o.ID == x.ID || o.SourceID != x.SourceID || o.State.Ended() {
+			continue
+		}
+		if o.Start.Before(x.Stop) && o.Stop.After(x.Start) {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// keepLasts are the series' keep_last, by series ID.
+func (s *Service) keepLasts(ctx context.Context) (map[string]int, error) {
+	rows, err := s.st.R.QueryContext(ctx, `SELECT id, keep_last FROM recording_series WHERE keep_last > 0`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var id string
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, err
+		}
+		out[id] = n
+	}
+	return out, rows.Err()
+}
+
+// visibleRecs are the recordings the user sees, described, in all (for
+// overlaps) order: soonest first for those not over, newest first for
+// the rest.
+func (s *Service) visibleRecs(ctx context.Context, d *dvrView, keep func(recRow) bool) ([]Recording, error) {
+	all, err := s.queryRecs(ctx, `ORDER BY r.programme_start, r.id`)
+	if err != nil {
+		return nil, err
+	}
+	keeps, err := s.keepLasts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var pending, done []Recording
+	for _, x := range all {
+		if !d.sees(x.SourceID, x.UserID, x.Shared) || (keep != nil && !keep(x)) {
+			continue
+		}
+		j := s.recJSON(ctx, d, x, len(overlapping(all, x)), keeps[x.SeriesID])
+		if x.State.Ended() {
+			done = append(done, j)
+		} else {
+			pending = append(pending, j)
+		}
+	}
+	slices.Reverse(done)
+	return append(pending, done...), nil
+}
+
+func (s *Service) dvrInfo(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.dvrViewOf(w, r)
+	if !ok {
+		return
+	}
+	out := DVRInfo{Enabled: d.active, CanRecord: d.active && d.record, Series: d.set.Series, Visibility: d.set.Visibility,
+		ChooseVisibility: d.set.Visibility == visibilityPerRecording, PaddingBeforeMin: d.set.PaddingBeforeMin,
+		PaddingAfterMin: d.set.PaddingAfterMin, RetentionDays: d.set.RetentionDays}
+	if !d.a.admin {
+		out.QuotaRecordings = d.set.QuotaRecordings
+	}
+	if err := s.st.R.QueryRowContext(r.Context(), `SELECT count(*) FROM recordings WHERE user_id = ? AND state IN ('scheduled', 'recording')`,
+		d.a.userID).Scan(&out.Scheduled); err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	httpapi.JSON(w, http.StatusOK, out)
+}
+
+// listRecordings is GET /api/v1/recordings; ?state=scheduled lists those
+// not over yet (scheduled and recording), ?state=finished those with
+// something to play.
+func (s *Service) listRecordings(w http.ResponseWriter, r *http.Request) {
+	var keep func(recRow) bool
+	switch r.URL.Query().Get("state") {
+	case "", "all":
+	case "scheduled":
+		keep = func(x recRow) bool { return !x.State.Ended() }
+	case "finished":
+		keep = func(x recRow) bool { return x.State.Finished() }
+	default:
+		badRequest(w, "state must be scheduled, finished or all")
+		return
+	}
+	d, ok := s.dvrViewOf(w, r)
+	if !ok {
+		return
+	}
+	s.syncDVRIfStale(r.Context())
+	list, err := s.visibleRecs(r.Context(), d, keep)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	if list == nil {
+		list = []Recording{}
+	}
+	httpapi.JSON(w, http.StatusOK, RecordingList{Recordings: list})
+}
+
+// recFor reads the {id} recording the user sees; on failure it has
+// answered (404 for one they don't see).
+func (s *Service) recFor(w http.ResponseWriter, r *http.Request, d *dvrView) (recRow, bool) {
+	list, err := s.queryRecs(r.Context(), `WHERE r.id = ?`, r.PathValue("id"))
+	if err != nil {
+		s.internalError(w, r, err)
+		return recRow{}, false
+	}
+	if len(list) == 0 || !d.sees(list[0].SourceID, list[0].UserID, list[0].Shared) {
+		notFound(w)
+		return recRow{}, false
+	}
+	return list[0], true
+}
+
+func (s *Service) getRecording(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.dvrViewOf(w, r)
+	if !ok {
+		return
+	}
+	x, ok := s.recFor(w, r, d)
+	if !ok {
+		return
+	}
+	all, err := s.queryRecs(r.Context(), `WHERE r.source_id = ?`, x.SourceID)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	keeps, err := s.keepLasts(r.Context())
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	httpapi.JSON(w, http.StatusOK, s.recJSON(r.Context(), d, x, len(overlapping(all, x)), keeps[x.SeriesID]))
+}
+
+// recorderError answers a recorder's error.
+func (s *Service) recorderError(w http.ResponseWriter, r *http.Request, sourceID string, err error) {
+	switch {
+	case r.Context().Err() != nil:
+	case errors.Is(err, source.ErrRecordRefused):
+		msg := strings.TrimPrefix(err.Error(), source.ErrRecordRefused.Error()+": ")
+		httpapi.Error(w, http.StatusConflict, "recorder_refused", "the recorder refused: "+msg)
+	case errors.Is(err, source.ErrNotFound):
+		httpapi.Error(w, http.StatusConflict, "not_recordable", "the recorder doesn't have this channel")
+	default:
+		s.log.Warn("recorder request failed", "source", sourceID, "path", r.URL.Path, "err", redactText(err.Error()))
+		httpapi.Error(w, http.StatusBadGateway, "source_unavailable", "the recorder couldn't be reached; try again later")
+	}
+}
+
+// createRecording is POST /api/v1/recordings.
+func (s *Service) createRecording(w http.ResponseWriter, r *http.Request) {
+	var req ScheduleRequest
+	if !httpapi.DecodeJSON(w, r, &req) {
+		return
+	}
+	d, ok := s.dvrViewOf(w, r)
+	if !ok {
+		return
+	}
+	switch {
+	case !d.active:
+		httpapi.Error(w, http.StatusConflict, "dvr_disabled", "the DVR is off")
+		return
+	case !d.record:
+		httpapi.Error(w, http.StatusForbidden, "record_forbidden", "you may not record on this server")
+		return
+	}
+	for _, p := range []*int{req.PaddingBeforeMin, req.PaddingAfterMin} {
+		if p != nil && (*p < 0 || *p > maxPadding) {
+			badRequest(w, "padding is 0 to %d minutes", maxPadding)
+			return
+		}
+	}
+	if req.KeepLast < 0 || req.KeepLast > maxQuotaCount {
+		badRequest(w, "keep_last is 0 to %d", maxQuotaCount)
+		return
+	}
+	start, err := time.Parse(time.RFC3339, req.Start)
+	if err != nil {
+		badRequest(w, "start must be the programme's start, RFC 3339")
+		return
+	}
+	ref, v, ok := s.refIn(w, d.a, req.Channel)
+	if !ok {
+		return
+	}
+	rec := recorderOf(v.loaded)
+	if rec == nil {
+		httpapi.Error(w, http.StatusConflict, "not_recordable", "this channel's source can't record")
+		return
+	}
+	e, err := s.cat.Get(r.Context(), d.a.catalog, catalogKey(v, ref))
+	if errors.Is(err, catalog.ErrNotFound) || (err == nil && e.Kind != source.KindChannel) {
+		notFound(w)
+		return
+	}
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	if e.EPGID == "" {
+		httpapi.Error(w, http.StatusNotFound, "programme_not_found", "this channel has no guide")
+		return
+	}
+	idx, _ := s.guideFor(r.Context(), v, d.a.userID)
+	var prog *source.Programme
+	for _, p := range idx.window(e.EPGID, start, start.Add(time.Second)) {
+		if p.Start.Equal(start) {
+			prog = &p
+			break
+		}
+	}
+	if prog == nil {
+		httpapi.Error(w, http.StatusNotFound, "programme_not_found", "the guide has no programme at that time on this channel")
+		return
+	}
+	now := time.Now()
+	if !prog.Stop.After(now) {
+		httpapi.Error(w, http.StatusConflict, "programme_ended", "this programme has ended")
+		return
+	}
+	shared := d.set.Visibility != visibilityPrivate
+	if d.set.Visibility == visibilityPerRecording && req.Shared != nil {
+		shared = *req.Shared
+	}
+	if req.Series != "" {
+		s.createSeries(w, r, d, v, ref, e, *prog, req, shared)
+		return
+	}
+	// The same airing asked for twice is the one recording.
+	if same, err := s.queryRecs(r.Context(), `WHERE r.source_id = ? AND r.channel_item = ? AND r.programme_start = ?
+		AND r.state IN ('scheduled', 'recording')`, v.id, ref.Item, prog.Start.Unix()); err != nil {
+		s.internalError(w, r, err)
+		return
+	} else if len(same) > 0 && d.sees(same[0].SourceID, same[0].UserID, same[0].Shared) {
+		all, err := s.queryRecs(r.Context(), `WHERE r.source_id = ?`, v.id)
+		if err != nil {
+			s.internalError(w, r, err)
+			return
+		}
+		j := s.recJSON(r.Context(), d, same[0], len(overlapping(all, same[0])), 0)
+		httpapi.JSON(w, http.StatusOK, ScheduleResult{Recording: &j, Warnings: []DVRWarning{}})
+		return
+	}
+	if ok := s.checkQuota(w, r, d); !ok {
+		return
+	}
+	before, after := d.set.PaddingBeforeMin, d.set.PaddingAfterMin
+	if req.PaddingBeforeMin != nil {
+		before = *req.PaddingBeforeMin
+	}
+	if req.PaddingAfterMin != nil {
+		after = *req.PaddingAfterMin
+	}
+	want := recRow{SourceID: v.id, Start: prog.Start.Add(-time.Duration(before) * time.Minute),
+		Stop: prog.Stop.Add(time.Duration(after) * time.Minute), State: source.RecordingScheduled}
+	all, err := s.queryRecs(r.Context(), `WHERE r.source_id = ?`, v.id)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	over := overlapping(all, want)
+	if limit := concurrentLimit(d.set, v.loaded); limit > 0 && len(over)+1 > limit {
+		httpapi.Error(w, http.StatusConflict, "recording_conflict", fmt.Sprintf(
+			"%d other recordings run at that time on this source (%s); it records at most %d at once",
+			len(over), d.titlesOf(over), limit))
+		return
+	}
+	// A sync must not see the recording before Reeltinee has it.
+	s.dvr.mu.Lock()
+	defer s.dvr.mu.Unlock()
+	ctx, cancel := sourceCtx(r)
+	got, err := rec.Schedule(ctx, source.RecordRequest{ChannelID: ref.Item, Start: want.Start, Stop: want.Stop, Programme: *prog})
+	cancel()
+	if err != nil {
+		s.recorderError(w, r, v.id, err)
+		return
+	}
+	x := recRow{ID: newRecordingID(), SourceID: v.id, UpstreamID: got.ID, ChannelItem: ref.Item, UserID: d.a.userID,
+		Shared: shared, Title: prog.Title, Subtitle: prog.Subtitle, Description: prog.Description, EPGID: e.EPGID,
+		ProgStart: prog.Start, ProgStop: prog.Stop, Start: want.Start, Stop: want.Stop, State: got.State, CreatedAt: now,
+		Owner: currentUser(r).Username}
+	// The recorder's times win: it starts a recording of a programme on
+	// now at once.
+	if !got.Start.IsZero() && !got.Stop.IsZero() {
+		x.Start, x.Stop = got.Start, got.Stop
+	}
+	if x.State == "" {
+		x.State = source.RecordingScheduled
+	}
+	if err := s.insertRec(r.Context(), x); err != nil {
+		// Don't leave the recorder with one Reeltinee can't see.
+		dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_ = rec.DeleteRecording(dctx, got.ID)
+		cancel()
+		s.internalError(w, r, err)
+		return
+	}
+	u := currentUser(r)
+	s.log.Info("recording scheduled", "recording", x.ID, "upstream", got.ID, "source", v.id, "user", u.Username,
+		"title", x.Title, "start", x.Start.UTC(), "stop", x.Stop.UTC(), "shared", shared)
+	j := s.recJSON(r.Context(), d, x, len(over), 0)
+	httpapi.JSON(w, http.StatusCreated, ScheduleResult{Recording: &j, Warnings: d.overlapWarnings(over)})
+}
+
+// titlesOf names the recordings in list the user sees; the rest, other
+// users' private recordings, are only counted.
+func (d *dvrView) titlesOf(list []recRow) string {
+	var t []string
+	hidden := 0
+	for _, x := range list {
+		if d.sees(x.SourceID, x.UserID, x.Shared) {
+			t = append(t, x.Title)
+		} else {
+			hidden++
+		}
+	}
+	switch {
+	case hidden == 1:
+		t = append(t, "1 private recording")
+	case hidden > 1:
+		t = append(t, fmt.Sprintf("%d private recordings", hidden))
+	}
+	return strings.Join(t, ", ")
+}
+
+// overlapWarnings warns of recordings at the same time, listing the IDs
+// of those the user sees.
+func (d *dvrView) overlapWarnings(over []recRow) []DVRWarning {
+	if len(over) == 0 {
+		return []DVRWarning{}
+	}
+	ids := []string{}
+	for _, x := range over {
+		if d.sees(x.SourceID, x.UserID, x.Shared) {
+			ids = append(ids, x.ID)
+		}
+	}
+	return []DVRWarning{{Code: "overlap", Recordings: ids, Message: fmt.Sprintf(
+		"%d other recordings run at the same time (%s); each holds one of the provider's connections, which live TV may need",
+		len(over), d.titlesOf(over))}}
+}
+
+// checkQuota answers 409 quota_exceeded when the user has used their
+// quota; admins have none.
+func (s *Service) checkQuota(w http.ResponseWriter, r *http.Request, d *dvrView) bool {
+	if d.a.admin || (d.set.QuotaRecordings == 0 && d.set.QuotaGB == 0) {
+		return true
+	}
+	var n int
+	var bytes int64
+	if err := s.st.R.QueryRowContext(r.Context(), `SELECT
+		(SELECT count(*) FROM recordings WHERE user_id = ? AND state IN ('scheduled', 'recording')),
+		(SELECT COALESCE(SUM(bytes), 0) FROM recordings WHERE user_id = ?)`, d.a.userID, d.a.userID).Scan(&n, &bytes); err != nil {
+		s.internalError(w, r, err)
+		return false
+	}
+	if q := d.set.QuotaRecordings; q > 0 && n >= q {
+		httpapi.Error(w, http.StatusConflict, "quota_exceeded", fmt.Sprintf("you have %d recordings scheduled, your limit", n))
+		return false
+	}
+	if q := d.set.QuotaGB; q > 0 && bytes >= int64(q)*1e9 {
+		httpapi.Error(w, http.StatusConflict, "quota_exceeded", fmt.Sprintf("your recordings take %d GB or more, your limit", q))
+		return false
+	}
+	return true
+}
+
+func (s *Service) insertRec(ctx context.Context, x recRow) error {
+	var user, series any
+	if x.UserID != "" {
+		user = x.UserID
+	}
+	if x.SeriesID != "" {
+		series = x.SeriesID
+	}
+	var fin any
+	if !x.FinishedAt.IsZero() {
+		fin = x.FinishedAt.Unix()
+	}
+	_, err := s.st.W.ExecContext(ctx, `INSERT INTO recordings (id, source_id, upstream_id, channel_item, user_id, shared,
+		series_id, title, subtitle, description, epg_id, programme_start, programme_stop, start, stop, state, bytes,
+		finished_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		x.ID, x.SourceID, x.UpstreamID, x.ChannelItem, user, x.Shared, series, x.Title, x.Subtitle, x.Description,
+		x.EPGID, x.ProgStart.Unix(), x.ProgStop.Unix(), x.Start.Unix(), x.Stop.Unix(), string(x.State), x.Bytes, fin,
+		x.CreatedAt.Unix())
+	return err
+}
+
+// createSeries makes a series rule for the programme prog on channel e.
+func (s *Service) createSeries(w http.ResponseWriter, r *http.Request, d *dvrView, v visible, ref source.Ref,
+	e catalog.Entry, prog source.Programme, req ScheduleRequest, shared bool) {
+	if req.Series != "all" && req.Series != "new" {
+		badRequest(w, `series must be "all" or "new"`)
+		return
+	}
+	if !d.set.Series {
+		httpapi.Error(w, http.StatusForbidden, "series_forbidden", "this server records single airings only")
+		return
+	}
+	sr, ok := v.src.(source.SeriesRecorder)
+	if !ok || prog.Title == "" {
+		httpapi.Error(w, http.StatusConflict, "not_recordable", "this source can't record series")
+		return
+	}
+	existing, err := s.querySeries(r.Context(), `WHERE x.source_id = ? AND lower(x.epg_id) = lower(?) AND x.title = ?`,
+		v.id, e.EPGID, prog.Title)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	if len(existing) > 0 {
+		if x := existing[0]; !d.sees(x.SourceID, x.UserID, x.Shared) {
+			// Another user's private rule: the recorder keeps one rule
+			// per series, so it records already, but whose it is stays
+			// theirs.
+			httpapi.Error(w, http.StatusConflict, "series_exists", "this series is already being recorded for someone else")
+			return
+		}
+		j := s.seriesJSON(r.Context(), d, existing[0])
+		httpapi.JSON(w, http.StatusOK, ScheduleResult{Series: &j, Warnings: []DVRWarning{}})
+		return
+	}
+	if ok := s.checkQuota(w, r, d); !ok {
+		return
+	}
+	x := seriesRow{ID: newRecordingID(), SourceID: v.id, ChannelItem: ref.Item, EPGID: e.EPGID, Title: prog.Title,
+		NewOnly: req.Series == "new", Shared: shared, KeepLast: req.KeepLast, UserID: d.a.userID,
+		Owner: currentUser(r).Username, CreatedAt: time.Now()}
+	if _, err := s.st.W.ExecContext(r.Context(), `INSERT INTO recording_series (id, source_id, channel_item, epg_id, title,
+		new_only, user_id, shared, keep_last, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		x.ID, x.SourceID, x.ChannelItem, x.EPGID, x.Title, x.NewOnly, x.UserID, x.Shared, x.KeepLast, x.CreatedAt.Unix()); err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	ctx, cancel := sourceCtx(r)
+	err = sr.AddSeries(ctx, source.SeriesRule{ChannelID: ref.Item, EPGID: e.EPGID, Title: prog.Title, NewOnly: x.NewOnly})
+	cancel()
+	if err != nil {
+		_, _ = s.st.W.ExecContext(context.Background(), `DELETE FROM recording_series WHERE id = ?`, x.ID)
+		s.recorderError(w, r, v.id, err)
+		return
+	}
+	s.log.Info("series rule added", "series", x.ID, "source", v.id, "user", x.Owner, "title", x.Title, "new_only", x.NewOnly)
+	// Adopt the airings the recorder scheduled for it.
+	s.syncDVRNow(r.Context())
+	j := s.seriesJSON(r.Context(), d, x)
+	if list, err := s.querySeries(r.Context(), `WHERE x.id = ?`, x.ID); err == nil && len(list) > 0 {
+		j = s.seriesJSON(r.Context(), d, list[0])
+	}
+	httpapi.JSON(w, http.StatusCreated, ScheduleResult{Series: &j, Warnings: []DVRWarning{}})
+}
+
+func (s *Service) seriesJSON(ctx context.Context, d *dvrView, x seriesRow) RecordingSeries {
+	v := d.a.sources[x.SourceID]
+	out := RecordingSeries{ID: x.ID, Channel: source.Ref{Source: x.SourceID, Item: x.ChannelItem}.String(), Source: brief(v),
+		Title: x.Title, NewOnly: x.NewOnly, Shared: d.shared(x.Shared), Mine: x.UserID != "" && x.UserID == d.a.userID,
+		CanDelete: d.mayDelete(x.UserID), KeepLast: x.KeepLast, Recordings: x.Recordings, CreatedAt: x.CreatedAt.UTC()}
+	if x.UserID != "" {
+		out.Owner = &UserBrief{ID: x.UserID, Username: x.Owner}
+	}
+	if e, err := s.cat.Get(ctx, d.a.catalog, catalog.ItemKey{SourceID: v.id, ViewKey: v.scope.ViewKey, ItemID: x.ChannelItem}); err == nil {
+		out.ChannelName = e.Title
+	}
+	return out
+}
+
+func (s *Service) listSeries(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.dvrViewOf(w, r)
+	if !ok {
+		return
+	}
+	list, err := s.querySeries(r.Context(), `ORDER BY x.title, x.id`)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	out := RecordingSeriesList{Series: []RecordingSeries{}}
+	for _, x := range list {
+		if d.sees(x.SourceID, x.UserID, x.Shared) {
+			out.Series = append(out.Series, s.seriesJSON(r.Context(), d, x))
+		}
+	}
+	httpapi.JSON(w, http.StatusOK, out)
+}
+
+// deleteSeries is DELETE /api/v1/recording-series/{id}: the rule goes, and
+// the recorder drops its upcoming airings; finished ones stay.
+func (s *Service) deleteSeries(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.dvrViewOf(w, r)
+	if !ok {
+		return
+	}
+	list, err := s.querySeries(r.Context(), `WHERE x.id = ?`, r.PathValue("id"))
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	if len(list) == 0 || !d.sees(list[0].SourceID, list[0].UserID, list[0].Shared) {
+		notFound(w)
+		return
+	}
+	x := list[0]
+	if !d.mayDelete(x.UserID) {
+		httpapi.Error(w, http.StatusForbidden, "forbidden", "only whoever made this series rule, or an admin, can remove it")
+		return
+	}
+	if l := s.reg.get(x.SourceID); l != nil {
+		if sr, ok := l.src.(source.SeriesRecorder); ok && source.Has(l.src, source.Record) {
+			ctx, cancel := sourceCtx(r)
+			err := sr.RemoveSeries(ctx, source.SeriesRule{ChannelID: x.ChannelItem, EPGID: x.EPGID, Title: x.Title, NewOnly: x.NewOnly})
+			cancel()
+			if err != nil {
+				s.recorderError(w, r, x.SourceID, err)
+				return
+			}
+		}
+	}
+	if _, err := s.st.W.ExecContext(r.Context(), `DELETE FROM recording_series WHERE id = ?`, x.ID); err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	s.log.Info("series rule removed", "series", x.ID, "by", currentUser(r).Username, "title", x.Title)
+	s.dvr.poke()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// deleteRecording is DELETE /api/v1/recordings/{id}: it cancels a
+// scheduled recording, stops a running one, or deletes a finished one and
+// its file.
+func (s *Service) deleteRecording(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.dvrViewOf(w, r)
+	if !ok {
+		return
+	}
+	x, ok := s.recFor(w, r, d)
+	if !ok {
+		return
+	}
+	if !d.mayDelete(x.UserID) {
+		httpapi.Error(w, http.StatusForbidden, "forbidden", "only whoever recorded this, or an admin, can delete it")
+		return
+	}
+	// ?only=scheduled (the agent API's cancel): only an airing that hasn't
+	// started, as the recorder itself says now, never something recorded.
+	if r.URL.Query().Get("only") == "scheduled" {
+		if err := s.stillScheduled(r.Context(), x); err != nil {
+			if errors.Is(err, errStarted) {
+				httpapi.Error(w, http.StatusConflict, "recording_started", err.Error())
+			} else {
+				s.recorderError(w, r, x.SourceID, err)
+			}
+			return
+		}
+	}
+	if err := s.removeRec(r.Context(), x); err != nil {
+		s.recorderError(w, r, x.SourceID, err)
+		return
+	}
+	s.log.Info("recording deleted", "recording", x.ID, "by", currentUser(r).Username, "title", x.Title, "state", x.State)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// errStarted: a cancel that may only touch scheduled recordings found one
+// that has started, or is about to.
+var errStarted = errors.New("the recording has started or is about to; only one that hasn't can be cancelled this way")
+
+// cancelMargin is how far ahead a recording must start to be cancelled
+// with ?only=scheduled, so nothing begins between the check and the delete.
+const cancelMargin = 2 * time.Minute
+
+// stillScheduled asks x's recorder whether x is still scheduled and starts
+// more than cancelMargin from now: errStarted if not, and our row's state
+// can lag the recorder's, so it is never trusted alone.
+func (s *Service) stillScheduled(ctx context.Context, x recRow) error {
+	if x.State != source.RecordingScheduled || !x.Start.After(time.Now().Add(cancelMargin)) {
+		return errStarted
+	}
+	rec := recorderOf(s.reg.get(x.SourceID))
+	if rec == nil {
+		return errNoRecorder
+	}
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	list, err := rec.Recordings(rctx)
+	if err != nil {
+		return err
+	}
+	for _, u := range list {
+		if u.ID == x.UpstreamID {
+			if u.State != source.RecordingScheduled || !u.Start.After(time.Now().Add(cancelMargin)) {
+				return errStarted
+			}
+			return nil
+		}
+	}
+	return errStarted // the recorder no longer has it as scheduled
+}
+
+// errNoRecorder: a recording's source can't record any more (removed,
+// disabled, its key taken away), so it can't be deleted there.
+var errNoRecorder = fmt.Errorf("the recording's source can't record now: %w", source.ErrUnavailable)
+
+// removeRec deletes x at its recorder (gone already is fine), then in
+// Reeltinee, with the watch state of it.
+func (s *Service) removeRec(ctx context.Context, x recRow) error {
+	rec := recorderOf(s.reg.get(x.SourceID))
+	if rec == nil {
+		return errNoRecorder
+	}
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	err := rec.DeleteRecording(rctx, x.UpstreamID)
+	cancel()
+	if err != nil && !errors.Is(err, source.ErrNotFound) {
+		return err
+	}
+	return s.forgetRec(ctx, x)
+}
+
+// forgetRec deletes x's row and watch state.
+func (s *Service) forgetRec(ctx context.Context, x recRow) error {
+	if _, err := s.st.W.ExecContext(ctx, `DELETE FROM recordings WHERE id = ?`, x.ID); err != nil {
+		return err
+	}
+	_, err := s.st.W.ExecContext(ctx, `DELETE FROM watch_state WHERE source_id = ? AND item_id = ?`,
+		x.SourceID, source.RecordingItem(x.UpstreamID))
+	// Its plays end.
+	s.Recheck()
+	return err
+}
+
+// recordingByItem is the row a recording ref names, if the user sees it.
+func (s *Service) recordingByItem(ctx context.Context, d *dvrView, ref source.Ref) (recRow, bool, error) {
+	up, ok := source.RecordingID(ref.Item)
+	if !ok {
+		return recRow{}, false, nil
+	}
+	list, err := s.queryRecs(ctx, `WHERE r.source_id = ? AND r.upstream_id = ?`, ref.Source, up)
+	if err != nil || len(list) == 0 {
+		return recRow{}, false, err
+	}
+	x := list[0]
+	return x, d.sees(x.SourceID, x.UserID, x.Shared), nil
+}
+
+// recordingStillSeen reports, for the recheck of a playing ticket,
+// whether a recording ref is still there and seen by the user whose
+// access a is (DVR visibility may have changed, or the recording been
+// deleted); any other ref, and a store error, count as seen.
+func (s *Service) recordingStillSeen(ctx context.Context, a *access, ref source.Ref) bool {
+	if _, isRec := source.RecordingID(ref.Item); !isRec {
+		return true
+	}
+	d, err := s.dvrViewFor(ctx, a)
+	if err != nil {
+		return true
+	}
+	up, _ := source.RecordingID(ref.Item)
+	list, err := s.queryRecs(ctx, `WHERE r.source_id = ? AND r.upstream_id = ?`, ref.Source, up)
+	if err != nil {
+		return true
+	}
+	return len(list) > 0 && d.sees(list[0].SourceID, list[0].UserID, list[0].Shared)
+}
+
+// recordingStream opens the recording a play request names. isRec is
+// false for any other item; ok false when it has answered (404 for a
+// recording the user doesn't see or that has nothing to play).
+func (s *Service) recordingStream(w http.ResponseWriter, r *http.Request, a *access, ref source.Ref, v visible) (stream source.Stream, isRec, ok bool) {
+	if _, isRec = source.RecordingID(ref.Item); !isRec {
+		return stream, false, true
+	}
+	d, err := s.dvrViewFor(r.Context(), a)
+	if err != nil {
+		s.internalError(w, r, err)
+		return stream, true, false
+	}
+	x, sees, err := s.recordingByItem(r.Context(), d, ref)
+	if err != nil {
+		s.internalError(w, r, err)
+		return stream, true, false
+	}
+	rec := recorderOf(v.loaded)
+	if !sees || !x.State.Finished() || rec == nil {
+		notFound(w)
+		return stream, true, false
+	}
+	ctx, cancel := sourceCtx(r)
+	defer cancel()
+	if stream, err = rec.OpenRecording(ctx, x.UpstreamID); err != nil {
+		s.sourceError(w, r, v, err)
+		return stream, true, false
+	}
+	return stream, true, true
+}
+
+// recordingItem describes a recording ref as an item (kind "recording"),
+// for GET /api/v1/items/{ref} and home rows; ok is false if the user
+// doesn't see it.
+func (s *Service) recordingItem(ctx context.Context, a *access, ref source.Ref) (Detail, bool, error) {
+	d, err := s.dvrViewFor(ctx, a)
+	if err != nil {
+		return Detail{}, false, err
+	}
+	x, sees, err := s.recordingByItem(ctx, d, ref)
+	if err != nil || !sees || !x.State.Finished() {
+		return Detail{}, false, err
+	}
+	v := a.sources[x.SourceID]
+	title := x.Title
+	if title == "" {
+		title = "Recording"
+	}
+	out := Detail{Item: Item{Ref: ref.String(), Kind: "recording", Title: title, Source: brief(v)},
+		Overview: x.Description, RuntimeSeconds: int64(x.Stop.Sub(x.Start) / time.Second)}
+	if x.Subtitle != "" {
+		out.Overview = strings.TrimSpace(x.Subtitle + "\n\n" + x.Description)
+	}
+	added := x.ProgStart.UTC()
+	out.Added = &added
+	if e, err := s.cat.Get(ctx, a.catalog, catalog.ItemKey{SourceID: v.id, ViewKey: v.scope.ViewKey, ItemID: x.ChannelItem}); err == nil {
+		out.Image = s.img.path(v.id, e.Image)
+		out.Parent = source.Ref{Source: v.id, Item: x.ChannelItem}.String()
+	}
+	if p, err := s.watch.Get(ctx, a.userID, ref); err == nil {
+		out.ResumeSeconds, out.Played = int64(p.At/time.Second), p.Played
+	}
+	return out, true, nil
+}
+
+// recordingDetail is GET /api/v1/items/{ref} for a recording ref.
+func (s *Service) recordingDetail(w http.ResponseWriter, r *http.Request, a *access, ref source.Ref) {
+	out, ok, err := s.recordingItem(r.Context(), a, ref)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	if !ok {
+		notFound(w)
+		return
+	}
+	httpapi.JSON(w, http.StatusOK, out)
+}
+
+// recordingsRow is the home row of finished recordings the user sees,
+// newest first; empty while the DVR is off.
+func (s *Service) recordingsRow(ctx context.Context, a *access) ([]HomeItem, error) {
+	d, err := s.dvrViewFor(ctx, a)
+	if err != nil || !d.active {
+		return []HomeItem{}, err
+	}
+	list, err := s.visibleRecs(ctx, d, func(x recRow) bool { return x.State.Finished() })
+	if err != nil {
+		return nil, err
+	}
+	out := []HomeItem{}
+	for _, j := range list {
+		if len(out) == homeRow {
+			break
+		}
+		ref, err := source.ParseRef(j.Item)
+		if err != nil {
+			continue
+		}
+		it, ok, err := s.recordingItem(ctx, a, ref)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out = append(out, HomeItem{Item: it.Item, PositionMs: j.PositionMs, DurationMs: j.DurationMs})
+		}
+	}
+	return out, nil
+}
+
+// recAiring names a programme on a channel.
+type recAiring struct {
+	source, channel string
+	start           int64
+}
+
+// seriesKey names a series rule's programmes.
+type seriesKey struct{ source, epg, title string }
+
+// guideMarks are the recordings and series rules the user sees, to mark
+// the guide's programmes with; nil when the DVR is off.
+type guideMarks struct {
+	recs   map[recAiring]ProgrammeRecording
+	series map[seriesKey]string
+	view   *dvrView
+}
+
+func (s *Service) guideMarksFor(ctx context.Context, a *access, from, to time.Time) (*guideMarks, error) {
+	d, err := s.dvrViewFor(ctx, a)
+	if err != nil || !d.active {
+		return nil, err
+	}
+	g := &guideMarks{recs: map[recAiring]ProgrammeRecording{}, series: map[seriesKey]string{}, view: d}
+	list, err := s.queryRecs(ctx, `WHERE r.programme_start < ? AND r.programme_stop > ? AND r.state != 'failed'`,
+		to.Unix(), from.Unix())
+	if err != nil {
+		return nil, err
+	}
+	for _, x := range list {
+		if d.sees(x.SourceID, x.UserID, x.Shared) {
+			g.recs[recAiring{x.SourceID, x.ChannelItem, x.ProgStart.Unix()}] = ProgrammeRecording{ID: x.ID, State: string(x.State), Series: x.SeriesID}
+		}
+	}
+	series, err := s.querySeries(ctx, ``)
+	if err != nil {
+		return nil, err
+	}
+	for _, x := range series {
+		if d.sees(x.SourceID, x.UserID, x.Shared) {
+			g.series[seriesKey{x.SourceID, strings.ToLower(x.EPGID), x.Title}] = x.ID
+		}
+	}
+	return g, nil
+}
+
+// mark is the recording of programme p on channel item of source v.
+func (g *guideMarks) mark(v visible, item, epgID string, p source.Programme, now time.Time) *ProgrammeRecording {
+	if g == nil {
+		return nil
+	}
+	if m, ok := g.recs[recAiring{v.id, item, p.Start.Unix()}]; ok {
+		return &m
+	}
+	if id, ok := g.series[seriesKey{v.id, strings.ToLower(epgID), p.Title}]; ok && p.Stop.After(now) {
+		return &ProgrammeRecording{State: "series", Series: id}
+	}
+	return nil
+}
+
+// recordable is whether the user may record v's channels.
+func (g *guideMarks) recordable(v visible) bool { return g != nil && g.view.recordable(v) }

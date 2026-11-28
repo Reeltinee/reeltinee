@@ -1,0 +1,1252 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FakeEngine, FakeHls, json, noContent, routedFetch, ticket } from '../test/fakes';
+import { NEW_PLAYER_FALLBACK } from '../lib/player';
+import { forgetPrefs } from '../lib/prefs';
+import { givePrefs } from '../test/prefs';
+import type { FileEngineOptions, LiveEngineOptions } from '../lib/webgpu';
+import { Player } from './Player';
+
+// jsdom has no media playback: give <video> enough to run.
+beforeEach(() => {
+  FakeHls.instances = [];
+  const proto = window.HTMLMediaElement.prototype;
+  vi.spyOn(proto, 'play').mockImplementation(async function (this: HTMLMediaElement) {
+    Object.defineProperty(this, 'paused', { value: false, configurable: true });
+    this.dispatchEvent(new Event('play'));
+  });
+  vi.spyOn(proto, 'pause').mockImplementation(function (this: HTMLMediaElement) {
+    if (this.paused) return;
+    Object.defineProperty(this, 'paused', { value: true, configurable: true });
+    this.dispatchEvent(new Event('pause'));
+  });
+  vi.spyOn(proto, 'load').mockImplementation(() => {});
+});
+
+afterEach(() => {
+  act(() => cleanup());
+  vi.restoreAllMocks();
+});
+
+function setup(t = ticket(), poster?: string) {
+  const f = routedFetch({
+    'POST /api/v1/playback': () => json(201, t),
+    'POST /api/v1/playback/t1/progress': () => noContent(),
+    'POST /api/v1/playback/t1/seek': () => json(200, { offset_ms: 0, restarted: false }),
+    'DELETE /api/v1/playback/t1': () => noContent(),
+  });
+  const onClose = vi.fn();
+  const r = render(
+    <Player
+      item="src:m1"
+      title="A Film"
+      poster={poster}
+      startMs={0}
+      onClose={onClose}
+      client={f.client}
+      loadHls={async () => FakeHls.asClass()}
+    />,
+  );
+  return { f, onClose, ...r };
+}
+
+const deletes = (f: ReturnType<typeof routedFetch>) => f.calls.filter((c) => c.method === 'DELETE');
+
+describe('Player', () => {
+  it('opens a ticket on mount and ends it on unmount', async () => {
+    const { f, unmount, container } = setup();
+    await waitFor(() => expect(container.querySelector('video')!.getAttribute('src')).toContain('/playback/t1/file'));
+    expect(f.calls[0]).toMatchObject({ method: 'POST', url: '/api/v1/playback', body: { item: 'src:m1', start_ms: 0 } });
+    act(() => unmount());
+    await waitFor(() => expect(deletes(f)).toHaveLength(1));
+    expect(deletes(f)[0]!.keepalive).toBe(true);
+  });
+
+  it('plays HLS tickets through hls.js', async () => {
+    const { f, unmount } = setup(ticket({ method: 'remux', url: '/api/v1/playback/t1/master.m3u8?exp=1&sig=s' }));
+    await waitFor(() => expect(FakeHls.instances).toHaveLength(1));
+    expect(FakeHls.instances[0]!.loadSource).toHaveBeenCalledWith('/api/v1/playback/t1/master.m3u8?exp=1&sig=s');
+    act(() => unmount());
+    await waitFor(() => expect(deletes(f)).toHaveLength(1));
+    expect(FakeHls.instances[0]!.destroy).toHaveBeenCalled();
+  });
+
+  it('answers the remote: play-pause, volume, back', async () => {
+    const { f, onClose, container } = setup();
+    const video = container.querySelector('video')!;
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy());
+
+    fireEvent.keyDown(window, { key: 'MediaPlayPause' });
+    expect(video.paused).toBe(true);
+    await waitFor(() => expect(f.calls.some((c) => c.url.endsWith('/progress') && (c.body as { paused: boolean }).paused)).toBe(true));
+    fireEvent.keyDown(document.body, { key: ' ' });
+    expect(video.paused).toBe(false);
+
+    video.volume = 0.5;
+    fireEvent.keyDown(window, { key: 'ArrowUp' });
+    expect(video.volume).toBeCloseTo(0.6);
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(video.volume).toBeCloseTo(0.4);
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(deletes(f)).toHaveLength(1));
+  });
+
+  it('mutes, sets the volume, and keeps the volume (not mute) for the next play', async () => {
+    localStorage.removeItem('reeltinee.volume');
+    const { container, unmount } = setup();
+    const video = container.querySelector('video')!;
+    fireEvent.click(await screen.findByRole('button', { name: 'Mute' }));
+    expect(video.muted).toBe(true);
+    expect(screen.getByRole('button', { name: 'Unmute' }).getAttribute('aria-pressed')).toBe('true');
+    fireEvent.keyDown(window, { key: 'm' });
+    expect(video.muted).toBe(false);
+
+    const slider = screen.getByRole('slider', { name: 'Volume' }) as HTMLInputElement;
+    fireEvent.input(slider, { target: { value: '30' } });
+    expect(video.volume).toBeCloseTo(0.3);
+    expect(video.muted).toBe(false);
+    // Arrows on the slider move it, not the position.
+    const seeks = vi.spyOn(HTMLMediaElement.prototype, 'currentTime', 'set');
+    fireEvent.keyDown(slider, { key: 'ArrowLeft' });
+    expect(seeks).not.toHaveBeenCalled();
+    seeks.mockRestore();
+    fireEvent.input(slider, { target: { value: '0' } });
+    expect(video.muted).toBe(true);
+    // Unmuting at 0 gives something to hear.
+    fireEvent.click(screen.getByRole('button', { name: 'Unmute' }));
+    expect(video.muted).toBe(false);
+    expect(video.volume).toBeCloseTo(0.5);
+    // Left muted: the next play starts audible all the same.
+    fireEvent.click(screen.getByRole('button', { name: 'Mute' }));
+    expect(video.muted).toBe(true);
+    act(() => unmount());
+
+    const next = setup();
+    const v2 = next.container.querySelector('video')!;
+    await screen.findByRole('button', { name: 'Mute' });
+    expect(v2.volume).toBeCloseTo(0.5);
+    expect(v2.muted).toBe(false);
+    expect((screen.getByRole('slider', { name: 'Volume' }) as HTMLInputElement).value).toBe('50');
+    localStorage.removeItem('reeltinee.volume');
+  });
+
+  it('offers picture in picture, and registers it with the media session', async () => {
+    const handlers = new Map<string, MediaSessionActionHandler | null>();
+    const ms = { metadata: null as MediaMetadata | null, setActionHandler: (a: string, h: MediaSessionActionHandler | null) => handlers.set(a, h) };
+    Object.defineProperty(navigator, 'mediaSession', { value: ms, configurable: true });
+    Object.defineProperty(document, 'pictureInPictureEnabled', { value: true, configurable: true });
+    const request = vi.fn(() => Promise.resolve({} as PictureInPictureWindow));
+    HTMLVideoElement.prototype.requestPictureInPicture = request;
+    try {
+      const { unmount } = setup();
+      fireEvent.click(await screen.findByRole('button', { name: 'Picture in picture' }));
+      expect(request).toHaveBeenCalledTimes(1);
+      fireEvent.keyDown(window, { key: 'p' });
+      expect(request).toHaveBeenCalledTimes(2);
+      handlers.get('enterpictureinpicture')!({ action: 'enterpictureinpicture' as MediaSessionAction });
+      expect(request).toHaveBeenCalledTimes(3);
+      expect(handlers.get('pause')).toBeTypeOf('function');
+      act(() => unmount());
+      expect(handlers.get('enterpictureinpicture')).toBeNull();
+    } finally {
+      delete (HTMLVideoElement.prototype as { requestPictureInPicture?: unknown }).requestPictureInPicture;
+      delete (document as { pictureInPictureEnabled?: unknown }).pictureInPictureEnabled;
+      delete (navigator as { mediaSession?: unknown }).mediaSession;
+    }
+  });
+
+  it('closes on a TV remote Back key with no key name', async () => {
+    const { onClose } = setup();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy());
+    fireEvent.keyDown(window, { key: 'Unidentified', keyCode: 461 });
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('leaves Enter to a focused button', async () => {
+    const { container } = setup();
+    const video = container.querySelector('video')!;
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy());
+    const close = screen.getByRole('button', { name: 'Close player' });
+    close.focus();
+    fireEvent.keyDown(close, { key: 'Enter' });
+    expect(video.paused).toBe(false);
+  });
+});
+
+describe('Player full screen', () => {
+  type WebkitVideo = typeof HTMLVideoElement.prototype & {
+    webkitSupportsFullscreen?: boolean;
+    webkitEnterFullscreen?: () => void;
+  };
+
+  afterEach(() => {
+    const proto = HTMLVideoElement.prototype as WebkitVideo;
+    delete proto.webkitSupportsFullscreen;
+    delete proto.webkitEnterFullscreen;
+  });
+
+  it("uses the video's own full screen when the container has none", async () => {
+    const enter = vi.fn();
+    const proto = HTMLVideoElement.prototype as WebkitVideo;
+    Object.defineProperty(proto, 'webkitSupportsFullscreen', { configurable: true, value: true });
+    Object.defineProperty(proto, 'webkitEnterFullscreen', { configurable: true, value: enter });
+    setup();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Full screen' }));
+    expect(enter).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides the button when neither the container nor the video can go full screen', async () => {
+    setup();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy());
+    expect(screen.queryByRole('button', { name: 'Full screen' })).toBeNull();
+  });
+});
+
+describe('Player, live', () => {
+  const live = ticket({ method: 'remux', url: '/api/v1/playback/t1/master.m3u8?exp=1&sig=s', duration_ms: 0, live: true });
+  const source = { id: 'src', name: 'Tuner', kind: 'hdhr' };
+  const iso = (t: number) => new Date(t).toISOString();
+
+  function setupLive(onChannelStep?: (dir: 1 | -1) => void, nowStopIn = 30 * 60_000, dvr = false, image?: string) {
+    const t = Date.now();
+    let n = 0;
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, live),
+      'POST /api/v1/playback/t1/progress': () => noContent(),
+      'POST /api/v1/playback/t1/seek': () => json(409, { error: { code: 'not_seekable', message: 'live' } }),
+      'DELETE /api/v1/playback/t1': () => noContent(),
+      'GET /api/v1/channels/src%3Ac1/now': () => {
+        n++;
+        return json(200, {
+          channel: { ref: 'src:c1', kind: 'channel', title: 'BBC One', number: 1, source },
+          now: { start: iso(t - 60_000), stop: iso(t + nowStopIn), title: n === 1 ? 'The News' : 'Weather', image },
+          next: { start: iso(t + nowStopIn), stop: iso(t + 2 * nowStopIn), title: 'Film' },
+          recordable: dvr,
+        });
+      },
+      'GET /api/v1/dvr': () =>
+        dvr
+          ? json(200, { enabled: true, can_record: true, series: false, visibility: 'shared', choose_visibility: false, padding_before_min: 0, padding_after_min: 0, retention_days: 14, quota_recordings: 0, scheduled: 0 })
+          : json(200, { enabled: false, can_record: false }),
+      'POST /api/v1/recordings': () => json(201, { recording: { id: 'r1', state: 'recording' }, warnings: [] }),
+    });
+    const onClose = vi.fn();
+    const r = render(
+      <Player
+        item="src:c1"
+        title="BBC One"
+        startMs={0}
+        onClose={onClose}
+        onChannelStep={onChannelStep}
+        client={f.client}
+        loadHls={async () => FakeHls.asClass()}
+      />,
+    );
+    return { f, onClose, ...r };
+  }
+
+  it('shows LIVE and what is on, with no seek bar or ±10s', async () => {
+    const { f, unmount } = setupLive();
+    await screen.findByText('LIVE');
+    expect((await screen.findByTestId('now-playing')).textContent).toContain('The News');
+    expect(screen.getByTestId('next-up').textContent).toContain('Film');
+    expect(screen.queryByRole('slider', { name: 'Position' })).toBeNull();
+    expect(screen.queryByText('−10s')).toBeNull();
+    expect(screen.queryByText('+10s')).toBeNull();
+
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    await new Promise((r) => setTimeout(r, 450));
+    expect(f.calls.some((c) => c.url.endsWith('/seek'))).toBe(false);
+
+    act(() => unmount());
+    await waitFor(() => expect(deletes(f)).toHaveLength(1));
+    expect(deletes(f)[0]!.body).toBeUndefined();
+  });
+
+  it("shows what's on's poster beside its title, and none without one", async () => {
+    const { container, unmount } = setupLive(undefined, undefined, false, '/api/v1/image?u=news');
+    await screen.findByTestId('now-playing');
+    await waitFor(() => expect(container.querySelector('img[src="/api/v1/image?u=news"]')).toBeTruthy());
+    act(() => unmount());
+
+    const r = setupLive();
+    await screen.findByTestId('now-playing');
+    expect(r.container.querySelector('img')).toBeNull();
+  });
+
+  it('records the programme on now from the now/next', async () => {
+    const { f } = setupLive(undefined, undefined, true);
+    expect((await screen.findByTestId('now-playing')).textContent).toContain('The News');
+    fireEvent.click(await screen.findByRole('button', { name: 'Record' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Stop recording' })).toBeTruthy());
+    expect(f.calls.find((c) => c.method === 'POST' && c.url.endsWith('/recordings'))!.body).toMatchObject({ channel: 'src:c1' });
+    expect(screen.queryByRole('button', { name: 'Record series' })).toBeNull();
+  });
+
+  it('refreshes what is on when the programme ends', async () => {
+    setupLive(undefined, 2000);
+    expect((await screen.findByTestId('now-playing')).textContent).toContain('The News');
+    // The refresh waits at least 5 s.
+    await waitFor(() => expect(screen.getByTestId('now-playing').textContent).toContain('Weather'), { timeout: 8000 });
+  }, 10_000);
+
+  it('switches channel with channel up and down, opened from the guide', async () => {
+    const step = vi.fn();
+    setupLive(step);
+    await screen.findByText('LIVE');
+    fireEvent.keyDown(window, { key: 'PageUp' });
+    fireEvent.keyDown(window, { key: 'ChannelDown' });
+    fireEvent.keyDown(window, { key: 'ChannelUp' });
+    fireEvent.keyDown(window, { key: 'PageDown' });
+    expect(step.mock.calls.map((c) => c[0])).toEqual([1, -1, 1, -1]);
+    fireEvent.click(screen.getByRole('button', { name: 'Next channel' }));
+    expect(step).toHaveBeenLastCalledWith(1);
+  });
+
+  it('has no channel buttons when not opened from the guide', async () => {
+    setupLive();
+    await screen.findByText('LIVE');
+    expect(screen.queryByRole('button', { name: 'Next channel' })).toBeNull();
+    fireEvent.keyDown(window, { key: 'PageUp' });
+  });
+});
+
+describe('Player, catch-up', () => {
+  const programme = {
+    start: '2026-11-06T09:00:00Z',
+    stop: '2026-11-06T10:00:00Z',
+    title: 'The Quiz',
+    subtitle: 'Final',
+    catchup: true,
+  };
+  const t = ticket({ method: 'remux', url: '/api/v1/playback/t1/master.m3u8?exp=1&sig=s', duration_ms: 3_600_000, programme });
+
+  it('asks for the programme and plays it like a film, with a seek bar and no LIVE', async () => {
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, t),
+      'POST /api/v1/playback/t1/progress': () => noContent(),
+      'POST /api/v1/playback/t1/seek': () => json(200, { offset_ms: 600_000, restarted: true }),
+      'DELETE /api/v1/playback/t1': () => noContent(),
+    });
+    const { unmount } = render(
+      <Player
+        item="src:c1"
+        title="BBC One"
+        startMs={0}
+        catchup={{ start: programme.start, stop: programme.stop }}
+        onClose={vi.fn()}
+        client={f.client}
+        loadHls={async () => FakeHls.asClass()}
+      />,
+    );
+    expect((await screen.findByTestId('catchup-programme')).textContent).toContain('The Quiz · Final');
+    expect(f.calls[0]).toMatchObject({
+      method: 'POST',
+      url: '/api/v1/playback',
+      body: { item: 'src:c1', start_ms: 0, catchup: { start: programme.start, stop: programme.stop } },
+    });
+    expect(screen.queryByText('LIVE')).toBeNull();
+    const slider = await screen.findByRole('slider', { name: 'Position' });
+    expect(slider.getAttribute('max')).toBe('3600');
+    act(() => unmount());
+    await waitFor(() => expect(deletes(f)).toHaveLength(1));
+  });
+});
+
+describe('Player track picker', () => {
+  const tracks = {
+    audio: [
+      { index: 1, label: 'English', codec: 'aac', channels: 2, default: true, selected: true },
+      { index: 2, label: 'French', codec: 'ac3', channels: 6 },
+    ],
+    subtitles: [{ index: 3, label: 'English', delivery: 'none' as const }],
+  };
+  afterEach(() => sessionStorage.clear());
+
+  it('lists tracks, moves with the arrows, closes on Escape without closing the player', async () => {
+    const { onClose } = setup(ticket({ tracks }));
+    const button = await screen.findByRole('button', { name: 'Settings' });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.keyDown(window, { key: 'c' });
+    // The key opens the menu on the subtitles, focus on the one shown.
+    const menu = await screen.findByRole('menu', { name: 'Subtitles' });
+    let items = screen.getAllByRole('menuitemradio');
+    expect(items.map((i) => i.textContent)).toEqual(['✓Off', 'English']);
+    expect(document.activeElement).toBe(items[0]);
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(items[1]);
+    // Left (or Back) goes to the settings, on the row it came from.
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowLeft' });
+    const rows = await screen.findAllByRole('menuitem');
+    expect(rows.map((i) => i.textContent)).toEqual(['AudioEnglish›', 'SubtitlesOff›', 'Low dataAuto (off)›']);
+    await waitFor(() => expect(document.activeElement).toBe(rows[1]));
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(rows[0]);
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowRight' });
+    await screen.findByRole('menu', { name: 'Audio' });
+    items = screen.getAllByRole('menuitemradio');
+    expect(items.map((i) => i.textContent)).toEqual(['✓EnglishAAC Stereo', 'FrenchDolby Digital 5.1']);
+    await waitFor(() => expect(document.activeElement).toBe(items[0]));
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    await waitFor(() => expect(document.activeElement).toBe(screen.getAllByRole('menuitem')[0]));
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(menu.isConnected).toBe(false);
+    expect(document.activeElement).toBe(button);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('switches audio and remembers it for the item', async () => {
+    const { f } = setup(ticket({ tracks }));
+    const button = await screen.findByRole('button', { name: 'Settings' });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(button);
+    fireEvent.click(screen.getByRole('menuitem', { name: /Audio/ }));
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: /French/ }));
+    await waitFor(() => expect(f.calls.filter((c) => c.method === 'POST' && c.url === '/api/v1/playback')).toHaveLength(2));
+    expect(f.calls.filter((c) => c.url === '/api/v1/playback').at(-1)!.body).toMatchObject({ audio: 2 });
+    expect(JSON.parse(sessionStorage.getItem('reeltinee.tracks.src:m1')!)).toEqual({ audio: 2, subtitle: null });
+  });
+
+  it('starts with the remembered choice', async () => {
+    sessionStorage.setItem('reeltinee.tracks.src:m1', JSON.stringify({ audio: 2, subtitle: 3 }));
+    const { f } = setup(ticket({ tracks }));
+    await waitFor(() => expect(f.calls.length).toBeGreaterThan(0));
+    expect(f.calls[0]!.body).toMatchObject({ audio: 2, subtitle: 3 });
+  });
+
+  it('lists versions, and switches version at the current position', async () => {
+    const versions = [
+      { id: 'v0', label: '2160p HEVC · TrueHD 7.1 · 31 Mbps' },
+      { id: 'v8', label: '1080p H.264 · DD+ 5.1 · 10 Mbps', selected: true },
+    ];
+    const { f } = setup(ticket({ tracks: { audio: [tracks.audio[0]!], subtitles: [] }, versions }));
+    const button = await screen.findByRole('button', { name: 'Settings' });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    // The version playing is remembered with the tracks.
+    expect(JSON.parse(sessionStorage.getItem('reeltinee.tracks.src:m1')!)).toMatchObject({ version: 'v8', audio: 1 });
+    fireEvent.click(button);
+    fireEvent.click(screen.getByRole('menuitem', { name: /Source video/ }));
+    const group = screen.getByRole('group', { name: 'Source video' });
+    const items = Array.from(group.querySelectorAll('[role=menuitemradio]'));
+    expect(items.map((i) => i.textContent)).toEqual(['2160p HEVC · TrueHD 7.1 · 31 Mbps', '✓1080p H.264 · DD+ 5.1 · 10 Mbps']);
+    expect(document.activeElement).toBe(items[1]);
+    fireEvent.click(items[0]!);
+    await waitFor(() => expect(f.calls.filter((c) => c.method === 'POST' && c.url === '/api/v1/playback')).toHaveLength(2));
+    const body = f.calls.filter((c) => c.url === '/api/v1/playback').at(-1)!.body as Record<string, unknown>;
+    expect(body).toMatchObject({ version: 'v0', start_ms: 0 });
+    expect(body).not.toHaveProperty('audio');
+  });
+
+  it('lists streamed copies after the owned versions, under their own heading, and labels a streamed ticket', async () => {
+    const versions = [
+      { id: 'streamed:aio:imdb-tt1:1.aa', label: 'Streamed · 1080p H.264', streamed: true },
+      { id: 'v0', label: '2160p HEVC · TrueHD 7.1 · 31 Mbps', selected: true },
+    ];
+    const { f } = setup(ticket({ tracks: { audio: [tracks.audio[0]!], subtitles: [] }, versions }));
+    const button = await screen.findByRole('button', { name: 'Settings' });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.queryByTestId('streamed-badge')).toBeNull();
+    fireEvent.click(button);
+    fireEvent.click(screen.getByRole('menuitem', { name: /Source video/ }));
+    const group = screen.getByRole('group', { name: 'Source video' });
+    const items = Array.from(group.querySelectorAll('[role=menuitemradio]'));
+    expect(items.map((i) => i.textContent)).toEqual(['✓2160p HEVC · TrueHD 7.1 · 31 Mbps', 'Streamed · 1080p H.264']);
+    expect(items[1]!.getAttribute('data-streamed')).toBe('true');
+    // The heading comes between the two.
+    const heading = screen.getByTestId('streamed-heading');
+    expect(heading.textContent).toBe('Streamed copies');
+    expect(items[0]!.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(heading.compareDocumentPosition(items[1]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(items[1]!);
+    await waitFor(() => expect(f.calls.filter((c) => c.method === 'POST' && c.url === '/api/v1/playback')).toHaveLength(2));
+    expect(f.calls.filter((c) => c.url === '/api/v1/playback').at(-1)!.body).toMatchObject({ version: 'streamed:aio:imdb-tt1:1.aa' });
+  });
+
+  it('shows "Streamed" under the title while a streamed copy plays', async () => {
+    setup(ticket({ streamed: true, versions: [{ id: 'v0', label: 'owned' }, { id: 'streamed:aio:imdb-tt1:1.aa', label: 'Streamed · 1080p H.264', streamed: true, selected: true }] }));
+    expect((await screen.findByTestId('streamed-badge')).textContent).toBe('Streamed');
+  });
+
+  it('has no Source video row for an item with one version', async () => {
+    setup(ticket({ tracks, versions: [{ id: 'only', label: 'x', selected: true }] }));
+    const button = await screen.findByRole('button', { name: 'Settings' });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(button);
+    expect(screen.getAllByRole('menuitem').map((i) => i.textContent)).toEqual(['AudioEnglish›', 'SubtitlesOff›', 'Low dataAuto (off)›']);
+  });
+
+  it("offers a channel's audio, burned-in subtitle and captions", async () => {
+    const { f } = setup(
+      ticket({
+        method: 'remux',
+        url: '/api/v1/playback/t1/master.m3u8?exp=1&sig=s',
+        duration_ms: 0,
+        live: true,
+        tracks: {
+          audio: tracks.audio,
+          subtitles: [
+            { index: 5, label: 'German', delivery: 'burn-in' as const },
+            { index: 0, label: 'Captions (CC1)', delivery: 'captions' as const },
+          ],
+        },
+      }),
+    );
+    await screen.findByText('LIVE');
+    const button = await screen.findByRole('button', { name: 'Settings' });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(button);
+    fireEvent.click(screen.getByRole('menuitem', { name: /Subtitles/ }));
+    expect((await screen.findAllByRole('menuitemradio')).map((i) => i.textContent)).toEqual([
+      '✓Off',
+      'GermanBurned in',
+      'Captions (CC1)',
+    ]);
+    // Captions are shown in place: no new ticket.
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /Captions/ }));
+    expect(f.calls.filter((c) => c.method === 'POST' && c.url === '/api/v1/playback')).toHaveLength(1);
+    expect(JSON.parse(sessionStorage.getItem('reeltinee.tracks.src:m1')!)).toEqual({ subtitle: 0 });
+  });
+
+  it('offers only low data mode for an item with one audio track and no subtitles', async () => {
+    setup(ticket({ tracks: { audio: [tracks.audio[0]!], subtitles: [] } }));
+    await screen.findByRole('button', { name: 'Pause' });
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(screen.getAllByRole('menuitem').map((i) => i.textContent)).toEqual(['Low dataAuto (off)›']);
+  });
+});
+
+describe('Player, low data mode', () => {
+  afterEach(() => {
+    localStorage.clear();
+    Object.defineProperty(navigator, 'connection', { value: undefined, configurable: true });
+  });
+
+  it('asks on mobile data for at most 720p, and labels the play "Low data"', async () => {
+    Object.defineProperty(navigator, 'connection', { value: Object.assign(new EventTarget(), { type: 'cellular' }), configurable: true });
+    const { f } = setup();
+    expect((await screen.findByTestId('low-data-badge')).textContent).toBe('Low data');
+    expect(f.calls[0]!.body).toMatchObject({ low_data: true, max_height: 720 });
+  });
+
+  it('is off on Auto where the browser says nothing of its connection', async () => {
+    const { f } = setup();
+    await screen.findByRole('button', { name: 'Pause' });
+    expect(screen.queryByTestId('low-data-badge')).toBeNull();
+    expect(f.calls[0]!.body).not.toHaveProperty('low_data');
+  });
+
+  it('is set per device in the settings menu, for the next ticket', async () => {
+    setup();
+    const button = await screen.findByRole('button', { name: 'Settings' });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(button);
+    fireEvent.click(screen.getByRole('menuitem', { name: /Low data/ }));
+    const items = await screen.findAllByRole('menuitemradio');
+    expect(items.map((i) => i.firstChild?.nextSibling?.textContent)).toEqual(['Off', 'Auto', 'On']);
+    expect(items[1]!.getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(items[2]!);
+    expect(localStorage.getItem('reeltinee.lowData')).toBe('on');
+    // The ticket playing isn't changed; the next one is held to the cap.
+    expect(screen.queryByTestId('low-data-badge')).toBeNull();
+    fireEvent.click(button);
+    expect(screen.getByRole('menuitem', { name: /Low data/ }).textContent).toContain('On');
+  });
+
+  it('starts on with On kept on this device, whatever the connection', async () => {
+    localStorage.setItem('reeltinee.lowData', 'on');
+    const { f } = setup();
+    await screen.findByTestId('low-data-badge');
+    expect(f.calls[0]!.body).toMatchObject({ low_data: true, max_height: 720 });
+  });
+});
+
+describe('Player, skip intro', () => {
+  const segments = [
+    { type: 'intro' as const, start_ms: 0, end_ms: 60_000 },
+    { type: 'credits' as const, start_ms: 550_000, end_ms: 600_000 },
+  ];
+  const hls = { method: 'remux' as const, url: '/api/v1/playback/t1/master.m3u8?exp=1&sig=s', segments };
+
+  it('offers to skip the intro, and seeks to its end through the server', async () => {
+    const { f } = setup(ticket(hls));
+    const button = await screen.findByRole('button', { name: 'Skip intro' });
+    fireEvent.click(button);
+    // Gone at once: the position is the seek's target.
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Skip intro' })).toBeNull());
+    await waitFor(() => expect(f.calls.some((c) => c.url.endsWith('/seek'))).toBe(true));
+    expect(f.calls.find((c) => c.url.endsWith('/seek'))!.body).toEqual({ position_ms: 60000 });
+  });
+
+  it('skips with OK on a remote, and leaves Space to play and pause', async () => {
+    const { f, container } = setup(ticket(hls));
+    const video = container.querySelector('video')!;
+    await screen.findByRole('button', { name: 'Skip intro' });
+    FakeHls.instances[0]!.emit(FakeHls.Events.MANIFEST_PARSED);
+    await waitFor(() => expect(video.paused).toBe(false));
+    fireEvent.keyDown(document.body, { key: ' ' });
+    expect(video.paused).toBe(true);
+    expect(f.calls.some((c) => c.url.endsWith('/seek'))).toBe(false);
+    fireEvent.keyDown(document.body, { key: 'Enter' });
+    await waitFor(() => expect(f.calls.some((c) => c.url.endsWith('/seek'))).toBe(true));
+  });
+
+  it('has no button outside a skippable segment', async () => {
+    setup(ticket({ segments: [{ type: 'recap', start_ms: 30_000, end_ms: 60_000 }] }));
+    await screen.findByRole('button', { name: 'Pause' });
+    expect(screen.queryByRole('button', { name: /Skip/ })).toBeNull();
+  });
+});
+
+describe('Player, next episode', () => {
+  const nextItem = { ref: 'src:e6', kind: 'episode' as const, title: 'The Next One', number: 6, source: { id: 'src', name: 'S', kind: 'jellyfin' } };
+  const credits = { segments: [{ type: 'credits' as const, start_ms: 550_000, end_ms: 600_000 }] };
+
+  function setupEpisode(t = ticket(credits), startMs = 560_000, next: unknown = { item: nextItem, season: 2 }, episode = true) {
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, t),
+      'POST /api/v1/playback/t1/progress': () => noContent(),
+      'DELETE /api/v1/playback/t1': () => noContent(),
+      'GET /api/v1/items/*': () => json(200, next),
+    });
+    const onClose = vi.fn();
+    const onNext = vi.fn();
+    const r = render(
+      <Player
+        item="src:e5"
+        title="Episode 5"
+        startMs={startMs}
+        onClose={onClose}
+        client={f.client}
+        loadHls={async () => FakeHls.asClass()}
+        episode={episode}
+        onNext={onNext}
+      />,
+    );
+    return { f, onClose, onNext, ...r };
+  }
+
+  it('offers the next episode in the credits, and plays it, this one ending as watched', async () => {
+    const { f, onNext } = setupEpisode();
+    const card = await screen.findByRole('region', { name: 'Next episode' });
+    expect(card.textContent).toContain('S2 · E6 The Next One');
+    expect(f.calls.find((c) => c.url.includes('/items/'))!.url).toBe('/api/v1/items/src%3Ae5/next');
+    fireEvent.click(screen.getByRole('button', { name: '▶ Play' }));
+    expect(onNext).toHaveBeenCalledWith('src:e6');
+    await waitFor(() => expect(deletes(f)).toHaveLength(1));
+    expect(deletes(f)[0]!.body).toEqual({ position_ms: 600000 });
+  });
+
+  it('plays the next when the countdown runs out', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const { onNext } = setupEpisode();
+      const card = await screen.findByRole('region', { name: 'Next episode' });
+      await waitFor(() => expect(card.textContent).toContain('in 10 s'));
+      // Preact runs the countdown's effect after a frame (real timers).
+      await new Promise((r) => setTimeout(r, 100));
+      act(() => {
+        vi.advanceTimersByTime(4000);
+      });
+      expect(card.textContent).toContain('in 6 s');
+      expect(onNext).not.toHaveBeenCalled();
+      act(() => {
+        vi.advanceTimersByTime(6000);
+      });
+      await waitFor(() => expect(onNext).toHaveBeenCalledWith('src:e6'));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('is 30 seconds before the end without a credits segment', async () => {
+    setupEpisode(ticket(), 560_000);
+    await screen.findByRole('button', { name: 'Pause' });
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Next episode' })).toBeNull());
+    act(() => cleanup());
+    setupEpisode(ticket(), 575_000);
+    await screen.findByRole('region', { name: 'Next episode' });
+  });
+
+  it('goes to the next episode when the video ends', async () => {
+    const { container, onNext, onClose } = setupEpisode();
+    await screen.findByRole('region', { name: 'Next episode' });
+    fireEvent(container.querySelector('video')!, new Event('ended'));
+    await waitFor(() => expect(onNext).toHaveBeenCalledWith('src:e6'));
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('dismisses with Cancel or Back, and then closes at the end', async () => {
+    const { container, onNext, onClose } = setupEpisode();
+    await screen.findByRole('region', { name: 'Next episode' });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('region', { name: 'Next episode' })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent(container.querySelector('video')!, new Event('ended'));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(onNext).not.toHaveBeenCalled();
+  });
+
+  it('plays the next with OK', async () => {
+    const { onNext } = setupEpisode();
+    await screen.findByRole('region', { name: 'Next episode' });
+    fireEvent.keyDown(document.body, { key: 'Enter' });
+    expect(onNext).toHaveBeenCalledWith('src:e6');
+  });
+
+  it('offers nothing after the last episode, or for a film', async () => {
+    const { f } = setupEpisode(ticket(credits), 560_000, {});
+    await screen.findByRole('button', { name: 'Pause' });
+    await waitFor(() => expect(f.calls.some((c) => c.url.includes('/next'))).toBe(true));
+    expect(screen.queryByRole('region', { name: 'Next episode' })).toBeNull();
+    act(() => cleanup());
+    const film = setupEpisode(ticket(credits), 560_000, { item: nextItem }, false);
+    await screen.findByRole('button', { name: 'Pause' });
+    expect(film.f.calls.some((c) => c.url.includes('/next'))).toBe(false);
+    expect(screen.queryByRole('region', { name: 'Next episode' })).toBeNull();
+  });
+});
+
+describe('Player, stalls', () => {
+  const versions = [
+    { id: 'v0', label: '2160p HEVC · TrueHD 7.1 · 31 Mbps', selected: true },
+    { id: 'v8', label: '1080p H.264 · DD+ 5.1 · 10 Mbps' },
+  ];
+
+  /** Plays past the start, then stops to load three times for 1.5 s. */
+  async function stutter(video: HTMLVideoElement) {
+    await waitFor(() => expect(video.paused).toBe(false));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      act(() => {
+        video.dispatchEvent(new Event('playing'));
+        vi.advanceTimersByTime(11_000);
+        for (let i = 0; i < 3; i++) {
+          video.dispatchEvent(new Event('waiting'));
+          vi.advanceTimersByTime(1500);
+          video.dispatchEvent(new Event('playing'));
+          vi.advanceTimersByTime(10_000);
+        }
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it('offers the other versions, and switches on a choice', async () => {
+    const { f, container } = setup(ticket({ versions }));
+    await stutter(container.querySelector('video')!);
+    const notice = await screen.findByRole('region', { name: 'Playback keeps stopping' });
+    expect(notice.textContent).toContain('This keeps stopping to load.');
+    // Only the versions not playing.
+    expect(screen.queryByRole('button', { name: versions[0]!.label })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: versions[1]!.label }));
+    await waitFor(() => expect(f.calls.filter((c) => c.method === 'POST' && c.url === '/api/v1/playback')).toHaveLength(2));
+    expect(f.calls.filter((c) => c.method === 'POST' && c.url === '/api/v1/playback')[1]!.body).toMatchObject({ version: 'v8' });
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Playback keeps stopping' })).toBeNull());
+  });
+
+  it('keeps watching, and goes into the notice with OK and out with Back', async () => {
+    const { container, onClose } = setup(ticket({ versions }));
+    await stutter(container.querySelector('video')!);
+    await screen.findByRole('region', { name: 'Playback keeps stopping' });
+    fireEvent.keyDown(document.body, { key: 'Enter' });
+    const first = screen.getByRole('button', { name: versions[1]!.label });
+    expect(document.activeElement).toBe(first);
+    fireEvent.keyDown(first, { key: 'ArrowRight' });
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Keep watching' }));
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Playback keeps stopping' })).toBeNull());
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('says the server may be busy when there is no other version', async () => {
+    const { container } = setup();
+    await stutter(container.querySelector('video')!);
+    const notice = await screen.findByRole('region', { name: 'Playback keeps stopping' });
+    expect(notice.textContent).toContain('Playback keeps stopping. The server or connection may be busy.');
+    expect(notice.querySelectorAll('button')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Keep watching' }));
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Playback keeps stopping' })).toBeNull());
+  });
+});
+
+describe('Player, new player', () => {
+  const RAW = { raw_url: '/api/v1/playback/t1/raw.m3u8?exp=1&sig=r', probe_url: '/api/v1/playback/t1/probe?exp=1&sig=p' };
+  const FILM = { raw_url: '/api/v1/playback/t1/file?exp=1&sig=f', probe_url: '/api/v1/playback/t1/probe?exp=1&sig=p' };
+  afterEach(() => localStorage.clear());
+
+  function setupNew(o: { live?: boolean; possible?: boolean; engine?: FakeEngine | null } = {}) {
+    const live = o.live ?? true;
+    const f = routedFetch({
+      'POST /api/v1/playback': (c) => {
+        const raw = !!(c.body as { raw?: boolean }).raw;
+        if (!live && raw) {
+          // A film the server plays from its file.
+          return json(
+            201,
+            ticket({
+              url: FILM.raw_url,
+              ...FILM,
+              tracks: { audio: [], subtitles: [{ index: 3, label: 'English', delivery: 'webvtt', url: '/api/v1/playback/t1/text3.vtt?exp=1&sig=v' }] },
+            }),
+          );
+        }
+        return json(
+          201,
+          ticket({
+            method: 'remux',
+            url: '/api/v1/playback/t1/master.m3u8?exp=1&sig=s',
+            duration_ms: live ? 0 : 600_000,
+            live,
+            ...(live && raw ? RAW : {}),
+          }),
+        );
+      },
+      'POST /api/v1/playback/t1/progress': () => noContent(),
+      'DELETE /api/v1/playback/t1': () => noContent(),
+      'GET /api/v1/playback/t1/text3.vtt': () => new Response('WEBVTT\n\n00:00:01.000 --> 00:00:09.000\n<i>Hello</i> &amp; welcome\n\n'),
+      'GET /api/v1/channels/*': () => json(200, { channel: { ref: 'src:c1', kind: 'channel', title: 'BBC One' }, now: null, next: null }),
+    });
+    const engine = o.engine === undefined ? new FakeEngine() : o.engine;
+    const r = render(
+      <Player
+        item="src:c1"
+        title="BBC One"
+        startMs={0}
+        onClose={vi.fn()}
+        client={f.client}
+        loadHls={async () => FakeHls.asClass()}
+        newPlayer={{ possible: () => o.possible ?? true, load: async () => engine }}
+      />,
+    );
+    return { f, engine: engine!, ...r };
+  }
+
+  const openMenu = async () => {
+    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+    return screen.findByRole('menu');
+  };
+
+  it('offers the new player in the menu on a live channel, kept per browser, and switches to it', async () => {
+    localStorage.setItem('reeltinee.newPlayer', 'off');
+    const { f, engine } = setupNew();
+    await openMenu();
+    const item = await screen.findByRole('menuitemcheckbox', { name: /^Playback:/ });
+    expect(item.getAttribute('aria-checked')).toBe('false');
+    // A channel with no tracks to choose has only the player and low data mode in its menu.
+    expect(screen.getAllByRole('menuitem').map((i) => i.textContent)).toEqual(['Low dataAuto (off)›']);
+    expect(f.calls[0]!.body).not.toHaveProperty('raw');
+    fireEvent.click(item);
+    expect(localStorage.getItem('reeltinee.newPlayer')).toBe('on');
+    await waitFor(() => expect(engine.starts).toHaveLength(1));
+    const posts = f.calls.filter((c) => c.method === 'POST' && c.url === '/api/v1/playback');
+    expect(posts[1]!.body).toMatchObject({ raw: true });
+    expect((engine.starts[0] as LiveEngineOptions).playlistURL).toBe(RAW.raw_url);
+    // It draws in its own box in its stage, inside the surface.
+    expect(engine.starts[0]!.container.parentElement!.parentElement).toBe(screen.getByTestId('new-player'));
+    await waitFor(() => expect(screen.getByTestId('new-player').className).not.toContain('invisible'));
+    expect(document.querySelector('video')!.className).toContain('invisible');
+    expect(screen.queryByRole('button', { name: 'Picture in picture' })).toBeNull();
+    await openMenu();
+    expect(screen.getByRole('menuitemcheckbox', { name: /^Playback:/ }).getAttribute('aria-checked')).toBe('true');
+  });
+
+  it("pops the new player's picture out into a Document Picture-in-Picture window, and back", async () => {
+    const doc = document.implementation.createHTMLDocument('pip');
+    const t = new EventTarget();
+    const pw = {
+      document: doc,
+      closed: false,
+      requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(() => cb(0), 16) as unknown as number,
+      cancelAnimationFrame: (id: number) => clearTimeout(id),
+      addEventListener: t.addEventListener.bind(t),
+      close: vi.fn(() => t.dispatchEvent(new Event('pagehide'))),
+    };
+    const requestWindow = vi.fn(async () => pw as unknown as Window);
+    const win = window as Window & { documentPictureInPicture?: unknown };
+    win.documentPictureInPicture = { requestWindow };
+    try {
+      const { engine } = setupNew();
+      await waitFor(() => expect(engine.starts).toHaveLength(1));
+      const canvas = document.createElement('canvas');
+      canvas.className = 'webgpuPlayerCanvas';
+      engine.starts[0]!.container.appendChild(canvas);
+      await waitFor(() => expect(screen.getByTestId('new-player').className).not.toContain('invisible'));
+      const stage = engine.starts[0]!.container.parentElement!;
+      fireEvent.click(await screen.findByRole('button', { name: 'Picture in picture' }));
+      await screen.findByText('Playing in picture in picture');
+      expect(requestWindow).toHaveBeenCalledTimes(1);
+      expect(stage.parentNode).toBe(doc.body);
+      // The window has its own play and pause.
+      expect(doc.body.querySelector('button[aria-label="Play"], button[aria-label="Pause"]')).not.toBeNull();
+      // Pressed again, it closes, and the picture is back on the page.
+      fireEvent.click(screen.getByRole('button', { name: 'Picture in picture' }));
+      expect(pw.close).toHaveBeenCalled();
+      expect(stage.parentNode).toBe(screen.getByTestId('new-player'));
+      await waitFor(() => expect(screen.queryByText('Playing in picture in picture')).toBeNull());
+    } finally {
+      delete win.documentPictureInPicture;
+    }
+  });
+
+  it('starts in the new player for a viewer who never chose', async () => {
+    const { f, engine } = setupNew();
+    await waitFor(() => expect(engine.starts).toHaveLength(1));
+    expect(f.calls[0]!.body).toMatchObject({ raw: true });
+    await openMenu();
+    expect(screen.getByRole('menuitemcheckbox', { name: /^Playback:/ }).getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('starts in the new player when it was turned on, and falls back with a plain note, the reason behind Details', async () => {
+    localStorage.setItem('reeltinee.newPlayer', 'on');
+    const { f, engine } = setupNew();
+    await waitFor(() => expect(engine.starts).toHaveLength(1));
+    expect(f.calls[0]!.body).toMatchObject({ raw: true });
+    act(() => engine.status('failed', 'rejoined too often'));
+    const note = await screen.findByRole('status');
+    expect(note.querySelector('p')!.textContent).toBe(NEW_PLAYER_FALLBACK);
+    // The diagnostic is folded away: a member sees the sentence, and Details opens it.
+    const details = screen.getByTestId('notice-details') as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    expect(details.querySelector('summary')!.textContent).toBe('Details');
+    expect(details.textContent).toContain('rejoined too often');
+    await waitFor(() => expect(FakeHls.instances).toHaveLength(1));
+    expect(screen.getByTestId('new-player').className).toContain('invisible');
+    expect(document.querySelector('video')!.className).not.toContain('invisible');
+  });
+
+  it('offers it on a film too, which plays from its file with its subtitle drawn over the picture', async () => {
+    localStorage.setItem('reeltinee.newPlayer', 'on');
+    const { f, engine } = setupNew({ live: false });
+    await waitFor(() => expect(engine.starts).toHaveLength(1));
+    expect(f.calls[0]!.body).toMatchObject({ raw: true });
+    expect(engine.starts[0] as FileEngineOptions).toMatchObject({ fileURL: FILM.raw_url, probeURL: FILM.probe_url, startAt: 0 });
+    await waitFor(() => expect(screen.getByTestId('new-player').className).not.toContain('invisible'));
+    await openMenu();
+    expect(screen.getByRole('menuitemcheckbox', { name: /^Playback:/ }).getAttribute('aria-checked')).toBe('true');
+    // The subtitles are a row of the same menu.
+    fireEvent.click(screen.getByRole('menuitem', { name: /Subtitles/ }));
+    expect(screen.queryByRole('menuitemcheckbox', { name: /^Playback:/ })).toBeNull();
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: 'English' }));
+    engine.time(2);
+    expect((await screen.findByTestId('new-player-subtitle', {}, { timeout: 3000 })).textContent).toBe('Hello & welcome');
+  });
+
+  it("isn't offered without WebGPU or when its files don't load", async () => {
+    for (const o of [{ possible: false }, { engine: null }]) {
+      localStorage.setItem('reeltinee.newPlayer', 'on');
+      const { f, engine, unmount } = setupNew(o);
+      await waitFor(() => expect(FakeHls.instances.length).toBeGreaterThan(0));
+      await act(async () => {});
+      fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+      expect(screen.queryByRole('menuitemcheckbox', { name: /^Playback:/ })).toBeNull();
+      if (o.possible === false) expect(f.calls[0]!.body).not.toHaveProperty('raw');
+      if (engine) expect(engine.starts).toHaveLength(0);
+      act(() => unmount());
+      FakeHls.instances = [];
+    }
+  });
+});
+
+describe('Player, Cast', () => {
+  const UA = navigator.userAgent;
+  type CastListener = (e: { castState?: string; sessionState?: string }) => void;
+
+  function chromium() {
+    Object.defineProperty(navigator, 'userAgent', {
+      value: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0.0.0 Safari/537.36',
+      configurable: true,
+    });
+  }
+
+  /** Enough of the sender SDK: the globals cast.ts reads, and a session that records its media. */
+  function mockCast(initialState = 'NOT_CONNECTED') {
+    const listeners = new Map<string, CastListener[]>();
+    const emit = (type: string, event: { castState?: string; sessionState?: string }) => {
+      for (const fn of listeners.get(type) ?? []) fn(event);
+    };
+    const clock = { time: 0 };
+    const receiver: CastMediaSession = { getEstimatedTime: () => clock.time };
+    let request: CastLoadRequest | null = null;
+    const session: CastSession = {
+      getCastDevice: () => ({ friendlyName: 'Living Room TV' }),
+      getMediaSession: () => receiver,
+      loadMedia: vi.fn(async (r: CastLoadRequest) => {
+        request = r;
+        return receiver;
+      }),
+    };
+    let current: CastSession | null = null;
+    const state = { cast: initialState };
+    const requestSession = vi.fn(async () => {
+      current = session;
+      state.cast = 'CONNECTED';
+      emit('sessionstatechanged', { sessionState: 'SESSION_STARTED' });
+    });
+    const ctx: CastContext = {
+      setOptions: vi.fn(),
+      getCastState: () => state.cast,
+      getCurrentSession: () => current,
+      requestSession,
+      addEventListener: (type, fn) => {
+        listeners.set(type, [...(listeners.get(type) ?? []), fn]);
+      },
+      removeEventListener: (type, fn) => {
+        listeners.set(type, (listeners.get(type) ?? []).filter((x) => x !== fn));
+      },
+    };
+    const events = { CAST_STATE_CHANGED: 'caststatechanged', SESSION_STATE_CHANGED: 'sessionstatechanged' };
+    const framework: CastFramework = {
+      CastContext: { getInstance: () => ctx },
+      CastContextEventType: events,
+      CastState: { NO_DEVICES_AVAILABLE: 'NO_DEVICES_AVAILABLE', NOT_CONNECTED: 'NOT_CONNECTED', CONNECTING: 'CONNECTING', CONNECTED: 'CONNECTED' },
+      SessionState: { SESSION_STARTED: 'SESSION_STARTED', SESSION_RESUMED: 'SESSION_RESUMED', SESSION_ENDED: 'SESSION_ENDED' },
+    };
+    class MediaInfo implements CastMediaInfo {
+      streamType = '';
+      metadata?: CastMediaMetadata;
+      currentTime?: number;
+      constructor(
+        readonly contentId: string,
+        readonly contentType: string,
+      ) {}
+    }
+    class GenericMediaMetadata implements CastMediaMetadata {
+      title?: string;
+      images?: { url: string }[];
+    }
+    class LoadRequest implements CastLoadRequest {
+      constructor(readonly mediaInfo: CastMediaInfo) {}
+    }
+    const media: CastMediaNamespace = {
+      DEFAULT_MEDIA_RECEIVER_APP_ID: 'CC1AD845',
+      StreamType: { LIVE: 'LIVE', BUFFERED: 'BUFFERED' },
+      MediaInfo,
+      GenericMediaMetadata,
+      LoadRequest,
+    };
+    const api: CastNamespace = { framework, media, AutoJoinPolicy: { ORIGIN_SCOPED: 'origin_scoped' } };
+    window.cast = api;
+    window.chrome = { cast: api };
+    return { api, ctx, session, clock, request: () => request, emit, events, requestSession };
+  }
+
+  afterEach(() => {
+    Object.defineProperty(navigator, 'userAgent', { value: UA, configurable: true });
+    for (const s of document.head.querySelectorAll('script[src^="https://www.gstatic.com"]')) s.remove();
+    delete window.cast;
+    delete window.chrome;
+    delete window.__onGCastApiAvailable;
+  });
+
+  it('has no Cast button without the SDK', async () => {
+    chromium();
+    setup();
+    await waitFor(() => expect(document.head.querySelector('script[src^="https://www.gstatic.com"]')).not.toBeNull());
+    act(() => {
+      document.head.querySelector('script[src^="https://www.gstatic.com"]')!.dispatchEvent(new Event('error'));
+    });
+    await screen.findByRole('button', { name: 'Pause' });
+    expect(screen.queryByRole('button', { name: 'Cast' })).toBeNull();
+  });
+
+  it('offers Cast before a device is found, saying none is yet', async () => {
+    chromium();
+    mockCast('NO_DEVICES_AVAILABLE');
+    setup();
+    const button = await screen.findByRole('button', { name: 'Cast' });
+    expect(button.title).toBe('Cast (no device found yet)');
+  });
+
+  it('says when a receiver is available, and when one goes', async () => {
+    chromium();
+    const cast = mockCast();
+    setup();
+    const button = await screen.findByRole('button', { name: 'Cast' });
+    expect(button.getAttribute('aria-pressed')).toBe('false');
+    expect(button.title).toBe('Cast');
+    act(() => cast.emit(cast.events.CAST_STATE_CHANGED, { castState: 'NO_DEVICES_AVAILABLE' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Cast' }).title).toBe('Cast (no device found yet)'));
+  });
+
+  it('requests a session and loads the ticket at the current position and poster', async () => {
+    chromium();
+    const cast = mockCast();
+    const { container } = setup(ticket(), '/api/v1/images/m1');
+    const video = container.querySelector('video')!;
+    await screen.findByRole('button', { name: 'Cast' });
+    await waitFor(() => expect(video.paused).toBe(false));
+    video.currentTime = 42;
+    cast.clock.time = 55;
+    fireEvent.click(screen.getByRole('button', { name: 'Cast' }));
+    await waitFor(() => expect(cast.request()).not.toBeNull());
+    expect(cast.requestSession).toHaveBeenCalledTimes(1);
+    const info = cast.request()!.mediaInfo;
+    expect(info.contentId).toBe(new URL('/api/v1/playback/t1/file?exp=9&sig=s', location.href).href);
+    expect(info.contentType).toBe('video/mp4');
+    expect(info.streamType).toBe('BUFFERED');
+    expect(info.currentTime).toBe(42);
+    expect(info.metadata?.title).toBe('A Film');
+    expect(info.metadata?.images).toEqual([{ url: new URL('/api/v1/images/m1', location.href).href }]);
+    // The local video pauses while the receiver plays.
+    expect(video.paused).toBe(true);
+    expect(await screen.findByText('Playing on Living Room TV')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Cast' }).getAttribute('aria-pressed')).toBe('true');
+    // The session's end resumes here where the receiver was.
+    act(() => cast.emit(cast.events.SESSION_STATE_CHANGED, { sessionState: 'SESSION_ENDED' }));
+    await waitFor(() => expect(video.currentTime).toBeCloseTo(55));
+    expect(video.paused).toBe(false);
+  });
+
+  it('loads a live ticket as HLS with no start time', async () => {
+    chromium();
+    const cast = mockCast();
+    setup(ticket({ method: 'remux', url: '/api/v1/playback/t1/master.m3u8?exp=1&sig=s', duration_ms: 0, live: true }));
+    await screen.findByText('LIVE');
+    fireEvent.click(screen.getByRole('button', { name: 'Cast' }));
+    await waitFor(() => expect(cast.request()).not.toBeNull());
+    const info = cast.request()!.mediaInfo;
+    expect(info.contentId).toBe(new URL('/api/v1/playback/t1/master.m3u8?exp=1&sig=s', location.href).href);
+    expect(info.contentType).toBe('application/x-mpegURL');
+    expect(info.streamType).toBe('LIVE');
+    expect(info.currentTime).toBeUndefined();
+  });
+});
+
+describe('Player, AirPlay', () => {
+  afterEach(() => {
+    delete window.WebKitPlaybackTargetAvailabilityEvent;
+  });
+
+  it('shows the button in Safari, says whether a target is found, and opens its picker', async () => {
+    Object.defineProperty(window, 'WebKitPlaybackTargetAvailabilityEvent', { configurable: true, value: Event });
+    const { container } = setup();
+    const video = container.querySelector('video')!;
+    await screen.findByRole('button', { name: 'Pause' });
+    expect(video.getAttribute('x-webkit-airplay')).toBe('allow');
+    expect(video.disableRemotePlayback).toBe(false);
+    expect(screen.getByRole('button', { name: 'AirPlay' }).title).toBe('AirPlay (no device found yet)');
+
+    const availability = (value: string) => {
+      const e = new Event('webkitplaybacktargetavailabilitychanged');
+      Object.defineProperty(e, 'availability', { value });
+      act(() => {
+        video.dispatchEvent(e);
+      });
+    };
+    availability('available');
+    const button = screen.getByRole('button', { name: 'AirPlay' });
+    expect(button.title).toBe('AirPlay');
+    const picker = vi.fn();
+    video.webkitShowPlaybackTargetPicker = picker;
+    fireEvent.click(button);
+    expect(picker).toHaveBeenCalledTimes(1);
+
+    availability('not-available');
+    expect(button.title).toBe('AirPlay (no device found yet)');
+  });
+
+});
+
+describe('Player, preferences', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+    forgetPrefs();
+  });
+  afterEach(() => {
+    forgetPrefs();
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  it('skips by the seconds preferred, and says so on its buttons', async () => {
+    await givePrefs({ skip_seconds: 30 });
+    const { container } = setup();
+    const forward = await screen.findByRole('button', { name: '+30s' });
+    expect(screen.getByRole('button', { name: '−30s' })).toBeTruthy();
+    expect(forward.textContent).toContain('30');
+    expect(screen.queryByRole('button', { name: '+10s' })).toBeNull();
+    const video = container.querySelector('video')!;
+    await waitFor(() => expect(video.getAttribute('src')).toContain('/playback/t1/file'));
+    video.currentTime = 100;
+    fireEvent.click(forward);
+    await waitFor(() => expect(video.currentTime).toBe(130));
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    await waitFor(() => expect(video.currentTime).toBe(100));
+  });
+
+  it('skips by 10 seconds unless told otherwise', async () => {
+    setup();
+    expect(await screen.findByRole('button', { name: '+10s' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '−10s' })).toBeTruthy();
+  });
+
+  it('asks for the preferred languages and quality', async () => {
+    await givePrefs({ audio_language: 'fre', subtitles: 'on', subtitle_language: 'spa', max_height: 720 });
+    const { f } = setup();
+    await waitFor(() => expect(f.calls[0]).toBeTruthy());
+    expect(f.calls[0]!.body).toMatchObject({ item: 'src:m1', audio_language: 'fre', subtitle_language: 'spa', max_height: 720 });
+  });
+
+  it('asks for no subtitles when they are off, and no limit at the best quality', async () => {
+    await givePrefs({ audio_language: 'fre', subtitle_language: 'spa' });
+    const { f } = setup();
+    await waitFor(() => expect(f.calls[0]).toBeTruthy());
+    const body = f.calls[0]!.body as Record<string, unknown>;
+    expect(body.audio_language).toBe('fre');
+    expect(body).not.toHaveProperty('subtitle_language');
+    expect(body).not.toHaveProperty('max_height');
+  });
+
+  it("takes this device's limit over the account's", async () => {
+    await givePrefs({ max_height: 720 });
+    localStorage.setItem('reeltinee.maxHeight', '480');
+    const { f } = setup();
+    await waitFor(() => expect(f.calls[0]).toBeTruthy());
+    expect(f.calls[0]!.body).toMatchObject({ max_height: 480 });
+  });
+
+  it("keeps a title's own track choice over the preferred languages", async () => {
+    await givePrefs({ audio_language: 'fre', subtitles: 'on', subtitle_language: 'spa' });
+    sessionStorage.setItem('reeltinee.tracks.src:m1', JSON.stringify({ audio: 2, subtitle: null }));
+    const { f } = setup();
+    await waitFor(() => expect(f.calls[0]).toBeTruthy());
+    const body = f.calls[0]!.body as Record<string, unknown>;
+    expect(body.audio).toBe(2);
+    expect(body).not.toHaveProperty('audio_language');
+    expect(body).not.toHaveProperty('subtitle_language');
+  });
+
+  it('offers the next episode without a countdown when autoplay is off, and stays at the end', async () => {
+    await givePrefs({ autoplay_next: false });
+    const nextItem = { ref: 'src:e6', kind: 'episode' as const, title: 'The Next One', number: 6, source: { id: 'src', name: 'S', kind: 'jellyfin' } };
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, ticket({ segments: [{ type: 'credits' as const, start_ms: 550_000, end_ms: 600_000 }] })),
+      'POST /api/v1/playback/t1/progress': () => noContent(),
+      'DELETE /api/v1/playback/t1': () => noContent(),
+      'GET /api/v1/items/*': () => json(200, { item: nextItem, season: 2 }),
+    });
+    const onClose = vi.fn();
+    const onNext = vi.fn();
+    const { container } = render(
+      <Player item="src:e5" title="Episode 5" startMs={560_000} onClose={onClose} client={f.client} loadHls={async () => FakeHls.asClass()} episode onNext={onNext} />,
+    );
+    const card = await screen.findByRole('region', { name: 'Next episode' });
+    expect(card.textContent).toContain('The Next One');
+    expect(card.textContent).not.toMatch(/in \d+ s/);
+    fireEvent(container.querySelector('video')!, new Event('ended'));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(onNext).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    // Still theirs to start.
+    fireEvent.click(screen.getByRole('button', { name: '▶ Play' }));
+    expect(onNext).toHaveBeenCalledWith('src:e6');
+  });
+});

@@ -1,0 +1,10 @@
+/* The engine's presenter draws over its video element's box and fits frames by the video's object-fit, so the video
+   fills the container; it plays nothing itself, so it stays invisible (never display: none, which has no box) */
+.reeltinee-webgpu-surface > video {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    visibility: hidden;
+}

@@ -1,0 +1,480 @@
+//go:build unix
+
+// Package playbacktest lets a test binary act as a fake FFmpeg and
+// ffprobe, so tests of the playback package and of the API that drives it
+// run sessions without real media tools. A test package calls Main from
+// its TestMain and points the playback Config (and Prober) at os.Args[0]
+// with Env from the test (REELTINEE_FAKE=ffmpeg or ffprobe, FAKE_MODE, ...).
+package playbacktest
+
+import (
+	"cmp"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// The test binary doubles as a fake FFmpeg and ffprobe: when REELTINEE_FAKE
+// is set, Main acts the part and exits instead of returning.
+//
+// Fake FFmpeg reads FAKE_MODE:
+//
+//	ok       write FAKE_SEGMENTS segments (default 3), end the playlist, exit 0
+//	forever  write a segment every FAKE_DELAY until SIGTERM, then end it
+//	stubborn like forever, but ignore SIGTERM
+//	child    like forever, after starting a grandchild that sleeps
+//	stall    write FAKE_SEGMENTS segments, then wait for SIGTERM
+//	latefail write FAKE_SEGMENTS segments, then fail as fail does
+//	endfail  like latefail, but end the playlist first (as FFmpeg does
+//	         when the muxer fails)
+//	fail     print the input URL and a secret to stderr, exit 1
+//	silent   write nothing, sleep until signalled
+//
+// Every run appends its arguments to FAKE_DIR/args and its PID to
+// FAKE_DIR/pids (a grandchild's goes to FAKE_DIR/children).
+//
+// A live channel's ingest (its last argument is pipe:1) appends its
+// arguments to FAKE_DIR/ingest_args instead, and writes an MPEG-TS video
+// packet to stdout every FAKE_DELAY with timestamps 1/30 s apart until
+// signalled; with FAKE_PTS_JUMP=n, the first ingest of the test jumps
+// 100 seconds ahead at its n'th packet; with FAKE_INGEST_SILENT=n, the
+// first ingest of the test sends nothing after its n'th packet, its
+// connection held open, as an upstream that stalls. In fail mode it fails as fail
+// does. An encoder reading the ingest's pipes (pipe:0, pipe:3) drains
+// them and, on its first bytes from each, appends "video" or "audio" to
+// FAKE_DIR/pipes. A run given -start_number numbers its segments from it.
+//
+// A subtitle read (-c:s webvtt to pipe:1) appends its arguments to FAKE_DIR/sub_args
+// instead, writes a WebVTT file with one cue at its -ss (or 0) and exits;
+// in fail mode it fails as fail does.
+//
+// A raw segmenter (-hls_segment_type mpegts) appends its arguments to
+// FAKE_DIR/raw_args instead of args, drains stdin and writes MPEG-TS
+// segments with no init segment.
+//
+// FAKE_VULKAN plays the GPU's Vulkan for libplacebo: "none" (no driver
+// ICD), "host" (Vulkan works but can't share frames with CUDA), "lost"
+// (works, then the device is lost), "slow" (probes never answer) or, if
+// unset, "interop" (all works).
+// Run with -filters, fake FFmpeg lists filters, libplacebo among them
+// unless FAKE_NO_LIBPLACEBO is set. A probe (its last argument is "-",
+// the null output) appends its arguments to FAKE_DIR/probe_args and
+// succeeds or fails as FAKE_VULKAN says, printing CUDA/Vulkan transfers
+// when it shares frames. A session run whose filters use libplacebo
+// fails at once with FAKE_VULKAN=none, as a Vulkan error, and with
+// "lost" fails so after FAKE_SEGMENTS segments; otherwise FAKE_MODE
+// decides. Run with ffprobe's arguments
+// (-show_format or -show_frames), fake FFmpeg acts as fake ffprobe, so a
+// Manager with one program for both can be tested.
+func Main() {
+	switch os.Getenv("REELTINEE_FAKE") {
+	case "ffmpeg":
+		fakeFFmpeg()
+		os.Exit(0)
+	case "ffprobe":
+		fakeFFprobe()
+		os.Exit(0)
+	case "sleeper":
+		time.Sleep(time.Hour)
+		os.Exit(0)
+	}
+}
+
+// ArgAfter returns the argument after flag in args, or "".
+func ArgAfter(args []string, flag string) string {
+	if i := slices.Index(args, flag); i >= 0 && i+1 < len(args) {
+		return args[i+1]
+	}
+	return ""
+}
+
+func appendLine(name, line string) {
+	dir := os.Getenv("FAKE_DIR")
+	if dir == "" {
+		return
+	}
+	f, err := os.OpenFile(filepath.Join(dir, name), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintln(f, line)
+}
+
+func fakeFFmpeg() {
+	args := os.Args[1:]
+	if ArgAfter(args, "-c:s") == "webvtt" && args[len(args)-1] == "pipe:1" {
+		fakeSubtitle(args)
+		return
+	}
+	if len(args) > 0 && args[len(args)-1] == "pipe:1" {
+		fakeIngest(args)
+		return
+	}
+	if slices.Contains(args, "-show_format") || slices.Contains(args, "-show_frames") {
+		fakeFFprobe()
+		return
+	}
+	if slices.Contains(args, "-filters") {
+		fmt.Println(" T.. = Timeline support\n ------\n ... scale             V->V       Scale the input video size and/or convert the image format.")
+		if os.Getenv("FAKE_NO_LIBPLACEBO") == "" {
+			fmt.Println(" ..C libplacebo        N->V       Apply various GPU filters from libplacebo")
+		}
+		fmt.Println(" ... zscale            V->V       Apply resizing, colorspace and bit depth conversion.")
+		return
+	}
+	if len(args) > 0 && args[len(args)-1] == "-" {
+		fakeProbe(args)
+		return
+	}
+	placebo := slices.ContainsFunc(args, func(a string) bool { return strings.Contains(a, "libplacebo=") })
+	if placebo && os.Getenv("FAKE_VULKAN") == "none" {
+		appendLine("args", strings.ReplaceAll(strings.Join(args, "\x1f"), "\n", "\x1e"))
+		vulkanUnavailable(vulkanArg(args))
+	}
+	raw := ArgAfter(args, "-hls_segment_type") == "mpegts"
+	for _, p := range []struct {
+		arg, name string
+		fd        uintptr
+	}{{"pipe:0", "video", 0}, {"pipe:3", "audio", 3}} {
+		if slices.Contains(args, p.arg) {
+			go drain(os.NewFile(p.fd, p.arg), p.name)
+		}
+	}
+	if raw {
+		appendLine("raw_args", strings.ReplaceAll(strings.Join(args, "\x1f"), "\n", "\x1e"))
+	} else {
+		appendLine("args", strings.ReplaceAll(strings.Join(args, "\x1f"), "\n", "\x1e"))
+	}
+	appendLine("pids", strconv.Itoa(os.Getpid()))
+	mode := os.Getenv("FAKE_MODE")
+	if raw && mode != "fail" {
+		mode = "forever"
+	}
+	if placebo && os.Getenv("FAKE_VULKAN") == "lost" {
+		mode = "vklost"
+	}
+
+	term := make(chan os.Signal, 1)
+	if mode == "stubborn" {
+		signal.Ignore(syscall.SIGTERM)
+	} else {
+		signal.Notify(term, syscall.SIGTERM)
+	}
+
+	switch mode {
+	case "fail":
+		fmt.Fprintf(os.Stderr, "[http] %s: Server returned 403 Forbidden\nheader token %s rejected\n",
+			ArgAfter(args, "-i"), os.Getenv("FAKE_SECRET"))
+		os.Exit(1)
+	case "silent":
+		<-term
+		os.Exit(255)
+	case "child":
+		c := exec.Command(os.Args[0])
+		c.Env = append(os.Environ(), "REELTINEE_FAKE=sleeper")
+		if err := c.Start(); err == nil {
+			appendLine("children", strconv.Itoa(c.Process.Pid))
+		}
+	}
+
+	playlist := args[len(args)-1]
+	initName := ArgAfter(args, "-hls_fmp4_init_filename")
+	pattern := ArgAfter(args, "-hls_segment_filename")
+	if !raw {
+		os.WriteFile(initName, make([]byte, 500), 0o600)
+	}
+	// Subtitle outputs: whole files.
+	for i, a := range args {
+		if strings.HasSuffix(a, ".vtt") && !strings.Contains(a, "%") && i > 0 && args[i-1] == "1" {
+			os.WriteFile(a, []byte("WEBVTT\n\n00:00.000 --> 00:01.000\nhello\n"), 0o600)
+		}
+	}
+
+	delay := 20 * time.Millisecond
+	if d, err := time.ParseDuration(os.Getenv("FAKE_DELAY")); err == nil {
+		delay = d
+	}
+	count := 3
+	if n, err := strconv.Atoi(os.Getenv("FAKE_SEGMENTS")); err == nil {
+		count = n
+	}
+	var segs []string
+	write := func(end bool) {
+		var b strings.Builder
+		b.WriteString("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n")
+		if !raw {
+			fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", initName)
+		}
+		for _, s := range segs {
+			fmt.Fprintf(&b, "#EXTINF:4.000000,\n%s\n", s)
+		}
+		if end {
+			b.WriteString("#EXT-X-ENDLIST\n")
+		}
+		os.WriteFile(playlist+".tmp", []byte(b.String()), 0o600)
+		os.Rename(playlist+".tmp", playlist)
+	}
+	first, _ := strconv.Atoi(ArgAfter(args, "-start_number"))
+	count += first
+	for i := first; ; i++ {
+		if i == count {
+			switch mode {
+			case "ok":
+				write(true)
+				return
+			case "stall":
+				<-term
+				write(true)
+				os.Exit(0)
+			case "latefail", "endfail":
+				if mode == "endfail" {
+					write(true)
+				}
+				fmt.Fprintf(os.Stderr, "%s: Connection reset; token %s\n", ArgAfter(args, "-i"), os.Getenv("FAKE_SECRET"))
+				os.Exit(1)
+			case "vklost":
+				fmt.Fprintln(os.Stderr, "[Parsed_libplacebo_1 @ 0x5f] vk->QueueSubmit2(...): VK_ERROR_DEVICE_LOST (../src/vulkan/command.c:450)")
+				fmt.Fprintln(os.Stderr, "Error while filtering: Generic error in an external library")
+				os.Exit(1)
+			}
+		}
+		select {
+		case <-term:
+			write(true)
+			os.Exit(0)
+		case <-time.After(delay):
+		}
+		name := fmt.Sprintf(pattern, i)
+		os.WriteFile(name+".tmp", make([]byte, 2000), 0o600)
+		os.Rename(name+".tmp", name)
+		segs = append(segs, name)
+		write(false)
+	}
+}
+
+// vulkanUnavailable fails as FFmpeg does when it can't make the Vulkan
+// device named by an -init_hw_device value: no driver ICD.
+func vulkanUnavailable(device string) {
+	fmt.Fprintln(os.Stderr, "[AVHWDeviceContext @ 0x5f] Instance creation failure: VK_ERROR_INCOMPATIBLE_DRIVER")
+	fmt.Fprintf(os.Stderr, "Failed to set value '%s' for option 'init_hw_device': Generic error in an external library\n", device)
+	os.Exit(187)
+}
+
+// vulkanArg is the -init_hw_device value that makes the Vulkan device.
+func vulkanArg(args []string) string {
+	for i, a := range args {
+		if a == "-init_hw_device" && i+1 < len(args) && strings.HasPrefix(args[i+1], "vulkan=") {
+			return args[i+1]
+		}
+	}
+	return "vulkan"
+}
+
+// fakeProbe answers a probe run (DetectPlacebo's) as FAKE_VULKAN says.
+func fakeProbe(args []string) {
+	appendLine("probe_args", strings.ReplaceAll(strings.Join(args, "\x1f"), "\n", "\x1e"))
+	interop := slices.Contains(args, "vulkan=vk@cu")
+	switch v := os.Getenv("FAKE_VULKAN"); {
+	case v == "none":
+		vulkanUnavailable(vulkanArg(args))
+	case v == "host" && interop:
+		fmt.Fprintln(os.Stderr, "[AVHWDeviceContext @ 0x5f] Device derivation failed: VK_ERROR_EXTENSION_NOT_PRESENT")
+		vulkanUnavailable("vulkan=vk@cu")
+	case v == "slow":
+		time.Sleep(time.Hour)
+	}
+	if interop {
+		fmt.Fprintln(os.Stderr, "[AVHWFramesContext @ 0x5f] Transferred CUDA image to Vulkan!")
+		fmt.Fprintln(os.Stderr, "[AVHWFramesContext @ 0x60] Transferred Vulkan image to CUDA!")
+	}
+}
+
+// drain reads f to its end, noting its first bytes in FAKE_DIR/pipes.
+func drain(f *os.File, name string) {
+	buf := make([]byte, 32<<10)
+	noted := false
+	for {
+		n, err := f.Read(buf)
+		if n > 0 && !noted {
+			appendLine("pipes", name)
+			noted = true
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// fakeIngest writes video packets to stdout until signalled.
+func fakeIngest(args []string) {
+	appendLine("ingest_args", strings.ReplaceAll(strings.Join(args, "\x1f"), "\n", "\x1e"))
+	appendLine("pids", strconv.Itoa(os.Getpid()))
+	mode := os.Getenv("FAKE_MODE")
+	term := make(chan os.Signal, 1)
+	switch mode {
+	case "fail":
+		fmt.Fprintf(os.Stderr, "[http] %s: Server returned 403 Forbidden\nheader token %s rejected\n",
+			ArgAfter(args, "-i"), os.Getenv("FAKE_SECRET"))
+		os.Exit(1)
+	case "stubborn":
+		signal.Ignore(syscall.SIGTERM)
+	default:
+		signal.Notify(term, syscall.SIGTERM)
+	}
+	delay := 20 * time.Millisecond
+	if d, err := time.ParseDuration(os.Getenv("FAKE_DELAY")); err == nil {
+		delay = d
+	}
+	jumpAt, _ := strconv.Atoi(os.Getenv("FAKE_PTS_JUMP"))
+	if jumpAt > 0 {
+		marker := filepath.Join(os.Getenv("FAKE_DIR"), "jumped")
+		if _, err := os.Stat(marker); err == nil {
+			jumpAt = 0
+		} else {
+			os.WriteFile(marker, nil, 0o600)
+		}
+	}
+	silentAt, _ := strconv.Atoi(os.Getenv("FAKE_INGEST_SILENT"))
+	if silentAt > 0 {
+		marker := filepath.Join(os.Getenv("FAKE_DIR"), "silenced")
+		if _, err := os.Stat(marker); err == nil {
+			silentAt = 0
+		} else {
+			os.WriteFile(marker, nil, 0o600)
+		}
+	}
+	pts := int64(900000)
+	for i := 1; ; i++ {
+		if i == silentAt {
+			<-term
+			os.Exit(0)
+		}
+		if i == jumpAt {
+			pts += 100 * 90000
+		}
+		// Every 15th packet is a keyframe led by the PAT and PMT, as
+		// FFmpeg's MPEG-TS muxer writes them (a rung joins there).
+		out := VideoPacket(pts)
+		if i%15 == 1 {
+			out = append(append(PATPacket(), PMTPacket()...), KeyframePacket(pts)...)
+		}
+		if _, err := os.Stdout.Write(out); err != nil {
+			os.Exit(0)
+		}
+		pts += 3000
+		select {
+		case <-term:
+			os.Exit(0)
+		case <-time.After(delay):
+		}
+	}
+}
+
+// PATPacket is an MPEG-TS PAT naming one program, its PMT on PID 0x1000.
+func PATPacket() []byte {
+	p := tsFill([]byte{0x47, 0x40, 0x00, 0x10, 0x00, // PID 0, payload start; pointer_field
+		0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00, // PAT, section length 13
+		0x00, 0x01, 0xf0, 0x00, // program 1 → PMT PID 0x1000
+		0, 0, 0, 0}) // CRC (not checked here)
+	return p
+}
+
+// PMTPacket is a PMT packet (PID 0x1000) naming the video on PID 0x100.
+func PMTPacket() []byte {
+	return tsFill([]byte{0x47, 0x50, 0x00, 0x10, 0x00, 0x02, 0xb0, 0x12, 0x00, 0x01, 0xc1, 0x00, 0x00,
+		0xe1, 0x00, 0xf0, 0x00, 0x1b, 0xe1, 0x00, 0xf0, 0x00, 0, 0, 0, 0})
+}
+
+// KeyframePacket is VideoPacket(pts) with an adaptation field setting
+// random_access_indicator, as FFmpeg marks a key frame.
+func KeyframePacket(pts int64) []byte {
+	v := VideoPacket(pts)
+	p := make([]byte, 188)
+	p[0], p[1], p[2], p[3] = 0x47, 0x41, 0x00, 0x30 // adaptation field and payload
+	p[4], p[5] = 1, 0x40                            // length 1: random_access_indicator
+	copy(p[6:], v[4:186])
+	return p
+}
+
+func tsFill(b []byte) []byte {
+	p := make([]byte, 188)
+	copy(p, b)
+	for i := len(b); i < len(p); i++ {
+		p[i] = 0xff
+	}
+	return p
+}
+
+// VideoPacket is an MPEG-TS packet starting a video PES with PTS pts
+// (90 kHz).
+func VideoPacket(pts int64) []byte {
+	p := make([]byte, 188)
+	p[0], p[1], p[2], p[3] = 0x47, 0x41, 0x00, 0x10 // PID 0x100, payload start, payload only
+	pes := p[4:]
+	copy(pes, []byte{0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5})
+	pes[9] = byte(0x21 | (pts>>30&7)<<1)
+	pes[10] = byte(pts >> 22)
+	pes[11] = byte(pts>>15&0x7f)<<1 | 1
+	pes[12] = byte(pts >> 7)
+	pes[13] = byte(pts&0x7f)<<1 | 1
+	for i := 4 + 14; i < len(p); i++ {
+		p[i] = 0xff
+	}
+	return p
+}
+
+// fakeSubtitle is a subtitle read: a WebVTT file with one cue, a second
+// long, at -ss.
+func fakeSubtitle(args []string) {
+	appendLine("sub_args", strings.ReplaceAll(strings.Join(args, "\x1f"), "\n", "\x1e"))
+	if os.Getenv("FAKE_MODE") == "fail" {
+		fmt.Fprintf(os.Stderr, "[http] %s: Server returned 403 Forbidden\n", ArgAfter(args, "-i"))
+		os.Exit(1)
+	}
+	from, _ := strconv.ParseFloat(ArgAfter(args, "-ss"), 64)
+	at := time.Duration(from * float64(time.Second))
+	stamp := func(d time.Duration) string {
+		return fmt.Sprintf("%02d:%02d:%02d.%03d", int(d.Hours()), int(d.Minutes())%60, int(d.Seconds())%60, d.Milliseconds()%1000)
+	}
+	fmt.Printf("WEBVTT\n\n%s --> %s\nHello\n\n", stamp(at), stamp(at+time.Second))
+}
+
+// fakeFFprobe prints FAKE_PROBE_JSON (or FAKE_PROBE_ALT_JSON for an input
+// that ends with FAKE_PROBE_ALT_SUFFIX), or fails if FAKE_MODE is "fail"
+// (or "fail-plain" for every attempt not forced to HLS), or if the input
+// ends with FAKE_PROBE_FAIL_SUFFIX. FAKE_MODE "old" refuses
+// -analyze_frames as ffprobe 7.1 does. A run for frames
+// (-show_entries frame=...) prints FAKE_PROBE_FRAMES_JSON.
+func fakeFFprobe() {
+	args := os.Args[1:]
+	appendLine("args", strings.ReplaceAll(strings.Join(args, "\x1f"), "\n", "\x1e"))
+	suffix := os.Getenv("FAKE_PROBE_FAIL_SUFFIX")
+	switch mode := os.Getenv("FAKE_MODE"); {
+	case mode == "old" && slices.Contains(args, "-analyze_frames"):
+		fmt.Fprintf(os.Stderr, "Failed to set value '%s' for option 'analyze_frames': Option not found\n", ArgAfter(args, "-analyze_frames"))
+		os.Exit(1)
+	case mode == "fail", mode == "fail-plain" && !slices.Contains(args, "hls"),
+		suffix != "" && strings.HasSuffix(ArgAfter(args, "-i"), suffix):
+		fmt.Fprintf(os.Stderr, "%s: Invalid data found when processing input\n", ArgAfter(args, "-i"))
+		os.Exit(1)
+	case mode == "hang":
+		time.Sleep(time.Hour)
+	}
+	if strings.HasPrefix(ArgAfter(args, "-show_entries"), "frame=") {
+		fmt.Print(cmp.Or(os.Getenv("FAKE_PROBE_FRAMES_JSON"), `{"frames": []}`))
+		return
+	}
+	if alt := os.Getenv("FAKE_PROBE_ALT_SUFFIX"); alt != "" && strings.HasSuffix(ArgAfter(args, "-i"), alt) {
+		fmt.Print(os.Getenv("FAKE_PROBE_ALT_JSON"))
+		return
+	}
+	fmt.Print(os.Getenv("FAKE_PROBE_JSON"))
+}

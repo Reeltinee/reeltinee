@@ -1,0 +1,500 @@
+package api
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"io"
+	"log/slog"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/reeltinee/reeltinee/internal/id"
+	"github.com/reeltinee/reeltinee/internal/source"
+)
+
+// The relay.
+//
+// FFmpeg and ffprobe never get a source's URL. They would follow its
+// redirects anywhere (loopback, the LAN, a cloud metadata address), and
+// its credentials (an Xtream password in the path, a Jellyfin key in a
+// header) would sit in their argv for any local process to read. Instead
+// the server listens on 127.0.0.1, on a port of its own choosing, and the
+// playback package is given only relay URLs:
+//
+//	http://127.0.0.1:PORT/relay/{token}/0/media.mkv
+//
+// The token is random and unguessable, and maps in memory to the source's
+// stream client (sourceNet.streams), the upstream URL and its headers. A
+// request is made through that client, so every hop's address is checked
+// at connect time and every redirect is checked before it is followed;
+// FFmpeg sees no redirect, only the final answer. Range and If-Range are
+// forwarded, except to a playlist. The token lives as long as the playback session it was made
+// for and is revoked when it ends.
+//
+// An HLS upstream is a playlist that names further URLs (variants,
+// segments, keys). The relay rewrites every URI in a playlist it passes
+// on into a relay URL for the same token, the absolute upstream URL
+// carried in the path with an HMAC over (token, URL) from a per-process
+// key, so FFmpeg can't be steered to a URL no playlist named, and each of
+// those requests goes through the same client. Every 2xx playlist is
+// rewritten: a part of one (a 206 to FFmpeg's "Range: bytes=0-") would
+// name upstream URLs FFmpeg then read itself, so a playlist is fetched
+// without Range, and a part that isn't the whole is a 502. A URI that
+// isn't http(s) becomes a relay URL that is always 404. The source's
+// headers are sent only to the stream's own origin, the request's and
+// every redirect's (the stream client drops them on a redirect to another
+// origin); a segment on another host gets the User-Agent alone.
+
+// maxRelayPlaylist bounds a playlist the relay reads to rewrite.
+const maxRelayPlaylist = 16 << 20
+
+// relayPrefix is the relay's path.
+const relayPrefix = "/relay/"
+
+// Relay serves upstream media to FFmpeg on a loopback port.
+type Relay struct {
+	ln   net.Listener
+	srv  *http.Server
+	base string
+	mac  []byte
+	log  *slog.Logger
+
+	mu      sync.Mutex
+	entries map[string]*relayEntry
+}
+
+type relayEntry struct {
+	client   *http.Client
+	upstream *url.URL
+	header   http.Header
+	// pinned keeps reads on the upstream's origin: a source.Stream.Remote
+	// is a stream the source relays from a host this server can't (and
+	// mustn't) reach, so a URL its playlist names elsewhere is refused
+	// rather than fetched. Its client refuses redirects off the origin
+	// too (see pinnedClient).
+	pinned bool
+	// sourceID is for logs.
+	sourceID string
+}
+
+// NewRelay listens on an ephemeral loopback port and serves the relay
+// there until Close.
+func NewRelay(log *slog.Logger) (*Relay, error) {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	key := make([]byte, 32)
+	rand.Read(key)
+	r := &Relay{ln: ln, base: "http://" + ln.Addr().String(), mac: key, log: log, entries: map[string]*relayEntry{}}
+	r.srv = &http.Server{
+		Handler:           r,
+		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+	}
+	go r.srv.Serve(ln)
+	return r, nil
+}
+
+// Policy is the URL policy for the playback Manager and Prober: the
+// relay's own address, and nothing else on loopback, is allowed.
+func (r *Relay) Policy() source.URLPolicy {
+	return source.URLPolicy{AllowHosts: []string{r.ln.Addr().String()}}
+}
+
+// Close stops serving and drops every token.
+func (r *Relay) Close() error {
+	r.mu.Lock()
+	clear(r.entries)
+	r.mu.Unlock()
+	return r.srv.Close()
+}
+
+// add makes a token for reading s through client. It returns the stream
+// as FFmpeg should read it (the relay URL, no headers), the token (a
+// secret to redact from logs) and a function that revokes it.
+func (r *Relay) add(sourceID string, client *http.Client, s source.Stream) (source.Stream, string, func(), error) {
+	u, err := url.Parse(s.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return source.Stream{}, "", nil, errors.New("relay: not an http(s) URL")
+	}
+	token := id.Token(32)
+	if s.Remote {
+		client = pinnedClient(client)
+	}
+	r.mu.Lock()
+	r.entries[token] = &relayEntry{client: client, upstream: u, header: s.Header.Clone(), pinned: s.Remote, sourceID: sourceID}
+	r.mu.Unlock()
+	out := s
+	out.URL = r.base + relayPrefix + token + "/0/media" + mediaExt(u.Path)
+	out.Header = nil
+	revoke := func() {
+		r.mu.Lock()
+		delete(r.entries, token)
+		r.mu.Unlock()
+	}
+	return out, token, revoke, nil
+}
+
+// retarget points token at s for the reads that follow, keeping the
+// client it was made with: a catch-up program opened again at another
+// minute (see playCatchup). It fails if s isn't http(s) or the token has
+// been revoked.
+func (r *Relay) retarget(token string, s source.Stream) error {
+	u, err := url.Parse(s.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("relay: not an http(s) URL")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.entries[token]
+	if !ok {
+		return errors.New("relay: token revoked")
+	}
+	r.entries[token] = &relayEntry{client: e.client, upstream: u, header: s.Header.Clone(), pinned: e.pinned, sourceID: e.sourceID}
+	return nil
+}
+
+var extPattern = regexp.MustCompile(`^\.[a-z0-9]{1,5}$`)
+
+// mediaExt is p's extension if it looks like one (".mkv", ".m3u8"), so
+// FFmpeg's format guess and ffprobe's HLS check see it; never anything
+// else of the upstream path.
+func mediaExt(p string) string {
+	if ext := strings.ToLower(path.Ext(p)); extPattern.MatchString(ext) {
+		return ext
+	}
+	return ""
+}
+
+func (r *Relay) sign(token, raw string) string {
+	m := hmac.New(sha256.New, r.mac)
+	m.Write([]byte(token + "\x00" + raw))
+	return base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:16])
+}
+
+// childURL is the relay URL for raw, a URI a playlist read for token named.
+func (r *Relay) childURL(token string, raw *url.URL) string {
+	s := raw.String()
+	return r.base + relayPrefix + token + "/" + r.sign(token, s) + "." + base64.RawURLEncoding.EncodeToString([]byte(s)) +
+		"/media" + mediaExt(raw.Path)
+}
+
+// target finds what a relay path names: the entry and the upstream URL.
+func (r *Relay) target(p string) (*relayEntry, string, *url.URL, bool) {
+	parts := strings.Split(strings.TrimPrefix(p, relayPrefix), "/")
+	if !strings.HasPrefix(p, relayPrefix) || len(parts) != 3 {
+		return nil, "", nil, false
+	}
+	token, ref := parts[0], parts[1]
+	r.mu.Lock()
+	e := r.entries[token]
+	r.mu.Unlock()
+	if e == nil {
+		return nil, "", nil, false
+	}
+	if ref == "0" {
+		return e, token, e.upstream, true
+	}
+	mac, enc, ok := strings.Cut(ref, ".")
+	if !ok {
+		return nil, "", nil, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(enc)
+	if err != nil || !hmac.Equal([]byte(mac), []byte(r.sign(token, string(raw)))) {
+		return nil, "", nil, false
+	}
+	u, err := url.Parse(string(raw))
+	if err != nil {
+		return nil, "", nil, false
+	}
+	return e, token, u, true
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Hostname(), b.Hostname()) && urlPort(a) == urlPort(b)
+}
+
+// ServeHTTP answers FFmpeg.
+func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	e, token, target, ok := r.target(req.URL.Path)
+	if !ok {
+		http.NotFound(w, req)
+		return
+	}
+	if e.pinned && !sameOrigin(target, e.upstream) {
+		r.log.Warn("relay: refused a remote stream's URL on another host", "source", e.sourceID)
+		http.NotFound(w, req)
+		return
+	}
+	header := http.Header{}
+	if sameOrigin(target, e.upstream) {
+		header = e.header.Clone()
+	} else if ua := e.header.Get("User-Agent"); ua != "" {
+		header.Set("User-Agent", ua)
+	}
+	in := req.Header
+	if isPlaylistName(target.Path) {
+		in = nil
+	}
+	resp, err := fetchUpstream(req.Context(), e.client, req.Method, target.String(), header, in)
+	if err != nil {
+		if req.Context().Err() == nil {
+			r.log.Warn("relay: upstream request failed", "source", e.sourceID, "err", redactText(err.Error()))
+		}
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	body := bufio.NewReader(resp.Body)
+	if resp.StatusCode/100 == 2 && req.Method == http.MethodGet && isPlaylist(resp, body) {
+		if resp.StatusCode == http.StatusPartialContent && !wholeBody(resp.Header.Get("Content-Range")) {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		r.servePlaylist(w, token, resp.Request.URL, body)
+		return
+	}
+	copyMediaHeaders(w.Header(), resp.Header, "")
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, body)
+}
+
+// servePlaylist rewrites a playlist's URIs into relay URLs.
+func (r *Relay) servePlaylist(w http.ResponseWriter, token string, base *url.URL, body io.Reader) {
+	b, err := io.ReadAll(io.LimitReader(body, maxRelayPlaylist+1))
+	if err != nil || len(b) > maxRelayPlaylist {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	out := rewriteURIs(string(b), func(uri string) string {
+		u, err := base.Parse(uri)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			// file:, data: (which can hold a playlist of its own) and
+			// the rest: FFmpeg may open none of them, and gets a 404.
+			return r.base + relayPrefix + "refused"
+		}
+		return r.childURL(token, u)
+	})
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Write([]byte(out))
+}
+
+// errOffOrigin is a pinned client's refusal of a redirect to another origin.
+var errOffOrigin = errors.New("redirected to another host")
+
+// pinnedClient is client, refusing any redirect off the first request's
+// origin (scheme, host and port), for a source.Stream.Remote: its source
+// relays it, and a redirect elsewhere points at a host this server can't
+// reach and must not try. Redirects within the origin are checked by
+// client's own rules.
+func pinnedClient(client *http.Client) *http.Client {
+	c := *client
+	next := client.CheckRedirect
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !sameOrigin(req.URL, via[0].URL) {
+			return errOffOrigin
+		}
+		if next != nil {
+			return next(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &c
+}
+
+// fetchUpstream requests raw through client with header, forwarding
+// Range and If-Range from in and nothing else.
+func fetchUpstream(ctx context.Context, client *http.Client, method, raw string, header, in http.Header) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, raw, nil)
+	if err != nil {
+		return nil, err
+	}
+	for k, vs := range header {
+		for _, v := range vs {
+			if !strings.ContainsAny(k+v, "\r\n") {
+				req.Header.Add(k, v)
+			}
+		}
+	}
+	for _, k := range []string{"Range", "If-Range"} {
+		if v := in.Get(k); v != "" {
+			req.Header.Set(k, v)
+		}
+	}
+	return client.Do(req)
+}
+
+// mediaHeaders are the response headers passed on from an upstream.
+var mediaHeaders = []string{"Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified", "ETag"}
+
+// copyMediaHeaders passes on src's media headers, and its Content-Type
+// only if it is a media type (mediaType), else fallback or
+// application/octet-stream: an upstream never chooses text/html or
+// anything else a browser would run on this server's origin.
+func copyMediaHeaders(dst, src http.Header, fallback string) {
+	for _, k := range mediaHeaders {
+		if v := src.Get(k); v != "" {
+			dst.Set(k, v)
+		}
+	}
+	ct := src.Get("Content-Type")
+	if mt := mediaType(ct); mt == "" || mt == "application/octet-stream" {
+		ct = cmp.Or(fallback, "application/octet-stream")
+	}
+	dst.Set("Content-Type", ct)
+}
+
+// mediaType is ct's media type if media may be served as it, else "".
+func mediaType(ct string) string {
+	mt, _, err := mime.ParseMediaType(ct)
+	switch {
+	case err != nil:
+		return ""
+	case strings.HasPrefix(mt, "video/"), strings.HasPrefix(mt, "audio/"),
+		mt == "application/octet-stream", mt == "application/vnd.apple.mpegurl", mt == "application/x-mpegurl":
+		return mt
+	}
+	return ""
+}
+
+// wholeBody reports whether a Content-Range is the whole body: bytes 0
+// to the last of a known length.
+func wholeBody(cr string) bool {
+	rest, ok := strings.CutPrefix(cr, "bytes 0-")
+	if !ok {
+		return false
+	}
+	last, total, ok := strings.Cut(rest, "/")
+	l, err1 := strconv.ParseInt(last, 10, 64)
+	t, err2 := strconv.ParseInt(total, 10, 64)
+	return ok && err1 == nil && err2 == nil && l == t-1
+}
+
+// isPlaylistName reports whether p names a playlist.
+func isPlaylistName(p string) bool {
+	ext := mediaExt(p)
+	return ext == ".m3u8" || ext == ".m3u"
+}
+
+// isPlaylist reports whether resp is an HLS playlist: by its type or name,
+// or by its first bytes.
+func isPlaylist(resp *http.Response, body *bufio.Reader) bool {
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "mpegurl") {
+		return true
+	}
+	if isPlaylistName(resp.Request.URL.Path) {
+		return true
+	}
+	// A byte-order mark or blank lines may come first.
+	head, _ := body.Peek(512)
+	head = bytes.TrimLeft(bytes.TrimPrefix(head, []byte("\xef\xbb\xbf")), " \t\r\n")
+	return bytes.HasPrefix(head, []byte("#EXTM3U"))
+}
+
+// rewriteURIs passes every URI in an HLS playlist (URI lines and URI
+// attributes of tags) through rewrite. It reads the playlist as FFmpeg's
+// HLS demuxer does, which is who reads the result: a line ends at \n, \r
+// or NUL, and a tag's attributes are FFmpeg's key=value list, where a value
+// may be quoted (with backslash escapes) or not. Any reading that differed
+// would leave a URI FFmpeg opens itself, past the relay and its guard.
+func rewriteURIs(s string, rewrite func(string) string) string {
+	lines := strings.FieldsFunc(s, func(r rune) bool { return r == '\n' || r == '\r' || r == 0 })
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		switch {
+		case t == "":
+		case strings.HasPrefix(t, "#"):
+			lines[i] = rewriteAttrs(line, rewrite)
+		default:
+			lines[i] = rewrite(t)
+		}
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// rewriteAttrs rewrites the URI attributes of a tag line, parsing its
+// attribute list (after the first colon) as FFmpeg's ff_parse_key_value
+// does, and writes each rewritten value quoted.
+func rewriteAttrs(line string, rewrite func(string) string) string {
+	colon := strings.IndexByte(line, ':')
+	if colon < 0 {
+		return line
+	}
+	var out strings.Builder
+	out.WriteString(line[:colon+1])
+	s, p, last := line, colon+1, colon+1
+	isSpace := func(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r' }
+	for {
+		for p < len(s) && (isSpace(s[p]) || s[p] == ',') {
+			p++
+		}
+		if p >= len(s) {
+			break
+		}
+		eq := strings.IndexByte(s[p:], '=')
+		if eq < 0 {
+			break
+		}
+		key := s[p : p+eq]
+		p += eq + 1
+		vstart := p
+		var val strings.Builder
+		if p < len(s) && s[p] == '"' {
+			p++
+			for p < len(s) && s[p] != '"' {
+				if s[p] == '\\' {
+					if p+1 >= len(s) {
+						break
+					}
+					val.WriteByte(s[p+1])
+					p += 2
+					continue
+				}
+				val.WriteByte(s[p])
+				p++
+			}
+			if p < len(s) && s[p] == '"' {
+				p++
+			}
+		} else {
+			for p < len(s) && !isSpace(s[p]) && s[p] != ',' {
+				val.WriteByte(s[p])
+				p++
+			}
+		}
+		if key == "URI" {
+			out.WriteString(s[last:vstart])
+			out.WriteString(`"` + rewrite(val.String()) + `"`)
+			last = p
+		}
+	}
+	out.WriteString(s[last:])
+	return out.String()
+}

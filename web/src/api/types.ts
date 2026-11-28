@@ -1,0 +1,888 @@
+// Shapes of the Go server's /api/v1 responses (server/internal/api,
+// server/internal/auth, server/internal/httpapi). Hand-written for now; an
+// OpenAPI-generated client replaces this file later.
+
+export interface ServerInfo {
+  name: string;
+  version: string;
+  api_version: string;
+  /** "password", "pairing", "oidc" */
+  sign_in: string[];
+  /** What to call the OIDC provider; present with "oidc". */
+  oidc_name?: string;
+}
+
+export interface Me {
+  id: string;
+  username: string;
+  display_name: string;
+  email: string;
+  is_admin: boolean;
+  groups?: string[];
+  session?: { id: string; method: string; signed_in_at: string };
+  /** They have a password here to change (absent from a server before preferences). */
+  has_password?: boolean;
+}
+
+/**
+ * A person's own settings (GET and PATCH /me/preferences): the server
+ * always answers with every key, a key never set at its default.
+ */
+export interface Preferences {
+  /** "" for the title's own, or an ISO 639 code. */
+  audio_language: string;
+  subtitles: 'off' | 'on';
+  subtitle_language: string;
+  autoplay_next: boolean;
+  /** 5, 10, 15 or 30. */
+  skip_seconds: number;
+  /** 0 for the best there is, or 480, 720, 1080. */
+  max_height: number;
+  data_saver: boolean;
+  favorites_first: boolean;
+  /** Channel refs left out of the guide and the live results. */
+  hidden_channels: string[];
+  /** A channel category's id, or "" for all channels. */
+  guide_category: string;
+  /** "" follows the device. */
+  clock: '' | '12' | '24';
+  start_page: 'home' | 'guide' | 'movies' | 'series';
+  new_player: boolean;
+}
+
+/** What PATCH /me/preferences takes: any of the keys, null to put one back to its default. */
+export type PreferencesPatch = { [K in keyof Preferences]?: Preferences[K] | null };
+
+/** One of a person's signed-in or paired devices (GET /me/devices). */
+export interface Device {
+  id: string;
+  name: string;
+  /** "web", "tv"... */
+  kind: string;
+  /** How it signed in: "password", "oidc", "pairing". */
+  method: string;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+  /** The one asking. */
+  current: boolean;
+}
+
+export interface DeviceList {
+  items: Device[];
+}
+
+export interface TokenResponse {
+  expires_in: number;
+  refresh_expires_in: number;
+  session_id: string;
+  user?: Me;
+}
+
+export interface PairDevice {
+  device_name: string;
+  device_kind: string;
+  expires_in: number;
+}
+
+/** recording: a DVR recording (GET /recordings), played like a film. */
+export type ItemKind = 'channel' | 'movie' | 'series' | 'season' | 'episode' | 'recording';
+
+export interface SourceBrief {
+  id: string;
+  name: string;
+  kind: string;
+}
+
+export interface Item {
+  ref: string;
+  kind: ItemKind;
+  title: string;
+  year?: number;
+  category?: string;
+  number?: number;
+  /** A path on this server, /api/v1/images/... */
+  image?: string;
+  rating?: number;
+  /** Review-site scores, each absent when unknown. */
+  ratings?: Ratings;
+  genres?: string[];
+  added?: string;
+  /** The day a film or series came out or comes out (YYYY-MM-DD), when its source says. After today: coming soon. */
+  released?: string;
+  /** From a media library the server holds (Jellyfin, Emby, Plex), not a stream. Set on home rows and More like this. */
+  owned?: boolean;
+  provider_ids?: Record<string, string>;
+  parent?: string;
+  source: SourceBrief;
+  also_in?: { ref: string; source: SourceBrief }[];
+  /** A channel's program on now, in search results. */
+  now?: Programme;
+  /** A channel whose source keeps an archive of it: how many days back. */
+  catchup?: { days: number };
+}
+
+/** IMDb and TMDb out of 10; Rotten Tomatoes critic and audience scores in percent. */
+export interface Ratings {
+  imdb?: number;
+  rt_critic?: number;
+  rt_audience?: number;
+  tmdb?: number;
+}
+
+/** A trailer file the item's source holds: played by ref with trailer: true. */
+export interface LocalTrailer {
+  ref: string;
+  title?: string;
+  duration_seconds?: number;
+}
+
+export interface Detail extends Item {
+  overview?: string;
+  directors?: string[];
+  cast?: string[];
+  runtime_seconds?: number;
+  backdrop?: string;
+  /** The trailer on YouTube, a watch URL. */
+  trailer?: string;
+  local_trailers?: LocalTrailer[];
+  resume_seconds?: number;
+  played?: boolean;
+  favorite?: boolean;
+  partial?: boolean;
+  /** The title plays from a stream and the user may ask for it to be kept in the library. */
+  keep?: boolean;
+}
+
+/** Where a streamed title stands for keeping in the library (GET/POST /items/{ref}/keep). */
+export interface KeepState {
+  state: 'none' | 'requested' | 'waiting' | 'partial' | 'available' | 'blocked';
+  /** With waiting: the day the release is expected (YYYY-MM-DD), when known. */
+  release?: string;
+}
+
+export interface Page {
+  items: Item[];
+  next?: string;
+}
+
+export interface Items {
+  items: Item[];
+}
+
+export interface Category {
+  id: string;
+  kind: ItemKind;
+  name: string;
+  items: number;
+  source: SourceBrief;
+}
+
+export type Sort = 'title' | 'added' | 'year' | 'rating' | 'number';
+
+/** A genre of films or series and how many titles have it (GET /genres). */
+export interface Genre {
+  name: string;
+  items: number;
+}
+
+/** GET /api/v1/genres?kind=movie|series, most titles first. */
+export interface Genres {
+  genres: Genre[];
+}
+
+/** GET /api/v1/library/landing: what the caller has, with no recommendations. */
+export interface Landing {
+  genres: LandingGenre[];
+  decades: LandingDecade[];
+  collections: Collection[];
+  favorites_count: number;
+  /** Home's coming_soon row, of the landing's kind; absent when there is nothing coming. */
+  coming_soon?: HomeRow;
+}
+
+export interface LandingGenre {
+  name: string;
+  count: number;
+  /** The poster of its best-rated item. */
+  image?: string;
+}
+
+/** decade is the first year, 0 for everything before 1970 ("Older"). */
+export interface LandingDecade {
+  decade: number;
+  label: string;
+  count: number;
+}
+
+/** A Jellyfin or Emby BoxSet: count is what the caller sees, owned_count what the server holds files for. */
+export interface Collection {
+  ref: string;
+  name: string;
+  count: number;
+  owned_count: number;
+  image?: string;
+  /** Its first three items' posters. */
+  images: string[];
+  source: SourceBrief;
+}
+
+/** GET /api/v1/collections/{ref}. */
+export interface CollectionDetail extends Collection {
+  items: Item[];
+}
+
+// Admin
+
+export interface SourceStatus {
+  loaded: boolean;
+  error?: string;
+  identity?: 'shared' | 'per_user';
+  capabilities?: string[];
+}
+
+export interface Source {
+  id: string;
+  kind: string;
+  name: string;
+  enabled: boolean;
+  position: number;
+  config: Record<string, unknown>;
+  /** Paths of the secrets that are set (e.g. "password", "url"). */
+  secrets_set: string[];
+  allow_hosts: string[];
+  /** For each setting naming an environment variable (AIOStreams's manifest_url_env), whether it is set. */
+  env_set?: Record<string, boolean>;
+  created_at: string;
+  updated_at: string;
+  status?: SourceStatus;
+}
+
+export interface Run {
+  view: string;
+  started: string;
+  finished: string;
+  ok: boolean;
+  error?: string;
+  items: number;
+  changed: number;
+}
+
+export interface Account {
+  user_id: string;
+  username: string;
+  account_id: string;
+}
+
+export interface Policy {
+  admin?: boolean;
+  /** Source IDs, or "*" for every enabled source. Absent: neither grants nor restricts. */
+  sources?: string[];
+  prefer?: string[];
+}
+
+export interface Member {
+  user_id: string;
+  username: string;
+}
+
+export interface Group {
+  id: string;
+  name: string;
+  oidc_group: string | null;
+  policy: Policy;
+  members: Member[];
+  created_at: string;
+}
+
+/** A user as admins see it (GET /admin/users). */
+export interface AdminUser {
+  id: string;
+  username: string;
+  display_name: string;
+  email: string;
+  /** An admin by their own flag or by a group. */
+  admin: boolean;
+  /** Their own admin flag alone. */
+  admin_flag: boolean;
+  disabled: boolean;
+  created_at: string;
+  last_seen_at: string | null;
+  sign_in: { password: boolean; oidc: boolean; devices: number };
+  groups: { id: string; name: string; admin: boolean }[];
+}
+
+export interface UserList {
+  users: AdminUser[];
+}
+
+export interface SourceList {
+  sources: Source[];
+}
+
+/** The limits an admin sets on playing (GET /admin/server's settings, PUT /admin/settings/playback). */
+/** PlaybackSettings.max_height_applies_to. */
+export type MaxHeightAppliesTo = 'conversions' | 'all';
+
+export interface PlaybackSettings {
+  /** Conversions at once; 0 for no limit, as the two below. */
+  max_transcodes: number;
+  max_sessions: number;
+  max_sessions_per_user: number;
+  /** The tallest picture a conversion makes; 0 for no limit. */
+  max_height: number;
+  /**
+   * What max_height limits: only conversions (a device that plays a taller
+   * picture as it is gets it), or every play.
+   */
+  max_height_applies_to: MaxHeightAppliesTo;
+  /**
+   * Prefer a streamed copy to avoid a conversion: an owned film or episode
+   * whose video would be converted plays a streamed copy that the device
+   * plays without a conversion, as good as the conversion.
+   */
+  prefer_streamed: boolean;
+  /**
+   * Pass channels through: a channel whose provider serves HLS the device
+   * plays as it is is relayed with no FFmpeg. Off, every channel
+   * is converted or repackaged. An older server doesn't say.
+   */
+  passthrough?: boolean;
+  /** The subtitle languages kept; none for all. */
+  subtitle_languages: string[];
+}
+
+/** PUT /admin/settings/playback's body: the keys to change, null to go back to the deployment's value. */
+export type PlaybackSettingsPatch = { [K in keyof PlaybackSettings]?: PlaybackSettings[K] | null };
+
+/** What the server answers after a change: the settings in force, the deployment's, and which are overridden. */
+export interface PlaybackSettingsState {
+  settings: PlaybackSettings;
+  defaults: PlaybackSettings;
+  overridden: (keyof PlaybackSettings)[];
+}
+
+/** GET /admin/server: how this server is deployed, and its playback limits. */
+export interface AdminServer extends PlaybackSettingsState {
+  version: string;
+  /** Epoch seconds. */
+  started_at: number;
+  base_url: string;
+  /** streamed_sources: a source of streamed copies (AIOStreams) is configured. */
+  playback: { available: boolean; hwaccel: string; libplacebo: string; streamed_sources?: boolean };
+  sign_in: {
+    oidc: boolean;
+    oidc_name?: string;
+    oidc_issuer?: string;
+    oidc_create_users?: boolean;
+    oidc_require_group?: boolean;
+    /** False when no one signs in with a password (REELTINEE_PASSWORD_LOGIN=false). */
+    password?: boolean;
+    password_hosts?: string[];
+  };
+  storage: {
+    data_dir: string;
+    transcode_dir: string;
+    image_cache_dir: string;
+    image_cache_limit_bytes: number;
+    image_cache_bytes?: number;
+  };
+}
+
+/** A play under way, as admins see it (GET /admin/sessions). */
+export interface AdminSession {
+  id: string;
+  user: { id: string; username: string };
+  item: { ref: string; title?: string };
+  source: SourceBrief;
+  method: PlayMethod;
+  live?: boolean;
+  reasons: string[];
+  started_at: string;
+  last_active_at: string;
+  position_ms: number;
+  paused?: boolean;
+}
+
+export interface AdminSessions {
+  sessions: AdminSession[];
+}
+
+// Playback (server/internal/api/playback.go, state.go)
+
+/** A built-in device profile name; the server also takes a profile object. */
+export type ProfileName = 'chrome' | 'edge' | 'safari' | 'default';
+
+/** One video codec a device decodes (the server's playback.VideoSupport). */
+export interface VideoSupport {
+  /** ffprobe's name: h264, hevc, av1, vp9. */
+  codec: string;
+  /** Ten times the level for H.264 and HEVC (51 is 5.1); no limit if unset. */
+  max_level?: number;
+  /** 8 if unset. */
+  max_bit_depth?: number;
+  /** The HDR kinds shown as HDR (hdr10, hlg, dovi); others are tone-mapped. */
+  hdr?: string[];
+}
+
+/** One audio codec a device decodes (playback.AudioSupport). */
+export interface AudioSupport {
+  /** aac, ac3, eac3, mp3, opus, flac, alac. */
+  codec: string;
+  /** 2 if unset. */
+  max_channels?: number;
+}
+
+/** What a device says it can play (playback.DeviceProfile). */
+export interface DeviceProfile {
+  /** What the server's log calls the device. */
+  name: string;
+  /** The containers it plays as files; "hls" means it plays HLS itself. */
+  containers: string[];
+  video: VideoSupport[];
+  audio: AudioSupport[];
+  /** It plays HLS, with fragmented-MP4 segments: what the server makes. */
+  hls: boolean;
+  fmp4: boolean;
+  /** Bits per second; no limit if unset. */
+  max_bitrate?: number;
+  /** The tallest picture wanted; no limit if unset. */
+  max_height?: number;
+}
+
+export interface PlayRequest {
+  /** The item's ref. */
+  item: string;
+  /** The item is a local trailer: the server keeps no watch state for it. */
+  trailer?: boolean;
+  start_ms: number;
+  /**
+   * The length of the copy start_ms was measured in: the duration_ms of
+   * the ticket the position is carried from. The server scales start_ms
+   * to the new copy's length when the two differ by more than 1%, and
+   * the ticket's start_ms says where it starts.
+   */
+  start_duration_ms?: number;
+  /** A built-in profile's name, or what the device plays (lib/deviceProfile.ts). */
+  profile?: ProfileName | DeviceProfile;
+  /** An audio stream index from a ticket's tracks. */
+  audio?: number;
+  /**
+   * A subtitle stream index from a ticket's tracks: a "none" (text) track
+   * makes the ticket serve it as WebVTT, a "burn-in" one is burned into
+   * the picture.
+   */
+  subtitle?: number;
+  max_height?: number;
+  /**
+   * A version id from a ticket's versions: play that one rather than the
+   * one the server chooses. For an item with several versions, audio and
+   * subtitle count only with version (stream indexes are a version's own).
+   */
+  version?: string;
+  /**
+   * The viewer's languages (ISO 639-2, as tracks give them): the server
+   * prefers a version with them, and plays those tracks when audio or
+   * subtitle names none.
+   */
+  audio_language?: string;
+  subtitle_language?: string;
+  /**
+   * For the new player: a live channel also serves the session's raw
+   * ingest (ticket.raw_url, probe_url), and a film or episode the new
+   * player can play from its file is a direct ticket whose file is
+   * raw_url. Ignored for anything else.
+   */
+  raw?: boolean;
+  /**
+   * With raw: what the new player's decoder keeps up with on this device
+   * (lib/deviceProfile.ts rawDecodeLimit). A film or episode past it is
+   * not played from its file but the usual way.
+   */
+  raw_limit?: RawLimit;
+  /** Convert the video even if the profile says the device plays it: the second try after the browser refused a ticket. */
+  convert?: boolean;
+  /** version is the one an earlier ticket chose, kept for its track indexes: not the viewer's pick. */
+  version_auto?: boolean;
+  /**
+   * Version ids this device just refused (no frame of their tickets
+   * showed): the server chooses among the others, or converts the best
+   * when none of them would play with its video as it is. Ignored with
+   * version.
+   */
+  exclude_versions?: string[];
+  /**
+   * version is a streamed copy the player fell back on because the owned
+   * copy wouldn't play, not the viewer's pick (only the server's log
+   * tells the two apart).
+   */
+  streamed_fallback?: boolean;
+  /**
+   * Low data mode: the server holds the play to 720p and about
+   * 4 Mbit/s, and may prefer a small streamed copy to converting the owned one.
+   */
+  low_data?: boolean;
+  /** The owned copy, never a streamed one the server would prefer: the retry after a streamed_preferred ticket failed. */
+  owned?: boolean;
+  /**
+   * A past program on the channel item, from the archive: its start
+   * (and stop) as the guide gives them. start_ms is then from the
+   * program's start.
+   */
+  catchup?: CatchupRequest;
+}
+
+export interface CatchupRequest {
+  start: string;
+  stop?: string;
+}
+
+export type PlayMethod = 'direct' | 'remux' | 'transcode';
+
+export interface AudioTrack {
+  index: number;
+  language?: string;
+  label: string;
+  codec: string;
+  channels?: number;
+  default?: boolean;
+  selected?: boolean;
+}
+
+export interface SubtitleTrack {
+  index: number;
+  language?: string;
+  label: string;
+  forced?: boolean;
+  default?: boolean;
+  /**
+   * "webvtt": url is a WebVTT file, growing while the session converts.
+   * "burn-in": a picture-based track, shown only in a ticket asked for it
+   * (POST /playback's subtitle). "none": a text track a direct ticket
+   * doesn't serve; a ticket asked for it serves it as WebVTT. "captions":
+   * CEA-608 closed captions (CC1) in the video of an HLS session, shown
+   * as the captions text track hls.js or the browser makes; the index is
+   * the video stream's.
+   */
+  delivery: 'webvtt' | 'burn-in' | 'captions' | 'none';
+  url?: string;
+  /** The track the ticket was asked for (a selected burn-in track is in the picture). */
+  selected?: boolean;
+}
+
+/**
+ * POST /api/v1/playback. url is on the server and signed (?exp=&sig=):
+ * the file itself for direct, an HLS master playlist for remux and
+ * transcode, where the player's time 0 is the item's start_offset_ms.
+ */
+/** PlayRequest.raw_limit: 0 or absent is no limit. */
+export interface RawLimit {
+  /** The most pixels a second (width × height × frames a second) decoded in time. */
+  max_pixel_rate?: number;
+  /** The deepest video, in bits, decoded in time. */
+  max_bit_depth?: number;
+  /** Low data mode's cap: a file taller than this, or of a higher bitrate (bit/s), isn't decoded in the browser. */
+  max_height?: number;
+  max_bitrate?: number;
+}
+
+export interface Ticket {
+  id: string;
+  method: PlayMethod;
+  url: string;
+  start_offset_ms: number;
+  duration_ms: number;
+  /**
+   * The item position the ticket starts at: the request's start_ms, or
+   * that scaled to this copy's length (start_duration_ms). Absent for a
+   * channel, and for a start at 0.
+   */
+  start_ms?: number;
+  tracks: { audio: AudioTrack[]; subtitles: SubtitleTrack[] };
+  reasons: string[];
+  /**
+   * A live channel: always HLS, duration_ms and start_offset_ms 0, a
+   * sliding playlist the server won't seek in (seek is a 409 not_seekable),
+   * and progress that keeps the ticket alive but is never stored.
+   */
+  live?: boolean;
+  /** A catch-up ticket's program: a finite, seekable session of its length. */
+  programme?: Programme;
+  /** The item's versions when it has more than one; the selected one is playing. Streamed copies come last. */
+  versions?: MediaVersion[];
+  /** The ticket plays a streamed copy of the owned item (the selected version is streamed): label it so. */
+  streamed?: boolean;
+  /**
+   * A live channel whose provider's own HLS is passed through as it is,
+   * with no FFmpeg: url is the provider's playlist, signed, and there is
+   * no raw_url. If the browser's player can't play it, ask again with
+   * convert.
+   */
+  passthrough?: boolean;
+  /**
+   * The server chose the streamed copy itself to avoid converting the owned
+   * copy: if it won't play, ask again with owned for the owned copy.
+   */
+  streamed_preferred?: boolean;
+  /**
+   * The stretches of the item a player can offer to skip, in order, in
+   * item positions (as start_ms; an HLS ticket's time 0 is
+   * start_offset_ms). Absent when the source knows none.
+   */
+  segments?: Segment[];
+  /**
+   * A live ticket asked with raw: the session's ingest as copied MPEG-TS
+   * segments (a sliding HLS playlist) and its server-side probe
+   * (probe_url plus kind=streams or kind=frame, ffprobe's JSON). A film's
+   * or episode's direct ticket asked with raw: its original file (url
+   * itself, read in byte ranges) and ffprobe's JSON about it; its WebVTT
+   * subtitles are then read from the file (url plus from=<ms>).
+   */
+  raw_url?: string;
+  probe_url?: string;
+}
+
+/**
+ * GET /items/{ref}/next: the episode after an episode (the next in its
+ * season, or the first of the next season) and that season's number;
+ * item is absent when there is none.
+ */
+export interface NextEpisode {
+  item?: Item;
+  season?: number;
+}
+
+/** A stretch of an item: its intro, a recap, a preview of the next episode, or the credits. */
+export interface Segment {
+  type: 'intro' | 'recap' | 'preview' | 'credits';
+  start_ms: number;
+  end_ms: number;
+}
+
+/** One of an item's versions, e.g. "2160p HEVC HDR10 · TrueHD 7.1 · 31 Mbps". */
+export interface MediaVersion {
+  id: string;
+  label: string;
+  selected?: boolean;
+  /**
+   * A streamed copy of the owned item (AIOStreams's, found by its exact
+   * IMDb or TMDB ID), listed after the library's own versions; its label
+   * starts "Streamed".
+   */
+  streamed?: boolean;
+}
+
+/** POST /api/v1/playback/{id}/seek: time 0 is now offset_ms; reload the playlist when restarted. */
+export interface SeekResult {
+  offset_ms: number;
+  restarted: boolean;
+}
+
+/** An item in a home row; position_ms and duration_ms are set in continue watching. */
+export interface HomeItem extends Item {
+  position_ms?: number;
+  duration_ms?: number;
+  /** In up_next: the episode's series ref, title and season. */
+  series?: string;
+  series_title?: string;
+  season?: number;
+}
+
+export interface HomeRow {
+  /** "continue_watching", "favorites", "recently_added", "top_rated", "because_you_watched" (then "_2" and on) */
+  id: string;
+  title: string;
+  items: HomeItem[];
+  /** A "Because you watched" row's title: the film or series it is for. */
+  because?: Item;
+}
+
+export interface Home {
+  rows: HomeRow[];
+}
+
+// The guide (server/internal/api/guide.go)
+
+/** A guide entry. Times are RFC 3339; catchup means the source can replay it. */
+export interface Programme {
+  start: string;
+  stop: string;
+  title: string;
+  subtitle?: string;
+  description?: string;
+  categories?: string[];
+  /** It has ended and is in the channel's archive: POST /playback can play it (PlayRequest.catchup). */
+  catchup?: boolean;
+  /** The caller's recording of it, or the series rule that will record it, when the DVR is on. */
+  recording?: ProgrammeRecording;
+  /** Its poster or the guide's own picture, an image-proxy path; absent, show the channel's image. */
+  image?: string;
+  /** Its wide art, an image-proxy path, when known. */
+  backdrop?: string;
+}
+
+/** A channel and its programs overlapping the window, by start. */
+export interface GuideChannel {
+  channel: Item;
+  programmes: Programme[];
+  /** The caller may record this channel's programmes (POST /recordings). */
+  recordable?: boolean;
+}
+
+/**
+ * GET /api/v1/guide: a page of channels in channel-number order. next is
+ * the cursor of the next page; incomplete means some source's guide is
+ * still loading or couldn't be read, so ask again shortly.
+ */
+export interface Guide {
+  from: string;
+  to: string;
+  channels: GuideChannel[];
+  next?: string;
+  incomplete?: boolean;
+}
+
+/** GET /api/v1/channels/{ref}/now: the program on now and the one after, each null if unknown. */
+export interface NowNext {
+  channel: Item;
+  now: Programme | null;
+  next: Programme | null;
+  incomplete?: boolean;
+  /** As GuideChannel's. */
+  recordable?: boolean;
+}
+
+// The DVR (server/internal/api/dvr.go, dvr_settings.go).
+
+/** A programme's mark in the guide: its recording's id and state, or state "series" (no id) for the series rule that will record it. */
+export interface ProgrammeRecording {
+  id?: string;
+  state: RecordingState | 'series';
+  series?: string;
+}
+
+export type RecordingState = 'scheduled' | 'recording' | 'completed' | 'stopped' | 'interrupted' | 'failed';
+
+/** GET /dvr: what the caller may do with the DVR. */
+export interface DVRInfo {
+  enabled: boolean;
+  can_record: boolean;
+  series: boolean;
+  visibility: DVRVisibility;
+  choose_visibility: boolean;
+  padding_before_min: number;
+  padding_after_min: number;
+  retention_days: number;
+  quota_recordings: number;
+  scheduled: number;
+}
+
+export type DVRVisibility = 'shared' | 'private' | 'per_recording';
+
+export interface Recording {
+  id: string;
+  /** The ref to play, once there is something to play. */
+  item?: string;
+  channel: string;
+  channel_name?: string;
+  channel_image?: string;
+  source: SourceBrief;
+  title: string;
+  subtitle?: string;
+  description?: string;
+  programme_start: string;
+  programme_stop: string;
+  start: string;
+  stop: string;
+  state: RecordingState;
+  shared: boolean;
+  owner: { id: string; username: string } | null;
+  mine: boolean;
+  can_delete: boolean;
+  bytes: number;
+  finished_at: string | null;
+  /** When the server's retention deletes it; null if it keeps it. */
+  expires_at: string | null;
+  series?: string;
+  overlaps: number;
+  conflict: boolean;
+  position_ms?: number;
+  duration_ms?: number;
+  played?: boolean;
+}
+
+export interface RecordingSeries {
+  id: string;
+  channel: string;
+  channel_name?: string;
+  source: SourceBrief;
+  title: string;
+  new_only: boolean;
+  shared: boolean;
+  owner: { id: string; username: string } | null;
+  mine: boolean;
+  can_delete: boolean;
+  keep_last: number;
+  recordings: number;
+  created_at: string;
+}
+
+export interface ScheduleRequest {
+  channel: string;
+  /** The programme's start, as the guide gives it. */
+  start: string;
+  padding_before_min?: number;
+  padding_after_min?: number;
+  shared?: boolean;
+  series?: 'all' | 'new';
+  keep_last?: number;
+}
+
+export interface DVRWarning {
+  code: string;
+  message: string;
+  recordings?: string[];
+}
+
+export interface ScheduleResult {
+  recording?: Recording;
+  series?: RecordingSeries;
+  warnings: DVRWarning[];
+}
+
+export interface DVRSettings {
+  enabled: boolean;
+  record: 'everyone' | 'admins' | 'per_user';
+  visibility: DVRVisibility;
+  retention_days: number;
+  retention_gb: number;
+  series: boolean;
+  padding_before_min: number;
+  padding_after_min: number;
+  commercial_skip: 'off' | 'recorder';
+  max_concurrent: number;
+  quota_recordings: number;
+  quota_gb: number;
+}
+
+export type DVRSettingsPatch = { [K in keyof DVRSettings]?: DVRSettings[K] | null };
+
+/** GET/PUT /admin/settings/dvr. */
+export interface DVRSettingsState {
+  settings: DVRSettings;
+  defaults: DVRSettings;
+  overridden: (keyof DVRSettings)[];
+  /** On, and some source can record. */
+  active: boolean;
+  recorders: { source: SourceBrief; max_concurrent: number }[];
+  recordings: number;
+  bytes: number;
+}
+
+export interface DVRUser {
+  id: string;
+  username: string;
+  display_name: string;
+  admin: boolean;
+  may_record: boolean;
+}

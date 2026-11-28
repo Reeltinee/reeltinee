@@ -1,0 +1,257 @@
+diff --git a/src/mpeg-ts/mpeg-ts-demuxer.ts b/src/mpeg-ts/mpeg-ts-demuxer.ts
+index bf9bde9..15e3503 100644
+--- a/src/mpeg-ts/mpeg-ts-demuxer.ts
++++ b/src/mpeg-ts/mpeg-ts-demuxer.ts
+@@ -52,6 +52,7 @@ import {
+ 	AC3_FRAME_SIZES,
+ 	extractNalUnitTypeForAvc,
+ 	extractNalUnitTypeForHevc,
++	iterateNalUnitsInAnnexB,
+ 	parseDtsFrame,
+ 	parseDtsCoreFrameHeader,
+ 	parseDtsExssHeader,
+@@ -2460,6 +2461,8 @@ export class PacketReadingContext {
+ 			let packetStartPos: number | null = null;
+ 			let frameStartFound = false;
+ 			let lastFirstMacroblockInSlice = 0;
++			// Whether parameter sets came before this access unit's first slice
++			let parameterSetsFound = false;
+ 
+ 			while (true) {
+ 				bufferedResult.reset();
+@@ -2570,6 +2573,13 @@ export class PacketReadingContext {
+ 						isAccessUnitDelimiter = nalUnitType === HevcNalUnitType.AUD_NUT;
+ 					}
+ 
++					const isParameterSet = codec === 'avc'
++						? nalUnitType === AvcNalUnitType.SPS || nalUnitType === AvcNalUnitType.PPS
++						: nalUnitType >= HevcNalUnitType.VPS_NUT && nalUnitType <= HevcNalUnitType.PPS_NUT;
++					if (isParameterSet && !frameStartFound) {
++						parameterSetsFound = true;
++					}
++
+ 					let isFrameBoundary = false;
+ 
+ 					if (isSlice) {
+@@ -2593,9 +2603,10 @@ export class PacketReadingContext {
+ 						}
+ 					} else if (isAccessUnitStart && frameStartFound) {
+ 						isFrameBoundary = true;
+-					} else if (isAccessUnitDelimiter) {
++					} else if (isAccessUnitDelimiter && !parameterSetsFound) {
+ 						// An AUD always begins a new access unit. We haven't seen a slice yet, so whatever came before
+-						// it holds no picture; let's drop it
++						// it holds no picture; let's drop it. Parameter sets ahead of the AUD are kept: some live
++						// streams send SPS, PPS, AUD, SEI, IDR, and the parameter sets belong to this picture
+ 						packetStartPos = startCodePos;
+ 					}
+ 
+@@ -3066,7 +3077,10 @@ export class PacketReadingContext {
+ 		// The sequence number is the starting position of the section the PES packet is in, PLUS the offset within the
+ 		// PES packet where the packet starts.
+ 		const sequenceNumber = sectionStartPos + (this.currentPos - this.currentPesPacketPos);
+-		const data = this.readBytes(packetLength);
++		const info = this.elementaryStream.info;
++		const data = info.type === 'video' && (info.codec === 'avc' || info.codec === 'hevc')
++			? moveAccessUnitDelimiterFirst(info.codec, this.readBytes(packetLength))
++			: this.readBytes(packetLength);
+ 
+ 		let randomAccessIndicator = currentPesPacket.randomAccessIndicator;
+ 
+@@ -3101,6 +3115,48 @@ export class PacketReadingContext {
+ 	}
+ }
+ 
++/**
++ * An AVC or HEVC access unit whose delimiter comes after other NAL units ahead of its first slice (SPS, PPS, AUD, SEI,
++ * IDR, as some live streams send it), with the delimiter moved to the front. A decoder reads an AUD as the start of an
++ * access unit: Chromium's WebCodecs refuses such a key frame ("A key frame is required after configure()"). Any other
++ * access unit is returned as it is.
++ */
++export const moveAccessUnitDelimiterFirst = (codec: 'avc' | 'hevc', data: Uint8Array): Uint8Array => {
++	let index = 0;
++	for (const loc of iterateNalUnitsInAnnexB(data)) {
++		const header = data[loc.offset]!;
++		const type = codec === 'avc' ? extractNalUnitTypeForAvc(header) : extractNalUnitTypeForHevc(header);
++		const isSlice = codec === 'avc'
++			? type >= AvcNalUnitType.NON_IDR_SLICE && type <= AvcNalUnitType.IDR
++			: type < HevcNalUnitType.VPS_NUT;
++		if (isSlice) {
++			return data;
++		}
++
++		const isDelimiter = codec === 'avc' ? type === AvcNalUnitType.AUD : type === HevcNalUnitType.AUD_NUT;
++		if (isDelimiter) {
++			if (index === 0) {
++				return data;
++			}
++
++			const fourByteStartCode = loc.offset >= 4 && data[loc.offset - 4] === 0;
++			const start = loc.offset - (fourByteStartCode ? 4 : 3);
++			const end = loc.offset + loc.length;
++			const delimiter = data.subarray(loc.offset, end);
++			const moved = new Uint8Array(4 + delimiter.byteLength + start + (data.byteLength - end));
++			moved.set([0, 0, 0, 1], 0);
++			moved.set(delimiter, 4);
++			moved.set(data.subarray(0, start), 4 + delimiter.byteLength);
++			moved.set(data.subarray(end), 4 + delimiter.byteLength + start);
++			return moved;
++		}
++
++		index++;
++	}
++
++	return data;
++};
++
+ /**
+  * A buffer that simulates decoder frame reordering to compute packet durations. Packets arrive in decode order but
+  * durations are based on presentation order.
+diff --git a/src/segmented-input.ts b/src/segmented-input.ts
+index d7c37bf..75f7644 100644
+--- a/src/segmented-input.ts
++++ b/src/segmented-input.ts
+@@ -652,6 +652,19 @@ class SegmentedInputInputTrackBacking implements InputTrackBacking {
+ 		let provisional = segmentResult.value.provisional;
+ 
+ 		let currentSegment = segmentResult.value.segment;
++		if (!currentSegment) {
++			// A timestamp before the first segment's can still lie in that segment's media: a track may start a little
++			// ahead of the segment, as AAC's priming puts the audio ahead of the video the playlist's timeline starts
++			// on. The segment's own lookup answers null for a timestamp ahead of all its media.
++			segmentResult.reset();
++			const firstSegmentPromise = this.segmentedInput.getFirstSegment(segmentResult, {
++				skipLiveWait: options.skipLiveWait,
++			});
++			if (segmentResult.pending) await firstSegmentPromise;
++
++			provisional ||= segmentResult.value.provisional;
++			currentSegment = segmentResult.value.segment;
++		}
+ 		if (!currentSegment) {
+ 			const result = new PacketRetrievalResult(null);
+ 			result.provisional = provisional;
+diff --git a/test/node/hls-input.test.ts b/test/node/hls-input.test.ts
+index b5873b8..fce3a9d 100644
+--- a/test/node/hls-input.test.ts
++++ b/test/node/hls-input.test.ts
+@@ -9,6 +9,7 @@ import {
+ 	PacketReader,
+ 	UrlSource,
+ } from 'mediabunny';
++import { fileURLToPath } from 'node:url';
+ import { expect, test, vi } from 'vitest';
+ import { HLS, HLS_FORMATS, HlsInputFormat, MP4 } from '../../src/input-format.js';
+ import { assert, hexStringToBytes, rejectAfter } from '../../src/misc.js';
+@@ -1443,3 +1444,30 @@ const stripId3V2Tags = (bytes: Uint8Array) => {
+ 
+ 	return bytes;
+ };
++
++test.concurrent('A track that starts ahead of the first segment finds its first packets', async () => {
++	// 0.ts's AAC starts 21 ms ahead of its video, which the playlist's timeline starts on
++	const playlist = '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:10.0,\n0.ts\n#EXT-X-ENDLIST\n';
++	using input = new Input({
++		source: new CustomPathedSource('stream.m3u8', ({ path }) => path.endsWith('.m3u8')
++			? new BufferSource(new TextEncoder().encode(playlist))
++			: new FilePathSource(fileURLToPath(new URL('../public/0.ts', import.meta.url)))),
++		formats: ALL_FORMATS,
++	});
++
++	const audioTrack = await input.getPrimaryAudioTrack();
++	assert(audioTrack);
++	const videoTrack = await input.getPrimaryVideoTrack();
++	assert(videoTrack);
++
++	const firstAudio = await new PacketCursor(audioTrack).seekToFirst();
++	assert(firstAudio);
++	const firstVideo = await new PacketCursor(videoTrack).seekToFirst();
++	assert(firstVideo);
++	expect(firstAudio.timestamp).toBeLessThan(firstVideo.timestamp);
++
++	const reader = new PacketReader(audioTrack);
++	expect((await reader.getKeyAt(firstAudio.timestamp))?.sequenceNumber).toBe(firstAudio.sequenceNumber);
++	expect((await reader.getAt(firstAudio.timestamp))?.sequenceNumber).toBe(firstAudio.sequenceNumber);
++	expect(await reader.getKeyAt(firstAudio.timestamp - 1)).toBeNull();
++});
+diff --git a/test/node/mpeg-ts-demuxing.test.ts b/test/node/mpeg-ts-demuxing.test.ts
+index 8c2838c..640de82 100644
+--- a/test/node/mpeg-ts-demuxing.test.ts
++++ b/test/node/mpeg-ts-demuxing.test.ts
+@@ -12,7 +12,7 @@ import { PacketReader } from '../../src/packet.js';
+ import { EncodedPacket } from '../../src/packet.js';
+ import { InputVideoTrack } from '../../src/input-track.js';
+ import { parseVc1SequenceHeader } from '../../src/codec-data.js';
+-import { MpegTsDemuxer } from '../../src/mpeg-ts/mpeg-ts-demuxer.js';
++import { MpegTsDemuxer, moveAccessUnitDelimiterFirst } from '../../src/mpeg-ts/mpeg-ts-demuxer.js';
+ import { MpegTsStreamType } from '../../src/mpeg-ts/mpeg-ts-misc.js';
+ 
+ const __dirname = fileURLToPath(new URL('.', import.meta.url));
+@@ -1188,3 +1188,67 @@ test('MPEG-TS with VC-1 video and no VC-1 registration descriptor, as FFmpeg rea
+ 	expect(unregisteredTrack.packets).toHaveLength(12);
+ 	expect(unregisteredTrack).toEqual(registeredTrack);
+ });
++
++test('MPEG-TS with parameter sets ahead of the access unit delimiter', async () => {
++	// Some live streams send SPS, PPS, AUD, SEI, IDR. Rotate 0.ts's first
++	// access unit, AUD, SPS, PPS, IDR, into that order in place: the bytes stay in the same transport packet
++	const bytes = Uint8Array.from(fs.readFileSync(path.join(__dirname, '../public/0.ts')));
++	const aud = [0, 0, 0, 1, 0x09, 0xf0];
++	const audPos = bytes.findIndex((_, i) => aud.every((byte, j) => bytes[i + j] === byte));
++	expect(audPos).toBeGreaterThan(0);
++	expect(bytes[audPos + aud.length + 4]! & 0x1f).toBe(7); // SPS after the AUD
++	let idrPos = audPos + aud.length;
++	const isIdrStart = (i: number) => bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1
++		&& (bytes[i + 3]! & 0x1f) === 5;
++	while (!isIdrStart(idrPos)) {
++		idrPos++;
++	}
++	const parameterSets = bytes.slice(audPos + aud.length, idrPos);
++	bytes.set(parameterSets, audPos);
++	bytes.set(aud, audPos + parameterSets.length);
++
++	using input = new Input({
++		source: new BufferSource(bytes),
++		formats: ALL_FORMATS,
++	});
++
++	const videoTrack = await input.getPrimaryVideoTrack();
++	assert(videoTrack);
++
++	const decoderConfig = await videoTrack.getDecoderConfig();
++	expect(decoderConfig?.codec).toBe('avc1.640020');
++
++	const firstPacket = await new PacketReader(videoTrack).getFirst();
++	assert(firstPacket);
++	expect(firstPacket.type).toBe('key');
++	// The delimiter moved back to the front, as decoders read an access unit: AUD, SPS, PPS, IDR
++	expect(firstPacket.data.slice(0, aud.length)).toEqual(new Uint8Array(aud));
++	expect(firstPacket.data.slice(aud.length, aud.length + parameterSets.length)).toEqual(parameterSets);
++});
++
++test('Moving an access unit delimiter to the front', () => {
++	const sps = [0, 0, 1, 0x67, 0x64, 0x00, 0x28];
++	const pps = [0, 0, 0, 1, 0x68, 0xee];
++	const aud = [0, 0, 1, 0x09, 0xf0];
++	const sei = [0, 0, 1, 0x06, 0x05, 0x80];
++	const idr = [0, 0, 1, 0x65, 0x88, 0x84];
++	const bytes = new Uint8Array([...sps, ...pps, ...aud, ...sei, ...idr]);
++	expect([...moveAccessUnitDelimiterFirst('avc', bytes)])
++		.toEqual([0, 0, 0, 1, 0x09, 0xf0, ...sps, ...pps, ...sei, ...idr]);
++
++	// Already first, or none before the slice, or one after it: as it is
++	for (const unchanged of [
++		new Uint8Array([...aud, ...sps, ...pps, ...idr]),
++		new Uint8Array([...sps, ...pps, ...idr]),
++		new Uint8Array([...sps, ...idr, ...aud]),
++	]) {
++		expect(moveAccessUnitDelimiterFirst('avc', unchanged)).toBe(unchanged);
++	}
++
++	// HEVC: VPS, AUD (type 35), IDR_W_RADL (type 19)
++	const vps = [0, 0, 0, 1, 0x40, 0x01, 0x0c];
++	const hevcAud = [0, 0, 0, 1, 0x46, 0x01, 0x50];
++	const hevcIdr = [0, 0, 1, 0x26, 0x01, 0xaf];
++	expect([...moveAccessUnitDelimiterFirst('hevc', new Uint8Array([...vps, ...hevcAud, ...hevcIdr]))])
++		.toEqual([...hevcAud, ...vps, ...hevcIdr]);
++});

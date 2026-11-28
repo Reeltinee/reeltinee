@@ -1,0 +1,445 @@
+// Reeltinee's host for the WebGPU player engine: plays a live session's raw ingest playlist (MPEG-TS segments), or a movie's
+// or an episode's original file read in byte ranges, in a container element, decoding in the browser. player.js loads
+// this module only when the viewer turns the new player on.
+import { CUSTOM_AUDIO_OUTPUT_SAMPLE_RATE } from 'webgpu-player/audio/CustomAudioOutputPolicy';
+import { type BrowserAudioContextPrewarmLease, prewarmBrowserAudioContext } from 'webgpu-player/audio/output/BrowserAudioContextPrewarm';
+import { configureCapabilityProbeStore } from 'webgpu-player/capability/CapabilityProbeStore';
+import { configureCustomDecodeCapabilityBackground } from 'webgpu-player/capability/CustomDecodeCapabilities';
+import { configureEngineAssets } from 'webgpu-player/EngineAssets';
+import { configureEngineFeatureFlags } from 'webgpu-player/EngineConfiguration';
+import { microsecondsToSeconds, secondsToMicroseconds } from 'webgpu-player/MediaTime';
+
+import { createInitialSandboxState, type PlaybackStatus, type SandboxFailure, type SandboxState } from 'sandbox/contracts/SandboxContracts';
+import { createSandboxSession } from 'sandbox/session/SandboxSession';
+import { createStore } from 'sandbox/ui/Store';
+
+import { setProbeEndpoint } from './ServerFFprobeTool';
+
+import 'webgpu-player/style.css';
+import './surface.css';
+
+// Where Reeltinee serves the engine's assets, the pinned decoder packages, and their build key
+const ASSET_BASE = new URL(/* @vite-ignore */ './', import.meta.url);
+const DECODER_PACKAGES = [ 'mpeg2', 'hevc', 'vc1', 'mpeg4', 'eac3', 'truehd', 'dts', 'wma' ];
+// How far behind the newest segment live playback sits, in seconds
+const LIVE_EDGE_OFFSET_SECONDS = 6;
+// The shortest time between two rejoins of a failed live stream
+const LIVE_REJOIN_INTERVAL_MILLISECONDS = 20_000;
+// Rejoins in a row, each failing within the interval after it, before the host gives up and reports failure
+const MAX_QUICK_REJOINS = 3;
+// How many of the latest failures a report names
+const FAILURES_REPORTED = 4;
+// How long a tap's audio stays started for a playback that hasn't taken it yet
+const PRIMED_AUDIO_MILLISECONDS = 60_000;
+
+/** A file's playback ends ('ended'); a live stream's never does. */
+export type ReeltineeWebGPUStatus = 'ended' | 'failed' | 'loading' | 'paused' | 'playing';
+
+type CommonOptions = Readonly<{
+    /** The element the picture fills; it needs a layout box */
+    container: HTMLDivElement
+    /** The server endpoint that runs ffprobe on the session's newest segment, or on the file */
+    probeURL: string
+    /** Called on each playback status change, with the last failure's detail when it fails */
+    onStatus?: (status: ReeltineeWebGPUStatus, detail: string | null) => void
+}>;
+
+/** A live session's raw ingest */
+export type ReeltineeWebGPULiveOptions = CommonOptions & Readonly<{
+    /** The live session's raw ingest playlist */
+    playlistURL: string
+}>;
+
+/** A movie's or an episode's file */
+export type ReeltineeWebGPUFileOptions = CommonOptions & Readonly<{
+    /** The original file, which answers range requests */
+    fileURL: string
+    /** The file's format (mkv, mp4, ts…), which only names it in the engine's diagnostics: the probe finds its container */
+    format?: string
+    /** Where playback starts, in seconds of the file's own time */
+    startAt?: number
+    /** The audio track (an ffprobe stream index) to play, instead of the file's default */
+    audioTrack?: number
+}>;
+
+export type ReeltineeWebGPUOptions = ReeltineeWebGPUFileOptions | ReeltineeWebGPULiveOptions;
+
+export type ReeltineeWebGPUPlayer = Readonly<{
+    /** Stops playing for good: the player rejoins no more and reports nothing more */
+    stop: () => void
+    pause: () => void
+    play: () => Promise<void>
+    setMuted: (muted: boolean) => void
+    setVolume: (volume: number) => void
+    /** Seeks to a time, in seconds of the media's own time */
+    seek: (seconds: number) => void
+    /** The time playing, in seconds */
+    currentTime: () => number
+    /** The media's duration in seconds, null when unknown (a live stream's) */
+    duration: () => number | null
+}>;
+
+type BuildInfo = Readonly<{ assetKey: string }>;
+type Session = ReturnType<typeof createSandboxSession>;
+type SessionStore = ReturnType<typeof createStore<SandboxState>>;
+
+let configured: Promise<void> | null = null;
+
+/** Configures the engine once per page, with the asset build's key that every asset URL carries. */
+function configureEngine(): Promise<void> {
+    configured ??= (async (): Promise<void> => {
+        const response = await fetch(new URL('build-info.json', ASSET_BASE));
+        if (!response.ok) {
+            throw new Error(`build-info: HTTP ${response.status}`);
+        }
+        const { assetKey } = await response.json() as BuildInfo;
+        configureEngineAssets({ baseURL: new URL('libraries/', ASSET_BASE).href, cacheKey: assetKey });
+        configureCapabilityProbeStore({ buildKey: assetKey });
+        configureEngineFeatureFlags({ isHDRToneMappingEnabled: () => Promise.resolve(true) });
+    })();
+    return configured;
+}
+
+/** Whether this browser can run the player: WebGPU in a secure context. */
+export async function isSupported(): Promise<boolean> {
+    if (!window.isSecureContext || !('gpu' in navigator)) {
+        return false;
+    }
+    try {
+        const adapter = await navigator.gpu.requestAdapter();
+        gpuNote = adapter ? describeAdapter(adapter) : null;
+        return adapter !== null;
+    } catch {
+        return false;
+    }
+}
+
+// The adapter's maker and the limits the GPU decoders lean on, for diagnostics()
+let gpuNote: string | null = null;
+
+function describeAdapter(adapter: GPUAdapter): string {
+    const { limits } = adapter;
+    const maker = [ adapter.info?.vendor, adapter.info?.architecture ].filter(Boolean).join(' ') || 'unknown';
+    return `${maker} sb${limits.maxStorageBuffersPerShaderStage} wg${limits.maxComputeWorkgroupStorageSize}`
+        + ` inv${limits.maxComputeInvocationsPerWorkgroup} buf${Math.round(limits.maxStorageBufferBindingSize / 2 ** 20)}M`;
+}
+
+let primed: BrowserAudioContextPrewarmLease | null = null;
+// The latest engine's last failures, its route and how often its live stream rejoined, for diagnostics()
+let lastFailure: string | null = null;
+let lastRoute: string | null = null;
+let rejoins = 0;
+let primedTimer: number | undefined;
+let primedContext: AudioContext | null = null;
+
+/**
+ * Starts the engine's audio in the viewer's tap. Safari starts an AudioContext only in a user gesture, and the session's
+ * own start comes after the ticket and the decoder packages load, outside it. The shared context it starts here is the
+ * one the session then takes; it is held until a playback opens, or for PRIMED_AUDIO_MILLISECONDS. Call it
+ * synchronously from the gesture's handler.
+ */
+export function primeAudio(): void {
+    try {
+        if (primed) {
+            // A resume in this gesture, in case the last one didn't take
+            void primed.audioContext.resume().catch((): void => undefined);
+        } else {
+            primed = prewarmBrowserAudioContext(CUSTOM_AUDIO_OUTPUT_SAMPLE_RATE);
+            primedContext = primed.audioContext;
+            primed.resumePromise.catch((): void => undefined);
+        }
+    } catch (error: unknown) {
+        console.warn('[WEBGPU] Audio could not start:', error);
+        return;
+    }
+    window.clearTimeout(primedTimer);
+    primedTimer = window.setTimeout(releasePrimedAudio, PRIMED_AUDIO_MILLISECONDS);
+}
+
+function releasePrimedAudio(): void {
+    window.clearTimeout(primedTimer);
+    const lease = primed;
+    primed = null;
+    void lease?.close().catch((): void => undefined);
+}
+
+/**
+ * What a start that timed out reports: the audio context's state ('none' before any tap started it), the adapter, and
+ * the latest engine's route, live rejoins and last failures, which a rejoin otherwise hides.
+ */
+export function diagnostics(): string {
+    const parts = [ `audio ${primedContext?.state ?? 'none'}` ];
+    if (rejoins > 0) {
+        parts.push(`rejoins ${rejoins}`);
+    }
+    if (lastFailure) {
+        parts.push(`last failure ${lastFailure}`);
+    }
+    if (lastRoute) {
+        parts.push(`route ${lastRoute}`);
+    }
+    if (gpuNote) {
+        parts.push(`gpu ${gpuNote}`);
+    }
+    return parts.join(', ');
+}
+
+function toStatus(status: PlaybackStatus): ReeltineeWebGPUStatus {
+    switch (status) {
+        case 'ended':
+            return 'ended';
+        case 'failed':
+            return 'failed';
+        case 'paused':
+            return 'paused';
+        case 'playing':
+            return 'playing';
+        default:
+            return 'loading';
+    }
+}
+
+/** The last failures, newest first: the one before a fallback is usually its cause. */
+function lastFailureDetail(failures: readonly SandboxFailure[]): string | null {
+    const details = failures.slice(-FAILURES_REPORTED).reverse()
+        .map((failure: SandboxFailure): string => `${failure.layer} ${failure.code}: ${failure.detail}`);
+    // A rejoin repeats the same failures
+    return details.length > 0 ? [ ...new Set(details) ].join(' <- ') : null;
+}
+
+function describeRoute(route: SandboxState['route']['active']): string | null {
+    if (!route) {
+        return null;
+    }
+    const decoder = route.gpuVideoDecoder ? ' gpu-decoder' : '';
+    return `${route.videoDecoderBackend}/${route.videoOutputMode}${decoder}, audio ${route.audioOutputMode ?? 'none'}`;
+}
+
+let decoderPackages: Promise<File[]> | null = null;
+
+/** The decoder packages, downloaded once per page; a failed download is tried again by the next start. */
+function loadDecoderPackages(): Promise<File[]> {
+    decoderPackages ??= Promise.all(DECODER_PACKAGES.map(async (name: string): Promise<File> => {
+        const response = await fetch(new URL(`wgpud/${name}.wasm`, ASSET_BASE));
+        if (!response.ok) {
+            throw new Error(`decoder package ${name}: HTTP ${response.status}`);
+        }
+        return new File([ await response.blob() ], `${name}.wasm`);
+    })).catch((error: unknown): never => {
+        decoderPackages = null;
+        throw error;
+    });
+    return decoderPackages;
+}
+
+function waitForPlaying(store: SessionStore): Promise<void> {
+    return new Promise<void>((resolve: () => void): void => {
+        if (store.getState().playback.status === 'playing') {
+            resolve();
+            return;
+        }
+        const unsubscribe = store.subscribe((state: SandboxState): void => {
+            if (state.playback.status === 'playing') {
+                unsubscribe();
+                resolve();
+            }
+        });
+    });
+}
+
+/**
+ * Once a live playlist plays, seeks it near its newest segment. Playback starts at the oldest listed segment, at media
+ * time 0, so the live edge is the listed segments' total plus the time since the playlist was read.
+ */
+async function joinLiveEdge(session: Session, store: SessionStore, playlistURL: string, isCurrent: () => boolean): Promise<void> {
+    const playlist = await (await fetch(playlistURL, { cache: 'no-store' })).text();
+    if (playlist.includes('#EXT-X-ENDLIST')) {
+        return;
+    }
+    const readAt = performance.now();
+    await waitForPlaying(store);
+    // A rejoin since this join read the playlist makes its edge stale
+    if (!isCurrent()) {
+        return;
+    }
+    const windowSeconds = [ ...playlist.matchAll(/#EXTINF:([\d.]+)/g) ]
+        .reduce((total: number, match: RegExpMatchArray): number => total + Number(match[1]), 0);
+    const edgeSeconds = windowSeconds + (performance.now() - readAt) / 1000 - LIVE_EDGE_OFFSET_SECONDS;
+    if (edgeSeconds > LIVE_EDGE_OFFSET_SECONDS) {
+        session.seek(secondsToMicroseconds(edgeSeconds));
+    }
+}
+
+type Engine = Readonly<{ session: Session; store: SessionStore }>;
+
+/** Creates a session drawing into the container, with the decoder packages loaded. */
+async function createEngine(options: CommonOptions): Promise<Engine> {
+    // The packages download while the engine is set up
+    const packagesLoading = loadDecoderPackages();
+    packagesLoading.catch((): void => undefined);
+    await configureEngine();
+    setProbeEndpoint(options.probeURL);
+    options.container.classList.add('reeltinee-webgpu-surface');
+    const store = createStore<SandboxState>(createInitialSandboxState());
+    lastFailure = null;
+    lastRoute = null;
+    rejoins = 0;
+    store.subscribe((state: SandboxState, previousState: SandboxState): void => {
+        if (state.failures !== previousState.failures) {
+            lastFailure = lastFailureDetail(state.failures) ?? lastFailure;
+            const newest = state.failures.at(-1);
+            if (newest) {
+                console.warn(`[WEBGPU] ${newest.layer} ${newest.code}: ${newest.detail}`);
+            }
+        }
+        if (state.route.active && state.route.active !== previousState.route.active) {
+            lastRoute = describeRoute(state.route.active);
+        }
+    });
+    configureCustomDecodeCapabilityBackground({ isPlaybackActive: (): boolean => store.getState().playback.status !== 'idle' });
+    const session = createSandboxSession({ store, surfaceContainer: options.container });
+    await session.addDecoderPackages(await packagesLoading);
+    return { session, store };
+}
+
+/** The controls both kinds of playback share. */
+function controls(engine: Engine, stop: () => void): ReeltineeWebGPUPlayer {
+    const { session, store } = engine;
+    return {
+        stop,
+        pause: (): void => {
+            session.pause();
+        },
+        play: (): Promise<void> => session.play(),
+        setMuted: (muted: boolean): void => {
+            session.setMuted(muted);
+        },
+        setVolume: (volume: number): void => {
+            session.setVolume(volume);
+        },
+        seek: (seconds: number): void => {
+            session.seek(secondsToMicroseconds(Math.max(0, seconds)));
+        },
+        currentTime: (): number => microsecondsToSeconds(session.getCurrentTimeMicroseconds()),
+        duration: (): number | null => {
+            const duration = store.getState().playback.durationMicroseconds;
+            return duration === null ? null : microsecondsToSeconds(duration);
+        }
+    };
+}
+
+/**
+ * Starts playing in the container: a live session's raw ingest playlist from near its live edge, or a file from
+ * startAt.
+ */
+export function start(options: ReeltineeWebGPUOptions): Promise<ReeltineeWebGPUPlayer> {
+    return 'fileURL' in options ? startFile(options) : startLive(options);
+}
+
+/** Plays a file from startAt with its audio track. A failure is final: the page falls back to its usual player. */
+async function startFile(options: ReeltineeWebGPUFileOptions): Promise<ReeltineeWebGPUPlayer> {
+    const engine = await createEngine(options);
+    const { session, store } = engine;
+    let stopped = false;
+    store.subscribe((state: SandboxState, previousState: SandboxState): void => {
+        const status = state.playback.status;
+        if (stopped || status === previousState.playback.status) {
+            return;
+        }
+        options.onStatus?.(toStatus(status), status === 'failed' ? lastFailureDetail(state.failures) : null);
+    });
+    const stop = (): void => {
+        stopped = true;
+        session.pause();
+        session.setMuted(true);
+    };
+    // The probe runs on the server, so the media file is only a name
+    const media = {
+        audioTrackIndex: options.audioTrack,
+        file: new File([], `media.${options.format ?? 'bin'}`),
+        path: options.fileURL,
+        playURL: options.fileURL,
+        startMicroseconds: options.startAt === undefined ? undefined : secondsToMicroseconds(Math.max(0, options.startAt)),
+        subtitleFiles: []
+    };
+    try {
+        await session.openMedia(media);
+    } catch (error: unknown) {
+        stop();
+        throw error;
+    } finally {
+        releasePrimedAudio();
+    }
+    return controls(engine, stop);
+}
+
+async function startLive(options: ReeltineeWebGPULiveOptions): Promise<ReeltineeWebGPUPlayer> {
+    const engine = await createEngine(options);
+    const { session, store } = engine;
+
+    let quickRejoins = 0;
+    let lastRejoin = -Infinity;
+    let givenUp = false;
+    let played = false;
+    let stopped = false;
+    let opening = 0;
+    let rejoinTimer: number | undefined;
+    store.subscribe((state: SandboxState, previousState: SandboxState): void => {
+        const status = state.playback.status;
+        if (stopped || status === previousState.playback.status) {
+            return;
+        }
+        if (status !== 'failed') {
+            played ||= status === 'playing';
+            // A live stream reports no end, as before files played
+            options.onStatus?.(status === 'ended' ? 'loading' : toStatus(status), null);
+            return;
+        }
+        // A live stream that fell behind its window fails; it rejoins at the live edge, unless it keeps failing.
+        // One that fails before it ever played (a stream or codec the engine can't read) fails for good at once: a
+        // rejoin would fail the same way, and the page would wait out its start time before falling back.
+        const now = performance.now();
+        quickRejoins = now - lastRejoin < LIVE_REJOIN_INTERVAL_MILLISECONDS * 2 ? quickRejoins + 1 : 0;
+        if (givenUp || !played || quickRejoins >= MAX_QUICK_REJOINS) {
+            givenUp = true;
+            options.onStatus?.('failed', lastFailureDetail(state.failures));
+            return;
+        }
+        const delay = Math.max(0, lastRejoin + LIVE_REJOIN_INTERVAL_MILLISECONDS - now);
+        lastRejoin = now + delay;
+        options.onStatus?.('loading', null);
+        rejoins++;
+        rejoinTimer = window.setTimeout((): void => {
+            // A rejoin that fails publishes the failed status again, which counts it here
+            void open().catch((error: unknown): void => {
+                console.warn('[WEBGPU] Rejoin failed:', error);
+            });
+        }, delay);
+    });
+
+    // The probe runs on the server, so the media file is only a name
+    const media = { file: new File([], 'live.ts'), path: options.playlistURL, playURL: options.playlistURL, subtitleFiles: [] };
+    const open = async (): Promise<void> => {
+        if (stopped) {
+            return;
+        }
+        const attempt = ++opening;
+        await session.openMedia(media);
+        await joinLiveEdge(session, store, options.playlistURL, (): boolean => !stopped && attempt === opening);
+    };
+    const stop = (): void => {
+        stopped = true;
+        window.clearTimeout(rejoinTimer);
+        session.pause();
+        session.setMuted(true);
+    };
+    try {
+        await open();
+    } catch (error: unknown) {
+        stop();
+        throw error;
+    } finally {
+        releasePrimedAudio();
+    }
+    return controls(engine, stop);
+}

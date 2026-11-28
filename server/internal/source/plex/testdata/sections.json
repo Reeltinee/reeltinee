@@ -1,0 +1,5 @@
+{"MediaContainer": {"size": 3, "allowSync": false, "title1": "Plex Library", "Directory": [
+  {"allowSync": true, "art": "/:/resources/movie-fanart.jpg", "key": "1", "type": "movie", "title": "Movies", "agent": "tv.plex.agents.movie", "scanner": "Plex Movie", "language": "en-US", "uuid": "0c5b6f3e-1d1a-4b7e-9a39-2b1f5d1b0a01", "updatedAt": 1730000000, "Location": [{"id": 1, "path": "/data/movies"}]},
+  {"allowSync": true, "key": "2", "type": "show", "title": "TV Shows", "agent": "tv.plex.agents.series", "scanner": "Plex TV Series", "language": "en-US", "Location": [{"id": 2, "path": "/data/tv"}]},
+  {"allowSync": true, "key": "3", "type": "artist", "title": "Music", "agent": "tv.plex.agents.music", "Location": [{"id": 3, "path": "/data/music"}]}
+]}}

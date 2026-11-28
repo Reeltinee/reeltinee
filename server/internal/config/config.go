@@ -1,0 +1,385 @@
+// Package config reads the server's settings from the environment.
+//
+// Every setting is an environment variable starting with REELTINEE_, so a
+// container needs no config file. Secrets (the OIDC client secret, source
+// credentials) also arrive this way and are never logged.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// Config is the server's settings.
+type Config struct {
+	// Listen is the address the HTTP server listens on.
+	Listen string
+	// DataDir holds the database and everything else the server writes.
+	DataDir string
+	// BaseURL is where people reach the server, e.g. https://tv.example.org.
+	// Sign-in redirects and signed video URLs are built from it.
+	BaseURL *url.URL
+	// LogLevel is debug, info, warn or error.
+	LogLevel string
+	// TrustedProxies are the reverse proxies whose X-Forwarded-For is
+	// believed when working out a client's address (for rate limiting).
+	TrustedProxies []netip.Prefix
+	// PasswordLoginOff is set when no one signs in with a password, at any
+	// host (REELTINEE_PASSWORD_LOGIN=false); only OIDC and pairing remain.
+	PasswordLoginOff bool
+	// PasswordLoginHosts, if set, are the only Host headers (lowercase,
+	// "host" or "host:port") that may sign in with a password; empty is any.
+	PasswordLoginHosts []string
+	// DelegateHosts are the only Host headers (as PasswordLoginHosts, with
+	// "private") at which delegates are answered (REELTINEE_DELEGATE_HOSTS;
+	// internal/agentapi delegate.go); empty is none.
+	DelegateHosts []string
+
+	// WebDir, if set, is a built web app (web/dist) served from disk instead
+	// of the copy embedded in the binary; for developing the web app.
+	WebDir string
+
+	// ImageCacheDir keeps the posters and logos fetched from sources;
+	// DataDir/images unless set. ImageCacheMB is its size cap in MiB; 0
+	// for none.
+	ImageCacheDir string
+	ImageCacheMB  int
+
+	// Recommendations turns on "More like this" on detail pages and
+	// Home's "Because you watched" rows; RecommendationRows is how many
+	// such rows Home shows (0 for none, at most 5).
+	Recommendations    bool
+	RecommendationRows int
+
+	// Admin is the first administrator, created at startup only while the
+	// database has no users. Admin.Password is never logged.
+	Admin Admin
+
+	OIDC OIDC
+
+	Playback Playback
+
+	// MDBListAPIKey, if set, is an MDBList API key: IMDb, Rotten Tomatoes
+	// and TMDb scores are fetched for films and series (see package
+	// ratings). Never logged.
+	MDBListAPIKey string
+	DVR           DVR
+
+	// SeerrURL and SeerrTokenFile turn on "Keep in the library" for
+	// streamed films and series: the base URL of the proxy in front of
+	// Seerr that makes each request as the member, and a file holding
+	// Reeltinee's credential for it (read on each call, never logged). Off
+	// unless both are set (see package seerr).
+	SeerrURL, SeerrTokenFile string
+}
+
+// DVR is the recording settings a server starts with (REELTINEE_DVR_*). An
+// admin can change each of them while the server runs (Settings, DVR);
+// what an admin saves wins over these.
+type DVR struct {
+	// Enabled turns the DVR on; it works only once a source has a
+	// recorder (an IPTV source with a Dispatcharr API key).
+	Enabled bool
+	// Record is who may record: everyone, admins or per_user.
+	Record string
+	// Visibility is who sees a recording: shared (everyone who can see
+	// its channel), private (whoever recorded it, and admins) or
+	// per_recording (the one recording chooses).
+	Visibility string
+	// RetentionDays deletes a recording that many days after it
+	// finished; 0 keeps it until deleted. RetentionGB deletes the
+	// oldest finished recordings while they take more; 0 for no cap.
+	RetentionDays, RetentionGB int
+	// Series allows series rules (every airing, or new ones only).
+	Series bool
+	// PaddingBefore and PaddingAfter are minutes recorded before a
+	// programme starts and after it ends.
+	PaddingBefore, PaddingAfter int
+	// CommercialSkip is off, or recorder: Reeltinee asks the recorder to
+	// find the commercials once a recording finishes.
+	CommercialSkip string
+	// MaxConcurrent is how many recordings may run at once on a source;
+	// 0 for its stream limit less one kept for live TV, or no limit
+	// when it has none.
+	MaxConcurrent int
+	// QuotaRecordings and QuotaGB cap each user's scheduled recordings
+	// and the space their finished ones take; 0 for none.
+	QuotaRecordings, QuotaGB int
+}
+
+// Playback is how the server runs FFmpeg.
+type Playback struct {
+	// TranscodeDir is FFmpeg's scratch space, one directory per session;
+	// DataDir/transcode unless set.
+	TranscodeDir string
+	// FFmpeg and FFprobe are the programs, looked up on PATH unless they
+	// are paths.
+	FFmpeg, FFprobe string
+	// HWAccel is the video encoder: none, nvenc, vaapi or qsv.
+	HWAccel string
+	// VAAPIDevice is the render node for vaapi; the playback package's
+	// default if empty.
+	VAAPIDevice string
+	// Libplacebo is HDR tone mapping on the GPU for nvenc: auto (when the
+	// startup check finds Vulkan working), host (likewise, but never
+	// sharing frames between CUDA and Vulkan) or off (on the CPU).
+	Libplacebo string
+	// Limits; 0 for none. The defaults suit one household on one mid-range
+	// GPU (about four conversions at once). MaxSessionsPerUser stops a user's oldest session
+	// when they start one more.
+	MaxSessions, MaxSessionsPerUser, MaxTranscodes int
+	// MaxHeight is the tallest picture a conversion writes; 0 for no
+	// limit. It defaults to 1080 with HWAccel none: libx264 on the CPU
+	// can't encode 2160p in real time, and its frames and lookahead at
+	// that size passed 4 GiB.
+	MaxHeight int
+	// MaxHeightAppliesTo is what MaxHeight limits: MaxHeightConversions
+	// (the default), only the pictures conversions write, so a device
+	// that plays a taller picture as it is is given it; or MaxHeightAll,
+	// every play, converting a taller picture even for such a device.
+	MaxHeightAppliesTo string
+	// PreferStreamed plays a streamed copy of an owned film or episode
+	// that the device plays without a video conversion, when
+	// the owned copy would need one: it saves the GPU, not the upload.
+	// Off by default; off, the owned copy always wins.
+	PreferStreamed bool
+	// Passthrough relays a channel's HLS as the provider serves it, with
+	// no FFmpeg, when the device plays it as it is. On by
+	// default; off (REELTINEE_PASSTHROUGH=off), every channel is read by
+	// FFmpeg, as before passthrough.
+	Passthrough bool
+	// SubtitleLanguages are the only subtitle languages offered and
+	// converted (ISO 639 codes); all of them if empty.
+	SubtitleLanguages []string
+	// CUDACacheDir is where the NVIDIA driver keeps the CUDA filters'
+	// compiled kernels (see startPlayback).
+	CUDACacheDir string
+}
+
+// The values of Playback.MaxHeightAppliesTo (REELTINEE_MAX_HEIGHT_APPLIES_TO).
+const (
+	MaxHeightConversions = "conversions"
+	MaxHeightAll         = "all"
+)
+
+// Admin is the first-run administrator account.
+type Admin struct {
+	Username string
+	Password string
+}
+
+// OIDC is the optional OpenID Connect provider (e.g. Pocket ID).
+type OIDC struct {
+	Issuer       string
+	ClientID     string
+	ClientSecret string
+	// Name is what people see the provider called, as in "Sign in with
+	// <Name>" (REELTINEE_OIDC_NAME).
+	Name string
+	// CreateUsers lets a person the provider signs in, but Reeltinee doesn't
+	// know yet, get an account on their first sign-in.
+	CreateUsers bool
+	// RequireGroup admits only people in at least one provider group that
+	// maps to a Reeltinee group, at sign-in and at every re-check. It defaults
+	// to CreateUsers.
+	RequireGroup bool
+}
+
+// Enabled reports whether OIDC sign-in is configured.
+func (o OIDC) Enabled() bool { return o.Issuer != "" && o.ClientID != "" }
+
+// DatabasePath is the SQLite file inside DataDir.
+func (c Config) DatabasePath() string { return filepath.Join(c.DataDir, Database) }
+
+// Database is the database's file name in the data directory.
+const Database = "reeltinee.db"
+
+// FromEnv reads the configuration from the environment.
+func FromEnv() (Config, error) { return Load(os.Getenv) }
+
+// Load reads the configuration through getenv, so tests can supply their own.
+func Load(getenv func(string) string) (Config, error) {
+	get := func(key, fallback string) string {
+		if v := strings.TrimSpace(getenv(key)); v != "" {
+			return v
+		}
+		return fallback
+	}
+	c := Config{
+		Listen:   get("REELTINEE_LISTEN", ":8080"),
+		DataDir:  get("REELTINEE_DATA_DIR", "/data"),
+		LogLevel: strings.ToLower(get("REELTINEE_LOG_LEVEL", "info")),
+		WebDir:   get("REELTINEE_WEB_DIR", ""),
+		OIDC: OIDC{
+			Issuer:       get("REELTINEE_OIDC_ISSUER", ""),
+			ClientID:     get("REELTINEE_OIDC_CLIENT_ID", ""),
+			ClientSecret: get("REELTINEE_OIDC_CLIENT_SECRET", ""),
+		},
+		MDBListAPIKey:  get("REELTINEE_MDBLIST_API_KEY", ""),
+		SeerrURL:       get("REELTINEE_SEERR_URL", ""),
+		SeerrTokenFile: get("REELTINEE_SEERR_TOKEN_FILE", ""),
+		Admin: Admin{
+			Username: get("REELTINEE_ADMIN_USERNAME", ""),
+			// Not trimmed: a password may start or end with a space.
+			Password: getenv("REELTINEE_ADMIN_PASSWORD"),
+		},
+	}
+	var errs []error
+	boolean := func(key string, fallback bool) bool {
+		v := get(key, "")
+		if v == "" {
+			return fallback
+		}
+		switch strings.ToLower(v) {
+		case "on":
+			return true
+		case "off":
+			return false
+		}
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: want true or false, got %q", key, v))
+		}
+		return b
+	}
+	count := func(key string, def int) int {
+		v := get(key, "")
+		if v == "" {
+			return def
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			errs = append(errs, fmt.Errorf("%s: want a whole number, 0 for no limit, got %q", key, v))
+		}
+		return max(n, 0)
+	}
+	c.ImageCacheDir = get("REELTINEE_IMAGE_CACHE_DIR", filepath.Join(c.DataDir, "images"))
+	c.ImageCacheMB = count("REELTINEE_IMAGE_CACHE_MB", 512)
+	c.Recommendations = boolean("REELTINEE_RECOMMENDATIONS", true)
+	if c.RecommendationRows = count("REELTINEE_RECOMMENDATION_ROWS", 1); c.RecommendationRows > 5 {
+		errs = append(errs, fmt.Errorf("REELTINEE_RECOMMENDATION_ROWS: want 0 to 5, got %d", c.RecommendationRows))
+	}
+	c.Playback = Playback{
+		TranscodeDir:       get("REELTINEE_TRANSCODE_DIR", filepath.Join(c.DataDir, "transcode")),
+		CUDACacheDir:       filepath.Join(c.DataDir, "cuda-cache"),
+		FFmpeg:             get("REELTINEE_FFMPEG", "ffmpeg"),
+		FFprobe:            get("REELTINEE_FFPROBE", "ffprobe"),
+		HWAccel:            strings.ToLower(get("REELTINEE_HWACCEL", "none")),
+		VAAPIDevice:        get("REELTINEE_VAAPI_DEVICE", ""),
+		Libplacebo:         strings.ToLower(get("REELTINEE_LIBPLACEBO", "auto")),
+		MaxSessions:        count("REELTINEE_MAX_SESSIONS", 16),
+		MaxSessionsPerUser: count("REELTINEE_MAX_SESSIONS_PER_USER", 3),
+		MaxTranscodes:      count("REELTINEE_MAX_TRANSCODES", 4),
+	}
+	defaultHeight := 0
+	if c.Playback.HWAccel == "none" {
+		defaultHeight = 1080
+	}
+	c.Playback.MaxHeight = count("REELTINEE_MAX_HEIGHT", defaultHeight)
+	c.Playback.MaxHeightAppliesTo = strings.ToLower(get("REELTINEE_MAX_HEIGHT_APPLIES_TO", MaxHeightConversions))
+	c.Playback.PreferStreamed = boolean("REELTINEE_PREFER_STREAMED", false)
+	c.Playback.Passthrough = boolean("REELTINEE_PASSTHROUGH", true)
+	for _, l := range strings.FieldsFunc(get("REELTINEE_SUBTITLE_LANGUAGES", ""), func(r rune) bool { return r == ',' || r == ' ' }) {
+		c.Playback.SubtitleLanguages = append(c.Playback.SubtitleLanguages, strings.ToLower(l))
+	}
+	switch c.Playback.HWAccel {
+	case "none", "nvenc", "vaapi", "qsv":
+	default:
+		errs = append(errs, fmt.Errorf("REELTINEE_HWACCEL: want none, nvenc, vaapi or qsv, got %q", c.Playback.HWAccel))
+	}
+	switch c.Playback.MaxHeightAppliesTo {
+	case MaxHeightConversions, MaxHeightAll:
+	default:
+		errs = append(errs, fmt.Errorf("REELTINEE_MAX_HEIGHT_APPLIES_TO: want conversions or all, got %q", c.Playback.MaxHeightAppliesTo))
+	}
+	switch c.Playback.Libplacebo {
+	case "auto", "host", "off":
+	default:
+		errs = append(errs, fmt.Errorf("REELTINEE_LIBPLACEBO: want auto, host or off, got %q", c.Playback.Libplacebo))
+	}
+	c.DVR = DVR{
+		Enabled:         boolean("REELTINEE_DVR_ENABLED", true),
+		Record:          strings.ToLower(get("REELTINEE_DVR_RECORD", "everyone")),
+		Visibility:      strings.ToLower(get("REELTINEE_DVR_VISIBILITY", "shared")),
+		RetentionDays:   count("REELTINEE_DVR_RETENTION_DAYS", 14),
+		RetentionGB:     count("REELTINEE_DVR_RETENTION_GB", 0),
+		Series:          boolean("REELTINEE_DVR_SERIES", true),
+		PaddingBefore:   count("REELTINEE_DVR_PADDING_BEFORE", 1),
+		PaddingAfter:    count("REELTINEE_DVR_PADDING_AFTER", 2),
+		CommercialSkip:  strings.ToLower(get("REELTINEE_DVR_COMMERCIAL_SKIP", "off")),
+		MaxConcurrent:   count("REELTINEE_DVR_MAX_CONCURRENT", 0),
+		QuotaRecordings: count("REELTINEE_DVR_QUOTA_RECORDINGS", 0),
+		QuotaGB:         count("REELTINEE_DVR_QUOTA_GB", 0),
+	}
+	switch c.DVR.Record {
+	case "everyone", "admins", "per_user":
+	default:
+		errs = append(errs, fmt.Errorf("REELTINEE_DVR_RECORD: want everyone, admins or per_user, got %q", c.DVR.Record))
+	}
+	switch c.DVR.Visibility {
+	case "shared", "private", "per_recording":
+	default:
+		errs = append(errs, fmt.Errorf("REELTINEE_DVR_VISIBILITY: want shared, private or per_recording, got %q", c.DVR.Visibility))
+	}
+	switch c.DVR.CommercialSkip {
+	case "off", "recorder":
+	default:
+		errs = append(errs, fmt.Errorf("REELTINEE_DVR_COMMERCIAL_SKIP: want off or recorder, got %q", c.DVR.CommercialSkip))
+	}
+	c.OIDC.Name = get("REELTINEE_OIDC_NAME", "SSO")
+	c.OIDC.CreateUsers = boolean("REELTINEE_OIDC_CREATE_USERS", true)
+	// Creating accounts for whoever the provider signs in is safe only if
+	// they must also be in a mapped group, so that is the default with it.
+	c.OIDC.RequireGroup = boolean("REELTINEE_OIDC_REQUIRE_GROUP", c.OIDC.CreateUsers)
+	for _, p := range strings.FieldsFunc(get("REELTINEE_TRUSTED_PROXIES", ""), func(r rune) bool { return r == ',' || r == ' ' }) {
+		prefix, err := netip.ParsePrefix(p)
+		if err != nil {
+			addr, aerr := netip.ParseAddr(p)
+			if aerr != nil {
+				errs = append(errs, fmt.Errorf("REELTINEE_TRUSTED_PROXIES: %q is not an address or CIDR", p))
+				continue
+			}
+			prefix = netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen())
+		}
+		c.TrustedProxies = append(c.TrustedProxies, prefix.Masked())
+	}
+	for _, h := range strings.FieldsFunc(get("REELTINEE_PASSWORD_LOGIN_HOSTS", ""), func(r rune) bool { return r == ',' || r == ' ' }) {
+		c.PasswordLoginHosts = append(c.PasswordLoginHosts, strings.ToLower(h))
+	}
+	for _, h := range strings.FieldsFunc(get("REELTINEE_DELEGATE_HOSTS", ""), func(r rune) bool { return r == ',' || r == ' ' }) {
+		c.DelegateHosts = append(c.DelegateHosts, strings.ToLower(h))
+	}
+	c.PasswordLoginOff = !boolean("REELTINEE_PASSWORD_LOGIN", true)
+	if c.PasswordLoginOff && !c.OIDC.Enabled() {
+		// Pairing needs someone already signed in to approve the code.
+		errs = append(errs, errors.New("REELTINEE_PASSWORD_LOGIN=false needs an OIDC provider (REELTINEE_OIDC_ISSUER and REELTINEE_OIDC_CLIENT_ID), or no one could sign in"))
+	}
+	if (c.Admin.Username == "") != (c.Admin.Password == "") {
+		errs = append(errs, errors.New("REELTINEE_ADMIN_USERNAME and REELTINEE_ADMIN_PASSWORD are set together or not at all"))
+	}
+	base := get("REELTINEE_BASE_URL", "http://localhost:8080")
+	u, err := url.Parse(strings.TrimRight(base, "/"))
+	switch {
+	case err != nil:
+		errs = append(errs, fmt.Errorf("REELTINEE_BASE_URL: %w", err))
+	case u.Scheme != "http" && u.Scheme != "https", u.Host == "":
+		errs = append(errs, fmt.Errorf("REELTINEE_BASE_URL: want http(s)://host, got %q", base))
+	default:
+		c.BaseURL = u
+	}
+	switch c.LogLevel {
+	case "debug", "info", "warn", "error":
+	default:
+		errs = append(errs, fmt.Errorf("REELTINEE_LOG_LEVEL: want debug, info, warn or error, got %q", c.LogLevel))
+	}
+	if (c.OIDC.Issuer == "") != (c.OIDC.ClientID == "") {
+		errs = append(errs, errors.New("REELTINEE_OIDC_ISSUER and REELTINEE_OIDC_CLIENT_ID are set together or not at all"))
+	}
+	return c, errors.Join(errs...)
+}

@@ -1,0 +1,5 @@
+{"MediaContainer": {"size": 2, "totalSize": 2, "offset": 0, "librarySectionID": 2, "librarySectionTitle": "TV Shows", "Metadata": [
+  {"ratingKey": "200", "key": "/library/metadata/200/children", "guid": "plex://show/5d9c086c46115600200aa2fe", "type": "show", "title": "The Wire", "year": 2002, "audienceRating": 9.3, "thumb": "/library/metadata/200/thumb/1730000200", "art": "/library/metadata/200/art/1730000200", "addedAt": 1700000200, "childCount": 1, "leafCount": 2,
+   "Genre": [{"tag": "Crime"}], "Guid": [{"id": "imdb://tt0306414"}, {"id": "tmdb://1438"}, {"id": "tvdb://79126"}]},
+  {"ratingKey": "300", "key": "/library/metadata/300/children", "guid": "com.plexapp.agents.thetvdb://81189?lang=en", "type": "show", "title": "Breaking Bad", "year": 2008, "thumb": "/library/metadata/300/thumb/1730000300", "addedAt": 1700000300}
+]}}

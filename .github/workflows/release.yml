@@ -1,0 +1,200 @@
+# A tag vX.Y.Z builds ghcr.io/<owner>/reeltinee for linux/amd64 (the FFmpeg base is amd64
+# only) on the FFmpeg image and with the Reeltinee engine, checks that it starts as an
+# unprivileged user on a read-only root, attests it, and opens a draft release with the
+# digests and where the FFmpeg source is. Publish the draft after checking it.
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+jobs:
+  ffmpeg:
+    uses: ./.github/workflows/ffmpeg-image.yml
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+
+  webgpu:
+    uses: ./.github/workflows/webgpu-player.yml
+    permissions:
+      contents: read
+      packages: write
+
+  image:
+    needs: [ffmpeg, webgpu]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      image: ${{ steps.names.outputs.image }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+      - name: Names
+        id: names
+        run: |
+          owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "image=ghcr.io/$owner/reeltinee" >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Add the Reeltinee engine
+        env:
+          PLAYER: ${{ needs.webgpu.outputs.image }}
+        run: |
+          set -eu
+          id=$(docker create "$PLAYER" /none)
+          docker cp "$id:/reeltinee-webgpu-player.tgz" "$RUNNER_TEMP/player.tgz"
+          docker rm "$id" >/dev/null
+          mkdir -p web/public/webgpu
+          tar -xzf "$RUNNER_TEMP/player.tgz" -C web/public/webgpu --no-same-permissions
+          chmod -R u=rwX,go=rX web/public/webgpu
+          test -f web/public/webgpu/reeltinee-webgpu.js
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.names.outputs.image }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref_name, 'v0.') }}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+          labels: |
+            org.opencontainers.image.title=reeltinee
+            org.opencontainers.image.licenses=Apache-2.0
+            io.github.reeltinee.ffmpeg=${{ needs.ffmpeg.outputs.image }}
+            io.github.reeltinee.ffmpeg-source=${{ needs.ffmpeg.outputs.source }}
+            io.github.reeltinee.webgpu-player=${{ needs.webgpu.outputs.image }}
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: server/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            RUN_IMAGE=${{ needs.ffmpeg.outputs.image }}
+            WEBGPU_PLAYER=required
+          provenance: mode=max
+          sbom: true
+      - name: Check the image
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          case "$DIGEST" in sha256:[0-9a-f]*) ;; *) echo "unexpected digest: '$DIGEST'" >&2; exit 1 ;; esac
+          data=$(mktemp -d) && chmod 0777 "$data"
+          trap 'docker rm -f check >/dev/null 2>&1 || true' EXIT
+          # As the image's own user (65532), on a read-only root.
+          docker run -d --name check --read-only \
+            --volume "$data:/data" --publish 127.0.0.1:18080:8080 "$IMAGE@$DIGEST"
+          ok=
+          for _ in $(seq 30); do
+            if curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; then ok=1; break; fi
+            sleep 1
+          done
+          test -n "$ok" || { docker logs check >&2; echo "the server did not answer /healthz" >&2; exit 1; }
+          curl -fsS http://127.0.0.1:18080/api/v1/server
+          curl -fsS http://127.0.0.1:18080/ | grep -q 'src="/assets/' || { echo "no built web app" >&2; exit 1; }
+          curl -fsS -o /dev/null -w '%{content_type}\n' http://127.0.0.1:18080/webgpu/reeltinee-webgpu.js | grep -q '^text/javascript' ||
+            { echo "no Reeltinee engine" >&2; exit 1; }
+          test "$(docker run --rm "$IMAGE@$DIGEST" version)" = "$TAG"
+          docker run --rm --read-only --entrypoint ffmpeg "$IMAGE@$DIGEST" -hide_banner -version | sed -n 1p
+          docker run --rm --read-only --entrypoint ffprobe "$IMAGE@$DIGEST" -hide_banner -version | sed -n 1p
+      - name: Smoke-test compose.example.yaml
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -eu
+          dir=$(mktemp -d)
+          sed "s|image: ghcr.io/[^ ]*|image: $IMAGE@$DIGEST|" compose.example.yaml > "$dir/compose.yaml"
+          cd "$dir"
+          mkdir data && sudo chown 65532:65532 data
+          trap 'docker compose logs; docker compose down -v' EXIT
+          REELTINEE_ADMIN_PASSWORD=$(openssl rand -hex 16)
+          export REELTINEE_ADMIN_PASSWORD
+          docker compose up -d
+          for _ in $(seq 30); do
+            if curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
+              # The first admin from the environment can sign in.
+              body=$(jq -n --arg p "$REELTINEE_ADMIN_PASSWORD" '{username: "admin", password: $p}')
+              code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+                --data "$body" http://127.0.0.1:8080/api/v1/auth/login)
+              echo "sign-in: $code"
+              case "$code" in 2*) exit 0 ;; *) echo "the admin could not sign in" >&2; exit 1 ;; esac
+            fi
+            sleep 2
+          done
+          echo "compose.example.yaml did not come up" >&2
+          exit 1
+      - name: Attest
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ steps.names.outputs.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  release:
+    needs: [ffmpeg, webgpu, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          IMAGE: ${{ needs.image.outputs.image }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          FFMPEG: ${{ needs.ffmpeg.outputs.image }}
+          FFMPEG_SOURCE: ${{ needs.ffmpeg.outputs.source }}
+          PLAYER: ${{ needs.webgpu.outputs.image }}
+        run: |
+          set -eu
+          args=()
+          case "$GITHUB_REF_NAME" in *-*) args+=(--prerelease) ;; esac
+          {
+            echo "## Container image"
+            echo
+            echo "linux/amd64:"
+            echo
+            echo '```'
+            echo "$IMAGE:${GITHUB_REF_NAME#v}"
+            echo "$IMAGE@$DIGEST"
+            echo '```'
+            echo
+            echo "Built on the FFmpeg image \`$FFMPEG\`. Its corresponding source (GPL) is the image"
+            echo "\`$FFMPEG_SOURCE\` (ffmpeg/README.md, \"Getting the source\")."
+            echo "The Reeltinee engine's files come from \`$PLAYER\`, which also holds the source of"
+            echo "its LGPL decoders (licences in /webgpu/licenses/NOTICE; webgpu/README.md)."
+            echo
+            echo "See CHANGELOG.md for what changed and anything to do when upgrading."
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --notes-file "$RUNNER_TEMP/notes.md" "${args[@]}"

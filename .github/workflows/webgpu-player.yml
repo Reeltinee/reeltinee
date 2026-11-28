@@ -1,0 +1,131 @@
+# The Reeltinee engine's files (webgpu/build.sh), which the server serves at /webgpu/,
+# built from WebGPU Player at webgpu/build.sh's ENGINE_COMMIT with webgpu/engine.patch and
+# webgpu/mediabunny.patch, and pushed as an image holding one file,
+# /reeltinee-webgpu-player.tgz: ghcr.io/<owner>/reeltinee-webgpu-player:tree-<hash>, where
+# the hash covers webgpu/ and the clips build.sh checks. An existing image is not rebuilt.
+# release.yml calls this before it builds the server; run it by hand to build ahead.
+name: webgpu-player
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      image:
+        description: The player archive's image by digest
+        value: ${{ jobs.build.outputs.image }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webgpu-player
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.done.outputs.image }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+      - name: Names
+        id: names
+        run: |
+          set -eu
+          owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          key=$(printf '%s %s' "$(git rev-parse HEAD:webgpu)" "$(git rev-parse HEAD:server/internal/playback/testdata/live-captures)" | sha256sum | cut -c1-16)
+          echo "image=ghcr.io/$owner/reeltinee-webgpu-player" >> "$GITHUB_OUTPUT"
+          echo "tag=tree-$key" >> "$GITHUB_OUTPUT"
+          echo "engine=$(sed -n 's/^ENGINE_COMMIT=//p' webgpu/build.sh)" >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Already built?
+        id: existing
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+          TAG: ${{ steps.names.outputs.tag }}
+        run: |
+          set -eu
+          digest=$({ docker buildx imagetools inspect "$IMAGE:$TAG" 2>/dev/null || true; } | awk '$1 == "Digest:" { print $2; exit }')
+          if [ -n "$digest" ]; then
+            echo "$IMAGE:$TAG is already published; not rebuilding"
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up Node
+        if: steps.existing.outputs.digest == ''
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Check out the engine
+        if: steps.existing.outputs.digest == ''
+        env:
+          ENGINE: ${{ steps.names.outputs.engine }}
+        run: |
+          set -eu
+          git clone -q https://github.com/alchemyyy/WebGPU-Player "$RUNNER_TEMP/engine"
+          cd "$RUNNER_TEMP/engine"
+          git checkout -q "$ENGINE"
+          git apply "$GITHUB_WORKSPACE/webgpu/engine.patch"
+          git submodule update --init
+          mediabunny=$(git ls-tree "$ENGINE" vendor/mediabunny | awk '{print $3}')
+          test "$(git -C vendor/mediabunny rev-parse HEAD)" = "$mediabunny"
+          git -C vendor/mediabunny apply "$GITHUB_WORKSPACE/webgpu/mediabunny.patch"
+      - name: Set up Rust's WebAssembly target
+        if: steps.existing.outputs.digest == ''
+        run: rustup target add wasm32-unknown-unknown
+      - name: Build
+        if: steps.existing.outputs.digest == ''
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/out"
+          sh webgpu/build.sh "$RUNNER_TEMP/engine" "$RUNNER_TEMP/out/reeltinee-webgpu-player.tgz"
+          # Beside the binaries, the corresponding source of the LGPL decoders (the archives
+          # webgpu/NOTICE names, from the pinned decoders release) and the patches applied to
+          # the MIT engine and the MPL Mediabunny it bundles.
+          mkdir "$RUNNER_TEMP/out/source"
+          release=$(sed -n 's/^DECODERS_RELEASE=//p' webgpu/build.sh)
+          for a in $(grep -oE '[a-z-]+-[0-9a-f]{12,40}\.tar\.gz' webgpu/NOTICE | sort -u); do
+            curl -fsSL "$release/$a" -o "$RUNNER_TEMP/out/source/$a"
+          done
+          test "$(ls "$RUNNER_TEMP/out/source" | wc -l)" -ge 3
+          cp webgpu/engine.patch webgpu/mediabunny.patch webgpu/NOTICE "$RUNNER_TEMP/out/source/"
+          (cd "$RUNNER_TEMP/out/source" && sha256sum * > SHA256SUMS)
+          printf 'FROM scratch\nCOPY reeltinee-webgpu-player.tgz /\nCOPY source/ /source/\n' > "$RUNNER_TEMP/out/Dockerfile"
+      - name: Set up Buildx
+        if: steps.existing.outputs.digest == ''
+        uses: docker/setup-buildx-action@v4
+      - name: Push
+        id: build
+        if: steps.existing.outputs.digest == ''
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ runner.temp }}/out
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.names.outputs.image }}:${{ steps.names.outputs.tag }}
+          labels: |
+            org.opencontainers.image.title=reeltinee-webgpu-player
+            org.opencontainers.image.description=The Reeltinee engine's files (webgpu/build.sh); licences and sources in its licenses/NOTICE
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          provenance: false
+      - name: Done
+        id: done
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+          TAG: ${{ steps.names.outputs.tag }}
+          DIGEST: ${{ steps.existing.outputs.digest || steps.build.outputs.digest }}
+        run: |
+          set -eu
+          case "$DIGEST" in sha256:[0-9a-f]*) ;; *) echo "unexpected digest: '$DIGEST'" >&2; exit 1 ;; esac
+          echo "image=$IMAGE@$DIGEST" >> "$GITHUB_OUTPUT"
+          { echo "### Reeltinee engine"; echo "\`$IMAGE:$TAG@$DIGEST\`"; } >> "$GITHUB_STEP_SUMMARY"

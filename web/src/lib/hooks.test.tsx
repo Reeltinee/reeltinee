@@ -1,0 +1,102 @@
+import { cleanup, render, screen, waitFor } from '@testing-library/preact';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Client } from '../api/client';
+import { clearCache, useCursorList, useGet } from './hooks';
+
+afterEach(cleanup);
+
+function fakeClient(get: (path: string, opts?: { query?: Record<string, unknown> }) => Promise<unknown>): Client {
+  return { get: vi.fn(get) } as unknown as Client;
+}
+
+function Shows({ client, path, fresh }: { client: Client; path: string; fresh?: boolean }) {
+  const g = useGet<{ n: number }>(path, undefined, client, { fresh });
+  return <p>{g.loading ? 'loading' : g.error ? 'error ' + g.error : 'n=' + g.data?.n}</p>;
+}
+
+describe('useGet', () => {
+  it('shows a remembered answer at once and asks again', async () => {
+    let n = 1;
+    const client = fakeClient(() => Promise.resolve({ n: n++ }));
+    const first = render(<Shows client={client} path="/home" />);
+    expect(screen.getByText('loading')).toBeTruthy();
+    await screen.findByText('n=1');
+    first.unmount();
+
+    render(<Shows client={client} path="/home" />);
+    // No loading state the second time: the remembered answer, then the new one.
+    expect(screen.getByText('n=1')).toBeTruthy();
+    await screen.findByText('n=2');
+    expect(client.get).toHaveBeenCalledTimes(2);
+  });
+
+  it('shares one request between components asking the same thing', async () => {
+    const client = fakeClient(() => Promise.resolve({ n: 7 }));
+    render(
+      <>
+        <Shows client={client} path="/genres" />
+        <Shows client={client} path="/genres" />
+      </>,
+    );
+    await waitFor(() => expect(screen.getAllByText('n=7')).toHaveLength(2));
+    expect(client.get).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for the server when asked for a fresh answer', async () => {
+    let n = 1;
+    const client = fakeClient(() => Promise.resolve({ n: n++ }));
+    render(<Shows client={client} path="/items/a" />).unmount();
+    await waitFor(() => expect(client.get).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    render(<Shows client={client} path="/items/a" fresh />);
+    expect(screen.getByText('loading')).toBeTruthy();
+    await screen.findByText('n=2');
+  });
+
+  it('remembers nothing of the admin pages, of a failure, or after clearCache', async () => {
+    let n = 1;
+    let fail = false;
+    const client = fakeClient(() => (fail ? Promise.reject(new Error('gone')) : Promise.resolve({ n: n++ })));
+    const admin = render(<Shows client={client} path="/admin/users" />);
+    await screen.findByText('n=1');
+    admin.unmount();
+    const again = render(<Shows client={client} path="/admin/users" />);
+    expect(screen.getByText('loading')).toBeTruthy();
+    await screen.findByText('n=2');
+    again.unmount();
+
+    const home = render(<Shows client={client} path="/home" />);
+    await screen.findByText('n=3');
+    home.unmount();
+    fail = true;
+    const failed = render(<Shows client={client} path="/home" />);
+    await screen.findByText('error gone');
+    failed.unmount();
+    fail = false;
+    const after = render(<Shows client={client} path="/home" />);
+    expect(screen.getByText('loading')).toBeTruthy();
+    await screen.findByText('n=4');
+    after.unmount();
+
+    clearCache(client);
+    render(<Shows client={client} path="/home" />);
+    expect(screen.getByText('loading')).toBeTruthy();
+  });
+});
+
+function List({ client }: { client: Client }) {
+  const l = useCursorList('/movies', { sort: 'name' }, 2, client);
+  return <p>{l.loading ? 'loading' : l.items.map((i) => i.ref).join(',') + (l.done ? ' done' : '')}</p>;
+}
+
+describe('useCursorList', () => {
+  it('shows the same pages again without asking', async () => {
+    const client = fakeClient(() => Promise.resolve({ items: [{ ref: 'a' }, { ref: 'b' }] }));
+    const first = render(<List client={client} />);
+    await screen.findByText('a,b done');
+    first.unmount();
+    render(<List client={client} />);
+    expect(screen.getByText('a,b done')).toBeTruthy();
+    expect(client.get).toHaveBeenCalledTimes(1);
+  });
+});

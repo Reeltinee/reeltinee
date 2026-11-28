@@ -1,0 +1,26 @@
+{"MediaContainer": {"size": 1, "librarySectionID": 1, "librarySectionTitle": "Movies", "Metadata": [
+  {"ratingKey": "101", "key": "/library/metadata/101", "guid": "plex://movie/5d7768284de0ee001fcc8f52", "type": "movie", "title": "Heat", "year": 1995, "summary": "A heist.", "rating": 8.7, "audienceRating": 9.4, "ratingImage": "rottentomatoes://image.rating.ripe", "audienceRatingImage": "rottentomatoes://image.rating.upright", "duration": 10227000, "addedAt": 1700000101, "viewOffset": 90000, "viewCount": 2,
+   "thumb": "/library/metadata/101/thumb/1730000101", "art": "/library/metadata/101/art/1730000101",
+   "Media": [{"id": 5001, "duration": 10227000, "bitrate": 9000, "width": 1920, "height": 1080, "videoCodec": "h264", "audioCodec": "dca", "container": "mkv",
+     "Part": [{"id": 6001, "key": "/library/parts/6001/1700000101/file.mkv", "duration": 10227000, "file": "/data/movies/Heat (1995)/Heat.mkv", "size": 12345678901, "container": "mkv",
+       "Stream": [{"id": 1, "streamType": 1, "codec": "h264"}, {"id": 2, "streamType": 2, "codec": "dca", "language": "English"}]}]}],
+   "Marker": [
+     {"id": 1, "type": "intro", "startTimeOffset": 12000, "endTimeOffset": 75000},
+     {"id": 2, "type": "commercial", "startTimeOffset": 100000, "endTimeOffset": 200000},
+     {"id": 3, "type": "intro", "startTimeOffset": -1, "endTimeOffset": 5000},
+     {"id": 4, "type": "intro", "startTimeOffset": 5000, "endTimeOffset": 5000},
+     {"id": 5, "type": "credits", "startTimeOffset": 9800000, "endTimeOffset": 10227000, "final": true}
+   ],
+   "Genre": [{"tag": "Crime"}, {"tag": "Drama"}],
+   "Director": [{"tag": "Michael Mann"}],
+   "Role": [{"tag": "Al Pacino", "role": "Vincent Hanna"}, {"tag": "Robert De Niro", "role": "Neil McCauley"}],
+   "Guid": [{"id": "imdb://tt0113277"}, {"id": "tmdb://949"}, {"id": "tvdb://1234"}],
+   "Extras": {"size": 3, "Metadata": [
+     {"ratingKey": "151", "key": "/library/metadata/151", "type": "clip", "subtype": "trailer", "extraType": 1, "title": "Heat (trailer)", "duration": 150000,
+      "Media": [{"id": 5101, "Part": [{"id": 6101, "key": "/library/parts/6101/1700000151/file.mp4", "container": "mp4"}]}]},
+     {"ratingKey": "152", "type": "clip", "subtype": "trailer", "extraType": 1, "title": "Heat (online trailer)", "duration": 140000,
+      "Media": [{"Part": [{"key": "https://vod.provider.plex.tv/trailer.mp4"}]}]},
+     {"ratingKey": "153", "type": "clip", "subtype": "behindTheScenes", "extraType": 5, "title": "Making Heat",
+      "Media": [{"Part": [{"key": "/library/parts/6103/1700000153/file.mp4"}]}]}
+   ]}}
+]}}

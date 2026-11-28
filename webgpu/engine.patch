@@ -1,0 +1,727 @@
+diff --git a/sandbox/src/contracts/SandboxContracts.ts b/sandbox/src/contracts/SandboxContracts.ts
+index 0f6e884..6cb08d4 100644
+--- a/sandbox/src/contracts/SandboxContracts.ts
++++ b/sandbox/src/contracts/SandboxContracts.ts
+@@ -61,6 +61,12 @@ export type LibraryState = Readonly<{
+ export type SandboxMediaFile = Readonly<{
+     file: File
+     path: string
++    /** Reeltinee's trial: a URL the route plays instead of the file, which only the probe reads */
++    playURL?: string
++    /** Reeltinee's trial: where in the media playback starts, in microseconds, instead of its start */
++    startMicroseconds?: number
++    /** Reeltinee's trial: the audio track (a stream index) playback starts with, instead of the default one, if the media has it */
++    audioTrackIndex?: number
+     subtitleFiles: readonly Readonly<{ file: File; path: string }>[]
+ }>;
+ 
+diff --git a/sandbox/src/session/SandboxSession.ts b/sandbox/src/session/SandboxSession.ts
+index 166f640..e74c2bc 100644
+--- a/sandbox/src/session/SandboxSession.ts
++++ b/sandbox/src/session/SandboxSession.ts
+@@ -270,6 +270,8 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+     // The tone mapping panel's settings, which replace the automatic ones until media changes
+     let renderSettingsOverride: HDRToSDRRenderSettings | null = null;
+     let telemetryTimer: ReturnType<typeof globalThis.setInterval> | null = null;
++    // The message of the controller's last error event, which a fallback right after it reports as its cause
++    let lastPipelineError: string | null = null;
+ 
+     const getTool = (): FFmpegTool => {
+         tool ??= createFFmpegTool();
+@@ -434,6 +436,7 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+                 frameLoop?.cancel();
+                 break;
+             case 'error':
++                lastPipelineError = event.message;
+                 recordFailure('session', event.recoverable ? 'pipeline-error' : 'pipeline-failed', event.message);
+                 break;
+             case 'static-hdr-metadata': {
+@@ -464,7 +467,9 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+         if (!isRouteCurrent(current, controller)) {
+             return;
+         }
+-        recordFailure('session', 'fallback', `${fallbackRequest.reason} at ${fallbackRequest.mediaTimeMicroseconds} us`);
++        const cause = lastPipelineError === null ? '' : `: ${lastPipelineError}`;
++        lastPipelineError = null;
++        recordFailure('session', 'fallback', `${fallbackRequest.reason} at ${fallbackRequest.mediaTimeMicroseconds} us${cause}`);
+         publishPlayback({ status: 'failed' });
+         stopRoute(current);
+     };
+@@ -548,7 +553,9 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+         const state = store.getState();
+         const override = state.route.override;
+         const audioTrackIndex = state.tracks.audioTrackIndex;
+-        const source: CustomDecodeMediaSource = { file: current.media.file, kind: 'file' };
++        const source: CustomDecodeMediaSource = current.media.playURL ?
++            { kind: 'url', url: new URL(current.media.playURL, location.href).href } :
++            { file: current.media.file, kind: 'file' };
+         const mediaSource = {
+             ...createPlaybackMediaSource(current.probe.output, current.probe.frames, current.media.path, audioTrackIndex !== null),
+             ...(audioTrackIndex === null ? {} : { DefaultAudioStreamIndex: audioTrackIndex })
+@@ -799,6 +806,9 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+                 const [ code, ...detail ] = warning.split(': ');
+                 recordFailure('probe', code, detail.join(': '));
+             }
++            const startTime = media.startMicroseconds !== undefined && media.startMicroseconds > 0 ?
++                requireMicroseconds(Math.round(media.startMicroseconds)) :
++                START_TIME;
+             const current: Playback = {
+                 audioPrewarm: null,
+                 controller: null,
+@@ -806,7 +816,7 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+                 frameLoop: null,
+                 generation: presentationGeneration,
+                 input: EMPTY_PRESENTATION_INPUT,
+-                lastTimeMicroseconds: START_TIME,
++                lastTimeMicroseconds: startTime,
+                 media,
+                 options: null,
+                 probe
+@@ -816,13 +826,17 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+                 media: probe.description,
+                 playback: { ...store.getState().playback, durationMicroseconds: probe.description.durationMicroseconds },
+                 tracks: {
+-                    audioTrackIndex: getDefaultAudioTrackIndex(probe.description),
++                    audioTrackIndex: probe.description.audioTracks.some(
++                        (track: { index: number }): boolean => track.index === media.audioTrackIndex
++                    ) ?
++                        media.audioTrackIndex ?? null :
++                        getDefaultAudioTrackIndex(probe.description),
+                     subtitle: DEFAULT_SUBTITLE_SELECTION,
+                     videoTrackIndex: getFirstVideoTrackIndex(probe)
+                 }
+             });
+             startTelemetry();
+-            await startRoute(current, START_TIME, audioPrewarm);
++            await startRoute(current, startTime, audioPrewarm);
+         },
+         pause: (): void => {
+             findController('pause-failed')?.pause();
+diff --git a/src/SymbolDisposePolyfill.ts b/src/SymbolDisposePolyfill.ts
+new file mode 100644
+index 0000000..0e53bf7
+--- /dev/null
++++ b/src/SymbolDisposePolyfill.ts
+@@ -0,0 +1,9 @@
++// Mediabunny guards its locks with `using`, and its lock class is defined before its own polyfill of
++// Symbol.dispose runs: in a browser without the symbol the lock's dispose method is then keyed by
++// undefined, and the first guarded read fails with "Object not disposable". Imported before
++// Mediabunny, this defines the symbols first.
++const symbols = Symbol as { asyncDispose?: symbol, dispose?: symbol };
++symbols.dispose ??= Symbol('Symbol.dispose');
++symbols.asyncDispose ??= Symbol('Symbol.asyncDispose');
++
++export {};
+diff --git a/src/capability/H264ProfileCapabilities.ts b/src/capability/H264ProfileCapabilities.ts
+index d98e751..c38de38 100644
+--- a/src/capability/H264ProfileCapabilities.ts
++++ b/src/capability/H264ProfileCapabilities.ts
+@@ -124,9 +124,18 @@ export type H264ProbeDecodedFrame = Readonly<{
+     displayHeight: number
+     displayWidth: number
+     timestamp: number
++    /** The decoded picture's rectangle within the coded frame; a frame without one must match the coded size exactly. */
++    visibleRect?: Readonly<{ height: number, width: number, x: number, y: number }> | null
+     close: () => void
+ }>;
+ 
++/**
++ * The most a decoder may pad the probe's coded size for its macroblock or surface alignment.
++ * Chromium's software H.264 decoder answers the 64x64 probe with a 64x66 coded frame whose visible rectangle is 64x64.
++ */
++const H264_PROBE_MAXIMUM_HORIZONTAL_CODED_PADDING = 256;
++const H264_PROBE_MAXIMUM_VERTICAL_CODED_PADDING = 64;
++
+ export type H264ProbeDecoderCallbacks = Readonly<{
+     error: (error: DOMException) => void
+     output: (frame: H264ProbeDecodedFrame) => void
+@@ -231,9 +240,27 @@ const H264_PROBE_DEFINITIONS: Readonly<Record<H264Profile, H264ProbeDefinition>>
+     })
+ });
+ 
++function codedSizeMatchesRequest(frame: H264ProbeDecodedFrame, probeRequest: H264ProfileOutputProbeRequest): boolean {
++    const visibleRectangle = frame.visibleRect;
++    if (visibleRectangle === undefined) {
++        return frame.codedHeight === probeRequest.expectedCodedHeight
++            && frame.codedWidth === probeRequest.expectedCodedWidth;
++    }
++    const maximumCodedHeight = probeRequest.expectedCodedHeight + H264_PROBE_MAXIMUM_VERTICAL_CODED_PADDING;
++    const maximumCodedWidth = probeRequest.expectedCodedWidth + H264_PROBE_MAXIMUM_HORIZONTAL_CODED_PADDING;
++    return visibleRectangle !== null
++        && visibleRectangle.x === 0
++        && visibleRectangle.y === 0
++        && visibleRectangle.height === probeRequest.expectedCodedHeight
++        && visibleRectangle.width === probeRequest.expectedCodedWidth
++        && frame.codedHeight >= probeRequest.expectedCodedHeight
++        && frame.codedHeight <= maximumCodedHeight
++        && frame.codedWidth >= probeRequest.expectedCodedWidth
++        && frame.codedWidth <= maximumCodedWidth;
++}
++
+ function frameMatchesRequest(frame: H264ProbeDecodedFrame, probeRequest: H264ProfileOutputProbeRequest): boolean {
+-    return frame.codedHeight === probeRequest.expectedCodedHeight
+-        && frame.codedWidth === probeRequest.expectedCodedWidth
++    return codedSizeMatchesRequest(frame, probeRequest)
+         && frame.displayHeight === probeRequest.expectedDisplayHeight
+         && frame.displayWidth === probeRequest.expectedDisplayWidth
+         && frame.timestamp === probeRequest.expectedTimestamp;
+diff --git a/src/decode/video/gpu/GPUDecoderPrelude.ts b/src/decode/video/gpu/GPUDecoderPrelude.ts
+index 5e3442b..78ea0ba 100644
+--- a/src/decode/video/gpu/GPUDecoderPrelude.ts
++++ b/src/decode/video/gpu/GPUDecoderPrelude.ts
+@@ -208,17 +208,29 @@ fn reportDecodeError(word: u32) {
+         atomicMax(&status.errorCode, errorWord);
+         return;
+     }
+-    var current = atomicLoad(&status.pictureError);
+-    loop {
++    // An exchange rather than a compare-and-exchange, which WebKit's Metal translation fails to compile (iOS 26): each invocation
++    // stores its word and takes back what it replaced, and stores that again if it was the more severe, so the most severe word
++    // any invocation reported is the one left once they have all returned
++    var mine = errorWord;
++    var mineRecovery = recovery;
++    let current = atomicLoad(&status.pictureError);
++    if (current != 0u) {
+         let currentRecovery = getDecodeErrorRecovery(current >> ${GPU_DECODER_ERROR_CODE_SHIFT}u);
+-        if (current != 0u && (currentRecovery > recovery || (currentRecovery == recovery && current >= errorWord))) {
++        if (currentRecovery > mineRecovery || (currentRecovery == mineRecovery && current >= mine)) {
++            return;
++        }
++    }
++    loop {
++        let replaced = atomicExchange(&status.pictureError, mine);
++        if (replaced == 0u || replaced == mine) {
+             return;
+         }
+-        let exchange = atomicCompareExchangeWeak(&status.pictureError, current, errorWord);
+-        if (exchange.exchanged) {
++        let replacedRecovery = getDecodeErrorRecovery(replaced >> ${GPU_DECODER_ERROR_CODE_SHIFT}u);
++        if (replacedRecovery < mineRecovery || (replacedRecovery == mineRecovery && replaced < mine)) {
+             return;
+         }
+-        current = exchange.old_value;
++        mine = replaced;
++        mineRecovery = replacedRecovery;
+     }
+ }
+ 
+diff --git a/src/decode/video/gpu/GPUVideoDecodeSession.ts b/src/decode/video/gpu/GPUVideoDecodeSession.ts
+index f1bb4d3..0866ffb 100644
+--- a/src/decode/video/gpu/GPUVideoDecodeSession.ts
++++ b/src/decode/video/gpu/GPUVideoDecodeSession.ts
+@@ -48,6 +48,7 @@ import {
+     getGPUDecoderPacketRingByteLength,
+     type GPUDecoderBufferSizes
+ } from './GPUDecoderStreamFit';
++import { splitLargeConstantArrays } from './WGSLConstantArrays';
+ import GPUFramePool, {
+     alignTo,
+     createGPUFramePoolLayout,
+@@ -387,7 +388,7 @@ async function compileShaderModule(
+ ): Promise<CompiledShaderModule> {
+     // Invalid WGSL also raises a validation error, which the scope captures; each scope opens and closes synchronously, so it nests inside any other
+     device.pushErrorScope(VALIDATION_ERROR_FILTER);
+-    const shaderModule = device.createShaderModule({ code, label });
++    const shaderModule = device.createShaderModule({ code: splitLargeConstantArrays(code), label });
+     const shaderModuleError = device.popErrorScope();
+     const compilationInfo = await shaderModule.getCompilationInfo();
+     const validationError = await shaderModuleError;
+diff --git a/src/decode/video/gpu/WGSLConstantArrays.ts b/src/decode/video/gpu/WGSLConstantArrays.ts
+new file mode 100644
+index 0000000..6bb3aa7
+--- /dev/null
++++ b/src/decode/video/gpu/WGSLConstantArrays.ts
+@@ -0,0 +1,151 @@
++// WebKit's WGSL compiler rejects a constant array of more than 2047 elements ("constant array cannot have more than 2047
++// elements"), where Chromium's takes any size. A decoder package's lookup table can be larger, so its module is rewritten
++// before it is compiled: such an array becomes several smaller ones and a function that reads them as one.
++
++/** The most elements a rewritten array holds, well under WebKit's limit */
++const CHUNK_ELEMENT_COUNT = 1024;
++/** The most elements WebKit's compiler takes in one constant array */
++const MAXIMUM_CONSTANT_ARRAY_ELEMENT_COUNT = 2047;
++
++const DECLARATION_PATTERN = /\bconst\s+([A-Za-z_]\w*)\s*(?::\s*array\s*<[^>]*>\s*)?=\s*array\s*<\s*([A-Za-z_]\w*)\s*,\s*(\d+)\s*u?\s*>\s*\(/g;
++
++type ArrayDeclaration = Readonly<{
++    /** The offsets of the commas between its elements, and of its closing parenthesis last */
++    elementEnds: readonly number[]
++    elementType: string
++    name: string
++    /** The offset of the declaration's first character, and of the first element */
++    start: number
++    valuesStart: number
++}>;
++
++/** Finds where each element of the array constructor that opens at offset ends, or null when its text is not a plain list. */
++function findElementEnds(code: string, offset: number): number[] | null {
++    const elementEnds: number[] = [];
++    let depth = 0;
++    for (let index = offset; index < code.length; index++) {
++        const character = code[index];
++        if (character === '/' && code[index + 1] === '/') {
++            const lineEnd = code.indexOf('\n', index);
++            if (lineEnd < 0) {
++                return null;
++            }
++            index = lineEnd;
++        } else if (character === '/' && code[index + 1] === '*') {
++            return null;
++        } else if (character === '(') {
++            depth++;
++        } else if (character === ')') {
++            if (depth === 0) {
++                elementEnds.push(index);
++                return elementEnds;
++            }
++            depth--;
++        } else if (character === ',' && depth === 0) {
++            elementEnds.push(index);
++        }
++    }
++    return null;
++}
++
++function findLargeDeclarations(code: string): ArrayDeclaration[] {
++    const declarations: ArrayDeclaration[] = [];
++    for (const match of code.matchAll(DECLARATION_PATTERN)) {
++        if (Number(match[3]) <= MAXIMUM_CONSTANT_ARRAY_ELEMENT_COUNT) {
++            continue;
++        }
++        const valuesStart = match.index + match[0].length;
++        const elementEnds = findElementEnds(code, valuesStart);
++        // A trailing comma ends an element that the closing parenthesis then ends again, empty
++        if (elementEnds && elementEnds.length >= 2 && code.slice(elementEnds[elementEnds.length - 2] + 1, elementEnds[elementEnds.length - 1]).trim() === '') {
++            elementEnds.splice(elementEnds.length - 2, 1);
++        }
++        if (elementEnds?.length !== Number(match[3])) {
++            continue;
++        }
++        declarations.push({ elementEnds, elementType: match[2], name: match[1], start: match.index, valuesStart });
++    }
++    return declarations;
++}
++
++/** The chunks' declarations and the function that reads them, on the lines the declaration had, so the module's line numbers hold. */
++function rewriteDeclaration(code: string, declaration: ArrayDeclaration): string {
++    const { elementEnds, elementType, name } = declaration;
++    const closing = elementEnds[elementEnds.length - 1];
++    const chunkCount = Math.ceil(elementEnds.length / CHUNK_ELEMENT_COUNT);
++    let text = '';
++    let reader = `fn ${name}__at(index: u32) -> ${elementType} {`;
++    for (let chunk = 0; chunk < chunkCount; chunk++) {
++        const first = chunk * CHUNK_ELEMENT_COUNT;
++        const last = Math.min(first + CHUNK_ELEMENT_COUNT, elementEnds.length) - 1;
++        const valuesStart = first === 0 ? declaration.valuesStart : elementEnds[first - 1] + 1;
++        const valuesEnd = last === elementEnds.length - 1 ? closing : elementEnds[last];
++        text += `const ${name}__${chunk} = array<${elementType}, ${last - first + 1}>(${code.slice(valuesStart, valuesEnd)}); `;
++        reader += chunk === chunkCount - 1 ?
++            ` return ${name}__${chunk}[index - ${first}u]; }` :
++            ` if (index < ${last + 1}u) { return ${name}__${chunk}[index - ${first}u]; }`;
++    }
++    return text + reader;
++}
++
++/** The offset after the bracket that closes the one at offset. */
++function findClosingBracket(code: string, offset: number): number {
++    let depth = 0;
++    for (let index = offset; index < code.length; index++) {
++        if (code[index] === '[') {
++            depth++;
++        } else if (code[index] === ']' && --depth === 0) {
++            return index;
++        }
++    }
++    return -1;
++}
++
++/** Replaces every name[index] with name__at(u32(index)). */
++function rewriteReads(code: string, name: string): string | null {
++    const pattern = new RegExp(`\\b${name}\\b(\\s*)(.)`, 'g');
++    let text = '';
++    let offset = 0;
++    for (const match of code.matchAll(pattern)) {
++        // Any other use of the array as a whole can't be rewritten
++        if (match[2] !== '[') {
++            return null;
++        }
++        const open = match.index + match[0].length - 1;
++        const close = findClosingBracket(code, open);
++        if (close < 0) {
++            return null;
++        }
++        if (match.index < offset) {
++            return null;
++        }
++        text += `${code.slice(offset, match.index)}${name}__at(u32(${code.slice(open + 1, close)}))`;
++        offset = close + 1;
++    }
++    return text + code.slice(offset);
++}
++
++/**
++ * Splits the module's constant arrays that are larger than WebKit's compiler takes. The module keeps its lines, and one with
++ * no such array, or with one this can't rewrite, is returned as it is.
++ */
++export function splitLargeConstantArrays(code: string): string {
++    let text = code;
++    const skipped = new Set<string>();
++    // One at a time: rewriting one moves the others
++    for (;;) {
++        const declaration = findLargeDeclarations(text).find((candidate: ArrayDeclaration): boolean => !skipped.has(candidate.name));
++        if (!declaration) {
++            return text;
++        }
++        const closing = declaration.elementEnds[declaration.elementEnds.length - 1];
++        const semicolon = /^\s*;/.exec(text.slice(closing + 1));
++        const before = rewriteReads(text.slice(0, declaration.start), declaration.name);
++        const after = semicolon ? rewriteReads(text.slice(closing + 1 + semicolon[0].length), declaration.name) : null;
++        if (before === null || after === null) {
++            skipped.add(declaration.name);
++            continue;
++        }
++        text = before + rewriteDeclaration(text, declaration) + after;
++    }
++}
+diff --git a/src/demux/HTTPRangeResponse.ts b/src/demux/HTTPRangeResponse.ts
+index 7f1f306..ccaa212 100644
+--- a/src/demux/HTTPRangeResponse.ts
++++ b/src/demux/HTTPRangeResponse.ts
+@@ -1,4 +1,6 @@
+ const MAX_RANGE_HEADER_LENGTH = 128;
++// The largest whole-body 200 that answers a range from the first byte, as a playlist's
++const MAX_WHOLE_BODY_RANGE_RESPONSE_BYTES = 1024 * 1024;
+ const BYTE_RANGE_REQUEST_PATTERN = /^bytes=(?:(\d+)-(\d*)|-(\d+))$/i;
+ const BYTE_CONTENT_RANGE_PATTERN = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i;
+ 
+@@ -213,6 +215,18 @@ function isHiddenContentRangeResponse(responseURL: string, hiddenContentRangePat
+     }
+ }
+ 
++/**
++ * A whole-body 200 is exactly the range from the first byte to the end, which servers of small files such as live playlists answer.
++ * A large or unsized one stays rejected, since reading it would download a whole media file.
++ */
++function isSmallWholeBodyResponse(requestedRange: RequestedByteRange, response: Response): boolean {
++    if (response.status !== 200 || requestedRange.kind !== 'open-ended' || requestedRange.firstByte !== 0) {
++        return false;
++    }
++    const contentLength = parseByteContentLength(response.headers.get('Content-Length'));
++    return contentLength !== null && contentLength <= MAX_WHOLE_BODY_RANGE_RESPONSE_BYTES;
++}
++
+ function rejectRangeResponse(response: Response): never {
+     if (response.body) {
+         void response.body.cancel().catch(() => undefined);
+@@ -235,6 +249,9 @@ export function requireValidByteRangeResponse(requestedRangeHeader: string | nul
+         if (contentRange && isMatchingByteRange(requestedRange, contentRange)) {
+             return;
+         }
++        if (isSmallWholeBodyResponse(requestedRange, response)) {
++            return;
++        }
+         if (!response.headers.has('Content-Range') && isSafeCORSByteRangeResponse(requestedRange, response, hiddenContentRangePathPattern)) {
+             return;
+         }
+diff --git a/src/demux/PlaybackTimelineOrigin.ts b/src/demux/PlaybackTimelineOrigin.ts
+index 586e17c..f2ddb6e 100644
+--- a/src/demux/PlaybackTimelineOrigin.ts
++++ b/src/demux/PlaybackTimelineOrigin.ts
+@@ -1,4 +1,4 @@
+-import { MpegPsInputFormat, MpegTsInputFormat, type Input, type InputFormat, type InputTrack } from 'mediabunny';
++import { HlsInputFormat, MpegPsInputFormat, MpegTsInputFormat, type Input, type InputFormat, type InputTrack } from 'mediabunny';
+ 
+ import { MICROSECONDS_PER_SECOND, type Microseconds } from '../MediaTime';
+ import { requireMicroseconds } from '../TimeMath';
+@@ -11,7 +11,8 @@ const ZERO_ORIGIN = 0 as Microseconds;
+  * Every other container Mediabunny reads starts its tracks where the host's positions start.
+  */
+ export function hasProgramClockTimestamps(inputFormat: InputFormat): boolean {
+-    return inputFormat instanceof MpegTsInputFormat || inputFormat instanceof MpegPsInputFormat;
++    // A live HLS playlist joins its stream mid-way, on the segments' program clock
++    return inputFormat instanceof MpegTsInputFormat || inputFormat instanceof MpegPsInputFormat || inputFormat instanceof HlsInputFormat;
+ }
+ 
+ /**
+diff --git a/src/pipeline/CustomDecode.worker.ts b/src/pipeline/CustomDecode.worker.ts
+index b88e10b..0e750f4 100644
+--- a/src/pipeline/CustomDecode.worker.ts
++++ b/src/pipeline/CustomDecode.worker.ts
+@@ -1,10 +1,13 @@
+ /* eslint-disable no-restricted-globals */
++// First, before Mediabunny is evaluated
++import '../SymbolDisposePolyfill';
+ import {
+     ALL_FORMATS,
+     AsfInputFormat,
+     AviInputFormat,
+     BlobSource,
+     Input,
++    HlsInputFormat,
+     MpegPsInputFormat,
+     MpegTsInputFormat,
+     PacketReader,
+@@ -1424,7 +1427,8 @@ async function prepareVideoTrack(
+         fourCCContainer,
+         internalCodecID,
+         request,
+-        mpegSystemStream: isMPEGSystemStreamFormat(inputFormat),
++        // HLS segments in MPEG-TS name their tracks by stream type, a number, where fragmented MP4 segments name them by string
++        mpegSystemStream: isMPEGSystemStreamFormat(inputFormat) || (inputFormat instanceof HlsInputFormat && typeof internalCodecID === 'number'),
+         videoTrack
+     });
+     if (focusedTrack) {
+@@ -1790,6 +1794,10 @@ async function prepareAudioTrack(
+  */
+ async function readContainerDurationMicroseconds(input: Input, videoTrack: InputVideoTrack): Promise<Microseconds | null> {
+     try {
++        // A live stream has no end yet, and Mediabunny would wait for one
++        if (await videoTrack.getLiveRefreshInterval() !== null) {
++            return null;
++        }
+         const durationSeconds = await input.getDurationFromMetadata([ videoTrack ]);
+         if (durationSeconds === null || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+             return null;
+diff --git a/src/pipeline/CustomDecodeSession.ts b/src/pipeline/CustomDecodeSession.ts
+index 59d9aa1..084701c 100644
+--- a/src/pipeline/CustomDecodeSession.ts
++++ b/src/pipeline/CustomDecodeSession.ts
+@@ -794,6 +794,16 @@ function validateDecodedAudioOutputLayout(
+     }
+ }
+ 
++/** Names the audio that had no output and why, so a report of the failure says which stream and which browser limit */
++function describeAudioOutputFailure(audioConfiguration: DecodeWorkerReadyAudioConfiguration, error: unknown): string {
++    const source = audioConfiguration.sourceChannelCount == null
++        ? ''
++        : ` from ${audioConfiguration.sourceChannelCount}ch ${audioConfiguration.sourceSampleRate ?? audioConfiguration.sampleRate}Hz`;
++    const stream = `${audioConfiguration.codec} ${audioConfiguration.channelCount}ch ${audioConfiguration.sampleRate}Hz${source}`;
++    const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
++    return `Unable to create decoded audio output (${stream}): ${reason}`;
++}
++
+ function validateAudioDownmixAlgorithm(options: CustomDecodeSessionStartOptions): void {
+     if (options.audioDownmixAlgorithm === undefined) {
+         return;
+@@ -1003,8 +1013,9 @@ export default class CustomDecodeSession {
+         let startRequest: DecodeWorkerStartRequest;
+         try {
+             startRequest = this.createStartRequest(options);
+-        } catch {
+-            this.failSession(options.generation, 'decode-failed', 'Unable to start the custom decode worker');
++        } catch (error) {
++            const cause = error instanceof Error ? `: ${error.name}: ${error.message}` : '';
++            this.failSession(options.generation, 'decode-failed', `Unable to start the custom decode worker${cause}`);
+             return;
+         }
+         const generationRecord = this.createGenerationRecord(options, startRequest);
+@@ -1610,7 +1621,7 @@ export default class CustomDecodeSession {
+         };
+         workerRecord.errorHandler = event => {
+             event.preventDefault();
+-            this.handleWorkerCrash(workerRecord);
++            this.handleWorkerCrash(workerRecord, event);
+         };
+         worker.addEventListener('message', workerRecord.messageHandler);
+         sessionWorkerFactories.set(worker, this.workerFactory);
+@@ -1648,9 +1659,10 @@ export default class CustomDecodeSession {
+                     generationRecord.videoDecoderBackend,
+                     idleWorker?.hasRunGeneration ?? false
+                 );
+-            } catch {
++            } catch (error) {
++                const cause = error instanceof Error ? `: ${error.name}: ${error.message}` : '';
+                 this.activeGeneration = null;
+-                this.failSession(generationRecord.generation, 'decode-failed', 'Unable to create the custom decode worker');
++                this.failSession(generationRecord.generation, 'decode-failed', `Unable to create the custom decode worker${cause}`);
+                 return;
+             }
+             this.workerRecord = workerRecord;
+@@ -1662,8 +1674,10 @@ export default class CustomDecodeSession {
+         workerRecord.hasRunGeneration = true;
+         try {
+             this.postRequest(generationRecord, generationRecord.startRequest);
+-        } catch {
+-            this.failGenerationWithUnusableWorker(generationRecord, 'Unable to start the custom decode worker');
++        } catch (error) {
++            // A start request the browser cannot clone, such as a DataCloneError, names itself
++            const cause = error instanceof Error ? `: ${error.name}: ${error.message}` : '';
++            this.failGenerationWithUnusableWorker(generationRecord, `Unable to start the custom decode worker${cause}`);
+         }
+     }
+ 
+@@ -1958,11 +1972,13 @@ export default class CustomDecodeSession {
+         }
+     }
+ 
+-    private handleWorkerCrash(workerRecord: WorkerRecord): void {
++    private handleWorkerCrash(workerRecord: WorkerRecord, event: ErrorEvent): void {
+         const dependentGeneration = this.getDependentGeneration(workerRecord);
+         this.terminateWorker(workerRecord);
+         if (dependentGeneration) {
+-            this.failGeneration(dependentGeneration, 'decode-failed', 'The custom decode worker crashed');
++            // The worker's own error text, which names what a browser lacks or refuses
++            const cause = event.message ? `: ${event.message.slice(0, 256)} (line ${event.lineno})` : '';
++            this.failGeneration(dependentGeneration, 'decode-failed', `The custom decode worker crashed${cause}`);
+         }
+     }
+ 
+@@ -2046,8 +2062,8 @@ export default class CustomDecodeSession {
+         let audioBridgeResult: CustomDecodeAudioBridge | Promise<CustomDecodeAudioBridge>;
+         try {
+             audioBridgeResult = audioBridgeFactory(audioConfiguration);
+-        } catch {
+-            this.handleAudioOutputFailure(generationRecord, 'Unable to create decoded audio output');
++        } catch (error) {
++            this.handleAudioOutputFailure(generationRecord, describeAudioOutputFailure(audioConfiguration, error));
+             return;
+         }
+         void Promise.resolve(audioBridgeResult).then(
+@@ -2057,9 +2073,9 @@ export default class CustomDecodeSession {
+                 }
+                 this.completeReady(generationRecord, videoCodec, audioConfiguration, audioBridge);
+             },
+-            (): void => {
++            (error: unknown): void => {
+                 if (this.isGenerationCurrent(generationRecord)) {
+-                    this.handleAudioOutputFailure(generationRecord, 'Unable to create decoded audio output');
++                    this.handleAudioOutputFailure(generationRecord, describeAudioOutputFailure(audioConfiguration, error));
+                 }
+             }
+         );
+diff --git a/test/capability/H264ProfileCapabilities.test.ts b/test/capability/H264ProfileCapabilities.test.ts
+index 95007bb..b34d6be 100644
+--- a/test/capability/H264ProfileCapabilities.test.ts
++++ b/test/capability/H264ProfileCapabilities.test.ts
+@@ -414,6 +414,37 @@ describe('createH264ProfileOutputProbe', () => {
+         expect(decoderClose).toHaveBeenCalledOnce();
+     });
+ 
++    it.each([
++        [ 'a padded coded frame whose visible rectangle is the expected size', 18, 16, { height: 16, width: 16, x: 0, y: 0 }, true ],
++        [ 'an exact coded frame with its visible rectangle', 16, 16, { height: 16, width: 16, x: 0, y: 0 }, true ],
++        [ 'a visible rectangle smaller than the expected size', 18, 16, { height: 14, width: 16, x: 0, y: 0 }, false ],
++        [ 'a visible rectangle that does not start at the origin', 18, 16, { height: 16, width: 16, x: 0, y: 2 }, false ],
++        [ 'a coded frame padded past the largest alignment', 16 + 65, 16, { height: 16, width: 16, x: 0, y: 0 }, false ],
++        [ 'a coded frame smaller than the expected size', 16, 14, { height: 16, width: 16, x: 0, y: 0 }, false ],
++        [ 'a closed frame without a visible rectangle', 16, 16, null, false ],
++        [ 'a padded coded frame without a visible rectangle', 18, 16, undefined, false ]
++    ] as const)('judges %s', async (_name, codedHeight, codedWidth, visibleRect, expected) => {
++        const outputProbe = createH264ProfileOutputProbe({
++            createDecoder: (callbacks: H264ProbeDecoderCallbacks): H264ProbeDecoder => ({
++                close: vi.fn(),
++                configure: vi.fn(),
++                decode: (): void => callbacks.output({
++                    close: vi.fn(),
++                    codedHeight,
++                    codedWidth,
++                    displayHeight: 16,
++                    displayWidth: 16,
++                    timestamp: 0,
++                    ...(visibleRect === undefined ? {} : { visibleRect })
++                }),
++                flush: async (): Promise<void> => undefined
++            }),
++            createEncodedKeyFrame: (): unknown => ({})
++        });
++
++        await expect(outputProbe(createOutputProbeRequest())).resolves.toBe(expected);
++    });
++
+     it('closes every extra frame and rejects ambiguous multi-frame output', async () => {
+         const frameClose = vi.fn();
+         const decoderClose = vi.fn();
+diff --git a/test/decode/video/gpu/GPUDecoderPrelude.test.ts b/test/decode/video/gpu/GPUDecoderPrelude.test.ts
+index 3070c30..9701b1f 100644
+--- a/test/decode/video/gpu/GPUDecoderPrelude.test.ts
++++ b/test/decode/video/gpu/GPUDecoderPrelude.test.ts
+@@ -280,8 +280,10 @@ describe('createGPUDecoderPrelude', () => {
+ 
+         const helper = /fn reportDecodeError\(word: u32\) \{[\s\S]*?\n\}/.exec(prelude)?.[0] ?? '';
+         expect(helper).toContain('atomicMax(&status.errorCode, errorWord);');
+-        expect(helper).toContain('atomicCompareExchangeWeak(&status.pictureError, current, errorWord)');
+-        expect(helper).toContain('currentRecovery > recovery || (currentRecovery == recovery && current >= errorWord)');
++        expect(helper).toContain('atomicExchange(&status.pictureError, mine)');
++        expect(helper).not.toContain('atomicCompareExchangeWeak');
++        expect(helper).toContain('currentRecovery > mineRecovery || (currentRecovery == mineRecovery && current >= mine)');
++        expect(helper).toContain('replacedRecovery < mineRecovery || (replacedRecovery == mineRecovery && replaced < mine)');
+     });
+ 
+     it('declares the picture fields bits the decoders and parsers share', () => {
+diff --git a/test/decode/video/gpu/WGSLConstantArrays.test.ts b/test/decode/video/gpu/WGSLConstantArrays.test.ts
+new file mode 100644
+index 0000000..66ed5b9
+--- /dev/null
++++ b/test/decode/video/gpu/WGSLConstantArrays.test.ts
+@@ -0,0 +1,43 @@
++import { describe, expect, it } from 'vitest';
++
++import { splitLargeConstantArrays } from 'webgpu-player/decode/video/gpu/WGSLConstantArrays';
++
++function table(count: number): string {
++    const rows: string[] = [];
++    for (let first = 0; first < count; first += 8) {
++        const row: string[] = [];
++        for (let index = first; index < Math.min(first + 8, count); index++) {
++            row.push(`${index}u`);
++        }
++        rows.push(`    ${row.join(', ')}`);
++    }
++    return rows.join(',\n');
++}
++
++describe('splitLargeConstantArrays', (): void => {
++    it('leaves a module without a large constant array as it is', (): void => {
++        const code = `const SMALL = array<u32, 2047>(\n${table(2047)}\n);\nfn read(i: u32) -> u32 { return SMALL[i]; }\n`;
++        expect(splitLargeConstantArrays(code)).toBe(code);
++    });
++
++    it('splits a large constant array and reads it through a function, keeping the lines', (): void => {
++        const code = `const COUNT: u32 = 3794u;\nconst WORDS = array<u32, 3794>(\n${table(3794)}\n);\n`
++            + 'fn copy(i: vec3<u32>) { state[BASE + i.x] = WORDS[i.x]; let last = WORDS[offsets[2] + 1u]; }\n';
++        const split = splitLargeConstantArrays(code);
++        expect(split.split('\n').length).toBe(code.split('\n').length);
++        expect(split).not.toMatch(/array<u32, 3794>/);
++        expect(split).toContain('const WORDS__0 = array<u32, 1024>(');
++        expect(split).toContain('const WORDS__3 = array<u32, 722>(');
++        expect(split).toContain('fn WORDS__at(index: u32) -> u32 { if (index < 1024u) { return WORDS__0[index - 0u]; }');
++        expect(split).toContain('return WORDS__3[index - 3072u]; }');
++        expect(split).toContain('state[BASE + i.x] = WORDS__at(u32(i.x)); let last = WORDS__at(u32(offsets[2] + 1u));');
++        // Every element is still there, in order
++        const values = [ ...split.matchAll(/array<u32, \d+>\(([^)]*)\)/g) ].flatMap((match: RegExpMatchArray): string[] => match[1].split(',').map((value: string): string => value.trim()));
++        expect(values).toEqual(Array.from({ length: 3794 }, (_: unknown, index: number): string => `${index}u`));
++    });
++
++    it('leaves an array that is used as a whole', (): void => {
++        const code = `const WORDS = array<u32, 2048>(\n${table(2048)}\n);\nfn whole() -> u32 { let copy = WORDS; return copy[0]; }\n`;
++        expect(splitLargeConstantArrays(code)).toBe(code);
++    });
++});
+diff --git a/test/demux/HTTPRangeResponse.test.ts b/test/demux/HTTPRangeResponse.test.ts
+index 0a9db8a..abe2af8 100644
+--- a/test/demux/HTTPRangeResponse.test.ts
++++ b/test/demux/HTTPRangeResponse.test.ts
+@@ -194,6 +194,23 @@ describe('requireValidByteRangeResponse', () => {
+         expect(bodyCancelled).toBe(true);
+     });
+ 
++    it('accepts a small whole-body 200 to a range from the first byte, as a live playlist server answers', () => {
++        let bodyCancelled = false;
++        const response = createResponse(200, null, () => {
++            bodyCancelled = true;
++        }, '4096');
++
++        requireValidByteRangeResponse('bytes=0-', response, HIDDEN_CONTENT_RANGE_PATH_PATTERN);
++
++        expect(bodyCancelled).toBe(false);
++    });
++
++    it.each([ null, '1048577' ])('rejects a whole-body 200 of Content-Length %s to a range from the first byte', (contentLength) => {
++        const response = createResponse(200, null, () => undefined, contentLength);
++
++        expect(() => requireValidByteRangeResponse('bytes=0-', response, HIDDEN_CONTENT_RANGE_PATH_PATTERN)).toThrow(UnsupportedRangeResponseError);
++    });
++
+     it('does not apply range validation to a request without a Range header', () => {
+         let bodyCancelled = false;
+         const response = createResponse(200, null, () => {

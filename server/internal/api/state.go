@@ -1,0 +1,721 @@
+package api
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/reeltinee/reeltinee/internal/catalog"
+	"github.com/reeltinee/reeltinee/internal/httpapi"
+	"github.com/reeltinee/reeltinee/internal/source"
+	"github.com/reeltinee/reeltinee/internal/watch"
+)
+
+// Item state: played and favorite marks, and the home rows.
+//
+// As with progress, a per-user source keeps the state it declares a
+// tracker for (Progress, Favorites); everything else is Reeltinee's own
+// (internal/watch).
+
+const (
+	// homeRow bounds each home row.
+	homeRow = 20
+	// progressRefs bounds the copies in progress fed to the catalog's
+	// dedup (catalog.Access.Progress).
+	progressRefs = 500
+	// homeSourceTimeout bounds each source asked for a home row.
+	homeSourceTimeout = 5 * time.Second
+)
+
+// shelfTimeout bounds the sources' shelves on Home, all asked at once.
+var shelfTimeout = 3 * time.Second
+
+func catalogKey(v visible, ref source.Ref) catalog.ItemKey {
+	return catalog.ItemKey{SourceID: v.id, ViewKey: v.scope.ViewKey, ItemID: ref.Item}
+}
+
+// itemState resolves the {ref} item for a state change; on failure it
+// has answered.
+func (s *Service) itemState(w http.ResponseWriter, r *http.Request) (*access, source.Ref, visible, bool) {
+	a, ok := s.access(w, r)
+	if !ok {
+		return nil, source.Ref{}, visible{}, false
+	}
+	ref, v, ok := s.refFor(w, r, a, "ref")
+	return a, ref, v, ok
+}
+
+func (s *Service) setPlayed(played bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		a, ref, v, ok := s.itemState(w, r)
+		if !ok {
+			return
+		}
+		ctx, cancel := sourceCtx(r)
+		defer cancel()
+		var err error
+		if pt, ok := tracksProgress(v); ok {
+			if !played {
+				up, ok := pt.(source.Unplayer)
+				if !ok {
+					httpapi.Error(w, http.StatusNotImplemented, "not_supported", "this source can't mark items unplayed from Reeltinee yet")
+					return
+				}
+				err = up.MarkUnplayed(ctx, v.viewer(a.userID), ref.Item)
+			} else {
+				err = pt.ReportProgress(ctx, v.viewer(a.userID), ref.Item, source.Position{Played: true})
+			}
+		} else {
+			err = s.watch.Put(ctx, a.userID, ref, source.Position{Played: played})
+		}
+		if err != nil {
+			s.stateError(w, r, v, err)
+			return
+		}
+		s.forgetWatched(v)
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (s *Service) setFavorite(favorite bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		a, ref, v, ok := s.itemState(w, r)
+		if !ok {
+			return
+		}
+		ctx, cancel := sourceCtx(r)
+		defer cancel()
+		var err error
+		if ft, ok := tracksFavorites(v); ok {
+			err = ft.SetFavorite(ctx, v.viewer(a.userID), ref.Item, favorite)
+		} else {
+			err = s.watch.SetFavorite(ctx, a.userID, ref, favorite)
+		}
+		if err != nil {
+			s.stateError(w, r, v, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// stateError answers a failed state write: the source's errors as
+// sourceError does, Reeltinee's own as 500.
+func (s *Service) stateError(w http.ResponseWriter, r *http.Request, v visible, err error) {
+	if _, ok := tracksProgress(v); ok {
+		s.sourceError(w, r, v, err)
+		return
+	}
+	if _, ok := tracksFavorites(v); ok {
+		s.sourceError(w, r, v, err)
+		return
+	}
+	s.internalError(w, r, err)
+}
+
+// tracksFavorites is v's FavoriteTracker if favorites live at the source.
+func tracksFavorites(v visible) (source.FavoriteTracker, bool) {
+	ft, ok := v.src.(source.FavoriteTracker)
+	return ft, ok && v.src.Identity() == source.PerUser && source.Has(v.src, source.Favorites)
+}
+
+// progressRefs are the copies the user is partway through, as Reeltinee's
+// watch state has them, for the catalog's dedup.
+func (s *Service) progressRefs(ctx context.Context, userID string) ([]source.Ref, error) {
+	es, err := s.watch.ContinueWatching(ctx, userID, progressRefs)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]source.Ref, 0, len(es))
+	for _, e := range es {
+		out = append(out, e.Ref)
+	}
+	return out, nil
+}
+
+// HomeItem is an item in a home row; PositionMs and DurationMs are set in
+// continue watching. An item the index doesn't hold (an episode) has
+// only its ref, kind and title when its source can describe it. Owned is
+// true for an item from one of the caller's media libraries
+// (source.IsLibrary: Jellyfin, Emby, Plex), false for one only streamed
+// (AIOStreams) or from IPTV. Series, SeriesTitle and Season name an
+// up_next episode's series and season.
+type HomeItem struct {
+	Item
+	PositionMs  int64   `json:"position_ms,omitempty"`
+	DurationMs  int64   `json:"duration_ms,omitempty"`
+	Owned       bool    `json:"owned"`
+	Series      string  `json:"series,omitempty"`
+	SeriesTitle string  `json:"series_title,omitempty"`
+	Season      float64 `json:"season,omitempty"`
+}
+
+// HomeRow is one row of GET /api/v1/home. Because is the film or series
+// a "Because you watched" row is for.
+type HomeRow struct {
+	ID      string     `json:"id"`
+	Title   string     `json:"title"`
+	Items   []HomeItem `json:"items"`
+	Because *Item      `json:"because,omitempty"`
+}
+
+// Home is GET /api/v1/home: continue_watching, up_next (see
+// discover.go), recordings (finished recordings the caller sees, newest
+// first; see dvr.go), favorites, recently_added, top_rated, on_now and
+// recent_channels, in that order, each present even when empty. The
+// "Because you watched" rows (because_you_watched, because_you_watched_2,
+// ...; see recommend.go) come after favorites, only those with something
+// in them, then the sources' shelves (shelf_<source>_<shelf>; see
+// shelfRows), then coming_soon (titles yet to come out, from the same
+// shelves, soonest first; see comingSoonRow) when it has any, then
+// todays_pick when a theme has enough in it: owned films
+// shuffled for the day, alternating with streamed ones from the sources'
+// catalogs (see discover.go). Owned is set on every row's items alike.
+type Home struct {
+	Rows []HomeRow `json:"rows"`
+}
+
+func (s *Service) home(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.access(w, r)
+	if !ok {
+		return
+	}
+	ctx := r.Context()
+	// The rows don't depend on each other, and some ask the sources.
+	var cont, upNext, recs, favs, top, recent, onNow, recentCh []HomeItem
+	rows := []struct {
+		items *[]HomeItem
+		build func(context.Context, *access) ([]HomeItem, error)
+	}{{&cont, s.continueRow}, {&upNext, s.upNextRow}, {&recs, s.recordingsRow}, {&favs, s.favoritesRow}, {&top, s.topRatedRow},
+		{&recent, s.recentRow}, {&onNow, s.onNowRow}, {&recentCh, s.recentChannelsRow}}
+	errs := make([]error, len(rows)+2)
+	var because, shelves []HomeRow
+	var pick, soon HomeRow
+	var picked bool
+	var wg sync.WaitGroup
+	for i, row := range rows {
+		wg.Go(func() {
+			*row.items, errs[i] = row.build(ctx, a)
+		})
+	}
+	wg.Go(func() {
+		because, errs[len(rows)] = s.becauseRows(ctx, a)
+	})
+	wg.Go(func() {
+		pick, picked, errs[len(rows)+1] = s.todaysPick(ctx, a)
+	})
+	wg.Go(func() { shelves, soon = s.shelfRows(ctx, a) })
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	var rated []*Item
+	for _, row := range [][]HomeItem{cont, favs, top, recent, pick.Items} {
+		for i := range row {
+			rated = append(rated, &row[i].Item)
+		}
+	}
+	for _, row := range slices.Concat(because, shelves, []HomeRow{soon}) {
+		for i := range row.Items {
+			rated = append(rated, &row.Items[i].Item)
+		}
+	}
+	s.rate(ctx, false, rated...)
+	out := []HomeRow{
+		{ID: "continue_watching", Title: "Continue watching", Items: cont},
+		{ID: "up_next", Title: "Up next", Items: upNext},
+		{ID: "recordings", Title: "Recordings", Items: recs},
+		{ID: "favorites", Title: "Favorites", Items: favs},
+	}
+	out = append(out, because...)
+	out = append(out, shelves...)
+	if len(soon.Items) > 0 {
+		out = append(out, soon)
+	}
+	if picked {
+		out = append(out, pick)
+	}
+	out = append(out,
+		HomeRow{ID: "recently_added", Title: "Recently added", Items: recent},
+		HomeRow{ID: "top_rated", Title: "Top rated", Items: top},
+		HomeRow{ID: "on_now", Title: "On now", Items: onNow},
+		HomeRow{ID: "recent_channels", Title: "Recently watched", Items: recentCh},
+	)
+	for _, row := range out {
+		for i := range row.Items {
+			v, ok := a.sources[row.Items[i].Source.ID]
+			row.Items[i].Owned = ok && source.IsLibrary(v.src)
+		}
+	}
+	httpapi.JSON(w, http.StatusOK, Home{Rows: out})
+}
+
+// resolve describes ref for a home row: from the index, else (an
+// episode) from its source's Detailer; ok is false if neither knows it.
+func (s *Service) resolve(ctx context.Context, a *access, ref source.Ref) (Item, bool, error) {
+	v, ok := a.sources[ref.Source]
+	if !ok {
+		return Item{}, false, nil
+	}
+	if _, rec := source.RecordingID(ref.Item); rec {
+		d, ok, err := s.recordingItem(ctx, a, ref)
+		return d.Item, ok, err
+	}
+	e, err := s.cat.Get(ctx, a.catalog, catalogKey(v, ref))
+	if err == nil {
+		it, ok := s.entryJSON(a, e)
+		return it, ok, nil
+	}
+	if !errors.Is(err, catalog.ErrNotFound) {
+		return Item{}, false, err
+	}
+	det, ok := v.src.(source.Detailer)
+	if !ok {
+		return Item{}, false, nil
+	}
+	dctx, cancel := context.WithTimeout(ctx, homeSourceTimeout)
+	defer cancel()
+	d, err := det.Detail(dctx, v.viewer(a.userID), ref.Item)
+	if err != nil {
+		return Item{}, false, nil
+	}
+	d.ID = ref.Item
+	return s.itemJSON(v, d.Item), true, nil
+}
+
+// resolveRow describes refs in order until n of them are known (and kept,
+// when keep isn't nil), a row's worth at a time: an episode's description
+// comes from its source. It returns each item with its index in refs.
+func (s *Service) resolveRow(ctx context.Context, a *access, refs []source.Ref, n int, keep func(Item) bool) ([]Item, []int, error) {
+	type found struct {
+		it  Item
+		ok  bool
+		err error
+	}
+	var items []Item
+	var at []int
+	for start := 0; start < len(refs) && len(items) < n; start += n {
+		batch := refs[start:min(start+n, len(refs))]
+		res := make([]found, len(batch))
+		var wg sync.WaitGroup
+		for i, ref := range batch {
+			wg.Go(func() {
+				res[i].it, res[i].ok, res[i].err = s.resolve(ctx, a, ref)
+			})
+		}
+		wg.Wait()
+		for i, f := range res {
+			if f.err != nil {
+				return nil, nil, f.err
+			}
+			if f.ok && len(items) < n && (keep == nil || keep(f.it)) {
+				items = append(items, f.it)
+				at = append(at, start+i)
+			}
+		}
+	}
+	return items, at, nil
+}
+
+// continueRow is what the viewer is partway through, newest first: Reeltinee's
+// watch state for shared sources, and each per-user source's own resume
+// list (a Resumer), whose failure only leaves that source out.
+func (s *Service) continueRow(ctx context.Context, a *access) ([]HomeItem, error) {
+	es, err := s.watch.ContinueWatching(ctx, a.userID, 4*homeRow)
+	if err != nil {
+		return nil, err
+	}
+	// Reeltinee keeps no watch state for a per-user source; its own resume
+	// list does.
+	es = slices.DeleteFunc(es, func(e watch.Entry) bool {
+		v, ok := a.sources[e.Ref.Source]
+		if !ok {
+			return true
+		}
+		_, atSource := tracksProgress(v)
+		return atSource
+	})
+	for _, v := range a.sortedSources() {
+		if _, ok := tracksProgress(v); !ok {
+			continue
+		}
+		rs, ok := v.src.(source.Resumer)
+		if !ok {
+			continue
+		}
+		rctx, cancel := context.WithTimeout(ctx, homeSourceTimeout)
+		list, err := rs.Resuming(rctx, v.viewer(a.userID), 4*homeRow)
+		cancel()
+		if err != nil {
+			s.log.Warn("home: continue watching unavailable", "source", v.id, "err", redactText(err.Error()))
+			continue
+		}
+		for _, r := range list {
+			es = append(es, watch.Entry{Ref: source.Ref{Source: v.id, Item: r.ItemID}, Position: r.Position, Updated: r.LastPlayed})
+		}
+	}
+	// Newest first; a source that gives no date keeps its order, last.
+	slices.SortStableFunc(es, func(x, y watch.Entry) int { return y.Updated.Compare(x.Updated) })
+	refs := make([]source.Ref, len(es))
+	for i, e := range es {
+		refs[i] = e.Ref
+	}
+	items, at, err := s.resolveRow(ctx, a, refs, homeRow, nil)
+	if err != nil {
+		return nil, err
+	}
+	out := []HomeItem{}
+	for i, it := range items {
+		e := es[at[i]]
+		out = append(out, HomeItem{Item: it, PositionMs: e.Position.At.Milliseconds(), DurationMs: e.Position.Duration.Milliseconds()})
+	}
+	return out, nil
+}
+
+// favoritesRow is Reeltinee's favorites, newest first, then each per-user
+// source's own.
+func (s *Service) favoritesRow(ctx context.Context, a *access) ([]HomeItem, error) {
+	refs, err := s.favoriteRefs(ctx, a)
+	if err != nil {
+		return nil, err
+	}
+	items, _, err := s.resolveRow(ctx, a, refs, homeRow, nil)
+	if err != nil {
+		return nil, err
+	}
+	return homeItems(items), nil
+}
+
+// favoriteRefs is Reeltinee's favorites, newest first, then each per-user
+// source's own; a source that can't list them is left out.
+func (s *Service) favoriteRefs(ctx context.Context, a *access) ([]source.Ref, error) {
+	refs, err := s.watch.Favorites(ctx, a.userID)
+	if err != nil {
+		return nil, err
+	}
+	refs = slices.DeleteFunc(refs, func(r source.Ref) bool {
+		v, ok := a.sources[r.Source]
+		if !ok {
+			return true
+		}
+		_, atSource := tracksFavorites(v)
+		return atSource
+	})
+	for _, v := range a.sortedSources() {
+		ft, ok := tracksFavorites(v)
+		if !ok {
+			continue
+		}
+		fctx, cancel := context.WithTimeout(ctx, homeSourceTimeout)
+		ids, err := ft.Favorites(fctx, v.viewer(a.userID))
+		cancel()
+		if err != nil {
+			s.log.Warn("home: favorites unavailable", "source", v.id, "err", redactText(err.Error()))
+			continue
+		}
+		for _, id := range ids {
+			refs = append(refs, source.Ref{Source: v.id, Item: id})
+		}
+	}
+	return refs, nil
+}
+
+func homeItems(items []Item) []HomeItem {
+	out := []HomeItem{}
+	for _, it := range items {
+		out = append(out, HomeItem{Item: it})
+	}
+	return out
+}
+
+func isChannel(it Item) bool { return it.Kind == string(source.KindChannel) }
+
+// recentChannelsRow is the live channels the viewer watched, the most
+// recent first.
+func (s *Service) recentChannelsRow(ctx context.Context, a *access) ([]HomeItem, error) {
+	refs, err := s.watch.RecentLive(ctx, a.userID, 4*homeRow)
+	if err != nil {
+		return nil, err
+	}
+	items, _, err := s.resolveRow(ctx, a, refs, homeRow, isChannel)
+	if err != nil {
+		return nil, err
+	}
+	return homeItems(items), nil
+}
+
+// onNowRow is live channels for the viewer, never empty while they can see
+// one: their favorite channels, newest first, then the ones they watch
+// most, then the ones everyone watches most; with none of those, the first
+// channels by number.
+func (s *Service) onNowRow(ctx context.Context, a *access) ([]HomeItem, error) {
+	favs, err := s.favoriteRefs(ctx, a)
+	if err != nil {
+		return nil, err
+	}
+	usual, err := s.watch.UsualLive(ctx, a.userID, 4*homeRow)
+	if err != nil {
+		return nil, err
+	}
+	popular, err := s.watch.PopularLive(ctx, 4*homeRow)
+	if err != nil {
+		return nil, err
+	}
+	var refs []source.Ref
+	seen := map[source.Ref]bool{}
+	for _, r := range slices.Concat(favs, usual, popular) {
+		if !seen[r] {
+			seen[r] = true
+			refs = append(refs, r)
+		}
+	}
+	items, _, err := s.resolveRow(ctx, a, refs, homeRow, isChannel)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		p, err := s.cat.List(ctx, source.KindChannel, catalog.ListOptions{Access: a.catalog, Sort: catalog.SortNumber, Limit: homeRow})
+		if err != nil {
+			return nil, err
+		}
+		items = s.entriesJSON(a, p.Items)
+	}
+	return homeItems(items), nil
+}
+
+// recentRow is the newest films and series in the catalog.
+func (s *Service) recentRow(ctx context.Context, a *access) ([]HomeItem, error) {
+	var all []catalog.Entry
+	for _, kind := range []source.ItemKind{source.KindMovie, source.KindSeries} {
+		p, err := s.cat.List(ctx, kind, catalog.ListOptions{Access: a.catalog, Sort: catalog.SortAdded, Limit: homeRow})
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, p.Items...)
+	}
+	slices.SortStableFunc(all, func(x, y catalog.Entry) int { return y.Added.Compare(x.Added) })
+	out := []HomeItem{}
+	for _, it := range s.entriesJSON(a, all) {
+		if len(out) == homeRow {
+			break
+		}
+		out = append(out, HomeItem{Item: it})
+	}
+	return out, nil
+}
+
+// topRatedRow is the best-rated films in the catalog.
+func (s *Service) topRatedRow(ctx context.Context, a *access) ([]HomeItem, error) {
+	p, err := s.cat.List(ctx, source.KindMovie, catalog.ListOptions{Access: a.catalog, Sort: catalog.SortRating, Limit: homeRow})
+	if err != nil {
+		return nil, err
+	}
+	out := []HomeItem{}
+	for _, it := range s.entriesJSON(a, p.Items) {
+		if it.Rating == 0 {
+			// Unrated films sort last; they aren't "top rated".
+			break
+		}
+		out = append(out, HomeItem{Item: it})
+	}
+	return out, nil
+}
+
+// sortedSources are the visible sources in position order.
+func (a *access) sortedSources() []visible {
+	out := make([]visible, 0, len(a.sources))
+	for _, v := range a.sources {
+		out = append(out, v)
+	}
+	slices.SortFunc(out, func(x, y visible) int {
+		if x.position != y.position {
+			return x.position - y.position
+		}
+		return cmp.Compare(x.id, y.id)
+	})
+	return out
+}
+
+// shelfRows are Home's rows from the sources' shelves (source.Sheller:
+// AIOStreams's trending catalogs), in source order and each source's own,
+// with something in them, and the coming_soon row (see comingSoonRow).
+// Every source the caller sees that offers shelves is asked at once, for
+// at most shelfTimeout, beside the other rows: one that fails or is slow
+// only leaves its rows out (with a warning), never failing Home or
+// holding it up longer than that.
+//
+// A shelf's film or series with the provider IDs of one the caller can
+// see in the index is shown as the index has it (catalog.Copy), so an
+// owned film opens the owned file; others are shown as the source gives
+// them, which its Detailer and Player resolve on demand. An item is listed
+// once per row, and one yet to come out (source.Unreleased) only in
+// coming_soon.
+func (s *Service) shelfRows(ctx context.Context, a *access) ([]HomeRow, HomeRow) {
+	all := s.sourceShelves(ctx, a, "home")
+	now := time.Now()
+	var rows []HomeRow
+	for _, ss := range all {
+		r, err := s.shelfItems(ctx, a, ss.v, ss.shelves, now)
+		if err != nil {
+			s.log.Warn("home: shelves left out", "source", ss.v.id, "err", redactText(err.Error()))
+			continue
+		}
+		rows = append(rows, r...)
+	}
+	soon, err := s.comingSoonRow(ctx, a, all, nil)
+	if err != nil {
+		s.log.Warn("home: coming soon left out", "err", redactText(err.Error()))
+	}
+	return rows, soon
+}
+
+// visibleShelves are a source's shelves.
+type visibleShelves struct {
+	v       visible
+	shelves []source.Shelf
+}
+
+// sourceShelves asks every source the caller sees that offers shelves
+// for them at once, for at most shelfTimeout, in source order; one that
+// fails or is slow is left out with a warning (on page where).
+func (s *Service) sourceShelves(ctx context.Context, a *access, where string) []visibleShelves {
+	var vs []visible
+	for _, v := range a.sortedSources() {
+		if _, ok := v.src.(source.Sheller); ok {
+			vs = append(vs, v)
+		}
+	}
+	if len(vs) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, shelfTimeout)
+	defer cancel()
+	got := make([]visibleShelves, len(vs))
+	var wg sync.WaitGroup
+	for i, v := range vs {
+		wg.Go(func() {
+			shelves, err := v.src.(source.Sheller).Shelves(ctx, v.viewer(a.userID), homeRow)
+			if err != nil {
+				s.log.Warn(where+": shelves unavailable", "source", v.id, "err", redactText(err.Error()))
+				return
+			}
+			got[i] = visibleShelves{v, shelves}
+		})
+	}
+	wg.Wait()
+	return slices.DeleteFunc(got, func(x visibleShelves) bool { return x.shelves == nil })
+}
+
+// shelfItems are v's shelves as home rows, each item swapped for the
+// index's copy of it if the caller can see one; the coming soon shelf
+// and titles yet to come out at now are left to comingSoonRow.
+func (s *Service) shelfItems(ctx context.Context, a *access, v visible, shelves []source.Shelf, now time.Time) ([]HomeRow, error) {
+	var out []HomeRow
+	for _, sh := range shelves {
+		if sh.ID == source.ComingSoonShelf {
+			continue
+		}
+		items := []HomeItem{}
+		seen := map[string]bool{}
+		for _, it := range sh.Items {
+			if len(items) == homeRow || source.Unreleased(it, now) {
+				continue
+			}
+			item, ok, err := s.shelfItem(ctx, a, v, it)
+			if err != nil {
+				return nil, err
+			}
+			if !ok || seen[item.Ref] {
+				continue
+			}
+			seen[item.Ref] = true
+			items = append(items, HomeItem{Item: item})
+		}
+		if len(items) > 0 {
+			out = append(out, HomeRow{ID: "shelf_" + v.id + "_" + sh.ID, Title: sh.Title, Items: items})
+		}
+	}
+	return out, nil
+}
+
+// shelfItem is v's film or series it as the caller sees it: the index's
+// copy if they can see one, else the source's own; ok is false for
+// anything else.
+func (s *Service) shelfItem(ctx context.Context, a *access, v visible, it source.Item) (Item, bool, error) {
+	if it.ID == "" || (it.Kind != source.KindMovie && it.Kind != source.KindSeries) {
+		return Item{}, false, nil
+	}
+	e, err := s.cat.Copy(ctx, a.catalog, it.Kind, it.ProviderIDs)
+	switch {
+	case err == nil:
+		item, ok := s.entryJSON(a, e)
+		if ok && item.Released == "" && !it.Released.IsZero() {
+			item.Released = it.Released.UTC().Format(time.DateOnly)
+		}
+		return item, ok, nil
+	case errors.Is(err, catalog.ErrNotFound):
+		return s.itemJSON(v, it), true, nil
+	default:
+		return Item{}, false, err
+	}
+}
+
+// comingSoonMax bounds the coming_soon row.
+const comingSoonMax = 20
+
+// comingSoonRow is the coming_soon row: the films and series yet to come
+// out on every source's coming soon shelf (source.ComingSoonShelf), of
+// kinds (any, when nil), once each, soonest first (source.CompareRelease;
+// those with no date last), up to comingSoonMax. It has no items when
+// there are none.
+func (s *Service) comingSoonRow(ctx context.Context, a *access, all []visibleShelves, kinds []source.ItemKind) (HomeRow, error) {
+	type cand struct {
+		v  visible
+		it source.Item
+	}
+	var cands []cand
+	for _, ss := range all {
+		for _, sh := range ss.shelves {
+			if sh.ID != source.ComingSoonShelf {
+				continue
+			}
+			for _, it := range sh.Items {
+				if kinds == nil || slices.Contains(kinds, it.Kind) {
+					cands = append(cands, cand{ss.v, it})
+				}
+			}
+		}
+	}
+	slices.SortStableFunc(cands, func(x, y cand) int { return source.CompareRelease(x.it, y.it) })
+	row := HomeRow{ID: "coming_soon", Title: "Coming soon", Items: []HomeItem{}}
+	seen := map[string]bool{}
+	for _, c := range cands {
+		if len(row.Items) == comingSoonMax {
+			break
+		}
+		item, ok, err := s.shelfItem(ctx, a, c.v, c.it)
+		if err != nil {
+			return HomeRow{}, err
+		}
+		if !ok || seen[item.Ref] {
+			continue
+		}
+		seen[item.Ref] = true
+		row.Items = append(row.Items, HomeItem{Item: item})
+	}
+	return row, nil
+}
+
+// itemPtrs are pointers to items' Items, to rate them in place.
+func itemPtrs(items []HomeItem) []*Item {
+	out := make([]*Item, len(items))
+	for i := range items {
+		out[i] = &items[i].Item
+	}
+	return out
+}

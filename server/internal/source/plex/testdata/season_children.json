@@ -1,0 +1,6 @@
+{"MediaContainer": {"size": 2, "totalSize": 2, "parentRatingKey": 210, "grandparentRatingKey": 200, "Metadata": [
+  {"ratingKey": "211", "key": "/library/metadata/211", "guid": "plex://episode/5d9c11b2e9d5a1001f4d1a01", "type": "episode", "title": "The Target", "index": 1, "parentIndex": 1, "parentRatingKey": "210", "grandparentRatingKey": "200", "grandparentTitle": "The Wire", "duration": 3720000, "addedAt": 1700000211, "thumb": "/library/metadata/211/thumb/1730000211", "grandparentThumb": "/library/metadata/200/thumb/1730000200",
+   "Guid": [{"id": "imdb://tt0749451"}, {"id": "tvdb://349232"}]},
+  {"ratingKey": "212", "key": "/library/metadata/212", "type": "episode", "title": "The Detail", "index": 2, "parentRatingKey": "210", "grandparentRatingKey": "200", "duration": 3600000, "grandparentThumb": "/library/metadata/200/thumb/1730000200"},
+  {"ratingKey": "999", "key": "/library/metadata/999", "type": "episode", "title": "Elsewhere", "index": 1, "parentRatingKey": "990", "grandparentRatingKey": "900"}
+]}}

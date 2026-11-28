@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security report
+    url: https://github.com/reeltinee/reeltinee/security/advisories/new
+    about: Report a security vulnerability privately (SECURITY.md).
+  - name: The iPhone and Apple TV app
+    url: https://github.com/reeltinee/reeltinee-ios/issues
+    about: Problems with the app itself go to its own repository.

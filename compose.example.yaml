@@ -1,0 +1,58 @@
+# Reeltinee with Docker Compose: copy to compose.yaml, fill in the <...> values,
+# and uncomment what you need. Every setting is in server/README.md.
+#
+#   mkdir data && sudo chown 65532:65532 data   # the image runs as user 65532
+#   REELTINEE_ADMIN_PASSWORD='a password of your own' docker compose up -d
+
+services:
+  reeltinee:
+    image: ghcr.io/reeltinee/reeltinee:1.0.0
+    restart: unless-stopped
+    read_only: true
+    ports:
+      # This machine only. Behind a reverse proxy, keep it this way or drop
+      # the port and share a network with the proxy (docs/reverse-proxy.md).
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/data
+    # FFmpeg's scratch space; disposable, so memory or a fast disk is best.
+    tmpfs:
+      - /transcode:size=8g,uid=65532,gid=65532,mode=0700
+    environment:
+      REELTINEE_BASE_URL: "http://localhost:8080"   # the https address people type, once behind a proxy
+      REELTINEE_TRANSCODE_DIR: "/transcode"
+      # The first admin, created only while the server has no users; remove
+      # both after the first start.
+      REELTINEE_ADMIN_USERNAME: "admin"
+      REELTINEE_ADMIN_PASSWORD: "${REELTINEE_ADMIN_PASSWORD:?set REELTINEE_ADMIN_PASSWORD (8 or more characters)}"
+
+      # Behind a reverse proxy (docs/reverse-proxy.md):
+      # REELTINEE_TRUSTED_PROXIES: "172.16.0.0/12"
+
+      # Sign-in through an identity provider (docs/sign-in.md):
+      # REELTINEE_OIDC_ISSUER: "https://id.example.com"
+      # REELTINEE_OIDC_CLIENT_ID: "reeltinee"
+      # REELTINEE_OIDC_CLIENT_SECRET: "<the client's secret>"
+      # REELTINEE_OIDC_NAME: "Pocket ID"
+      # REELTINEE_PASSWORD_LOGIN: "false"   # only once the provider works
+
+      # A GPU (the blocks below too; Settings, Server shows what was found):
+      # REELTINEE_HWACCEL: "nvenc"      # NVIDIA
+      # NVIDIA_DRIVER_CAPABILITIES: "compute,video,utility,graphics"   # NVIDIA: NVENC and Vulkan tone mapping
+      # REELTINEE_HWACCEL: "vaapi"      # Intel or AMD
+      # REELTINEE_HWACCEL: "qsv"        # Intel Quick Sync, 12th-gen (Tiger Lake) and newer only; older Intel: vaapi
+      # REELTINEE_VAAPI_DEVICE: "/dev/dri/renderD129"   # vaapi on a host with more than one GPU
+      # REELTINEE_LOG_LEVEL: "debug"    # when reporting a problem
+
+    # --- NVIDIA (NVENC) ---------------------------------------------------
+    # Needs the NVIDIA Container Toolkit on the host, driver 570 or newer and
+    # Docker Compose 2.30 or newer for gpus:.
+    # gpus: all
+
+    # --- Intel or AMD (VAAPI), or Intel Quick Sync (qsv) ------------------
+    # The group owning /dev/dri/renderD* on the host (render, or video on some
+    # distributions): getent group render | cut -d: -f3
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - "<render group ID>"

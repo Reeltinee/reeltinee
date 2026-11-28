@@ -1,0 +1,600 @@
+@import "tailwindcss";
+@import "./brand/tokens.css";
+/* The brand's two typefaces (SIL OFL 1.1), served from this server: their
+   licences are public/licenses/, linked from Settings > Appearance. */
+@import "@fontsource/dm-sans/400.css";
+@import "@fontsource/dm-sans/500.css";
+@import "@fontsource/dm-sans/700.css";
+@import "@fontsource/barlow-condensed/500.css";
+@import "@fontsource/barlow-condensed/600.css";
+@import "@fontsource/barlow-condensed/700.css";
+
+/* The Reeltinee motif (reeltinee-ios Branding/UI-MOTIF.md): Tailwind's names
+   point at the brand's tokens (brand/tokens.css, one block per theme), so
+   the classes the pages use follow the theme. Page and panels are the
+   theme's background and surfaces; "white" is its cream text, and the grays
+   are its text and muted text. The accent is the theme's accent text;
+   action, progress, highlight and focus are the motif's own. */
+@theme inline {
+  --font-sans: "DM Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-display: "Barlow Condensed", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+
+  --color-ink: var(--rt-background);
+  --color-ink-raised: var(--rt-surface-raised);
+  --color-surface: var(--rt-surface);
+  --color-surface-raised: var(--rt-surface-raised);
+  /* The Live TV guide's: channel cards, programme cells on now and later. */
+  --color-card: var(--rt-surface);
+  --color-cell-now: var(--rt-surface);
+  --color-cell: color-mix(in oklab, var(--rt-surface) 55%, var(--rt-background));
+  --color-accent: var(--rt-accent-text);
+  --color-muted: var(--rt-text-muted);
+  --color-action: var(--rt-action);
+  --color-action-text: var(--rt-action-text);
+  --color-progress: var(--rt-progress);
+  --color-highlight: var(--rt-highlight);
+  --color-focus: var(--rt-focus);
+  --color-live: var(--rt-live);
+  --color-live-text: var(--rt-live-text);
+  /* The web's own, until the brand's tokens have one: the YOURS badge, a
+     deep emerald that keeps either theme's cream text at 5.4:1 (AA). */
+  --color-owned: #0f6b4c;
+  --color-owned-text: var(--rt-text);
+
+  --color-white: var(--rt-text);
+  --color-gray-50: var(--rt-text);
+  --color-gray-100: var(--rt-text);
+  --color-gray-200: var(--rt-text);
+  --color-gray-300: color-mix(in oklab, var(--rt-text) 50%, var(--rt-text-muted));
+  --color-gray-400: var(--rt-text-muted);
+  --color-gray-500: var(--rt-text-muted);
+  --color-gray-800: var(--rt-surface);
+}
+
+/* Tailwind v3 (the Python UI's CDN build) gave form controls and buttons
+   these defaults; keep them so the ported classes look the same. Native
+   pieces (scrollbars, a select's list, an unchecked box) are drawn dark,
+   and a checked box or radio takes the theme's action colour. */
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+  html {
+    font-family: var(--font-sans);
+  }
+  /* Titles and section headers: the display face. */
+  h1,
+  h2 {
+    font-family: var(--font-display);
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--color-gray-400);
+  }
+  input[type="checkbox"],
+  input[type="radio"] {
+    accent-color: var(--rt-action);
+  }
+  option {
+    background-color: var(--rt-surface);
+    color: var(--rt-text);
+  }
+  /* Keyboard focus is always visible: the motif's 3px ring in the theme's
+     focus colour, 2px off the control so it shows around a filled button
+     too. In the base layer, so a control that draws its own (a guide
+     cell's border) can say so. */
+  :focus {
+    outline: none;
+  }
+  :focus-visible {
+    outline: 3px solid var(--rt-focus);
+    outline-offset: 2px;
+  }
+}
+
+/* Cards in rows: a focus ring a TV can be seen across a room, and room
+   above for the sticky chips and beside for the row's margin when arrow
+   keys scroll one into view. */
+.card {
+  scroll-margin: 4.5rem 1rem 1rem;
+}
+.card:focus-visible {
+  outline: 3px solid var(--rt-focus);
+  outline-offset: 2px;
+}
+@media (hover: hover) {
+  .card:hover {
+    outline: 2px solid color-mix(in oklab, var(--rt-focus) 60%, transparent);
+    outline-offset: 2px;
+  }
+}
+@media (min-width: 40rem) {
+  .card {
+    scroll-margin: 8.5rem 3rem 1rem;
+  }
+}
+
+/* A row of cards scrolls sideways without a scrollbar, settling on a card
+   edge after a swipe. */
+.shelf {
+  scrollbar-width: none;
+  scroll-snap-type: x proximity;
+  scroll-padding-inline: 1rem;
+  overscroll-behavior-x: contain;
+}
+.shelf::-webkit-scrollbar {
+  display: none;
+}
+.shelf > * {
+  scroll-snap-align: start;
+}
+@media (min-width: 40rem) {
+  .shelf {
+    scroll-padding-inline: 3rem;
+  }
+}
+
+/* The hero's shade: dark at the top for the wordmark, clear in the middle,
+   into the page's navy at the bottom; on a wide screen also from the left,
+   under its left-aligned text. */
+.hero-shade {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--rt-background) 60%, transparent) 0%, color-mix(in srgb, var(--rt-background) 0%, transparent) 20%, color-mix(in srgb, var(--rt-background) 0%, transparent) 45%, color-mix(in srgb, var(--rt-background) 85%, transparent) 80%, var(--rt-background) 100%);
+}
+@media (min-width: 40rem) {
+  .hero-shade {
+    background:
+      linear-gradient(90deg, color-mix(in srgb, var(--rt-background) 85%, transparent) 0%, color-mix(in srgb, var(--rt-background) 30%, transparent) 45%, color-mix(in srgb, var(--rt-background) 0%, transparent) 70%),
+      linear-gradient(180deg, color-mix(in srgb, var(--rt-background) 60%, transparent) 0%, color-mix(in srgb, var(--rt-background) 0%, transparent) 18%, color-mix(in srgb, var(--rt-background) 0%, transparent) 65%, var(--rt-background) 100%);
+  }
+}
+.detail-shade {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--rt-background) 50%, transparent) 0%, color-mix(in srgb, var(--rt-background) 0%, transparent) 30%, color-mix(in srgb, var(--rt-background) 0%, transparent) 55%, var(--rt-background) 100%);
+}
+@media (min-width: 40rem) {
+  .detail-shade {
+    background:
+      linear-gradient(90deg, color-mix(in srgb, var(--rt-background) 80%, transparent) 0%, color-mix(in srgb, var(--rt-background) 20%, transparent) 50%, color-mix(in srgb, var(--rt-background) 0%, transparent) 75%),
+      linear-gradient(180deg, color-mix(in srgb, var(--rt-background) 60%, transparent) 0%, color-mix(in srgb, var(--rt-background) 0%, transparent) 20%, color-mix(in srgb, var(--rt-background) 20%, transparent) 50%, var(--rt-background) 100%);
+  }
+}
+/* The guide's hero: dark at the top for the title, into the page at the
+   bottom; on a wide screen also from the left, under its text. */
+.guide-hero-shade {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--rt-background) 55%, transparent) 0%, color-mix(in srgb, var(--rt-background) 10%, transparent) 30%, color-mix(in srgb, var(--rt-background) 75%, transparent) 70%, var(--rt-background) 100%);
+}
+@media (min-width: 40rem) {
+  .guide-hero-shade {
+    background:
+      linear-gradient(90deg, color-mix(in srgb, var(--rt-background) 90%, transparent) 0%, color-mix(in srgb, var(--rt-background) 45%, transparent) 45%, color-mix(in srgb, var(--rt-background) 0%, transparent) 75%),
+      linear-gradient(180deg, color-mix(in srgb, var(--rt-background) 50%, transparent) 0%, color-mix(in srgb, var(--rt-background) 0%, transparent) 30%, color-mix(in srgb, var(--rt-background) 30%, transparent) 65%, var(--rt-background) 100%);
+  }
+}
+.hero-btn {
+  @apply flex flex-1 sm:flex-none items-center justify-center gap-2 h-[46px] sm:h-12 px-4 sm:px-7 rounded-[14px] text-[15px] sm:text-base font-bold whitespace-nowrap;
+}
+
+/* The one set of controls every page is built from (components/ui.tsx
+   names them): buttons 40px tall, the primary one filled in the theme's
+   action colour; inputs and selects on translucent cream; panels the
+   theme's surface. */
+@layer components {
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 h-10 px-4 rounded-[14px] text-sm font-semibold whitespace-nowrap transition-colors;
+  }
+  .btn:disabled {
+    opacity: 0.5;
+  }
+  .btn-primary {
+    @apply bg-action text-action-text;
+  }
+  /* The motif's secondary: an outline (the hero's Details). */
+  .btn-outline {
+    @apply bg-transparent text-white;
+    box-shadow: inset 0 0 0 1.5px color-mix(in oklab, var(--rt-text) 70%, transparent);
+  }
+  .btn-secondary {
+    @apply bg-white/12 text-white;
+  }
+  .btn-danger {
+    @apply bg-red-500/15 text-red-300;
+  }
+  /* Looks 36px tall in a list row, takes a 44px touch (as a chip). */
+  .btn-sm {
+    @apply relative h-9 px-3 text-[13px];
+  }
+  .btn-sm::after {
+    content: "";
+    position: absolute;
+    inset: -4px 0;
+  }
+  /* A round 44px button holding an icon; in a crowded row (the player's,
+     on a phone) they narrow together rather than wrap. */
+  .icon-btn {
+    @apply relative inline-flex items-center justify-center flex-shrink w-11 min-w-8 aspect-square rounded-full bg-white/10 text-white transition-colors;
+  }
+  .icon-btn:disabled {
+    opacity: 0.5;
+  }
+  .icon-btn::after {
+    content: "";
+    position: absolute;
+    inset: -6px 0;
+  }
+  /* The player's play button: cream, as the motif keeps the player plain. */
+  .icon-btn-primary {
+    @apply bg-white text-ink;
+  }
+  @media (hover: hover) {
+    .btn-primary:not(:disabled):hover {
+      background-color: color-mix(in oklab, var(--rt-action) 85%, var(--rt-text));
+    }
+    .icon-btn-primary:not(:disabled):hover {
+      background-color: color-mix(in oklab, var(--rt-text) 85%, var(--rt-background));
+    }
+    .btn-outline:not(:disabled):hover {
+      background-color: color-mix(in oklab, var(--rt-text) 12%, transparent);
+    }
+    .btn-secondary:not(:disabled):hover,
+    .icon-btn:not(.icon-btn-primary):not(:disabled):hover {
+      background-color: color-mix(in oklab, var(--rt-text) 20%, transparent);
+    }
+    .btn-danger:not(:disabled):hover {
+      background-color: rgb(239 68 68 / 0.25);
+    }
+  }
+
+  .field {
+    @apply w-full min-w-0 h-10 px-3 rounded-lg bg-white/10 text-[15px] text-gray-100 transition-colors;
+  }
+  textarea.field {
+    @apply h-auto py-2;
+  }
+  .field:read-only:not(select) {
+    @apply bg-white/5 text-gray-400;
+  }
+  /* A native select, drawn as the other controls with its own chevron. */
+  .select {
+    @apply h-10 max-w-full pl-3 pr-9 rounded-lg bg-white/10 text-sm text-gray-100 transition-colors;
+    appearance: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23d1d5db' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.625rem center;
+    background-size: 1rem;
+  }
+  @media (hover: hover) {
+    .field:not(:read-only):hover,
+    select.field:hover,
+    .select:hover {
+      background-color: color-mix(in oklab, var(--rt-text) 15%, transparent);
+    }
+  }
+
+  /* An on/off switch (a button with role="switch"): on, it is the theme's
+     action colour with the thumb in the page's background. It looks 26px
+     tall and takes a 44px touch. */
+  .switch {
+    @apply relative inline-flex flex-shrink-0 w-11 h-[26px] rounded-full bg-white/15 transition-colors;
+  }
+  .switch::before {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 20px;
+    height: 20px;
+    border-radius: 9999px;
+    background-color: var(--color-gray-300);
+    transition: transform 0.15s, background-color 0.15s;
+  }
+  .switch::after {
+    content: "";
+    position: absolute;
+    inset: -9px 0;
+  }
+  .switch[aria-checked="true"] {
+    background-color: var(--rt-action);
+  }
+  .switch[aria-checked="true"]::before {
+    transform: translateX(18px);
+    background-color: var(--color-ink);
+  }
+  .switch:disabled {
+    opacity: 0.5;
+  }
+  @media (hover: hover) {
+    .switch[aria-checked="false"]:not(:disabled):hover {
+      background-color: color-mix(in oklab, var(--rt-text) 25%, transparent);
+    }
+  }
+
+  .panel {
+    @apply rounded-xl bg-surface/60 border border-white/8;
+  }
+  /* A small overlay over the picture or the page: the only place blur is used. */
+  .popover {
+    @apply rounded-xl bg-ink/95 border border-white/10 shadow-lg shadow-black/40 backdrop-blur;
+  }
+  .badge {
+    @apply inline-flex items-center h-5 px-2 rounded-full text-[11px] font-semibold whitespace-nowrap align-middle;
+  }
+}
+
+/* A chip looks 36px tall but takes a 44px touch. */
+.chip::after {
+  content: "";
+  position: absolute;
+  inset: -4px 0;
+}
+
+/* The player's seek and volume sliders: native ranges with a thin track,
+   the theme's progress colour up to the thumb (--fill, set beside the
+   value; Firefox fills its own), and a cream thumb. */
+.range {
+  -webkit-appearance: none;
+  appearance: none;
+  --fill: 0%;
+  height: 1.25rem;
+  background: transparent;
+  border-radius: 9999px;
+  cursor: pointer;
+}
+.range:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: linear-gradient(to right, var(--rt-progress) var(--fill), color-mix(in oklab, var(--rt-text) 25%, transparent) var(--fill));
+}
+.range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--rt-text);
+  box-shadow: 0 0 2px rgb(0 0 0 / 0.6);
+}
+.range::-moz-range-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: color-mix(in oklab, var(--rt-text) 25%, transparent);
+}
+.range::-moz-range-progress {
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--rt-progress);
+}
+.range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--rt-text);
+  box-shadow: 0 0 2px rgb(0 0 0 / 0.6);
+}
+
+/* Scroll containers need padding for ring visibility (a card's is 5px out) */
+.scroll-ring-safe {
+  padding: 6px;
+  margin: -6px;
+}
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0.5rem;
+  z-index: 50;
+  padding: 0.5rem 1rem;
+  border-radius: 0.5rem;
+  background-color: var(--rt-action);
+  color: var(--rt-action-text);
+  font-weight: 600;
+}
+.skip-link:focus {
+  left: 0.5rem;
+}
+
+/* settings.html's refresh spinner */
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.spinner {
+  display: inline-block;
+  width: 0.75em;
+  height: 0.75em;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+  margin-right: 0.25em;
+}
+
+/* Installed on an iPhone's home screen (black-translucent status bar,
+   viewport-fit=cover), iOS 26 and later lay the page out short of the screen
+   by the top inset, which leaves a dark band at the bottom: 100% and 100dvh
+   both come up short, 100lvh is the whole screen. Only iOS has
+   -webkit-touch-callout, and a browser tab is not standalone. */
+@media (display-mode: standalone) {
+  @supports (-webkit-touch-callout: none) {
+    html {
+      height: 100lvh;
+    }
+    .fill-screen {
+      bottom: auto;
+      height: 100lvh;
+    }
+  }
+}
+
+/* The launch intro, "Showtime" (components/LaunchIntro.tsx; timings from
+   reeltinee-ios Branding/LAUNCH.md). Every element's resting style is its lit
+   state, which reduced motion shows still; the animations run up to it from
+   the first frame, the page's colour. Then the screen opens into the app. */
+.showtime {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  cursor: pointer;
+  overflow: hidden;
+}
+.showtime svg {
+  display: block;
+}
+.st-scene {
+  animation: st-in 120ms linear both;
+}
+.st-bulb {
+  animation:
+    st-bulb 260ms ease-out calc(80ms + var(--i) * 26ms) both,
+    st-chase 1350ms steps(1, end) calc(1000ms + var(--k) * 450ms) infinite;
+}
+.st-r-glow {
+  opacity: 0.55;
+  animation: st-glow 250ms ease-out 350ms both;
+}
+.st-reveal {
+  transform-origin: 0 0;
+  animation: st-reveal 400ms ease-out 300ms both;
+}
+.st-reveal-swoosh {
+  animation-duration: 200ms;
+  animation-delay: 600ms;
+}
+.st-starburst {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation:
+    st-burst 230ms ease-out 720ms both,
+    st-twinkle-burst 2200ms ease-in-out 1200ms infinite;
+}
+.st-screen {
+  fill-opacity: 0.94;
+  animation: st-screen 200ms ease-out 750ms both;
+}
+.st-screen-glow {
+  opacity: 0.55;
+  animation: st-screen-glow 200ms ease-out 750ms both;
+}
+.st-star {
+  opacity: 0.7;
+  animation: st-twinkle 2250ms steps(1, end) calc(1000ms + var(--i) * -450ms) infinite;
+}
+/* No hole until the screen opens: then the app shows through it, and it grows to cover the display. */
+.st-hole {
+  transform-box: fill-box;
+  transform-origin: center;
+  transform: scale(0);
+}
+.showtime-open {
+  pointer-events: none;
+}
+.showtime-open .st-hole {
+  animation: st-open 550ms cubic-bezier(0.65, 0, 0.35, 1) both;
+}
+.showtime-skip {
+  pointer-events: none;
+  animation: st-fade 250ms ease-in both;
+}
+.showtime-still *,
+.showtime-still.showtime-open .st-hole {
+  animation: none;
+}
+.showtime-still.showtime-open,
+.showtime-still.showtime-skip {
+  animation: st-fade 200ms linear both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .showtime * {
+    animation: none !important;
+  }
+  .showtime-open,
+  .showtime-skip {
+    animation: st-fade 200ms linear both;
+  }
+}
+@keyframes st-in {
+  from { opacity: 0; }
+}
+@keyframes st-bulb {
+  0% { opacity: 0.35; }
+  45% { opacity: 1; fill: #ffd98a; }
+}
+@keyframes st-chase {
+  0% { opacity: 1; fill: #ffd98a; }
+  33.4% { opacity: 0.8; }
+}
+@keyframes st-glow {
+  from { opacity: 0; }
+}
+@keyframes st-reveal {
+  from { transform: scaleX(0.28); }
+}
+@keyframes st-burst {
+  0% { transform: scale(0) rotate(-25deg); }
+  60% { transform: scale(1.3) rotate(8deg); }
+}
+@keyframes st-twinkle-burst {
+  0%, 20%, 100% { transform: none; }
+  10% { transform: scale(1.25) rotate(10deg); }
+}
+@keyframes st-screen {
+  from { fill-opacity: 0.28; }
+}
+@keyframes st-screen-glow {
+  from { opacity: 0; }
+}
+@keyframes st-twinkle {
+  0% { opacity: 1; }
+  20% { opacity: 0.55; }
+}
+@keyframes st-open {
+  0% { transform: scale(1); }
+  100% { transform: scale(var(--st-open, 6)); }
+}
+@keyframes st-fade {
+  to { opacity: 0; }
+}
+
+/* Sign-in: the drive-in at dusk behind the panel (the motif's scenery for a
+   first run), its own picture per theme. */
+.drive-in {
+  background-color: var(--rt-background);
+  background-image: url("/brand/drive-in-mid-century.svg");
+  background-size: cover;
+  background-position: center bottom;
+}
+[data-theme="sunsetMatinee"] .drive-in {
+  background-image: url("/brand/drive-in-sunset.svg");
+}
+
+/* "NOW SHOWING" and its kind: the display face's medium, in caps, tracked,
+   in the theme's highlight. */
+.eyebrow {
+  font-family: var(--font-display);
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.2em;
+  color: var(--rt-highlight);
+}
+
+/* The hero carousel (pages/Home.tsx): slides stacked, the current one shown. */
+.hero-slide {
+  transition: opacity 700ms ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .hero-slide {
+    transition: none;
+  }
+}

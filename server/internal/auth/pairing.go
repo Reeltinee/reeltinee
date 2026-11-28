@@ -1,0 +1,278 @@
+package auth
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/reeltinee/reeltinee/internal/httpapi"
+	"github.com/reeltinee/reeltinee/internal/id"
+)
+
+// codeAlphabet has no 0/O or 1/I, so a code read off a TV can't be misread.
+// Its 32 letters make each character exactly 5 random bits.
+const codeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+const codeLen = 8 // 40 bits, shown as XXXX-XXXX
+
+func newCode() string {
+	b := make([]byte, codeLen)
+	rand.Read(b)
+	for i := range b {
+		b[i] = codeAlphabet[b[i]%byte(len(codeAlphabet))]
+	}
+	return string(b[:4]) + "-" + string(b[4:])
+}
+
+// normalizeCode accepts a code as typed: any case, with or without the
+// dash or spaces. It returns "" if it can't be a code.
+func normalizeCode(s string) string {
+	s = strings.ToUpper(strings.NewReplacer("-", "", " ", "").Replace(s))
+	if len(s) != codeLen || strings.Trim(s, codeAlphabet) != "" {
+		return ""
+	}
+	return s
+}
+
+// codeHash is a keyed hash: 40 bits is too few for a plain hash to hide
+// the code from someone holding a copy of the database.
+func (s *Service) codeHash(normalized string) []byte {
+	m := hmac.New(sha256.New, s.keys.code)
+	m.Write([]byte(normalized))
+	return m.Sum(nil)
+}
+
+// PairStartRequest is POST /api/v1/auth/pair/start, from a TV.
+type PairStartRequest struct {
+	DeviceName string `json:"device_name"`
+	DeviceKind string `json:"device_kind"`
+}
+
+// PairStartResponse: the TV shows Code, and polls with DeviceSecret every
+// Interval seconds until approved or ExpiresIn seconds pass.
+type PairStartResponse struct {
+	Code         string `json:"code"`
+	DeviceSecret string `json:"device_secret"`
+	ExpiresIn    int    `json:"expires_in"`
+	Interval     int    `json:"interval"`
+}
+
+func (s *Service) pairStartHandler(w http.ResponseWriter, r *http.Request) {
+	var req PairStartRequest
+	if !httpapi.DecodeJSON(w, r, &req) {
+		return
+	}
+	if ok, wait := s.pairStart.take(addrKey(clientAddr(r, s.cfg.TrustedProxies))); !ok {
+		s.rateLimited(w, wait)
+		return
+	}
+	now := s.now()
+	secret := devicePrefix + id.Token(32)
+	var code string
+	var err error
+	for range 5 { // a fresh code on the rare collision with a live one
+		code = newCode()
+		_, err = s.st.W.ExecContext(r.Context(), `INSERT INTO pairings
+			(id, code_hash, secret_hash, device_name, device_kind, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			id.New(), s.codeHash(normalizeCode(code)), hashToken(secret), clip(req.DeviceName, 100), clip(req.DeviceKind, 40),
+			now.Unix(), now.Add(PairingTTL).Unix())
+		if err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+			break
+		}
+	}
+	if err != nil {
+		s.authError(w, err)
+		return
+	}
+	httpapi.JSON(w, http.StatusOK, PairStartResponse{
+		Code: code, DeviceSecret: secret,
+		ExpiresIn: int(PairingTTL / time.Second), Interval: int(PairingInterval / time.Second),
+	})
+}
+
+// PairCodeRequest is POST /api/v1/auth/pair/lookup and /pair/approve.
+type PairCodeRequest struct {
+	Code string `json:"code"`
+}
+
+// PairDevice is the TV a code belongs to, shown before approving.
+type PairDevice struct {
+	DeviceName string `json:"device_name"`
+	DeviceKind string `json:"device_kind"`
+	ExpiresIn  int    `json:"expires_in"`
+}
+
+// pairCode reads and rate-limits a code from a signed-in user. On failure
+// it has written the response.
+func (s *Service) pairCode(w http.ResponseWriter, r *http.Request) (hash []byte, undo func(), ok bool) {
+	var req PairCodeRequest
+	if !httpapi.DecodeJSON(w, r, &req) {
+		return nil, nil, false
+	}
+	user, addr := UserFrom(r.Context()).ID, addrKey(clientAddr(r, s.cfg.TrustedProxies))
+	if ok, wait := s.pairByAddr.take(addr); !ok {
+		s.rateLimited(w, wait)
+		return nil, nil, false
+	}
+	if ok, wait := s.pairByUser.take(user); !ok {
+		s.rateLimited(w, wait)
+		return nil, nil, false
+	}
+	undo = func() { s.pairByAddr.give(addr); s.pairByUser.give(user) }
+	code := normalizeCode(req.Code)
+	if code == "" {
+		httpapi.Error(w, http.StatusNotFound, "pairing_not_found", "no TV is waiting with that code")
+		return nil, nil, false
+	}
+	return s.codeHash(code), undo, true
+}
+
+func (s *Service) pairLookup(w http.ResponseWriter, r *http.Request) {
+	hash, undo, ok := s.pairCode(w, r)
+	if !ok {
+		return
+	}
+	var d PairDevice
+	var expires int64
+	err := s.st.R.QueryRowContext(r.Context(), `SELECT device_name, device_kind, expires_at FROM pairings
+		WHERE code_hash = ? AND status = 'pending' AND expires_at > ?`, hash, s.now().Unix()).
+		Scan(&d.DeviceName, &d.DeviceKind, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		httpapi.Error(w, http.StatusNotFound, "pairing_not_found", "no TV is waiting with that code")
+		return
+	}
+	if err != nil {
+		s.authError(w, err)
+		return
+	}
+	undo()
+	d.ExpiresIn = int(expires - s.now().Unix())
+	httpapi.JSON(w, http.StatusOK, d)
+}
+
+func (s *Service) pairApprove(w http.ResponseWriter, r *http.Request) {
+	hash, undo, ok := s.pairCode(w, r)
+	if !ok {
+		return
+	}
+	u := UserFrom(r.Context())
+	var d PairDevice
+	var expires int64
+	// The TV inherits the approving session's sign-in time, so pairing
+	// can't make a session fresher (for admin actions) than its approver.
+	approverAuth := SessionFrom(r.Context()).LastAuthAt.Unix()
+	err := s.st.W.QueryRowContext(r.Context(), `UPDATE pairings SET status = 'approved', user_id = ?, approved_at = ?, approver_auth_at = ?
+		WHERE code_hash = ? AND status = 'pending' AND expires_at > ?
+		RETURNING device_name, device_kind, expires_at`, u.ID, s.now().Unix(), approverAuth, hash, s.now().Unix()).
+		Scan(&d.DeviceName, &d.DeviceKind, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		httpapi.Error(w, http.StatusNotFound, "pairing_not_found", "no TV is waiting with that code")
+		return
+	}
+	if err != nil {
+		s.authError(w, err)
+		return
+	}
+	undo()
+	d.ExpiresIn = int(expires - s.now().Unix())
+	s.log.Info("pairing approved", "user_id", u.ID, "device_name", d.DeviceName)
+	httpapi.JSON(w, http.StatusOK, d)
+}
+
+// PairPollRequest is POST /api/v1/auth/pair/poll, from the TV.
+type PairPollRequest struct {
+	DeviceSecret string `json:"device_secret"`
+}
+
+// PairPending is the poll's answer until someone approves.
+type PairPending struct {
+	Status   string `json:"status"` // "pending"
+	Interval int    `json:"interval"`
+}
+
+var errPairingUsed = errors.New("auth: pairing already used")
+
+func (s *Service) pairPoll(w http.ResponseWriter, r *http.Request) {
+	var req PairPollRequest
+	if !httpapi.DecodeJSON(w, r, &req) {
+		return
+	}
+	ctx := r.Context()
+	now := s.now()
+	var (
+		t      Tokens
+		u      *User
+		status string
+	)
+	err := s.st.Tx(ctx, func(tx *sql.Tx) error {
+		var (
+			pid, deviceName, deviceKind string
+			userID                      sql.NullString
+			approverAuth                sql.NullInt64
+			expires                     int64
+		)
+		err := tx.QueryRowContext(ctx, `SELECT id, status, user_id, approver_auth_at, device_name, device_kind, expires_at
+			FROM pairings WHERE secret_hash = ?`, hashToken(req.DeviceSecret)).
+			Scan(&pid, &status, &userID, &approverAuth, &deviceName, &deviceKind, &expires)
+		if err != nil {
+			return err
+		}
+		switch {
+		case status == "released":
+			return errPairingUsed
+		case expires <= now.Unix():
+			return errPairingExpired
+		case status == "pending":
+			return nil
+		}
+		// Approved: release, exactly once.
+		if _, err := tx.ExecContext(ctx, `UPDATE pairings SET status = 'released' WHERE id = ?`, pid); err != nil {
+			return err
+		}
+		var (
+			disabled bool
+			revoked  sql.NullInt64
+		)
+		if err := tx.QueryRowContext(ctx, `SELECT disabled, oidc_revoked_at FROM users WHERE id = ?`, userID.String).
+			Scan(&disabled, &revoked); err != nil {
+			return err
+		}
+		if disabled {
+			return errDisabled
+		}
+		if revoked.Valid {
+			return errSessionEnded
+		}
+		t, err = s.createSession(ctx, tx, newSession{
+			userID: userID.String, method: MethodPairing, deviceName: deviceName, deviceKind: deviceKind,
+			authAt: time.Unix(approverAuth.Int64, 0),
+		})
+		if err != nil {
+			return err
+		}
+		u, err = s.loadUser(ctx, tx, userID.String)
+		return err
+	})
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		httpapi.Error(w, http.StatusNotFound, "pairing_not_found", "unknown device secret; start again")
+	case errors.Is(err, errPairingUsed):
+		httpapi.Error(w, http.StatusGone, "pairing_used", "this pairing has already been used; start again")
+	case errors.Is(err, errPairingExpired):
+		httpapi.Error(w, http.StatusGone, "pairing_expired", "the code expired; start again")
+	case err != nil:
+		s.authError(w, err)
+	case status == "pending":
+		httpapi.JSON(w, http.StatusOK, PairPending{Status: "pending", Interval: int(PairingInterval / time.Second)})
+	default:
+		s.log.Info("signed in", "user_id", u.ID, "session_id", t.SessionID, "method", MethodPairing)
+		s.writeTokens(w, t, false, u, "approved")
+	}
+}
+
+var errPairingExpired = errors.New("auth: pairing expired")

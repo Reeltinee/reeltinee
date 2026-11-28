@@ -1,0 +1,212 @@
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Item } from '../api/types';
+import { channelOrder, MINUTE } from '../lib/guide';
+import { forgetPrefs } from '../lib/prefs';
+import { json } from '../test/fakes';
+import { givePrefs } from '../test/prefs';
+import { Search } from './Search';
+
+const source = { id: 'src', name: 'Tuner', kind: 'hdhr' };
+const iso = (t: number) => new Date(t).toISOString();
+
+function stubSearch(items: Item[]) {
+  const fetch = vi.fn(async (_input: RequestInfo | URL) => json(200, { items }));
+  vi.stubGlobal('fetch', fetch);
+  return fetch;
+}
+
+/** A search whose answer changes on each call, the last one repeating. */
+function stubSearchSeq(...pages: Item[][]) {
+  let i = 0;
+  const fetch = vi.fn(async (_input: RequestInfo | URL) => {
+    const items = pages[Math.min(i, pages.length - 1)]!;
+    i++;
+    return json(200, { items });
+  });
+  vi.stubGlobal('fetch', fetch);
+  return fetch;
+}
+
+beforeEach(() => {
+  window.history.replaceState(null, '', '/search');
+  sessionStorage.clear();
+});
+afterEach(() => {
+  act(() => cleanup());
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe('Search', () => {
+  it('leaves out channels the person has hidden', async () => {
+    await givePrefs({ hidden_channels: ['src:c7'] });
+    try {
+      stubSearch([
+        { ref: 'src:c101', kind: 'channel', title: 'Channel One', number: 101, source },
+        { ref: 'src:c7', kind: 'channel', title: 'Bake TV', number: 7, source },
+      ]);
+      render(<Search query={new URLSearchParams('q=bake')} />);
+      await screen.findByRole('link', { name: /^101 Channel One/ });
+      expect(screen.queryByRole('link', { name: /Bake TV/ })).toBeNull();
+      expect(screen.getByRole('heading', { name: /Live TV \(1\)/ })).toBeTruthy();
+    } finally {
+      forgetPrefs();
+      localStorage.clear();
+    }
+  });
+
+  it('shows live channels as cards with what is on now, playing them as the guide does', async () => {
+    const now = Date.now();
+    const fetch = stubSearch([
+      {
+        ref: 'src:c101',
+        kind: 'channel',
+        title: 'Channel One',
+        number: 101,
+        source,
+        now: { start: iso(now - 15 * MINUTE), stop: iso(now + 45 * MINUTE), title: 'The Great Bake Off' },
+      },
+      { ref: 'src:c7', kind: 'channel', title: 'Bake TV', number: 7, source },
+      { ref: 'src:m1', kind: 'movie', title: 'Bake Off: The Film', source },
+    ]);
+    render(<Search query={new URLSearchParams('q=bake')} />);
+
+    const card = await screen.findByRole('link', { name: /^101 Channel One, The Great Bake Off, on now, play live/ });
+    expect(String(fetch.mock.calls[0]![0])).toContain('/api/v1/search?q=bake');
+    expect(screen.getByRole('heading', { name: /Live TV \(2\)/ })).toBeTruthy();
+    expect(card.textContent).toContain('The Great Bake Off');
+    const bar = card.querySelector('[role="progressbar"]')!;
+    expect(bar.getAttribute('aria-valuenow')).toBe('25');
+    // A channel with nothing on now has no program or bar.
+    const other = screen.getByRole('link', { name: '7 Bake TV, play live' });
+    expect(other.querySelector('[role="progressbar"]')).toBeNull();
+    expect(screen.getByText('Bake Off: The Film')).toBeTruthy();
+
+    fireEvent.click(card);
+    expect(window.location.pathname + window.location.search).toBe('/play/src%3Ac101?start=0&from=guide');
+    expect(channelOrder()).toEqual(['src:c101', 'src:c7']);
+  });
+
+  it('leaves out a programme that has ended', async () => {
+    const now = Date.now();
+    stubSearch([
+      {
+        ref: 'src:c1',
+        kind: 'channel',
+        title: 'Channel One',
+        number: 1,
+        source,
+        now: { start: iso(now - 60 * MINUTE), stop: iso(now - MINUTE), title: 'Over' },
+      },
+    ]);
+    render(<Search query={new URLSearchParams('q=1&kinds=channel')} />);
+    const card = await screen.findByRole('link', { name: '1 Channel One, play live' });
+    expect(card.textContent).not.toContain('Over');
+  });
+
+  describe('following the clock', () => {
+    const T0 = Date.UTC(2026, 10, 6, 10, 0);
+    let visibility: DocumentVisibilityState = 'visible';
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+      vi.setSystemTime(T0);
+      visibility = 'visible';
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    });
+
+    /** Lets fetches answer and the page render them (timeouts stay real). */
+    const settle = () =>
+      act(async () => {
+        for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+      });
+    const advance = async (ms: number) => {
+      act(() => {
+        vi.advanceTimersByTime(ms);
+      });
+      await settle();
+    };
+    const setVisibility = async (v: DocumentVisibilityState) => {
+      visibility = v;
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await settle();
+    };
+
+    const channel = (title: string, start: number, stop: number): Item => ({
+      ref: 'src:c1',
+      kind: 'channel',
+      title: 'Channel One',
+      number: 1,
+      source,
+      now: { start: iso(start), stop: iso(stop), title },
+    });
+
+    it('refetches after the programme on now ends and shows the next one', async () => {
+      const fetch = stubSearchSeq(
+        [channel('Old Show', T0 - 15 * MINUTE, T0 + MINUTE)],
+        [channel('New Show', T0 + MINUTE, T0 + 60 * MINUTE)],
+      );
+      render(<Search query={new URLSearchParams('q=bake')} />);
+      await settle();
+      expect(screen.getByText('Old Show')).toBeTruthy();
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      await advance(MINUTE);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(screen.getByText('New Show')).toBeTruthy();
+      expect(screen.queryByText('Old Show')).toBeNull();
+    });
+
+    it('does not refetch again while the server keeps returning the same ended programme', async () => {
+      const fetch = stubSearchSeq([channel('Ended', T0 - 15 * MINUTE, T0 + MINUTE)]);
+      render(<Search query={new URLSearchParams('q=bake')} />);
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      await advance(MINUTE);
+      expect(fetch).toHaveBeenCalledTimes(2);
+
+      await advance(10 * MINUTE);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not refetch when there is no live programme', async () => {
+      const fetch = stubSearch([{ ref: 'src:m1', kind: 'movie', title: 'A Movie', source }]);
+      render(<Search query={new URLSearchParams('q=bake&kinds=movie')} />);
+      await settle();
+      expect(screen.getByText('A Movie')).toBeTruthy();
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      await advance(120 * MINUTE);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('waits until the tab is visible to refetch a stop that passed while hidden', async () => {
+      const fetch = stubSearchSeq(
+        [channel('Old Show', T0 - 15 * MINUTE, T0 + MINUTE)],
+        [channel('New Show', T0 + MINUTE, T0 + 60 * MINUTE)],
+      );
+      render(<Search query={new URLSearchParams('q=bake')} />);
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      await setVisibility('hidden');
+      act(() => {
+        vi.advanceTimersByTime(10 * MINUTE);
+      });
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      await setVisibility('visible');
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(screen.getByText('New Show')).toBeTruthy();
+    });
+  });
+});

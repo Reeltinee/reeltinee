@@ -1,0 +1,4 @@
+# The context of ffmpeg/Dockerfile is the repository root; it needs only
+# ffmpeg/ (build.sh and check.sh).
+*
+!ffmpeg

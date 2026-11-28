@@ -1,0 +1,39 @@
+Reeltinee's new player (beta), which the server serves at /webgpu/
+
+The player is WebGPU Player (https://github.com/alchemyyy/WebGPU-Player), MIT License
+(WebGPU-Player.txt), at commit 0d97a0f with Reeltinee's changes in webgpu/engine.patch of
+Reeltinee's repository. Its libraries/ directory is built from that engine: the player's
+workers, audio-output-stage.wasm (MIT, alchemyyy) and dovi-rpu-parser.wasm (libdovi,
+the dolby_vision crate of https://github.com/quietvoid/dovi_tool, MIT, quietvoid, with
+the engine's patches); each carries its LICENSE.txt beside it.
+
+reeltinee-webgpu.js and the engine's workers bundle Mediabunny
+(https://github.com/Vanilagy/mediabunny) by Vanilagy, Mozilla Public License 2.0
+(Mediabunny-MPL-2.0.txt), at commit 271703a531bd57f08b5c46c90cfbe686ceb79c4f, modified by
+webgpu/mediabunny.patch of Reeltinee's repository (https://github.com/reeltinee/reeltinee).
+Its source is that commit with that patch applied, under the MPL 2.0; the patch is also
+published beside these files in the image ghcr.io/reeltinee/reeltinee-webgpu-player (/source/).
+
+wgpud/mpeg2.wasm, wgpud/hevc.wasm, wgpud/vc1.wasm, wgpud/mpeg4.wasm, wgpud/eac3.wasm,
+wgpud/truehd.wasm, wgpud/dts.wasm and wgpud/wma.wasm are decoder packages of the webgpu-player-decoders release v0.1.1
+(https://github.com/alchemyyy/webgpu-player-decoders/releases/tag/v0.1.1), MIT License,
+Copyright (c) 2026 iZack (webgpu-player-decoders.txt).
+eac3.wasm contains FFmpeg's AC-3 and E-AC-3 decoders, and truehd.wasm FFmpeg's MLP and
+TrueHD decoder and that package's port of it, and wma.wasm FFmpeg's WMA decoders,
+LGPL-2.1-or-later (FFmpeg-COPYING.LGPLv2.1).
+dts.wasm contains libdcadec (https://github.com/foo86/dcadec) by foo86, LGPL-2.1-or-later
+(libdcadec-COPYING.LGPLv2.1). Their corresponding source is in that release:
+ffmpeg-a59498db085e3d635532397128550141ab87408a.tar.gz,
+dcadec-b93deed1a231dd6dd7e39b9fe7d2abe05aa00158.tar.gz and
+webgpu-player-decoders-672c83e67ce2.tar.gz, which Reeltinee also publishes beside these files
+in the image ghcr.io/reeltinee/reeltinee-webgpu-player (/source/). You may replace eac3.wasm, truehd.wasm,
+wma.wasm or dts.wasm with your own build of that source; the player loads each as a separate file.
+To run a replacement in Reeltinee's server, put it in wgpud/ of these files, unpack them into
+web/public/webgpu/ of Reeltinee's source, and either build the image (server/Dockerfile) or build
+the web app (web/) and serve it with REELTINEE_WEB_DIR (server/README.md).
+
+eac3.wasm and truehd.wasm render Dolby Atmos objects binaurally with head-related impulse
+responses from Bill Gardner and Keith Martin, "HRTF Measurements of a KEMAR Dummy-Head
+Microphone", MIT Media Lab, 1994 (https://sound.media.mit.edu/resources/KEMAR.html),
+Copyright 1994 by the MIT Media Laboratory, provided free with no restrictions on use
+provided the authors are cited.

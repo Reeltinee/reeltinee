@@ -1,0 +1,286 @@
+// A small typed fetch wrapper for /api/v1, in cookie mode.
+//
+// - The server sets HttpOnly access and refresh cookies; this code never
+//   sees a token.
+// - Every request that changes something sends X-Reeltinee-CSRF: 1, which the
+//   server requires of cookie-authenticated unsafe requests.
+// - A 401 tries one refresh (POST /auth/refresh) and retries the request
+//   once; if that fails too, onUnauthorized runs (the app sends the person
+//   to the sign-in page).
+// - Errors come back as {"error": {"code", "message"}} and are thrown as
+//   ApiError.
+
+import type { Me, TokenResponse } from './types';
+
+export const API = '/api/v1';
+export const CSRF_HEADER = 'X-Reeltinee-CSRF';
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** The message to show a person for any error. */
+export function errorMessage(err: unknown): string {
+  if (err instanceof ApiError) return memberMessage(err);
+  // fetch rejects with a TypeError when the network or the server is gone.
+  if (err instanceof TypeError) return UNREACHABLE;
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+const UNREACHABLE = "Reeltinee's server can't be reached. Check the connection and try again.";
+
+/**
+ * An API error in words for the person in front of it. The server's own
+ * message is kept when it says something; its bare "internal error" and
+ * "not found", and a proxy's page in place of an answer (502, 503, 504),
+ * become a sentence that says what happened.
+ */
+function memberMessage(e: ApiError): string {
+  const generic = e.code.startsWith('http_') || e.message === 'internal error' || e.message === 'not found';
+  if (!generic) return e.message;
+  if (e.status === 502 || e.status === 503 || e.status === 504) return "Reeltinee's server isn't answering right now. Try again in a moment.";
+  if (e.status >= 500) return 'Something went wrong on the server. Try again in a moment.';
+  if (e.status === 404) return "This isn't here. It may have been removed from its library.";
+  return e.message;
+}
+
+type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+
+export interface RequestOptions {
+  /** JSON body; sent with Content-Type: application/json. */
+  body?: unknown;
+  query?: Record<string, string | number | undefined | null>;
+  signal?: AbortSignal;
+  /** Let the request outlive the page (fetch keepalive), for a last report on close. */
+  keepalive?: boolean;
+  /** Don't try a refresh, or call onUnauthorized, on 401 (sign-in, refresh, logout). */
+  noAuthRetry?: boolean;
+}
+
+export interface ClientOptions {
+  fetch?: typeof fetch;
+  /** Runs when the session is gone for good (refresh failed). */
+  onUnauthorized?: () => void;
+}
+
+/** Codes of a 401 that a refresh may cure. */
+const REFRESHABLE = new Set(['invalid_token', 'unauthenticated']);
+
+export class Client {
+  private readonly fetchFn: typeof fetch;
+  onUnauthorized: () => void;
+  private refreshing: Promise<boolean> | null = null;
+  private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(opts: ClientOptions = {}) {
+    this.fetchFn = opts.fetch ?? ((input, init) => fetch(input, init));
+    this.onUnauthorized = opts.onUnauthorized ?? (() => {});
+  }
+
+  get<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+    return this.request<T>('GET', path, opts);
+  }
+  post<T>(path: string, body?: unknown, opts: RequestOptions = {}): Promise<T> {
+    return this.request<T>('POST', path, { ...opts, body });
+  }
+  put<T>(path: string, body?: unknown, opts: RequestOptions = {}): Promise<T> {
+    return this.request<T>('PUT', path, { ...opts, body });
+  }
+  patch<T>(path: string, body?: unknown, opts: RequestOptions = {}): Promise<T> {
+    return this.request<T>('PATCH', path, { ...opts, body });
+  }
+  delete<T = void>(path: string, opts: RequestOptions = {}): Promise<T> {
+    return this.request<T>('DELETE', path, opts);
+  }
+
+  /**
+   * GETs a URL the server handed out (a signed media URL, already absolute
+   * on this origin) as text, such as a WebVTT subtitle file.
+   */
+  async text(href: string, signal?: AbortSignal): Promise<string> {
+    const res = await this.fetchFn(href, { method: 'GET', credentials: 'same-origin', signal });
+    if (!res.ok) throw new ApiError(res.status, 'http_' + res.status, `The server answered ${res.status}.`);
+    return res.text();
+  }
+
+  /**
+   * GETs a file the server writes as it goes (a WebVTT subtitle read from
+   * a film), handing onText the body so far each time more arrives.
+   */
+  async readText(href: string, onText: (soFar: string) => void, signal?: AbortSignal): Promise<void> {
+    const res = await this.fetchFn(href, { method: 'GET', credentials: 'same-origin', signal });
+    if (!res.ok) throw new ApiError(res.status, 'http_' + res.status, `The server answered ${res.status}.`);
+    const reader = res.body?.getReader();
+    if (!reader) {
+      onText(await res.text());
+      return;
+    }
+    const dec = new TextDecoder();
+    let text = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += dec.decode(value, { stream: true });
+      onText(text);
+    }
+    text += dec.decode();
+    onText(text);
+  }
+
+  async request<T>(method: Method, path: string, opts: RequestOptions = {}): Promise<T> {
+    let res = await this.send(method, path, opts);
+    if (res.status === 401 && !opts.noAuthRetry) {
+      const code = await peekCode(res);
+      if (REFRESHABLE.has(code) && (await this.refresh())) {
+        res = await this.send(method, path, opts);
+      }
+      if (res.status === 401) {
+        this.onUnauthorized();
+      }
+    }
+    return parse<T>(res);
+  }
+
+  private send(method: Method, path: string, opts: RequestOptions): Promise<Response> {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (method !== 'GET') headers[CSRF_HEADER] = '1';
+    let body: string | undefined;
+    if (opts.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(opts.body);
+    }
+    return this.fetchFn(url(path, opts.query), {
+      method,
+      headers,
+      body,
+      credentials: 'same-origin',
+      signal: opts.signal,
+      ...(opts.keepalive ? { keepalive: true } : {}),
+    });
+  }
+
+  /**
+   * Swaps the refresh cookie for new tokens. Concurrent callers share one
+   * request. Resolves false when there is no session to refresh.
+   */
+  refresh(): Promise<boolean> {
+    if (!this.refreshing) {
+      this.refreshing = this.send('POST', '/auth/refresh', {})
+        .then(async (res) => {
+          if (!res.ok) return false;
+          const t = (await res.json()) as TokenResponse;
+          this.scheduleRefresh(t.expires_in);
+          return true;
+        })
+        .catch(() => false)
+        .finally(() => {
+          this.refreshing = null;
+        });
+    }
+    return this.refreshing;
+  }
+
+  /**
+   * Refreshes a little before the access cookie expires, so images (which
+   * can't retry) and requests keep working while the app is open.
+   */
+  scheduleRefresh(expiresIn: number): void {
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
+    if (!(expiresIn > 0)) return;
+    const ms = Math.max(10, expiresIn * 0.8) * 1000;
+    this.refreshTimer = setTimeout(() => {
+      void this.refresh();
+    }, ms);
+  }
+
+  stopRefreshing(): void {
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
+  }
+
+  // Sign-in
+
+  async login(username: string, password: string): Promise<Me | undefined> {
+    const t = await this.post<TokenResponse>(
+      '/auth/login',
+      { username, password, cookie: true, device_name: deviceName(), device_kind: 'web' },
+      { noAuthRetry: true },
+    );
+    this.scheduleRefresh(t.expires_in);
+    return t.user;
+  }
+
+  async logout(): Promise<void> {
+    this.stopRefreshing();
+    await this.post('/auth/logout', undefined, { noAuthRetry: true });
+  }
+}
+
+/** Builds /api/v1 + path + query, leaving out empty query values. */
+export function url(path: string, query?: RequestOptions['query']): string {
+  let u = API + path;
+  if (query) {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(query)) {
+      if (v !== undefined && v !== null && v !== '') q.set(k, String(v));
+    }
+    const s = q.toString();
+    if (s) u += (u.includes('?') ? '&' : '?') + s;
+  }
+  return u;
+}
+
+async function peekCode(res: Response): Promise<string> {
+  try {
+    const b = (await res.clone().json()) as { error?: { code?: string } };
+    return b.error?.code ?? '';
+  } catch {
+    return '';
+  }
+}
+
+async function parse<T>(res: Response): Promise<T> {
+  if (res.status === 204 || res.status === 202) return undefined as T;
+  const text = await res.text();
+  let body: unknown;
+  try {
+    body = text ? JSON.parse(text) : undefined;
+  } catch {
+    body = undefined;
+  }
+  if (!res.ok) {
+    const e = (body as { error?: { code?: string; message?: string } } | undefined)?.error;
+    throw new ApiError(
+      res.status,
+      e?.code ?? 'http_' + res.status,
+      e?.message ?? `The server answered ${res.status}${res.statusText ? ' ' + res.statusText : ''}.`,
+    );
+  }
+  return body as T;
+}
+
+function deviceName(): string {
+  const ua = navigator.userAgent;
+  const browser = /Firefox\//.test(ua)
+    ? 'Firefox'
+    : /Edg\//.test(ua)
+      ? 'Edge'
+      : /Chrome\//.test(ua)
+        ? 'Chrome'
+        : /Safari\//.test(ua)
+          ? 'Safari'
+          : 'Browser';
+  return `${browser} (web)`;
+}
+
+/** The app's one client. */
+export const api = new Client();

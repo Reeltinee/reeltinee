@@ -1,0 +1,23 @@
+//go:build !seerr
+
+package api
+
+import (
+	"net/http"
+
+	"github.com/reeltinee/reeltinee/internal/source"
+)
+
+// Without the seerr build tag there is no "Keep in the library" (keep.go): no routes, and no title offers it.
+
+// keepBuilt says this build has Keep.
+const keepBuilt = false
+
+// Keeper stands in for seerr.Client; Options.Seerr is always nil.
+type Keeper struct{}
+
+func (s *Service) registerKeep(func(string, http.HandlerFunc)) {}
+
+func (s *Service) keepOffered(*http.Request, *access, visible, source.Ref, source.Item) bool {
+	return false
+}

@@ -1,0 +1,63 @@
+{
+  "$comment": "Reeltinee design tokens. Apps are dark-only (owner, 2026-11-25). 'light' is for web pages and marketing only. Contrast checked by tools/contrast.py; see UI-MOTIF.md.",
+  "brand": {
+    "coral": "#D94A3A",
+    "cream": "#F7E9DB",
+    "teal": "#0E7C7B",
+    "deepTeal": "#15484A",
+    "gold": "#F6B347",
+    "plum": "#5A2A6C"
+  },
+  "themes": {
+    "midCenturyModern": {
+      "default": true,
+      "background": "#102B2D",
+      "surface": "#15484A",
+      "surfaceRaised": "#1D5A5C",
+      "text": "#F7E9DB",
+      "textMuted": "#B6D1CE",
+      "accentText": "#F49A85",
+      "action": "#E9705C",
+      "actionText": "#102B2D",
+      "progress": "#F49A85",
+      "highlight": "#F6B347",
+      "focus": "#F7E9DB",
+      "live": "#E9705C",
+      "liveText": "#102B2D"
+    },
+    "sunsetMatinee": {
+      "background": "#201521",
+      "surface": "#36243D",
+      "surfaceRaised": "#4A3152",
+      "text": "#F6E8D6",
+      "textMuted": "#D5BCCF",
+      "accentText": "#F6B347",
+      "action": "#F6B347",
+      "actionText": "#201521",
+      "progress": "#F6B347",
+      "highlight": "#F6B347",
+      "focus": "#F6E8D6",
+      "live": "#F6B347",
+      "liveText": "#201521"
+    }
+  },
+  "light": {
+    "$comment": "Web and marketing only, not the apps.",
+    "background": "#F7E9DB",
+    "surface": "#FFFFFF",
+    "text": "#102B2D",
+    "textMuted": "#3F5F60",
+    "accentText": "#A9362A",
+    "action": "#A9362A",
+    "actionText": "#FFFFFF",
+    "focus": "#0E7C7B"
+  },
+  "type": {
+    "display": {"family": "Barlow Condensed", "weights": [500, 600, 700], "licence": "OFL-1.1"},
+    "ui": {"family": "DM Sans", "weights": [400, 500, 700], "licence": "OFL-1.1"},
+    "logo": {"family": "Lobster Two", "licence": "OFL-1.1", "note": "outlined inside the logo artwork only; never set live text in it"}
+  },
+  "space": {"xxs": 4, "xs": 8, "s": 12, "m": 16, "l": 24, "xl": 32, "xxl": 48, "tvGutter": 90, "tvShelfGap": 48},
+  "radius": {"chip": 999, "button": 14, "card": 12, "poster": 10, "sheet": 24, "tvCard": 16, "tvFocusRing": 24, "icon": "OS mask"},
+  "focus": {"tvScale": 1.1, "tvRingWidth": 5, "tvRingGap": 7, "iosRingWidth": 2.5}
+}

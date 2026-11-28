@@ -1,0 +1,187 @@
+package catalog
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/reeltinee/reeltinee/internal/source"
+)
+
+// raceEnabled is set under -race, where timings mean nothing and a large
+// catalog takes minutes.
+var raceEnabled bool
+
+// bigCatalog is an Xtream-like source of n items (60% films, 10% series,
+// 30% channels, in 200 categories; one film in five has a TMDB ID) and a
+// Jellyfin-like library of n/10 films, a third of them also in the IPTV
+// source by TMDB ID and a third by title and year.
+func bigCatalog(n int) (x, j source.Catalog) {
+	base := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range n {
+		it := source.Item{
+			ID:       strconv.Itoa(i),
+			Title:    fmt.Sprintf("EN - Film %d", i),
+			Category: strconv.Itoa(i % 200),
+			Added:    base.Add(time.Duration(i) * time.Minute),
+			Rating:   float64(i%100) / 10,
+			Image:    fmt.Sprintf("http://provider.example/images/%d.jpg", i),
+		}
+		switch i % 10 {
+		case 0:
+			it.Kind = source.KindSeries
+		case 1, 2, 3:
+			it.Kind = source.KindChannel
+			it.Number = float64(i)
+			it.EPGID = fmt.Sprintf("ch%d.example", i)
+		default:
+			it.Kind = source.KindMovie
+			it.Year = 1950 + i%75
+			if i%5 == 4 {
+				it.ProviderIDs = source.ProviderIDs{"tmdb": strconv.Itoa(i)}
+			}
+		}
+		x.Items = append(x.Items, it)
+	}
+	for i := range 200 {
+		for _, k := range []source.ItemKind{source.KindMovie, source.KindSeries, source.KindChannel} {
+			x.Categories = append(x.Categories, source.Category{ID: strconv.Itoa(i), Kind: k, Name: fmt.Sprintf("Category %d", i)})
+		}
+	}
+	for i := range n / 10 {
+		m := source.Item{ID: fmt.Sprintf("j%d", i), Kind: source.KindMovie, Title: fmt.Sprintf("Library Film %d", i), Year: 2000 + i%25,
+			ProviderIDs: source.ProviderIDs{"tmdb": fmt.Sprintf("lib%d", i), "imdb": fmt.Sprintf("tt%d", i)}}
+		switch i % 3 {
+		case 0: // the IPTV film i*10+4 by TMDB ID
+			src := x.Items[i*10+4]
+			m.Title, m.Year, m.ProviderIDs["tmdb"] = src.Title[5:], src.Year, src.ProviderIDs["tmdb"]
+		case 1: // the IPTV film i*10+5, which has no IDs, by title and year
+			src := x.Items[i*10+5]
+			m.Title, m.Year = src.Title[5:], src.Year
+		}
+		j.Items = append(j.Items, m)
+	}
+	return x, j
+}
+
+func timeIt(n int, f func()) time.Duration {
+	ds := make([]time.Duration, n)
+	for i := range ds {
+		start := time.Now()
+		f()
+		ds[i] = time.Since(start)
+	}
+	slices.Sort(ds)
+	return ds[n/2]
+}
+
+// TestLargeCatalog indexes 50,000 IPTV items and 5,000 library films and
+// times index runs and page queries.
+func TestLargeCatalog(t *testing.T) {
+	if testing.Short() || raceEnabled {
+		t.Skip("large catalog: not under -short or -race")
+	}
+	const n = 50000
+	ctx := context.Background()
+	xc, jc := bigCatalog(n)
+	x, j := xtream("x"), jellyfin("j")
+	x.set("", xc)
+	j.set("", jc)
+	c, _ := setup(t, x, j)
+
+	start := time.Now()
+	mustIndex(t, c, x)
+	first := time.Since(start)
+	start = time.Now()
+	mustIndex(t, c, j, View{Key: "v"})
+	library := time.Since(start)
+	start = time.Now()
+	mustIndex(t, c, x)
+	unchanged := time.Since(start)
+	for i := range xc.Items {
+		if i%100 == 0 {
+			xc.Items[i].Title += " (HD)"
+		}
+	}
+	x.set("", xc)
+	start = time.Now()
+	mustIndex(t, c, x)
+	onePercent := time.Since(start)
+	t.Logf("index %d IPTV items: first %v, unchanged %v, 1%% changed %v; %d library films %v",
+		n, first, unchanged, onePercent, n/10, library)
+
+	a := Access{Scopes: []Scope{{"x", ""}, {"j", "v"}}}
+	page := func(o ListOptions) Page {
+		o.Access = a
+		p, err := c.Movies(ctx, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	p := page(ListOptions{})
+	if len(p.Items) != 50 {
+		t.Fatalf("first page %d items", len(p.Items))
+	}
+	deep := ListOptions{}
+	for range 200 {
+		deep.Cursor = page(deep).Next
+	}
+	var merged int
+	for _, e := range listAll(t, c, source.KindMovie, ListOptions{Access: a, Limit: 500}) {
+		if len(e.AlsoIn) > 0 {
+			merged++
+		}
+	}
+	if want := 2 * (n / 10) / 3; merged < want-2 || merged > want+2 {
+		t.Errorf("%d films merged, want about %d", merged, want)
+	}
+	timings := []struct {
+		name string
+		f    func()
+	}{
+		{"first page by title", func() { page(ListOptions{}) }},
+		{"page 200 by title", func() { page(deep) }},
+		{"first page by added", func() { page(ListOptions{Sort: SortAdded}) }},
+		{"first page by rating", func() { page(ListOptions{Sort: SortRating}) }},
+		{"category page", func() { page(ListOptions{Category: CategoryRef{"x", "7"}, Sort: SortYear}) }},
+		{"channels by number", func() {
+			if _, err := c.Channels(ctx, ListOptions{Access: a}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"search \"film 123\"", func() {
+			if _, err := c.Search(ctx, "film 123", a, nil, 20); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"search \"f\"", func() {
+			if _, err := c.Search(ctx, "f", a, nil, 20); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"get", func() {
+			if _, err := c.Get(ctx, a, ItemKey{"j", "v", "j3"}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"categories", func() {
+			if _, err := c.Categories(ctx, a.Scopes, source.KindMovie); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tm := range timings {
+		d := timeIt(15, tm.f)
+		t.Logf("%-22s %v", tm.name, d)
+		if d > 100*time.Millisecond {
+			t.Errorf("%s took %v", tm.name, d)
+		}
+	}
+	if first > time.Minute {
+		t.Errorf("indexing took %v", first)
+	}
+}

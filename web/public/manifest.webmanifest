@@ -1,0 +1,21 @@
+{
+  "name": "Reeltinee",
+  "short_name": "Reeltinee",
+  "description": "Every day's a matinee: live TV, films and series from your own server",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#102B2D",
+  "theme_color": "#102B2D",
+  "categories": ["entertainment"],
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Live TV", "url": "/channels" },
+    { "name": "Search", "url": "/search" }
+  ]
+}

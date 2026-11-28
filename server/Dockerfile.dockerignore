@@ -1,0 +1,10 @@
+# The context of server/Dockerfile is the repository root (it builds web/
+# too). Send only these.
+*
+!server
+!web
+!LICENSE
+!ACKNOWLEDGEMENTS.md
+web/node_modules
+web/dist
+server/internal/webui/dist/assets

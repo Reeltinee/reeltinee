@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reeltinee</title>
+</head>
+<body>
+<h1>Reeltinee</h1>
+<p>This server was built without its web app. The API is at <a href="/api/v1/server">/api/v1/server</a>.</p>
+<p>To include the web app, build <code>web/</code> (<code>npm ci &amp;&amp; npm run build</code>) and copy
+<code>web/dist</code> to <code>server/internal/webui/dist</code> before <code>go build</code>, as
+<code>server/Dockerfile</code> does; or set <code>REELTINEE_WEB_DIR</code> to a built <code>dist</code> directory.</p>
+</body>
+</html>

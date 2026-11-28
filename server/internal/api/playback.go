@@ -1,0 +1,2416 @@
+package api
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode"
+
+	"github.com/reeltinee/reeltinee/internal/auth"
+	"github.com/reeltinee/reeltinee/internal/httpapi"
+	"github.com/reeltinee/reeltinee/internal/id"
+	"github.com/reeltinee/reeltinee/internal/playback"
+	"github.com/reeltinee/reeltinee/internal/source"
+)
+
+// Playback.
+//
+// POST /api/v1/playback resolves an item as the caller may see it, opens
+// it at its source as them, probes it (through the relay, see relay.go),
+// decides with their device profile how to play it, and answers with a
+// ticket: one URL on this server, signed for the ticket and its user.
+//
+//   - direct: /api/v1/playback/{id}/file streams the source through its
+//     stream client, with Range, forwarding none of the caller's headers
+//     but Range and If-Range. The device never sees the upstream URL.
+//   - remux, transcode: /api/v1/playback/{id}/master.m3u8, from an FFmpeg
+//     session (the ticket's ID is the session's).
+//   - a channel's ticket asked for with raw: also /api/v1/playback/{id}/raw.m3u8,
+//     the channel's MPEG-TS as the source sends it, and .../probe?kind=,
+//     ffprobe's answers about it, for the web app's new player (see
+//     playback.ServeRaw). Only that ticket's URLs reach them, though its
+//     session may be shared.
+//
+// Media URLs carry ?exp=&sig=, an HMAC over (ticket, user, file name,
+// expiry) with a key derived from the server key, so players that can't
+// send a cookie or a header (hls.js segment loads, AVPlayer, a Chromecast)
+// can fetch them; the URL names no user. Playlists sign every name in
+// them as they are served. A request with no signature must be signed in
+// instead (cookie or bearer token). Either way the ticket must be the
+// caller's, and its user enabled and the sign-in it was made in still
+// current: anything else is 404. Ending the ticket (DELETE, the session
+// going idle, an admin) ends its URLs too, and so does the user being
+// disabled, signed out of that sign-in, or no longer allowed the source:
+// that is checked every sweep, at once after an admin changes sources,
+// groups or policies, and in full every minute (OIDC group changes).
+// Every media response is a sandboxed, nosniff media type (see
+// copyMediaHeaders), never a page.
+//
+// Limits: a direct ticket counts toward REELTINEE_MAX_SESSIONS and
+// REELTINEE_MAX_SESSIONS_PER_USER like a session (a user at their limit loses
+// their oldest play, and a user refused at REELTINEE_MAX_SESSIONS their own
+// silent direct tickets first: see yieldDirect); a user has at most
+// maxProbesPerUser plays being
+// probed at once, and a direct ticket at most maxDirectReads reads of
+// its file.
+//
+// Progress reports are written at most every progressEvery per ticket,
+// and the last one when the ticket ends: to the source's ProgressTracker
+// for a per-user source that declares one (Jellyfin, Emby), otherwise to
+// Reeltinee's own watch state. Either way 95% played counts as played.
+
+// Playback is what the API plays with. A nil Manager or Prober means
+// playback is unavailable (no FFmpeg): POST /playback answers 503.
+//
+// The limit fields are the environment's values, set before serving and
+// not changed after: Limits gives the ones in force, which an admin may
+// have changed since (SetLimits; see server_settings.go).
+type Playback struct {
+	Manager *playback.Manager
+	Prober  *playback.Prober
+	Relay   *Relay
+	// MaxHeight is the server's limit on picture height; 0 for none.
+	MaxHeight int
+	// MaxHeightAppliesTo is what MaxHeight limits: "conversions" (or
+	// empty), only what a conversion writes; "all", every play
+	// (playback.DecideOptions.MaxHeightAll).
+	MaxHeightAppliesTo string
+	// PreferStreamed plays a streamed copy the device plays without a
+	// video conversion rather than converting the owned copy
+	// (REELTINEE_PREFER_STREAMED; see prefer.go).
+	PreferStreamed bool
+	// Passthrough relays a channel's HLS with no FFmpeg when the device
+	// plays it as it is (REELTINEE_PASSTHROUGH; see passable). Off, every
+	// channel is converted or remuxed by FFmpeg.
+	Passthrough bool
+	// SubtitleLanguages are the only subtitle languages offered; all if
+	// empty (playback.DecideOptions.SubtitleLanguages).
+	SubtitleLanguages []string
+	// MaxSessions counts direct plays and sessions (a shared live session
+	// once); MaxPerUser counts a user's tickets, direct ones included
+	// (see admit.go). 0 for none.
+	MaxSessions, MaxPerUser int
+	// MaxTranscodes is the limit the Manager was made with
+	// (playback.Config.MaxTranscodes); 0 for none.
+	MaxTranscodes int
+
+	// limits is what SetLimits last stored; nil until it is called.
+	limits atomic.Pointer[PlaybackLimits]
+}
+
+// PlaybackLimits are the playback options an admin can change while the
+// server runs; 0, or no languages, for no limit. A value is a snapshot:
+// don't change its SubtitleLanguages.
+type PlaybackLimits struct {
+	// MaxTranscodes is how many sessions may encode video at once
+	// (playback.Config.MaxTranscodes).
+	MaxTranscodes int
+	// MaxSessions, MaxPerUser, MaxHeight, MaxHeightAppliesTo,
+	// PreferStreamed, Passthrough and SubtitleLanguages are as in
+	// Playback.
+	MaxSessions, MaxPerUser int
+	MaxHeight               int
+	MaxHeightAppliesTo      string
+	PreferStreamed          bool
+	Passthrough             bool
+	SubtitleLanguages       []string
+}
+
+// The values of MaxHeightAppliesTo (REELTINEE_MAX_HEIGHT_APPLIES_TO); empty
+// is maxHeightConversions.
+const (
+	maxHeightConversions = "conversions"
+	maxHeightAll         = "all"
+)
+
+// decideOptions are the server's part of a play's playback.DecideOptions
+// under l: the height limit, what it applies to, and the subtitle
+// languages. Every decision (a play, a channel, catch-up, ranking
+// versions) starts from them, so the limit holds the same everywhere.
+func (l PlaybackLimits) decideOptions() playback.DecideOptions {
+	return playback.DecideOptions{MaxHeight: l.MaxHeight, MaxHeightAll: l.MaxHeightAppliesTo == maxHeightAll,
+		SubtitleLanguages: l.SubtitleLanguages}
+}
+
+// Defaults are the environment's limits: p's fields.
+func (p *Playback) Defaults() PlaybackLimits {
+	return PlaybackLimits{MaxTranscodes: p.MaxTranscodes, MaxSessions: p.MaxSessions, MaxPerUser: p.MaxPerUser,
+		MaxHeight: p.MaxHeight, MaxHeightAppliesTo: p.MaxHeightAppliesTo, PreferStreamed: p.PreferStreamed,
+		Passthrough: p.Passthrough, SubtitleLanguages: p.SubtitleLanguages}
+}
+
+// Limits are the limits in force: what SetLimits last stored, or Defaults.
+// A request reads them once and uses that view throughout.
+func (p *Playback) Limits() PlaybackLimits {
+	if l := p.limits.Load(); l != nil {
+		return *l
+	}
+	return p.Defaults()
+}
+
+// SetLimits puts l in force for the plays that start from now on, and
+// tells the Manager its MaxTranscodes. Plays already running are not
+// ended.
+func (p *Playback) SetLimits(l PlaybackLimits) {
+	l.SubtitleLanguages = slices.Clone(l.SubtitleLanguages)
+	p.limits.Store(&l)
+	if p.Manager != nil {
+		p.Manager.SetMaxTranscodes(l.MaxTranscodes)
+	}
+}
+
+const (
+	// progressEvery is the most often a ticket's progress is written.
+	progressEvery = 10 * time.Second
+	// directIdle ends a direct ticket nobody has requested its file or
+	// reported progress on for this long. It can't be much shorter: a
+	// paused player in the background reports nothing (iOS suspends the
+	// app and Safari's timers, Chrome runs a hidden tab's timers once a
+	// minute, and a paused Chromecast whose sender has gone reads
+	// nothing), and the web player's direct play doesn't recover from a
+	// ticket ended under it. The same user's next play ends such a ticket
+	// sooner when the server is full (see yieldDirect).
+	directIdle = 30 * time.Minute
+	// directUnused ends a direct ticket that nothing has ever used: no
+	// file request, media request or progress report since it was made.
+	// Every player reads the file at once; this is a player that died or
+	// gave up before it started.
+	directUnused = 2 * time.Minute
+	// sweepEvery is how often ended sessions and idle tickets are cleared.
+	sweepEvery = 15 * time.Second
+	// playedShare is the share of an item after which it counts as played.
+	playedShare = 0.95
+	// recheckEvery is how often every ticket's access is checked in full.
+	recheckEvery = time.Minute
+	// maxProbesPerUser bounds a user's plays being probed at once.
+	maxProbesPerUser = 2
+	// maxDirectReads bounds a direct ticket's reads of its file at once.
+	maxDirectReads = 4
+)
+
+// shutdownFlush bounds writing every ticket's last position at shutdown,
+// inside the server's 30-second budget for background work.
+var shutdownFlush = 15 * time.Second
+
+// mediaURLTTL is how long a signed media URL is good for: the rest of
+// the item and an hour, between one and twelve hours. Players fetch a
+// finished HLS playlist once and its segments for as long as the item
+// plays, and a direct file for as long as it plays, so the expiry can't
+// be minutes; what ends a leaked URL early is the ticket ending.
+func mediaURLTTL(remaining time.Duration) time.Duration {
+	return min(max(remaining+time.Hour, time.Hour), 12*time.Hour)
+}
+
+// mediaSigner signs media URLs.
+type mediaSigner struct{ key []byte }
+
+func newMediaSigner(master []byte) (*mediaSigner, error) {
+	// "klieg": the name before the rename; changing it would void signed URLs.
+	k, err := hkdf.Key(sha256.New, master, nil, "klieg api media urls v1", 32)
+	if err != nil {
+		return nil, err
+	}
+	return &mediaSigner{key: k}, nil
+}
+
+func (m *mediaSigner) mac(ticketID, userID, name string, exp int64) string {
+	h := hmac.New(sha256.New, m.key)
+	h.Write([]byte(ticketID + "\x00" + userID + "\x00" + name + "\x00" + strconv.FormatInt(exp, 10)))
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil)[:16])
+}
+
+// query is the signature for name, as a query string.
+func (m *mediaSigner) query(ticketID, userID, name string, exp time.Time) string {
+	e := exp.Unix()
+	return "exp=" + strconv.FormatInt(e, 10) + "&sig=" + m.mac(ticketID, userID, name, e)
+}
+
+// verify checks a signature in constant time, and its expiry.
+func (m *mediaSigner) verify(ticketID, userID, name, exp, sig string, now time.Time) bool {
+	e, err := strconv.ParseInt(exp, 10, 64)
+	if err != nil || now.Unix() > e {
+		return false
+	}
+	return hmac.Equal([]byte(sig), []byte(m.mac(ticketID, userID, name, e)))
+}
+
+// ticket is one play: a session for remux and transcode, or a direct
+// play of the source through this server.
+type ticket struct {
+	id     string
+	userID string
+	// sessionID is the sign-in the ticket was made in.
+	sessionID string
+	ref       source.Ref
+	src       visible
+	title     string
+	method    playback.Method
+	reasons   []string
+	duration  time.Duration
+	start     time.Duration
+	// startAt is where the request asked to start, in this copy's time
+	// (carriedStart); start is where the session starts, a keyframe at
+	// or before it.
+	startAt time.Duration
+	started time.Time
+	// live is a channel: its session is shared with the channel's other
+	// viewers (see live.go), and nothing is written to watch state.
+	live bool
+	// raw: the channel's raw ingest is served to this ticket, or, on a
+	// direct ticket, the new player plays its file (see newPlayerVOD), or
+	// (copied) a catch-up program's copy session is (see catchup.go).
+	raw bool
+	// copied: the ticket's session is a copy session (playback.StartRequest.Copy),
+	// which has no HLS but its raw ingest: url is raw_url.
+	copied bool
+	// programme is the past program a catch-up ticket plays (see
+	// catchup.go); nothing is written to watch state for it either.
+	programme *Programme
+	// trailer is a trailer's ticket: nor for it.
+	trailer bool
+	// versions are the item's versions, if it has several.
+	versions []MediaVersion
+	// streamed: it plays a streamed copy of the owned item (streamed.go);
+	// preferred: one the server chose to avoid a conversion (prefer.go).
+	streamed, preferred bool
+	// runtime is the item's own length when the ticket plays a streamed
+	// copy of it: positions reported in the copy are written to watch
+	// state in the item's time (savedPosition). 0 for the item's own.
+	runtime time.Duration
+	// segments are the item's intro, recap, preview and credits, as its
+	// source knows them.
+	segments []Segment
+
+	session *playback.Session // remux, transcode
+	direct  source.Stream     // direct
+	client  *http.Client      // direct
+	revoke  func()            // the relay token, if any
+	// relayed and token are a raw direct ticket's stream through the
+	// relay, which its probes and subtitle reads take (as a session's
+	// FFmpeg does), and the relay token to keep out of logs.
+	relayed source.Stream
+	token   string
+	// textSubs are the text subtitle streams a raw direct ticket reads
+	// as WebVTT, their cue times less subOrigin (see
+	// playback.SubtitleArgs).
+	textSubs  []int
+	subOrigin time.Duration
+	// probeMu serializes a raw direct ticket's probes; probes keeps each
+	// kind's answer. subCancel ends its subtitle read in flight, if any:
+	// one runs at a time.
+	probeMu   sync.Mutex
+	probes    map[string][]byte
+	subCancel context.CancelFunc
+	// ctx ends when the ticket does; direct file reads use it.
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	// delivered counts media served: segments of a session, bytes of a
+	// direct play (see quietEnd).
+	delivered atomic.Int64
+
+	mu         sync.Mutex
+	lastActive time.Time
+	used       bool // a request or report has come since it was made
+	reads      int  // direct reads in flight
+	position   time.Duration
+	paused     bool
+	reported   bool      // a position has been reported
+	dirty      bool      // ...and not yet written
+	written    time.Time // last write
+	ended      bool
+}
+
+func (t *ticket) touch() {
+	t.mu.Lock()
+	t.lastActive, t.used = time.Now(), true
+	t.mu.Unlock()
+	if t.session != nil {
+		t.session.Touch()
+	}
+}
+
+// enter starts a direct read, if fewer than maxDirectReads are running.
+func (t *ticket) enter() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.reads >= maxDirectReads {
+		return false
+	}
+	t.reads++
+	t.lastActive, t.used = time.Now(), true
+	return true
+}
+
+// leave ends a direct read.
+func (t *ticket) leave() {
+	t.mu.Lock()
+	t.reads--
+	t.lastActive = time.Now()
+	t.mu.Unlock()
+}
+
+// plays holds the tickets.
+type plays struct {
+	mu      sync.Mutex
+	tickets map[string]*ticket
+	// probing counts each user's plays being probed.
+	probing map[string]int
+	// recheck asks RunPlayback to check every ticket's access now.
+	recheck chan struct{}
+	// live serializes starting each live channel (see lockLive), and
+	// liveFailed keeps a channel's failed start for viewers who waited.
+	live       map[string]*liveLock
+	liveFailed map[string]liveFailure
+	// liveProbed keeps what each channel's last probe found (see liveProbedFor).
+	liveProbed map[string]liveProbe
+	// Plays admitted and not yet registered (see admit.go): per user,
+	// those running something of their own, and live starts per source.
+	startingUser map[string]int
+	startingOwn  int
+	startingLive map[string]int
+	// hook, if set, runs at a play's stages once it is admitted: "start"
+	// (a video) and "probe" (a channel). For tests.
+	hook func(stage string)
+}
+
+// startProbe counts a probe for userID, if they have fewer than
+// maxProbesPerUser running.
+func (p *plays) startProbe(userID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.probing[userID] >= maxProbesPerUser {
+		return false
+	}
+	p.probing[userID]++
+	return true
+}
+
+func (p *plays) endProbe(userID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.probing[userID]--; p.probing[userID] <= 0 {
+		delete(p.probing, userID)
+	}
+}
+
+func (p *plays) get(id string) *ticket {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.tickets[id]
+}
+
+func (p *plays) all() []*ticket {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]*ticket, 0, len(p.tickets))
+	for _, t := range p.tickets {
+		out = append(out, t)
+	}
+	slices.SortFunc(out, func(a, b *ticket) int { return a.started.Compare(b.started) })
+	return out
+}
+
+// playbackOn reports whether playback can run; if not, it has answered.
+func (s *Service) playbackOn(w http.ResponseWriter) bool {
+	if s.pb == nil || s.pb.Manager == nil || s.pb.Prober == nil || s.pb.Relay == nil {
+		httpapi.Error(w, http.StatusServiceUnavailable, "playback_unavailable",
+			"playback is unavailable: the server has no FFmpeg")
+		return false
+	}
+	return true
+}
+
+// RawLimit is PlayRequest.RawLimit; a zero field is no limit.
+type RawLimit struct {
+	// MaxPixelRate is the most pixels a second (width × height × frames
+	// a second) the browser's decode keeps up with.
+	MaxPixelRate int64 `json:"max_pixel_rate,omitempty"`
+	// MaxBitDepth is the deepest video, in bits, it keeps up with.
+	MaxBitDepth int `json:"max_bit_depth,omitempty"`
+	// MaxHeight and MaxBitrate (bits a second) are low data mode's cap
+	//: a file taller, or of a higher bitrate, is played the
+	// usual way, converted down (see rawOverCap).
+	MaxHeight  int   `json:"max_height,omitempty"`
+	MaxBitrate int64 `json:"max_bitrate,omitempty"`
+}
+
+// rawAssumedFPS stands for a frame rate the probe doesn't know, for
+// rawOverLimit: most films and episodes are 24 to 30 frames a second.
+const rawAssumedFPS = 30
+
+// rawOverLimit says why video v is past what lim says the browser's own
+// decode keeps up with, or "" if it isn't (or lim, or what v's size is,
+// is unknown). An iPhone fell behind the playback clock decoding 4K
+// HEVC Main 10 from its file, every time; converted, it
+// plays.
+func rawOverLimit(v *playback.VideoStream, lim *RawLimit) string {
+	if v == nil || lim == nil {
+		return ""
+	}
+	if lim.MaxBitDepth > 0 && v.BitDepth > lim.MaxBitDepth {
+		return fmt.Sprintf("the device decodes %d-bit video too slowly for the new player", v.BitDepth)
+	}
+	if lim.MaxPixelRate <= 0 || v.Width <= 0 || v.Height <= 0 {
+		return ""
+	}
+	fps := v.FPS()
+	if fps <= 0 {
+		fps = rawAssumedFPS
+	}
+	if rate := float64(v.Width) * float64(v.Height) * fps; rate > float64(lim.MaxPixelRate) {
+		return fmt.Sprintf("%dx%d at %.3g fps is past what the device decodes in time for the new player (%.0f > %d pixels a second)",
+			v.Width, v.Height, fps, rate, lim.MaxPixelRate)
+	}
+	return ""
+}
+
+// PlayRequest is POST /api/v1/playback.
+type PlayRequest struct {
+	Item    string `json:"item"`
+	StartMs int64  `json:"start_ms"`
+	// StartDurationMs is the length of the copy StartMs was measured in:
+	// the duration_ms of the ticket the player carries its position from
+	// (another version, a streamed copy, a fallback). When the copy this
+	// ticket plays is more than 1% longer or shorter, StartMs is scaled
+	// by the ratio of their lengths (carriedStart), and the ticket's
+	// start_ms says where it starts. Absent or 0: StartMs as it is.
+	StartDurationMs int64 `json:"start_duration_ms,omitempty"`
+	// Profile is "chrome", "edge", "safari" or "default", or a
+	// playback.DeviceProfile object; "default" if absent.
+	Profile json.RawMessage `json:"profile,omitempty"`
+	Audio   *int            `json:"audio,omitempty"`
+	// Subtitle is a subtitle stream index from the ticket's tracks: a
+	// text track is served as WebVTT (a direct play becomes a remux), a
+	// "burn-in" one is burned into the picture (a transcode), and
+	// "captions" (the video's closed captions; its index is the video
+	// stream's) are shown by the player from the video (a direct play
+	// becomes a remux). A channel offers burn-in and captions tracks
+	// only.
+	Subtitle  *int `json:"subtitle,omitempty"`
+	MaxHeight int  `json:"max_height,omitempty"`
+	// Version is a version ID from the ticket's versions: play that one
+	// rather than the one Reeltinee would choose. With an item that has
+	// several versions, Audio and Subtitle count only with Version, as
+	// stream indexes are a version's own.
+	Version string `json:"version,omitempty"`
+	// AudioLanguage and SubtitleLanguage are the viewer's languages (ISO
+	// 639-2, as the ticket's tracks give them): Reeltinee prefers a version
+	// with tracks in them, and plays those tracks when Audio or Subtitle
+	// doesn't name one.
+	AudioLanguage    string `json:"audio_language,omitempty"`
+	SubtitleLanguage string `json:"subtitle_language,omitempty"`
+	// Catchup plays a past program of the channel Item from the
+	// channel's archive (see catchup.go); start_ms is then a position in
+	// the program.
+	Catchup *CatchupRequest `json:"catchup,omitempty"`
+	// Raw is for a player that decodes the source in the browser: a
+	// channel's ticket serves its raw ingest too (Ticket.RawURL), and a
+	// media server's movie or episode that player can play from its file
+	// is a direct ticket whose file is RawURL (see newPlayerVOD).
+	// Ignored for anything else.
+	Raw bool `json:"raw,omitempty"`
+	// RawLimit, with Raw, is what that player's decode keeps up with on
+	// the device: a movie or episode whose video is past it is not
+	// played from its file but the usual way (see rawOverLimit). The web
+	// app sends it from the device class (on mobile WebKit, 1080p60).
+	RawLimit *RawLimit `json:"raw_limit,omitempty"`
+	// Convert asks for the video converted even if the profile says the
+	// device plays it as it is: the player's second try after it could
+	// not play a ticket (see playback.DecideOptions.Convert). Not for
+	// channels or with Raw.
+	Convert bool `json:"convert,omitempty"`
+	// VersionAuto says Version is the one an earlier ticket chose, which
+	// the player keeps for its track indexes, not one the viewer picked.
+	// It plays the same; only the log tells the two apart.
+	VersionAuto bool `json:"version_auto,omitempty"`
+	// ExcludeVersions are version IDs this device just refused to play
+	// (the player could not show a frame of their tickets): Reeltinee chooses
+	// among the others, leaving out those the device would refuse alike
+	// (playback.WithoutRefused), and converts the best version when no
+	// other would play with its video as it is. Ignored with Version and
+	// for an item with one version.
+	ExcludeVersions []string `json:"exclude_versions,omitempty"`
+	// Trailer says Item is a trailer (a detail's local_trailers): it plays
+	// as any item, but nothing is written to watch state for it.
+	Trailer bool `json:"trailer,omitempty"`
+	// StreamedFallback says Version is a streamed version the player
+	// fell back on because the owned copy wouldn't play (its retries
+	// were spent), not one the viewer picked. It plays the same; only
+	// the log tells the two apart.
+	StreamedFallback bool `json:"streamed_fallback,omitempty"`
+	// LowData is the device's low data mode: the server holds
+	// the play to lowDataHeight and lowDataBitrate (whatever the profile
+	// and max_height say, and the new player's file too), logs it, and
+	// prefers a streamed copy within that cap to converting the owned
+	// copy, when prefer_streamed is on (prefer.go).
+	LowData bool `json:"low_data,omitempty"`
+	// Owned asks for the owned copy, never a streamed one chosen to avoid
+	// its conversion: the player's fallback after a streamed copy the
+	// server preferred (Ticket.StreamedPreferred) would not play.
+	Owned bool `json:"owned,omitempty"`
+}
+
+// Ticket is a play ticket. URL is on this server and signed; for HLS the
+// player's time 0 is the item's StartOffsetMs.
+type Ticket struct {
+	ID            string `json:"id"`
+	Method        string `json:"method"`
+	URL           string `json:"url"`
+	StartOffsetMs int64  `json:"start_offset_ms"`
+	DurationMs    int64  `json:"duration_ms"`
+	// StartMs is the item position the ticket starts at, where the player
+	// seeks to: the request's start_ms, or that scaled to this copy's
+	// length (PlayRequest.StartDurationMs). Absent for a channel, and for
+	// a start at 0.
+	StartMs int64 `json:"start_ms,omitempty"`
+	// Live is a channel: a sliding HLS window with no end and no server
+	// seek, DurationMs 0, and progress reports kept out of watch state.
+	Live bool `json:"live"`
+	// Passthrough is a channel whose provider's HLS is relayed as it is
+	// (playback's pass.go): url is the provider's own stream, renamed, and
+	// there is no raw_url. A player that can't play it asks again with
+	// convert, which converts it.
+	Passthrough bool     `json:"passthrough,omitempty"`
+	Tracks      Tracks   `json:"tracks"`
+	Reasons     []string `json:"reasons"`
+	// Programme is the past program a catch-up ticket plays: a finite,
+	// seekable session whose time 0 is the program's start.
+	Programme *Programme `json:"programme,omitempty"`
+	// Versions are the item's versions, when it has more than one; the
+	// selected one is playing. POST /playback's version plays another.
+	// For a film or episode of a media library, the streamed copies of
+	// it Reeltinee found (by its exact IMDb or TMDB ID) follow the owned
+	// versions, marked streamed. Reeltinee chooses one itself only to avoid
+	// converting the owned copy's video (prefer_streamed, prefer.go), or
+	// when every owned version failed (see streamed.go).
+	Versions []MediaVersion `json:"versions,omitempty"`
+	// Streamed: the ticket plays a streamed copy of the owned item (the
+	// selected version is streamed), which a player labels as such.
+	Streamed bool `json:"streamed,omitempty"`
+	// StreamedPreferred: the server chose the streamed copy itself, to
+	// avoid converting the owned copy (prefer.go). A player that can't
+	// play it asks again with owned, for the owned copy converted.
+	StreamedPreferred bool `json:"streamed_preferred,omitempty"`
+	// Segments are the stretches of the item a player can offer to skip
+	// (its intro, a recap, a preview, the credits), in order, in item
+	// positions like start_ms: the player's time 0 is StartOffsetMs.
+	Segments []Segment `json:"segments,omitempty"`
+	// RawURL and ProbeURL, on a channel's ticket asked for with raw: a
+	// live HLS playlist of the channel's MPEG-TS as the source sends it
+	// (1-second segments, the last two minutes), and ffprobe's JSON about
+	// it (add kind=streams or kind=frame), both signed. Absent if the
+	// server couldn't start it: play URL. On a movie or episode played
+	// from its file, RawURL is URL and ProbeURL is about the file.
+	RawURL   string `json:"raw_url,omitempty"`
+	ProbeURL string `json:"probe_url,omitempty"`
+}
+
+// Segment is a stretch of an item: Type is "intro", "recap", "preview"
+// or "credits"; StartMs and EndMs are item positions.
+type Segment struct {
+	Type    string `json:"type"`
+	StartMs int64  `json:"start_ms"`
+	EndMs   int64  `json:"end_ms"`
+}
+
+// MediaVersion is one of an item's versions (a media server's media
+// sources): Label describes it, e.g. "2160p HEVC HDR10 · TrueHD 7.1 ·
+// 31 Mbps".
+type MediaVersion struct {
+	ID       string `json:"id"`
+	Label    string `json:"label"`
+	Selected bool   `json:"selected,omitempty"`
+	// Streamed is a streamed copy of the owned item (AIOStreams's), not
+	// one of the library's own versions; its label starts "Streamed".
+	Streamed bool `json:"streamed,omitempty"`
+}
+
+// Tracks are an item's audio and subtitle tracks.
+type Tracks struct {
+	Audio     []AudioTrack    `json:"audio"`
+	Subtitles []SubtitleTrack `json:"subtitles"`
+}
+
+// AudioTrack is one audio track; Index is what POST /playback's audio
+// takes, Selected marks the one playing.
+type AudioTrack struct {
+	Index    int    `json:"index"`
+	Language string `json:"language,omitempty"`
+	Label    string `json:"label"`
+	Codec    string `json:"codec"`
+	Channels int    `json:"channels,omitempty"`
+	Default  bool   `json:"default,omitempty"`
+	Selected bool   `json:"selected,omitempty"`
+}
+
+// SubtitleTrack is one subtitle track. Delivery is "webvtt" (URL is a
+// WebVTT file, and the HLS master lists it as a rendition), "burn-in"
+// (a picture-based track, shown only when a new ticket asks for it with
+// POST /playback's subtitle, burned into the picture), "captions" (the
+// closed captions, CEA-608 CC1, carried in the HLS video and declared in
+// its master as CLOSED-CAPTIONS: the player shows or hides them, with no
+// new ticket), or "none" (a text track or captions a direct play doesn't
+// serve: ask for it with subtitle and the new ticket is a remux that
+// does). Selected marks the track the ticket was asked for; a selected
+// "burn-in" track is in the picture.
+type SubtitleTrack struct {
+	Index    int    `json:"index"`
+	Language string `json:"language,omitempty"`
+	Label    string `json:"label"`
+	Forced   bool   `json:"forced,omitempty"`
+	Default  bool   `json:"default,omitempty"`
+	Delivery string `json:"delivery"`
+	URL      string `json:"url,omitempty"`
+	Selected bool   `json:"selected,omitempty"`
+}
+
+// maxProfileList bounds each list in a device profile a client sends,
+// and maxProfileName its name, which the log prints.
+const (
+	maxProfileList = 32
+	maxProfileName = 64
+)
+
+// maxExcludeVersions bounds PlayRequest.ExcludeVersions.
+const maxExcludeVersions = 64
+
+// parseProfile reads PlayRequest.Profile.
+func parseProfile(raw json.RawMessage) (playback.DeviceProfile, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		p, _ := playback.BuiltinProfile("default")
+		return p, nil
+	}
+	var name string
+	if json.Unmarshal(raw, &name) == nil {
+		p, ok := playback.BuiltinProfile(name)
+		if !ok {
+			return p, &userError{"profile must be chrome, edge, safari, default or a device profile object"}
+		}
+		return p, nil
+	}
+	var p playback.DeviceProfile
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&p); err != nil {
+		return p, &userError{"profile: " + err.Error()}
+	}
+	if len(p.Containers) > maxProfileList || len(p.Video) > maxProfileList || len(p.Audio) > maxProfileList {
+		return p, &userError{"profile: too many entries"}
+	}
+	if p.MaxBitrate < 0 || p.MaxHeight < 0 {
+		return p, &userError{"profile: limits can't be negative"}
+	}
+	if len(p.Name) > maxProfileName || strings.ContainsFunc(p.Name, unicode.IsControl) {
+		return p, &userError{"profile: name is too long or has control characters"}
+	}
+	if p.Name == "" {
+		p.Name = "custom"
+	}
+	return p, nil
+}
+
+func (s *Service) play(w http.ResponseWriter, r *http.Request) {
+	if !s.playbackOn(w) {
+		return
+	}
+	// One view of the limits for the whole request, whatever an admin
+	// changes meanwhile.
+	lim := s.pb.Limits()
+	var req PlayRequest
+	if !httpapi.DecodeJSON(w, r, &req) {
+		return
+	}
+	if req.StartMs < 0 || req.StartDurationMs < 0 || req.MaxHeight < 0 || req.MaxHeight > 10000 {
+		badRequest(w, "start_ms, start_duration_ms and max_height can't be negative")
+		return
+	}
+	if len(req.ExcludeVersions) > maxExcludeVersions {
+		badRequest(w, "exclude_versions: too many entries")
+		return
+	}
+	profile, err := parseProfile(req.Profile)
+	if err != nil {
+		s.writeErr(w, r, err)
+		return
+	}
+	if req.MaxHeight > 0 && (profile.MaxHeight == 0 || req.MaxHeight < profile.MaxHeight) {
+		profile.MaxHeight = req.MaxHeight
+	}
+	if req.LowData {
+		profile = lowDataProfile(profile)
+	}
+	a, ok := s.access(w, r)
+	if !ok {
+		return
+	}
+	ref, v, ok := s.refIn(w, a, req.Item)
+	if !ok {
+		return
+	}
+	if req.Catchup != nil {
+		s.playCatchup(w, r, a, ref, v, profile, req, lim)
+		return
+	}
+	// A finished recording plays from its source's recorder (dvr.go).
+	recStream, isRec, ok := s.recordingStream(w, r, a, ref, v)
+	if !ok {
+		return
+	}
+	player, ok := v.src.(source.Player)
+	if !isRec && (!ok || !(source.Has(v.src, source.Play) || source.Has(v.src, source.Live))) {
+		httpapi.Error(w, http.StatusUnsupportedMediaType, "unplayable", "this source can't play items")
+		return
+	}
+	viewer := v.viewer(a.userID)
+	audioLanguage := func() string { return req.AudioLanguage }
+	detail := sync.OnceValue(func() source.Detail {
+		if isRec {
+			return source.Detail{}
+		}
+		return s.detailOf(r, v, ref, viewer)
+	})
+	if req.AudioLanguage == "" {
+		// No language of the viewer's means the item's original one,
+		// where the source knows it.
+		audioLanguage = func() string { return detail().OriginalLanguage }
+	}
+	// Streamed copies of an owned film or episode are looked for while
+	// it is opened (streamed.go).
+	streamedReq := !isRec && !req.Trailer && isStreamedID(req.Version)
+	var streamed *streamedSearch
+	if !isRec && !req.Trailer {
+		streamed = s.streamedOf(r, a, v, ref, viewer, detail)
+	}
+	var vc *versions
+	// one is the item's version when it has one, listed beside streamed
+	// versions.
+	var one []source.Version
+	if !isRec {
+		if vc, ok = s.versionChoice(w, r, v, ref, viewer, profile, req, lim, audioLanguage, streamedReq); !ok {
+			return
+		}
+		if vc != nil && vc.single {
+			one, vc = vc.all, nil
+		}
+	} else if req.Version != "" {
+		badRequest(w, "this item has no versions to choose from")
+		return
+	}
+	// sv is the streamed version playing, if any.
+	var sv *streamedVersion
+	if streamedReq {
+		var f *playFail
+		if sv, f = s.streamedPick(r, a, v, ref, viewer, detail, req.Version); f != nil {
+			f.write(w, r)
+			return
+		}
+	}
+	if vc != nil && vc.convert {
+		req.Convert = true
+	}
+	segments := func(time.Duration) []Segment { return nil }
+	if !isRec {
+		segments = s.segmentsOf(r, v, ref, viewer)
+	}
+	var stream source.Stream
+	if isRec {
+		stream = recStream
+	} else if vc == nil && sv == nil {
+		ctx, cancel := sourceCtx(r)
+		var err error
+		stream, err = player.Open(ctx, viewer, ref.Item)
+		cancel()
+		if err != nil {
+			s.sourceError(w, r, v, err)
+			return
+		}
+		if stream.Live {
+			s.playLive(w, r, a, ref, v, stream, profile, req, lim)
+			return
+		}
+	}
+	if !isRec && !source.Has(v.src, source.Play) {
+		httpapi.Error(w, http.StatusUnsupportedMediaType, "unplayable", "this source can't play items")
+		return
+	}
+
+	if !s.plays.startProbe(a.userID) {
+		w.Header().Set("Retry-After", "5")
+		httpapi.Error(w, http.StatusTooManyRequests, "busy", "another of your videos is starting; try again in a moment")
+		return
+	}
+	probing := true
+	defer func() {
+		if probing {
+			s.plays.endProbe(a.userID)
+		}
+	}()
+	pb := s.pb
+	var pr probed
+	var fail *playFail
+	switch {
+	case sv != nil:
+		// The player's fallback is checked for length; the viewer's pick
+		// is theirs.
+		var runtime time.Duration
+		if req.StreamedFallback {
+			runtime = detail().Runtime
+		}
+		pr, fail = s.probeStreamed(r, a, ref, sv, runtime)
+	case vc == nil:
+		pr, fail = s.probeStream(r, v, ref, stream)
+	default:
+		pr, fail = s.probeVersions(r, v, ref, viewer, vc, runtimeOf(detail, vc))
+	}
+	// Every owned version failed on the server and the viewer named
+	// none: the first streamed version plays instead of an error.
+	serverFallback := false
+	if fail != nil && fail.status != 0 && sv == nil && (req.Version == "" || req.VersionAuto) {
+		if list := streamed.wait(streamedWait); len(list) > 0 {
+			s.log.Warn("playback: owned copy failed, falling back on a streamed copy", "source", v.id, "item", ref.String(),
+				"error", fail.code, "version", list[0].id)
+			if p2, f2 := s.probeStreamed(r, a, ref, &list[0], detail().Runtime); f2 == nil || f2.status == 0 {
+				pr, fail = p2, f2
+				if f2 == nil {
+					sv, serverFallback = &list[0], true
+				}
+			}
+		}
+	}
+	if fail != nil {
+		fail.write(w, r)
+		return
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			pr.revoke()
+		}
+	}()
+	if (vc != nil && req.Version == "") || serverFallback {
+		// The stream indexes a request names are a version's: without
+		// one, the viewer's languages choose the tracks.
+		req.Audio, req.Subtitle = nil, nil
+	}
+	planOf := func(p probed) (playPlan, error) {
+		return s.planPlay(v, ref, p, profile, req, lim, audioLanguage)
+	}
+	plan, err := planOf(pr)
+	if err != nil {
+		if errors.Is(err, playback.ErrUnplayable) || errors.Is(err, playback.ErrNoVideo) {
+			httpapi.Error(w, http.StatusUnsupportedMediaType, "unplayable", "this device can't play this item, even converted")
+			return
+		}
+		s.internalError(w, r, err)
+		return
+	}
+	// A streamed copy that plays without a video conversion, rather than
+	// converting the owned copy (prefer.go).
+	preferred := false
+	if plan.encodesVideo() {
+		if why := preferStreamedOff(lim, req, sv, streamed); why != "" {
+			if streamed != nil {
+				s.log.Debug("prefer streamed: not applied", "item", ref.String(), "why", why, "low_data", req.LowData)
+			}
+		} else {
+			p2, pl2, pick, ok, gone := s.preferStreamed(r, a, ref, streamed, plan, req.LowData, planOf)
+			if gone {
+				// The client went away.
+				return
+			}
+			if ok {
+				pr.revoke()
+				pr, plan, sv, preferred = p2, pl2, pick, true
+				if vc != nil {
+					vc.chosen = ""
+				}
+			}
+		}
+	}
+	stream, relayed, token, media := pr.stream, pr.relayed, pr.token, plan.media
+	s.plays.endProbe(a.userID)
+	probing = false
+	profile, decision, raw, notRaw := plan.profile, plan.decision, plan.raw, plan.notRaw
+	req.Audio, req.Subtitle = plan.audio, plan.subtitle
+	res, err := s.reserveYielding(r.Context(), a.userID, true, lim)
+	if err != nil {
+		s.startError(w, r, err)
+		return
+	}
+	defer res.release()
+	s.plays.at("start")
+	// A streamed copy's positions are saved in the item's own time
+	// (savedPosition), so a start the request doesn't say the length of
+	// (a resume from watch state) is in the item's time on a streamed copy.
+	var runtime time.Duration
+	if sv != nil {
+		owned := one
+		if vc != nil {
+			owned = vc.all
+		}
+		runtime = itemRuntime(detail, owned)
+	}
+	start := time.Duration(req.StartMs) * time.Millisecond
+	from := time.Duration(req.StartDurationMs) * time.Millisecond
+	if from == 0 && sv != nil {
+		from = runtime
+	}
+	if from > 0 {
+		if at := carriedStart(start, from, media.Duration); at != start {
+			s.log.Info("playback: start scaled to this copy's length", "item", ref.String(), "start", start.Round(time.Second),
+				"to", at.Round(time.Second), "from_length", from.Round(time.Second), "length", media.Duration.Round(time.Second))
+			start = at
+		}
+	}
+	// The stream's own source: a streamed copy's, which the relay and a
+	// session read it from; watch state stays the owned item's.
+	streamSrc := v
+	if sv != nil {
+		streamSrc = sv.src
+	}
+	t := &ticket{
+		userID: a.userID, sessionID: sessionOf(r), ref: ref, src: v, title: s.titleOf(r.Context(), a, v, ref),
+		method: decision.Method, reasons: decision.Reasons, duration: media.Duration,
+		start: start, startAt: start, started: time.Now(), versions: withStreamed(vc, one, streamed.wait(streamedGrace), sv), segments: segments(media.Duration),
+		trailer: req.Trailer, streamed: sv != nil, preferred: preferred,
+	}
+	t.runtime = runtime
+	if t.reasons == nil {
+		t.reasons = []string{}
+	}
+	t.ctx, t.cancel = context.WithCancel(context.Background())
+	t.lastActive = t.started
+	if decision.Method == playback.Direct {
+		// The probe knows the container better than the source's word,
+		// for an upstream that names no media type.
+		if media.Container != "" {
+			stream.Container = media.Container
+		}
+		t.id, t.direct, t.client = id.New(), stream, streamSrc.net.streams()
+		if raw {
+			// Its probes and subtitle reads go through the relay, for as
+			// long as the ticket lasts.
+			t.raw, t.relayed, t.token, t.revoke = true, relayed, token, pr.revoke
+			for _, sp := range decision.Subtitles {
+				if sp.Action == playback.WebVTT {
+					t.textSubs = append(t.textSubs, sp.Index)
+				}
+			}
+			if media.Container == "ts" {
+				t.subOrigin = media.StartTime
+			}
+			keep = true
+		}
+	} else {
+		sr := playback.StartRequest{
+			UserID: a.userID, ItemKey: ref.String(), Stream: relayed, Media: media, Decision: decision,
+			StartAt: start, Redact: []string{token}, Source: streamSrc.id,
+		}
+		sess, err := pb.Manager.Start(r.Context(), sr)
+		if errors.Is(err, playback.ErrCapacity) && s.yieldLive(r.Context(), a.userID) {
+			sess, err = pb.Manager.Start(r.Context(), sr)
+		}
+		if err != nil {
+			t.cancel()
+			s.startError(w, r, err)
+			return
+		}
+		t.id, t.session, t.revoke = sess.ID(), sess, pr.revoke
+		t.start = sess.Info().Offset
+		keep = true
+	}
+	s.endEvicted(r.Context(), res.commit(t, lim.MaxPerUser))
+	version := ""
+	if vc != nil {
+		version = vc.chosen
+	}
+	if sv != nil {
+		version = sv.id
+		why := "picked"
+		switch {
+		case preferred:
+			why = "it plays without the owned copy's video conversion"
+		case serverFallback:
+			why = "the owned copy failed on the server"
+		case req.StreamedFallback:
+			why = "the player's retries of the owned copy were spent"
+		}
+		s.log.Info("playback: streamed copy", "ticket", t.id, "source", sv.src.id, "item", ref.String(), "title", sv.q.Key(),
+			"version", sv.id, "why", why)
+	}
+	s.log.Info("playback: ticket", "ticket", t.id, "user", t.userID, "source", v.id, "method", t.method, "streamed", sv != nil,
+		"raw", req.Raw, "not_raw", notRaw, "low_data", req.LowData, "owned", req.Owned, "reasons", strings.Join(t.reasons, "; "), "version", version, "media", mediaSummary(media, decision),
+		"profile", profileSummary(profile))
+	httpapi.JSON(w, http.StatusCreated, s.ticketJSON(t, media, decision))
+}
+
+// playPlan is how a probed stream plays: its media, the device profile
+// and options it was decided with, the decision, the tracks chosen, and
+// whether the new player plays its file (and if not, why).
+type playPlan struct {
+	media    playback.MediaInfo
+	profile  playback.DeviceProfile
+	opts     playback.DecideOptions
+	decision playback.Decision
+	// audio and subtitle are the stream indexes asked for: the request's,
+	// or chosen by the viewer's languages.
+	audio, subtitle *int
+	raw             bool
+	notRaw          string
+}
+
+// planPlay decides how the stream probed as p plays for req on the
+// device described by profile: the tracks in the viewer's languages
+// where req names none, then playback.Decide, then whether the new
+// player can play its file. It changes neither req nor profile.
+func (s *Service) planPlay(v visible, ref source.Ref, p probed, profile playback.DeviceProfile, req PlayRequest, lim PlaybackLimits,
+	audioLanguage func() string) (playPlan, error) {
+	stream, media := p.stream, p.media
+	if media.Duration <= 0 {
+		media.Duration = stream.Duration
+	}
+	pl := playPlan{media: media, audio: req.Audio, subtitle: req.Subtitle}
+	if pl.audio == nil && len(media.Audio) > 1 {
+		if lang := audioLanguage(); lang != "" {
+			i := playback.AudioInLanguage(media, lang)
+			if i >= 0 {
+				pl.audio = &i
+			}
+			s.log.Info("playback: audio language", "source", v.id, "item", ref.String(), "language", lang,
+				"original", req.AudioLanguage == "", "track", i, "default", media.DefaultAudio())
+		}
+	}
+	if pl.subtitle == nil && req.SubtitleLanguage != "" {
+		if i := playback.SubtitleInLanguage(media, req.SubtitleLanguage); i >= 0 {
+			pl.subtitle = &i
+		}
+	}
+	// Reeltinee serves a direct play itself, so the upstream URL's
+	// credentials don't stand in its way; an HLS upstream can't be one
+	// file, so it is remuxed.
+	if media.Container == "hls" || stream.Container == "hls" {
+		profile.Containers = slices.DeleteFunc(slices.Clone(profile.Containers), func(c string) bool { return c == "hls" })
+	}
+	pl.profile = profile
+	opts := lim.decideOptions()
+	opts.Audio, opts.Subtitle, opts.Convert = pl.audio, pl.subtitle, req.Convert
+	if stream.Remote {
+		opts.NoDirect = "the source relays this item from a remote host"
+	}
+	pl.opts = opts
+	// Low data mode holds a copy to the cap's bitrate: where the probe
+	// knows only the file's bitrate, the video is taken to have it all.
+	dm := media
+	if req.LowData && dm.Video != nil && dm.Video.Bitrate == 0 && dm.Bitrate > 0 {
+		vv := *dm.Video
+		vv.Bitrate = dm.Bitrate
+		dm.Video = &vv
+	}
+	d, err := playback.Decide(dm, true, profile, opts)
+	if err != nil {
+		return pl, err
+	}
+	pl.decision = d
+	// The new player plays the file itself, whatever the device profile
+	// says of it, when it can.
+	if req.Raw {
+		rawLimit := req.RawLimit
+		if req.LowData {
+			rawLimit = lowDataRawLimit(rawLimit)
+		}
+		if why := newPlayerVOD(v, stream, media, d, rawLimit, lim); why == "" {
+			pl.decision.Method, pl.decision.Reasons, pl.raw = playback.Direct, nil, true
+		} else {
+			pl.notRaw = why
+			s.log.Debug("playback: not for the new player", "source", v.id, "item", ref.String(), "why", why)
+		}
+	}
+	return pl, nil
+}
+
+// mediaSummary is what was probed of the streams a ticket plays, for the
+// log: enough to tell why a device refused them, e.g.
+// "hevc Main 10 L5.0 1920x1080 10-bit hdr10 dolby-vision; audio dts 6ch".
+func mediaSummary(m playback.MediaInfo, d playback.Decision) string {
+	var b strings.Builder
+	b.WriteString(orUnknown(m.Container))
+	if v := m.Video; v != nil {
+		fmt.Fprintf(&b, ": %s", orUnknown(v.Codec))
+		if v.Profile != "" {
+			b.WriteString(" " + v.Profile)
+		}
+		if v.Level > 0 {
+			fmt.Fprintf(&b, " L%d.%d", v.Level/10, v.Level%10)
+		}
+		fmt.Fprintf(&b, " %dx%d %d-bit %s", v.Width, v.Height, v.BitDepth, orUnknown(v.PixFmt))
+		if v.HDR != "" {
+			b.WriteString(" " + v.HDR)
+		}
+		if v.DolbyVision {
+			b.WriteString(" dolby-vision")
+		}
+	}
+	if a, ok := m.AudioByIndex(d.Audio.Index); ok {
+		fmt.Fprintf(&b, "; audio %s %dch", orUnknown(a.Codec), a.Channels)
+	}
+	return b.String()
+}
+
+// profileSummary is what the device said it plays, for the log beside
+// mediaSummary: e.g. "safari (measured): h264, hevc 10-bit hdr10+hlg;
+// audio aac, ac3, eac3".
+func profileSummary(p playback.DeviceProfile) string {
+	var video, audio []string
+	for _, v := range p.Video {
+		s := v.Codec
+		if v.MaxBitDepth > 8 {
+			s += fmt.Sprintf(" %d-bit", v.MaxBitDepth)
+		}
+		if len(v.HDR) > 0 {
+			s += " " + strings.Join(v.HDR, "+")
+		}
+		video = append(video, s)
+	}
+	for _, a := range p.Audio {
+		audio = append(audio, a.Codec)
+	}
+	return fmt.Sprintf("%s: %s; audio %s", p.Name, strings.Join(video, ", "), strings.Join(audio, ", "))
+}
+
+func orUnknown(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	return s
+}
+
+// newPlayerSources are the kinds of source whose movies and episodes the
+// new player plays from the file: media servers, whose streams answer
+// range requests. An IPTV provider's film may not, or may allow one
+// connection at a time where the player reads ranges in parallel.
+var newPlayerSources = []string{"jellyfin", "emby", "plex"}
+
+// newPlayerVOD says why the new player can't play stream, probed as m and
+// decided as d (its audio and subtitle tracks), from its file through a
+// direct ticket, or "" if it can (see playback.NewPlayerUnplayable). The
+// server's height limit (limits) stops it only when it holds every play
+// (REELTINEE_MAX_HEIGHT_APPLIES_TO=all), as it stops a copy in Decide.
+func newPlayerVOD(v visible, stream source.Stream, m playback.MediaInfo, d playback.Decision, lim *RawLimit, limits PlaybackLimits) string {
+	if why := rawOverLimit(m.Video, lim); why != "" {
+		return why
+	}
+	if why := rawOverCap(m, lim); why != "" {
+		return why
+	}
+	if o := limits.decideOptions(); o.MaxHeightAll && o.MaxHeight > 0 && m.Video != nil && m.Video.Height > o.MaxHeight {
+		return fmt.Sprintf("%dp exceeds the server's %dp limit", m.Video.Height, o.MaxHeight)
+	}
+	switch {
+	case !slices.Contains(newPlayerSources, v.kind):
+		return "the new player plays only media servers' items"
+	case stream.Remote:
+		return "the source relays this item from a remote host"
+	case stream.Container == "hls" || m.Container == "hls":
+		return "the item is an HLS stream"
+	}
+	var sub *int
+	for _, sp := range d.Subtitles {
+		if sp.Selected {
+			sub = &sp.Index
+		}
+	}
+	return playback.NewPlayerUnplayable(m, d.Audio.Index, sub)
+}
+
+// startError answers a failed Manager.Start.
+func (s *Service) startError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case r.Context().Err() != nil:
+	case errors.Is(err, playback.ErrCapacity):
+		w.Header().Set("Retry-After", "30")
+		httpapi.Error(w, http.StatusServiceUnavailable, "busy",
+			"the server is converting as many videos as it can at once; try again when another stops")
+	case errors.Is(err, playback.ErrBusy):
+		w.Header().Set("Retry-After", "30")
+		httpapi.Error(w, http.StatusServiceUnavailable, "busy", "the server is playing as many videos as it can at once")
+	case errors.Is(err, errStarting):
+		w.Header().Set("Retry-After", "5")
+		httpapi.Error(w, http.StatusTooManyRequests, "busy", "others of your videos are starting; try again in a moment")
+	case errors.Is(err, playback.ErrSourceBusy):
+		w.Header().Set("Retry-After", "30")
+		httpapi.Error(w, http.StatusServiceUnavailable, "busy", "every tuner of this source is in use")
+	case errors.Is(err, playback.ErrClosed):
+		httpapi.Error(w, http.StatusServiceUnavailable, "playback_unavailable", "the server is shutting down")
+	case errors.Is(err, playback.ErrNoVideo), errors.Is(err, playback.ErrUnplayable):
+		httpapi.Error(w, http.StatusUnsupportedMediaType, "unplayable", "this item can't be played")
+	default:
+		s.log.Warn("playback: start failed", "err", redactText(err.Error()))
+		httpapi.Error(w, http.StatusBadGateway, "playback_failed", "the video couldn't be started; try again later")
+	}
+}
+
+// openRemote checks that a source.Stream.Remote can be read from the
+// source itself before it is probed: the source relays such a stream from
+// a host this server can't reach, so a redirect off the source's origin
+// is refused (never followed: the request to the other host is never
+// made) and answered 502 remote_source, as is the source failing to open
+// it; a stream that would otherwise end silently gets a clear error.
+func (s *Service) openRemote(r *http.Request, v visible, ref source.Ref, stream source.Stream) *playFail {
+	ctx, cancel := sourceCtx(r)
+	defer cancel()
+	resp, err := fetchUpstream(ctx, pinnedClient(v.net.streams()), http.MethodGet, stream.URL, stream.Header, nil)
+	if err != nil {
+		switch {
+		case r.Context().Err() != nil:
+			return &playFail{}
+		case errors.Is(err, errOffOrigin):
+			s.log.Warn("playback: remote stream redirected off its source", "source", v.id, "item", ref.String())
+			return &playFail{http.StatusBadGateway, "remote_source",
+				"the source sends this item's stream to another server, which Reeltinee can't reach"}
+		default:
+			s.log.Warn("playback: remote stream unreadable", "source", v.id, "item", ref.String(), "err", redactText(err.Error()))
+			return &playFail{http.StatusBadGateway, "source_unavailable", "the source couldn't be read; try again later"}
+		}
+	}
+	resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		s.log.Warn("playback: remote stream refused", "source", v.id, "item", ref.String(), "status", resp.StatusCode)
+		return &playFail{http.StatusBadGateway, "remote_source",
+			"the source couldn't open this item's stream from its remote host; try again later"}
+	}
+	return nil
+}
+
+// playFail is why a play couldn't start: the answer to give. A zero
+// status means the caller has gone, and nothing is answered.
+type playFail struct {
+	status        int
+	code, message string
+}
+
+func (f *playFail) write(w http.ResponseWriter, r *http.Request) {
+	if f.status == 0 || r.Context().Err() != nil {
+		return
+	}
+	httpapi.Error(w, f.status, f.code, f.message)
+}
+
+// probed is a stream opened at its source, added to the relay and probed.
+type probed struct {
+	stream  source.Stream
+	relayed source.Stream
+	token   string
+	revoke  func()
+	media   playback.MediaInfo
+}
+
+// probeStream checks a remote stream, adds the stream to the relay and
+// probes it through the relay. On success the caller owns revoke.
+func (s *Service) probeStream(r *http.Request, v visible, ref source.Ref, stream source.Stream) (probed, *playFail) {
+	if stream.Remote {
+		if f := s.openRemote(r, v, ref, stream); f != nil {
+			return probed{}, f
+		}
+	}
+	relayed, token, revoke, err := s.pb.Relay.add(v.id, v.net.streams(), stream)
+	if err != nil {
+		s.log.Warn("playback: stream URL refused", "source", v.id, "err", redactText(err.Error()))
+		return probed{}, &playFail{http.StatusBadGateway, "source_unavailable", "the source gave no usable stream"}
+	}
+	media, err := s.pb.Prober.Probe(r.Context(), relayed, token)
+	if err != nil {
+		revoke()
+		if r.Context().Err() != nil {
+			return probed{}, &playFail{}
+		}
+		if errors.Is(err, playback.ErrNoVideo) {
+			return probed{}, &playFail{http.StatusUnsupportedMediaType, "unplayable", "this item has no video"}
+		}
+		s.log.Warn("playback: probe failed", "source", v.id, "err", redactText(strings.ReplaceAll(err.Error(), token, "[token]")))
+		return probed{}, &playFail{http.StatusBadGateway, "source_unavailable", "the source couldn't be read; try again later"}
+	}
+	return probed{stream: stream, relayed: relayed, token: token, revoke: revoke, media: media}, nil
+}
+
+// maxVersionTries bounds the versions a play opens and probes before it
+// gives up: each can take as long as a probe.
+const maxVersionTries = 3
+
+// versions is an item's versions and the order to try them in.
+type versions struct {
+	all []source.Version
+	// order is the candidates, best first: one if the viewer chose.
+	order []playback.RankedVersion
+	// explicit: the viewer picked the version (not Reeltinee, now or for an
+	// earlier ticket of the same play).
+	explicit bool
+	// refused is how many versions the device said it refused, and
+	// convert that none of the others would play with its video as it
+	// is: the best of them all is converted instead.
+	refused int
+	convert bool
+	// chosen is the ID of the version playing.
+	chosen string
+	// single: the item has one version, all; it plays as an item with
+	// none would (the caller takes all and drops vc).
+	single bool
+	// streamedPick: the request names a streamed version (streamed.go);
+	// all are the owned versions, for the ticket's list, and none is
+	// tried.
+	streamedPick bool
+}
+
+// list is the ticket's versions; nil for an item with one.
+func (vc *versions) list() []MediaVersion {
+	if vc == nil {
+		return nil
+	}
+	out := make([]MediaVersion, 0, len(vc.all))
+	for _, v := range vc.all {
+		out = append(out, MediaVersion{ID: v.ID, Label: playback.VersionLabel(v), Selected: v.ID == vc.chosen})
+	}
+	return out
+}
+
+// versionChoice lists the item's versions, if its source has them, and
+// ranks them for the device (playback.RankVersions), or takes the one the
+// request names; audioLanguage is the language whose versions go first.
+// It returns nil for an item with one version (or a source without
+// versions), which plays as before. On failure it has answered.
+func (s *Service) versionChoice(w http.ResponseWriter, r *http.Request, v visible, ref source.Ref, viewer source.Viewer,
+	profile playback.DeviceProfile, req PlayRequest, lim PlaybackLimits, audioLanguage func() string, streamedReq bool) (*versions, bool) {
+	vr, ok := v.src.(source.Versioner)
+	if !ok || !source.Has(v.src, source.Play) {
+		if req.Version != "" && !streamedReq {
+			badRequest(w, "this item has no versions to choose from")
+			return nil, false
+		}
+		return nil, true
+	}
+	ctx, cancel := sourceCtx(r)
+	all, err := vr.Versions(ctx, viewer, ref.Item)
+	cancel()
+	if streamedReq {
+		// The owned versions are only listed: an owned source that fails
+		// leaves them out of the ticket of a streamed one.
+		if err != nil {
+			all = nil
+		}
+		return &versions{all: all, explicit: true, streamedPick: true}, true
+	}
+	if err != nil {
+		s.sourceError(w, r, v, err)
+		return nil, false
+	}
+	if req.Version != "" {
+		i := slices.IndexFunc(all, func(x source.Version) bool { return x.ID == req.Version })
+		if i < 0 {
+			badRequest(w, "version is not one of this item's")
+			return nil, false
+		}
+		ranked := playback.RankVersions(all[i:i+1], profile, lim.decideOptions(), playback.VersionPrefs{})
+		ranked[0].Index = i
+		return &versions{all: all, order: ranked, explicit: !req.VersionAuto}, true
+	}
+	if len(all) <= 1 {
+		return &versions{all: all, single: true}, true
+	}
+	prefs := playback.VersionPrefs{AudioLanguage: audioLanguage(), SubtitleLanguage: req.SubtitleLanguage}
+	vc := &versions{all: all, order: playback.RankVersions(all, profile, lim.decideOptions(), prefs)}
+	if len(req.ExcludeVersions) > 0 {
+		vc.refused = len(req.ExcludeVersions)
+		if rest, ok := playback.WithoutRefused(vc.order, req.ExcludeVersions); ok {
+			vc.order = rest
+		} else {
+			vc.convert = true
+		}
+	}
+	return vc, true
+}
+
+// A version much shorter than its item is something else filed under the
+// item (an add-on that lists streams found by a title search can attach a
+// featurette or a trailer to a film), so Reeltinee doesn't choose it itself:
+// one under wrongLengthRatio of the item's runtime, for an item of at
+// least wrongLengthMin. Cuts of one film differ by far less.
+const (
+	wrongLengthRatio = 0.7
+	wrongLengthMin   = 5 * time.Minute
+)
+
+// carryTolerance is how much two copies' lengths may differ for a
+// position in one to be taken as the same in the other: a frame rate's
+// 23.976 against 24 is 0.1%, a streamed copy's own logos 2%.
+const carryTolerance = 0.01
+
+// carriedStart is a position start in a copy of length from, carried to
+// a copy of length to: scaled by the ratio of the two when they differ by
+// more than carryTolerance (no later than to), else start. Either length
+// unknown (0) keeps start.
+func carriedStart(start, from, to time.Duration) time.Duration {
+	if start <= 0 || !lengthsDiffer(from, to) {
+		return start
+	}
+	return min(time.Duration(float64(start)*float64(to)/float64(from)), to)
+}
+
+// lengthsDiffer reports whether copies of lengths from and to differ by
+// more than carryTolerance; false when either is unknown (0).
+func lengthsDiffer(from, to time.Duration) bool {
+	return from > 0 && to > 0 && math.Abs(float64(to)/float64(from)-1) > carryTolerance
+}
+
+// itemRuntime is the item's own length, which a streamed copy's positions
+// are carried to (savedPosition): the source's runtime for the item, or
+// else the longest of its owned versions; 0 if unknown.
+func itemRuntime(detail func() source.Detail, owned []source.Version) time.Duration {
+	if d := detail(); d.Runtime > 0 {
+		return d.Runtime
+	}
+	var longest time.Duration
+	for _, x := range owned {
+		longest = max(longest, x.Duration)
+	}
+	return longest
+}
+
+// savedPosition is the watch state for a position at in a copy of length
+// copyLen, of an item whose own length is runtime: carried to the item's
+// time (carriedStart, the other way) when the two differ by more than
+// carryTolerance, so a stop at 2h on a streamed copy resumes at 2h of the
+// item's own. Its Duration is then the item's too, so the
+// played share (writePosition) is the copy's own. Either length unknown
+// (0): as it is.
+func savedPosition(at, copyLen, runtime time.Duration) source.Position {
+	if !lengthsDiffer(copyLen, runtime) {
+		return source.Position{At: at, Duration: copyLen}
+	}
+	return source.Position{At: carriedStart(at, copyLen, runtime), Duration: runtime}
+}
+
+// wrongLength reports whether a version of length got is not the item,
+// whose runtime is want; false when either is unknown.
+func wrongLength(got, want time.Duration) bool {
+	return got > 0 && want >= wrongLengthMin && float64(got) < wrongLengthRatio*float64(want)
+}
+
+// detailOf is what the source says of the item itself, for its runtime
+// and original language; empty if it says nothing.
+func (s *Service) detailOf(r *http.Request, v visible, ref source.Ref, viewer source.Viewer) source.Detail {
+	det, ok := v.src.(source.Detailer)
+	if !ok {
+		return source.Detail{}
+	}
+	ctx, cancel := sourceCtx(r)
+	defer cancel()
+	d, err := det.Detail(ctx, viewer, ref.Item)
+	if err != nil {
+		return source.Detail{}
+	}
+	return d
+}
+
+// runtimeOf is the runtime of the item vc's versions are of, to tell a
+// version that is something else (wrongLength): the source's for the
+// item, or else the longest it gives a version; 0 if unknown, and for the
+// viewer's own choice, which is never passed over.
+func runtimeOf(detail func() source.Detail, vc *versions) time.Duration {
+	if vc.explicit {
+		return 0
+	}
+	if d := detail(); d.Runtime > 0 {
+		return d.Runtime
+	}
+	var longest time.Duration
+	for _, x := range vc.all {
+		longest = max(longest, x.Duration)
+	}
+	return longest
+}
+
+// probeVersions opens and probes vc's candidates in order until one
+// works, at most maxVersionTries of them; the answer is the last
+// failure's. Unless the viewer chose the version, one that is not as long
+// as the item (wrongLength of runtime, by the source's word or the
+// probe's) is passed over, without counting as a try when the source
+// already said so; if nothing else plays, the best ranked of them does.
+func (s *Service) probeVersions(r *http.Request, v visible, ref source.Ref, viewer source.Viewer, vc *versions, runtime time.Duration) (probed, *playFail) {
+	pr, fail, short := s.probeCandidates(r, v, ref, viewer, vc, vc.order, runtime)
+	if fail != nil && fail.status != 0 && len(short) > 0 {
+		pr, fail, _ = s.probeCandidates(r, v, ref, viewer, vc, short, 0)
+	}
+	return pr, fail
+}
+
+// probeCandidates is probeVersions over order; short are the candidates
+// it passed over for their length.
+func (s *Service) probeCandidates(r *http.Request, v visible, ref source.Ref, viewer source.Viewer, vc *versions,
+	order []playback.RankedVersion, runtime time.Duration) (_ probed, _ *playFail, short []playback.RankedVersion) {
+	vr := v.src.(source.Versioner)
+	var fail *playFail
+	n := 0
+	for _, cand := range order {
+		if n == maxVersionTries {
+			break
+		}
+		id := cand.Version.ID
+		if wrongLength(cand.Version.Duration, runtime) {
+			s.log.Warn("playback: version passed over, it is not as long as the item", "source", v.id, "item", ref.String(),
+				"version", id, "index", cand.Index, "length", cand.Version.Duration.Round(time.Second), "runtime", runtime.Round(time.Second))
+			short = append(short, cand)
+			continue
+		}
+		n++
+		ctx, cancel := sourceCtx(r)
+		stream, err := vr.OpenVersion(ctx, viewer, ref.Item, id)
+		cancel()
+		switch {
+		case r.Context().Err() != nil:
+			return probed{}, &playFail{}, nil
+		case err != nil:
+			s.log.Warn("playback: version failed to open", "source", v.id, "item", ref.String(), "version", id,
+				"err", redactText(err.Error()))
+			fail = sourceFail(err)
+			continue
+		case stream.Live:
+			fail = &playFail{http.StatusUnsupportedMediaType, "unplayable", "this source can't play items"}
+			continue
+		}
+		pr, f := s.probeStream(r, v, ref, stream)
+		if f != nil {
+			if f.status == 0 {
+				return probed{}, f, nil
+			}
+			s.log.Warn("playback: version failed", "source", v.id, "item", ref.String(), "version", id, "error", f.code)
+			fail = f
+			continue
+		}
+		if wrongLength(pr.media.Duration, runtime) {
+			s.log.Warn("playback: version passed over, it is not as long as the item", "source", v.id, "item", ref.String(),
+				"version", id, "index", cand.Index, "length", pr.media.Duration.Round(time.Second), "runtime", runtime.Round(time.Second))
+			pr.revoke()
+			short = append(short, cand)
+			continue
+		}
+		vc.chosen = id
+		s.log.Info("playback: version chosen", "source", v.id, "item", ref.String(), "version", id,
+			"index", cand.Index, "tier", cand.Tier.String(), "candidates", len(vc.all), "explicit", vc.explicit,
+			"refused", vc.refused, "convert", vc.convert, "tried", n, "why", cand.Why(),
+			"length", pr.media.Duration.Round(time.Second))
+		return pr, nil, short
+	}
+	if fail == nil {
+		fail = &playFail{http.StatusNotFound, "not_found", "not found"}
+	}
+	return probed{}, fail, short
+}
+
+// segmentsWait bounds asking a source for an item's segments. They are
+// asked for while the item is opened and probed, which takes longer, so
+// this rarely delays a play.
+var segmentsWait = 5 * time.Second
+
+// segmentsOf asks the item's source, in the background, where its intro,
+// recap, preview and credits are. The returned function waits for the
+// answer and gives the ticket's segments within an item of the duration
+// given (0 if unknown). A source without segments, one that fails or one
+// slower than segmentsWait gives none: they are a nicety, never a reason
+// a play fails.
+func (s *Service) segmentsOf(r *http.Request, v visible, ref source.Ref, viewer source.Viewer) func(time.Duration) []Segment {
+	sg, ok := v.src.(source.Segmenter)
+	if !ok {
+		return func(time.Duration) []Segment { return nil }
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), segmentsWait)
+	done := make(chan []source.Segment, 1)
+	go func() {
+		defer cancel()
+		list, err := sg.Segments(ctx, viewer, ref.Item)
+		if err != nil && r.Context().Err() == nil {
+			s.log.Info("playback: no segments", "source", v.id, "item", ref.String(), "err", redactText(err.Error()))
+		}
+		done <- list
+	}()
+	return func(duration time.Duration) []Segment { return segmentsJSON(<-done, duration) }
+}
+
+// segmentsJSON keeps the segments a player can use, in order: those of a
+// kind it knows, at least a second long once cut to the duration, each
+// once: segments of one kind that overlap are one, spanning both. A source
+// can list one segment twice (Jellyfin with two segment providers that
+// found the same intro).
+func segmentsJSON(list []source.Segment, duration time.Duration) []Segment {
+	var out []Segment
+	for _, sg := range list {
+		switch sg.Kind {
+		case source.SegmentIntro, source.SegmentRecap, source.SegmentPreview, source.SegmentCredits:
+		default:
+			continue
+		}
+		start, end := max(sg.Start, 0), sg.End
+		if duration > 0 {
+			end = min(end, duration)
+		}
+		if end-start < time.Second {
+			continue
+		}
+		seg := Segment{Type: string(sg.Kind), StartMs: start.Milliseconds(), EndMs: end.Milliseconds()}
+		if i := slices.IndexFunc(out, func(o Segment) bool {
+			return o.Type == seg.Type && o.StartMs < seg.EndMs && seg.StartMs < o.EndMs
+		}); i >= 0 {
+			out[i].StartMs, out[i].EndMs = min(out[i].StartMs, seg.StartMs), max(out[i].EndMs, seg.EndMs)
+			continue
+		}
+		out = append(out, seg)
+	}
+	slices.SortStableFunc(out, func(a, b Segment) int { return cmp.Compare(a.StartMs, b.StartMs) })
+	return out
+}
+
+// sourceFail is sourceError's answer for a play.
+func sourceFail(err error) *playFail {
+	if errors.Is(err, source.ErrNotFound) || errors.Is(err, source.ErrNoAccount) {
+		return &playFail{http.StatusNotFound, "not_found", "not found"}
+	}
+	return &playFail{http.StatusBadGateway, "source_unavailable", "the source couldn't be reached; try again later"}
+}
+
+// titleOf is the item's title from the index, for the admin page.
+func (s *Service) titleOf(ctx context.Context, a *access, v visible, ref source.Ref) string {
+	e, err := s.cat.Get(ctx, a.catalog, catalogKey(v, ref))
+	if err != nil {
+		return ""
+	}
+	return e.Title
+}
+
+// mediaBase is the URL prefix of a ticket's files.
+func (s *Service) mediaBase(id string) string { return s.baseURL + "/api/v1/playback/" + id + "/" }
+
+func (s *Service) signedURL(t *ticket, name string) string {
+	return s.mediaBase(t.id) + name + "?" + s.media.query(t.id, t.userID, name, t.urlExp())
+}
+
+// expStep rounds a signed URL's expiry up, so a playlist reloaded within
+// the step signs its URIs the same: hls.js reuses an init segment only
+// while its URL is unchanged.
+const expStep = 10 * time.Minute
+
+// urlExp is when a URL signed now expires: at least urlTTL from now.
+func (t *ticket) urlExp() time.Time {
+	exp := time.Now().Add(t.urlTTL())
+	if r := exp.Truncate(expStep); r.Before(exp) {
+		return r.Add(expStep)
+	}
+	return exp
+}
+
+func (t *ticket) urlTTL() time.Duration {
+	if t.live {
+		// A channel plays for as long as it is watched; the player
+		// fetches the master playlist once.
+		return 12 * time.Hour
+	}
+	t.mu.Lock()
+	at := t.start
+	if t.reported {
+		at = t.position
+	}
+	t.mu.Unlock()
+	return mediaURLTTL(t.duration - at)
+}
+
+func (s *Service) ticketJSON(t *ticket, m playback.MediaInfo, d playback.Decision) Ticket {
+	out := Ticket{
+		ID: t.id, Method: string(t.method), DurationMs: t.duration.Milliseconds(), Reasons: t.reasons, Live: t.live,
+		Programme: t.programme, Versions: t.versions, Streamed: t.streamed, StreamedPreferred: t.preferred, Segments: t.segments,
+		Tracks: Tracks{Audio: []AudioTrack{}, Subtitles: []SubtitleTrack{}},
+	}
+	if !t.live {
+		out.StartMs = t.startAt.Milliseconds()
+	}
+	out.Passthrough = t.live && d.Pass
+	if t.method == playback.Direct {
+		out.URL = s.signedURL(t, "file")
+	} else {
+		out.URL = s.signedURL(t, playback.MasterPlaylist)
+		out.StartOffsetMs = t.start.Milliseconds()
+	}
+	switch {
+	case t.raw && t.session == nil:
+		out.RawURL = out.URL
+		out.ProbeURL = s.signedURL(t, playback.RawProbe)
+	case t.copied:
+		out.RawURL = s.signedURL(t, playback.RawPlaylist)
+		out.URL = out.RawURL
+		out.ProbeURL = s.signedURL(t, playback.RawProbe)
+	case t.raw:
+		out.RawURL = s.signedURL(t, playback.RawPlaylist)
+		out.ProbeURL = s.signedURL(t, playback.RawProbe)
+	}
+	selected := d.Audio.Index
+	for _, a := range m.Audio {
+		label := playback.TrackLabel(a.Language, a.Title)
+		out.Tracks.Audio = append(out.Tracks.Audio, AudioTrack{
+			Index: a.Index, Language: a.Language, Label: label, Codec: a.Codec, Channels: a.Channels,
+			Default: a.Default, Selected: a.Index == selected,
+		})
+	}
+	vtt := 0
+	for _, sp := range d.Subtitles {
+		st := SubtitleTrack{Index: sp.Index, Language: sp.Language, Label: sp.Label, Forced: sp.Forced,
+			Default: sp.Default, Delivery: "none", Selected: sp.Selected}
+		switch {
+		case sp.Action == playback.BurnIn:
+			st.Delivery = "burn-in"
+		case sp.Action == playback.Captions:
+			if t.session != nil {
+				st.Delivery = "captions"
+			}
+		case t.raw && t.session == nil && sp.Action == playback.WebVTT:
+			// Read from the file as WebVTT, for the new player's page
+			// to draw (serveSubtitle).
+			st.Delivery = "webvtt"
+			st.URL = s.signedURL(t, rawSubtitleFile(sp.Index))
+		case t.session != nil:
+			st.Delivery = "webvtt"
+			st.URL = s.signedURL(t, playback.SubtitleFile(vtt))
+			vtt++
+		}
+		out.Tracks.Subtitles = append(out.Tracks.Subtitles, st)
+	}
+	return out
+}
+
+// ownTicket finds the {id} ticket if it is the caller's; on failure it
+// has answered 404.
+func (s *Service) ownTicket(w http.ResponseWriter, r *http.Request) (*ticket, bool) {
+	t := s.plays.get(r.PathValue("id"))
+	if t == nil || t.userID != currentUser(r).ID {
+		httpapi.Error(w, http.StatusNotFound, "not_found", "no such playback session")
+		return nil, false
+	}
+	return t, true
+}
+
+// mediaHandler serves GET /api/v1/playback/{id}/{name}: signed, or for a
+// signed-in caller.
+func (s *Service) mediaHandler(g Guard) http.Handler {
+	authed := g.RequireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t, ok := s.ownTicket(w, r)
+		if !ok {
+			return
+		}
+		s.serveMedia(w, r, t)
+	}))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if !q.Has("sig") && !q.Has("exp") {
+			authed.ServeHTTP(w, r)
+			return
+		}
+		t := s.plays.get(r.PathValue("id"))
+		if t == nil || !s.media.verify(t.id, t.userID, r.PathValue("name"), q.Get("exp"), q.Get("sig"), time.Now()) {
+			httpapi.Error(w, http.StatusNotFound, "not_found", "no such playback session")
+			return
+		}
+		mediaCORS(w.Header())
+		s.serveMedia(w, r, t)
+	})
+}
+
+// mediaCORS lets any page read a signed media URL: a Cast receiver's page
+// fetches the playlists and segments from its own origin. The signature
+// is the URL's whole authority (no cookie is sent or needed), so sharing
+// the response gives nothing the URL doesn't already.
+func mediaCORS(h http.Header) {
+	h.Set("Access-Control-Allow-Origin", "*")
+	h.Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range")
+}
+
+// mediaPreflight answers a CORS preflight for a media URL (a ranged
+// request from a receiver may send one). It reads nothing: the GET that
+// follows is checked as usual.
+func mediaPreflight(w http.ResponseWriter, r *http.Request) {
+	mediaCORS(w.Header())
+	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD")
+	w.Header().Set("Access-Control-Allow-Headers", "Range")
+	w.Header().Set("Access-Control-Max-Age", "3600")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// sessionOf is the ID of the sign-in r is made in.
+func sessionOf(r *http.Request) string {
+	if sess := auth.SessionFrom(r.Context()); sess != nil {
+		return sess.ID
+	}
+	return ""
+}
+
+// signInCurrent reports whether t's user still exists, isn't disabled or
+// cut off by the provider, and is still signed in where t was made (a
+// ticket from no sign-in, as in tests, needs only the user). ok is false
+// when the store couldn't say.
+func (s *Service) signInCurrent(ctx context.Context, t *ticket) (current, ok bool) {
+	var disabled, revoked, signedIn bool
+	err := s.st.R.QueryRowContext(ctx, `SELECT u.disabled, u.oidc_revoked_at IS NOT NULL,
+		? = '' OR EXISTS (SELECT 1 FROM sessions WHERE id = ? AND user_id = u.id AND expires_at > ?)
+		FROM users u WHERE u.id = ?`, t.sessionID, t.sessionID, time.Now().Unix(), t.userID).Scan(&disabled, &revoked, &signedIn)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, true
+	}
+	if err != nil {
+		return false, false
+	}
+	return !disabled && !revoked && signedIn, true
+}
+
+func (s *Service) serveMedia(w http.ResponseWriter, r *http.Request, t *ticket) {
+	if current, _ := s.signInCurrent(r.Context(), t); !current {
+		httpapi.Error(w, http.StatusNotFound, "not_found", "no such playback session")
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	h.Set("X-Content-Type-Options", "nosniff")
+	name := r.PathValue("name")
+	t.touch()
+	switch {
+	case name == "file" && t.method == playback.Direct:
+		s.serveDirect(w, r, t)
+	case name == playback.RawProbe && t.raw && t.session == nil:
+		s.serveFileProbe(w, r, t)
+	case t.raw && t.session == nil && rawSubtitleName.MatchString(name):
+		s.serveSubtitle(w, r, t, name)
+	case t.session == nil:
+		httpapi.Error(w, http.StatusNotFound, "not_found", "no such file")
+	case name == playback.RawProbe && t.raw:
+		s.pb.Manager.ServeRawProbe(w, r, t.session.ID(), r.URL.Query().Get("kind"))
+	case name == playback.RawPlaylist && t.raw:
+		exp := t.urlExp()
+		s.pb.Manager.ServeRaw(w, r, t.session.ID(), name, func(n string) string {
+			return n + "?" + s.media.query(t.id, t.userID, n, exp)
+		})
+	case strings.HasSuffix(name, ".ts") && t.raw:
+		sw := &statusWriter{ResponseWriter: w}
+		s.pb.Manager.ServeRaw(sw, r, t.session.ID(), name, nil)
+		if sw.status/100 == 2 && r.Method == http.MethodGet {
+			t.delivered.Add(1)
+		}
+	case name == playback.RawPlaylist:
+		httpapi.Error(w, http.StatusNotFound, "not_found", "no such file")
+	case strings.HasSuffix(name, ".m3u8"):
+		exp := t.urlExp()
+		s.pb.Manager.ServePlaylist(w, r, t.session.ID(), name, func(n string) string {
+			return n + "?" + s.media.query(t.id, t.userID, n, exp)
+		})
+	default:
+		sw := &statusWriter{ResponseWriter: w}
+		s.pb.Manager.ServeSegment(sw, r, t.session.ID(), name)
+		if strings.HasSuffix(name, ".m4s") && sw.status/100 == 2 && r.Method == http.MethodGet {
+			t.delivered.Add(1)
+		}
+	}
+}
+
+// statusWriter notes the status a handler answered with.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// Unwrap lets http.ResponseController reach the writer underneath.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// containerTypes are the media types of the containers a direct play can
+// be, for an upstream that names none.
+var containerTypes = map[string]string{
+	"mp4": "video/mp4", "mov": "video/quicktime", "webm": "video/webm", "mkv": "video/x-matroska", "ts": "video/mp2t",
+}
+
+// serveDirect streams a direct ticket's source, until the request or
+// the ticket ends.
+func (s *Service) serveDirect(w http.ResponseWriter, r *http.Request, t *ticket) {
+	if !t.enter() {
+		w.Header().Set("Retry-After", "5")
+		httpapi.Error(w, http.StatusServiceUnavailable, "busy", "this video is being read too many times at once")
+		return
+	}
+	// A read in flight keeps the ticket active, however long it runs.
+	defer t.leave()
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	defer context.AfterFunc(t.ctx, cancel)()
+	resp, err := fetchUpstream(ctx, t.client, r.Method, t.direct.URL, t.direct.Header, r.Header)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.log.Warn("playback: direct read failed", "ticket", t.id, "source", t.src.id, "err", redactText(err.Error()))
+			httpapi.Error(w, http.StatusBadGateway, "source_unavailable", "the source couldn't be read; try again later")
+		}
+		return
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusPartialContent, http.StatusNotModified, http.StatusRequestedRangeNotSatisfiable:
+	default:
+		s.log.Warn("playback: direct read refused", "ticket", t.id, "source", t.src.id, "status", resp.StatusCode)
+		httpapi.Error(w, http.StatusBadGateway, "source_unavailable", "the source refused the video; try again later")
+		return
+	}
+	h := w.Header()
+	copyMediaHeaders(h, resp.Header, containerTypes[t.direct.Container])
+	h.Set("Cache-Control", "private, no-store")
+	w.WriteHeader(resp.StatusCode)
+	n, _ := io.Copy(w, resp.Body)
+	t.delivered.Add(n)
+}
+
+// PositionRequest is a seek, a progress report or a stop.
+type PositionRequest struct {
+	PositionMs *int64 `json:"position_ms"`
+	Paused     bool   `json:"paused,omitempty"`
+}
+
+// SeekResult is POST /api/v1/playback/{id}/seek: the player's time 0 is
+// now the item's OffsetMs, and Restarted means it must reload the
+// playlist.
+type SeekResult struct {
+	OffsetMs  int64 `json:"offset_ms"`
+	Restarted bool  `json:"restarted"`
+}
+
+func decodePosition(w http.ResponseWriter, r *http.Request, required bool) (PositionRequest, bool) {
+	var p PositionRequest
+	if !required && r.ContentLength == 0 {
+		return p, true
+	}
+	if !httpapi.DecodeJSON(w, r, &p) {
+		return p, false
+	}
+	if (required && p.PositionMs == nil) || (p.PositionMs != nil && *p.PositionMs < 0) {
+		badRequest(w, "position_ms must be a position in milliseconds")
+		return p, false
+	}
+	return p, true
+}
+
+func (s *Service) seek(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.ownTicket(w, r)
+	if !ok {
+		return
+	}
+	p, ok := decodePosition(w, r, true)
+	if !ok {
+		return
+	}
+	t.touch()
+	if t.live {
+		httpapi.Error(w, http.StatusConflict, "not_seekable",
+			"a live channel can't be moved on the server; seek within the playlist's window")
+		return
+	}
+	if t.session == nil {
+		// A direct player seeks in the file itself.
+		httpapi.JSON(w, http.StatusOK, SeekResult{})
+		return
+	}
+	res, err := t.session.Seek(r.Context(), time.Duration(*p.PositionMs)*time.Millisecond)
+	switch {
+	case err == nil:
+	case r.Context().Err() != nil:
+		return
+	case errors.Is(err, playback.ErrNotFound):
+		httpapi.Error(w, http.StatusNotFound, "not_found", "no such playback session")
+		return
+	default:
+		s.log.Warn("playback: seek failed", "ticket", t.id, "err", redactText(err.Error()))
+		httpapi.Error(w, http.StatusBadGateway, "playback_failed", "the video couldn't be moved there; try again")
+		return
+	}
+	if res.Restarted {
+		t.mu.Lock()
+		t.start = res.Offset
+		t.mu.Unlock()
+	}
+	httpapi.JSON(w, http.StatusOK, SeekResult{OffsetMs: res.Offset.Milliseconds(), Restarted: res.Restarted})
+}
+
+func (s *Service) progress(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.ownTicket(w, r)
+	if !ok {
+		return
+	}
+	p, ok := decodePosition(w, r, true)
+	if !ok {
+		return
+	}
+	t.touch()
+	now := time.Now()
+	t.mu.Lock()
+	t.position, t.paused, t.reported, t.dirty = time.Duration(*p.PositionMs)*time.Millisecond, p.Paused, true, true
+	due := now.Sub(t.written) >= progressEvery
+	t.mu.Unlock()
+	if due {
+		s.flushProgress(r.Context(), t)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// flushProgress writes t's last reported position if it hasn't been.
+func (s *Service) flushProgress(ctx context.Context, t *ticket) {
+	t.mu.Lock()
+	if t.live || t.programme != nil || t.trailer {
+		// A channel, a past program of one, or a trailer has no
+		// position to come back to.
+		t.dirty = false
+	}
+	if !t.dirty {
+		t.mu.Unlock()
+		return
+	}
+	pos := savedPosition(t.position, t.duration, t.runtime)
+	t.dirty, t.written = false, time.Now()
+	t.mu.Unlock()
+	// A request ending doesn't stop the write; a deadline (shutdown's) does.
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if dl, ok := ctx.Deadline(); ok {
+		var cancelDL context.CancelFunc
+		wctx, cancelDL = context.WithDeadline(wctx, dl)
+		defer cancelDL()
+	}
+	if err := s.writePosition(wctx, t.src, t.userID, t.ref, pos); err != nil {
+		s.log.Warn("playback: recording progress failed", "ticket", t.id, "source", t.src.id, "err", redactText(err.Error()))
+	}
+}
+
+// writePosition records a position where the source's watch state lives:
+// at the source for a per-user source that tracks progress, otherwise in
+// Reeltinee. 95% played counts as played.
+func (s *Service) writePosition(ctx context.Context, v visible, userID string, ref source.Ref, p source.Position) error {
+	p.At = max(p.At, 0)
+	p.Played = p.Played || (p.Duration > 0 && float64(p.At) >= playedShare*float64(p.Duration))
+	if pt, ok := tracksProgress(v); ok {
+		return pt.ReportProgress(ctx, v.viewer(userID), ref.Item, p)
+	}
+	return s.watch.Put(ctx, userID, ref, p)
+}
+
+// tracksProgress is v's ProgressTracker if watch state lives at the source.
+func tracksProgress(v visible) (source.ProgressTracker, bool) {
+	pt, ok := v.src.(source.ProgressTracker)
+	return pt, ok && v.src.Identity() == source.PerUser && source.Has(v.src, source.Progress)
+}
+
+func (s *Service) stopPlay(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.ownTicket(w, r)
+	if !ok {
+		return
+	}
+	p, ok := decodePosition(w, r, false)
+	if !ok {
+		return
+	}
+	if p.PositionMs != nil {
+		t.mu.Lock()
+		t.position, t.reported, t.dirty = time.Duration(*p.PositionMs)*time.Millisecond, true, true
+		t.mu.Unlock()
+	}
+	s.endTicket(r.Context(), t, "stopped")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// endTicket ends t: its session stops, its relay token and URLs stop
+// working, and its last position is written.
+func (s *Service) endTicket(ctx context.Context, t *ticket, why string) {
+	s.plays.mu.Lock()
+	if s.plays.tickets[t.id] == t {
+		delete(s.plays.tickets, t.id)
+	}
+	s.plays.mu.Unlock()
+	t.mu.Lock()
+	if t.ended {
+		t.mu.Unlock()
+		return
+	}
+	t.ended = true
+	t.mu.Unlock()
+	if why != "shutdown" {
+		s.quietEnd(t, why)
+	}
+	t.cancel()
+	if t.session != nil {
+		// A live channel's session stops with its last viewer.
+		t.session.Release()
+	}
+	if t.revoke != nil {
+		t.revoke()
+	}
+	s.flushProgress(ctx, t)
+	s.log.Info("playback: ticket ended", "ticket", t.id, "why", why)
+}
+
+const (
+	// quickEnd: a ticket that ends this soon having delivered no media
+	// (see quietEnd) is logged as a failure.
+	quickEnd = 30 * time.Second
+	// directMediaBytes is how much of a direct play counts as media
+	// delivered: more than a player's first probing reads.
+	directMediaBytes = 1 << 20
+)
+
+// quietEnd logs a WARN for a ticket ending within quickEnd of its start
+// with no media delivered: no segment of its session, or under
+// directMediaBytes of a direct play. Such a play failed for the viewer
+// (their player gave up) though nothing else may have said so. The log
+// names the source, the item, the method and, for a session, the end of
+// FFmpeg's error output, with credentials removed.
+func (s *Service) quietEnd(t *ticket, why string) {
+	after := time.Since(t.started)
+	n := t.delivered.Load()
+	if after >= quickEnd || (t.session != nil && n > 0) || (t.session == nil && n >= directMediaBytes) {
+		return
+	}
+	attrs := []any{"ticket", t.id, "source", t.src.id, "item", t.ref.String(), "method", t.method,
+		"why", why, "after", after.Round(time.Millisecond)}
+	if t.session != nil {
+		attrs = append(attrs, "segments", n)
+		if d := t.session.Diagnostics(); d != "" {
+			attrs = append(attrs, "stderr", redactText(lastLines(d, 10)))
+		}
+	} else {
+		attrs = append(attrs, "bytes", n)
+	}
+	s.log.Warn("playback: ticket ended quickly with no media delivered", attrs...)
+}
+
+// lastLines is the last n lines of s.
+func lastLines(s string, n int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	return strings.Join(lines[max(len(lines)-n, 0):], "\n")
+}
+
+// sweep ends tickets whose session has ended (idle, stopped elsewhere),
+// live tickets whose viewer has fetched and reported nothing for the
+// Manager's idle timeout (their channel's other viewers keep the session),
+// and direct tickets idle for directIdle (directUnused if never used).
+func (s *Service) sweep(ctx context.Context, now time.Time) {
+	idle := s.pb.Manager.IdleTimeout()
+	for _, t := range s.plays.all() {
+		var gone bool
+		if t.session != nil {
+			_, running := s.pb.Manager.Get(t.session.ID())
+			t.mu.Lock()
+			gone = !running || (t.live && now.Sub(t.lastActive) > idle)
+			t.mu.Unlock()
+		} else {
+			t.mu.Lock()
+			idle := now.Sub(t.lastActive)
+			gone = t.reads == 0 && (idle > directIdle || (!t.used && idle > directUnused))
+			t.mu.Unlock()
+		}
+		if gone {
+			s.endTicket(ctx, t, "idle")
+		} else {
+			s.flushProgress(ctx, t)
+		}
+	}
+}
+
+// recheck ends the tickets whose user may no longer play them: signed
+// out of the sign-in the ticket was made in, disabled, or with full set,
+// no longer allowed its source (or their account on it).
+func (s *Service) recheck(ctx context.Context, full bool) {
+	type allowed struct {
+		a  *access
+		ok bool
+	}
+	users := map[string]allowed{}
+	for _, t := range s.plays.all() {
+		// A play of a source since rebuilt (its settings changed) or
+		// removed reads with what the source was.
+		if l := s.reg.get(t.src.id); l == nil || l.gen != t.src.gen {
+			s.endTicket(ctx, t, "source changed")
+			continue
+		}
+		current, ok := s.signInCurrent(ctx, t)
+		if !ok {
+			continue
+		}
+		if current && full {
+			u, seen := users[t.userID]
+			if !seen {
+				var isAdmin bool
+				err := s.st.R.QueryRowContext(ctx, `SELECT `+auth.IsAdminSQL+` FROM users u WHERE u.id = ?`, t.userID).Scan(&isAdmin)
+				if err == nil {
+					u.a, err = s.accessFor(ctx, t.userID, isAdmin)
+				}
+				u.ok = err == nil
+				users[t.userID] = u
+			}
+			if u.ok {
+				v, visible := u.a.sources[t.src.id]
+				current = visible && v.account == t.src.account
+				if current {
+					current = s.recordingStillSeen(ctx, u.a, t.ref)
+				}
+			}
+		}
+		if !current {
+			s.endTicket(ctx, t, "no longer allowed")
+		}
+	}
+}
+
+// Recheck asks RunPlayback to check every ticket's access now; admin
+// changes to sources, groups and policies call it.
+func (s *Service) Recheck() {
+	select {
+	case s.plays.recheck <- struct{}{}:
+	default:
+	}
+}
+
+// RunPlayback clears ended sessions and idle tickets, and ends tickets
+// whose user may no longer play them, until ctx ends; then it ends every
+// ticket, writing their last positions within shutdownFlush. Run it beside
+// the server and wait for it before closing the store.
+func (s *Service) RunPlayback(ctx context.Context) {
+	if s.pb == nil || s.pb.Manager == nil {
+		<-ctx.Done()
+		return
+	}
+	tick := time.NewTicker(sweepEvery)
+	defer tick.Stop()
+	lastFull := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			s.endAll(shutdownFlush)
+			return
+		case <-s.plays.recheck:
+			s.recheck(ctx, true)
+			lastFull = time.Now()
+		case now := <-tick.C:
+			full := now.Sub(lastFull) >= recheckEvery
+			s.recheck(ctx, full)
+			if full {
+				lastFull = now
+			}
+			s.sweep(ctx, now)
+		}
+	}
+}
+
+// endAll ends every ticket at once, giving their last positions within
+// limit to be written.
+func (s *Service) endAll(limit time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, t := range s.plays.all() {
+		wg.Go(func() { s.endTicket(ctx, t, "shutdown") })
+	}
+	wg.Wait()
+}
+
+// AdminSession is one entry of GET /api/v1/admin/sessions. It never
+// carries a URL.
+type AdminSession struct {
+	ID         string      `json:"id"`
+	User       UserBrief   `json:"user"`
+	Item       ItemBrief   `json:"item"`
+	Source     SourceBrief `json:"source"`
+	Method     string      `json:"method"`
+	Live       bool        `json:"live,omitempty"`
+	Reasons    []string    `json:"reasons"`
+	StartedAt  time.Time   `json:"started_at"`
+	LastActive time.Time   `json:"last_active_at"`
+	PositionMs int64       `json:"position_ms"`
+	Paused     bool        `json:"paused,omitempty"`
+}
+
+// UserBrief names a user.
+type UserBrief struct {
+	ID       string `json:"id"`
+	Username string `json:"username"`
+}
+
+// ItemBrief names an item.
+type ItemBrief struct {
+	Ref   string `json:"ref"`
+	Title string `json:"title,omitempty"`
+}
+
+// AdminSessions is GET /api/v1/admin/sessions, oldest first.
+type AdminSessions struct {
+	Sessions []AdminSession `json:"sessions"`
+}
+
+func (s *Service) adminSessions(w http.ResponseWriter, r *http.Request) {
+	out := AdminSessions{Sessions: []AdminSession{}}
+	names := map[string]string{}
+	for _, t := range s.plays.all() {
+		if _, ok := names[t.userID]; !ok {
+			var name string
+			s.st.R.QueryRowContext(r.Context(), `SELECT username FROM users WHERE id = ?`, t.userID).Scan(&name)
+			names[t.userID] = name
+		}
+		t.mu.Lock()
+		pos, last, paused := t.position, t.lastActive, t.paused
+		if !t.reported {
+			pos = t.start
+		}
+		t.mu.Unlock()
+		out.Sessions = append(out.Sessions, AdminSession{
+			ID: t.id, User: UserBrief{ID: t.userID, Username: names[t.userID]},
+			Item: ItemBrief{Ref: t.ref.String(), Title: t.title}, Source: brief(t.src),
+			Method: string(t.method), Live: t.live, Reasons: t.reasons, StartedAt: t.started.UTC(), LastActive: last.UTC(),
+			PositionMs: pos.Milliseconds(), Paused: paused,
+		})
+	}
+	httpapi.JSON(w, http.StatusOK, out)
+}
+
+func (s *Service) adminStopSession(w http.ResponseWriter, r *http.Request) {
+	t := s.plays.get(r.PathValue("id"))
+	if t == nil {
+		notFound(w)
+		return
+	}
+	s.endTicket(r.Context(), t, "stopped by an admin")
+	w.WriteHeader(http.StatusNoContent)
+}

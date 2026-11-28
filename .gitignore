@@ -1,0 +1,21 @@
+# Debugging
+**/*.out
+**/*.log
+
+# Certificates
+*.pem
+
+# macOS
+.DS_Store
+
+# CI build output (compiled test binaries)
+.ci-out/
+
+# The web app (web/): its build is embedded by server/Dockerfile, never
+# committed
+/web/node_modules/
+/web/dist/
+# The new player's files, which the image build unpacks into the web app
+/web/public/webgpu/
+/server/internal/webui/dist/*
+!/server/internal/webui/dist/index.html
