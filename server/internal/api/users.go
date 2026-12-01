@@ -407,8 +407,12 @@ func (s *Service) updateUser(w http.ResponseWriter, r *http.Request) {
 				uid, hash, time.Now().Unix()); err != nil {
 				return err
 			}
-			// Whoever knew the old password is signed out.
+			// Whoever knew the old password is signed out, and can't collect
+			// a TV pairing they approved before.
 			if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND id != ?`, uid, keepSession); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM pairings WHERE user_id = ? AND status = 'approved'`, uid); err != nil {
 				return err
 			}
 		}

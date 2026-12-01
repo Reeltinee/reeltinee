@@ -23,10 +23,10 @@ function renderShell(path: string) {
 }
 
 describe('Shell', () => {
-  it('has a tab bar of Home, Live TV, Library and Settings, Library current on a title page', () => {
+  it('has a tab bar of Home, Live TV and Library, Library current on a title page', () => {
     renderShell('/movies/src:m1');
     const [top, tabs] = screen.getAllByRole('navigation', { name: 'Main' });
-    expect(within(tabs!).getAllByRole('link').map((a) => a.textContent)).toEqual(['Home', 'Live TV', 'Library', 'Settings']);
+    expect(within(tabs!).getAllByRole('link').map((a) => a.textContent)).toEqual(['Home', 'Live TV', 'Library']);
     expect(within(tabs!).getByRole('link', { name: 'Library' }).getAttribute('aria-current')).toBe('page');
     expect(within(tabs!).getByRole('link', { name: 'Library' }).getAttribute('href')).toBe('/library');
     expect(within(top!).getByRole('link', { name: 'Home' }).getAttribute('href')).toBe('/');
@@ -59,6 +59,25 @@ describe('Shell', () => {
     main.scrollTop = 200;
     fireEvent.scroll(main);
     expect(bar.className).toContain('bg-ink/95');
+  });
+
+  it("gives Live TV, Recordings and Settings a phone's header: the wordmark, search and the avatar", () => {
+    for (const path of ['/channels', '/recordings', '/settings/playback']) {
+      renderShell(path);
+      const main = screen.getByRole('main');
+      // The phone's header sits above the main area, beside the (wide-screen) top bar.
+      const homes = screen.getAllByRole('link', { name: 'Reeltinee, Home' }).filter((a) => !main.contains(a));
+      expect(homes).toHaveLength(2);
+      const settings = screen.getAllByRole('link', { name: 'Settings' });
+      expect(settings).toHaveLength(2);
+      expect(settings.every((a) => a.getAttribute('href') === '/settings')).toBe(true);
+      expect(settings[0]!.getAttribute('aria-current')).toBe(path.startsWith('/settings') ? 'page' : null);
+      expect(screen.getAllByRole('link', { name: 'Search' })).toHaveLength(2);
+      act(() => cleanup());
+    }
+    // A title page has back and its title instead.
+    renderShell('/movies/src:m1');
+    expect(screen.getAllByRole('link', { name: 'Settings' })).toHaveLength(1);
   });
 
   it('knows which pages are full bleed', () => {

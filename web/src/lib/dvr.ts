@@ -1,12 +1,12 @@
-// The DVR's marks in the guide and its words: what a programme's record
+// The DVR's marks in the guide and its words: what a program's record
 // button does, what a recording's state and remaining time read as.
 
 import type { Programme, ProgrammeRecording, Recording } from '../api/types';
 
 /**
  * Changes made on this page since the guide was loaded, so a mark shows at
- * once without reloading the guide: by channel ref and programme start (one
- * recording; null for cancelled), and by channel ref and title (a series
+ * once without reloading the guide: by channel ref and program start (one
+ * recording; null for canceled), and by channel ref and title (a series
  * rule; null for removed).
  */
 export interface MarkChanges {
@@ -19,7 +19,7 @@ export const NO_CHANGES: MarkChanges = { airings: new Map(), series: new Map() }
 const airingKey = (channel: string, start: string) => channel + '|' + Date.parse(start);
 const seriesKey = (channel: string, title: string) => channel + '|' + title.toLowerCase();
 
-/** The mark a programme shows: the guide's, unless changed on this page. */
+/** The mark a program shows: the guide's, unless changed on this page. */
 export function markOf(changes: MarkChanges, channel: string, p: Programme): ProgrammeRecording | undefined {
   const a = changes.airings.get(airingKey(channel, p.start));
   if (a !== undefined) return a ?? undefined;
@@ -50,7 +50,7 @@ export function applyChange(c: MarkChanges, ch: MarkChange): MarkChanges {
   return { ...c, series };
 }
 
-/** Whether a programme can still be recorded: it hasn't ended. */
+/** Whether a program can still be recorded: it hasn't ended. */
 export function recordableAt(p: Programme, now: number): boolean {
   return Date.parse(p.stop) > now;
 }

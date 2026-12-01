@@ -168,7 +168,7 @@ func (c *client) get(ctx context.Context, path string, q url.Values, out any) er
 		return nil
 	}
 	if err := json.Unmarshal(b, out); err != nil {
-		// Without Accept: application/json honoured (a proxy in front, a
+		// Without Accept: application/json honored (a proxy in front, a
 		// very old server) the answer is XML.
 		return fmt.Errorf("%s: decoding response: %w: %w", op, err, source.ErrUnavailable)
 	}

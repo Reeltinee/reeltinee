@@ -279,7 +279,7 @@ func TestBecauseYouWatched(t *testing.T) {
 		ids = append(ids, r.ID)
 	}
 	if want := []string{"continue_watching", "up_next", "recordings", "favorites", "because_you_watched", "because_you_watched_2", "recently_added",
-		"top_rated", "on_now", "recent_channels"}; !slices.Equal(ids, want) {
+		"top_rated", "on_now", "recent_channels", "start_series", "new_films", "new_series"}; !slices.Equal(ids, want) {
 		t.Fatalf("rows %q", ids)
 	}
 	row := func(r HomeRow) []string {

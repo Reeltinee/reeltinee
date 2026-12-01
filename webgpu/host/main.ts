@@ -10,10 +10,13 @@ import { configureEngineFeatureFlags } from 'webgpu-player/EngineConfiguration';
 import { microsecondsToSeconds, secondsToMicroseconds } from 'webgpu-player/MediaTime';
 
 import { createInitialSandboxState, type PlaybackStatus, type SandboxFailure, type SandboxState } from 'sandbox/contracts/SandboxContracts';
-import { createSandboxSession } from 'sandbox/session/SandboxSession';
+import { createSandboxSession, type SandboxClosedCaptions } from 'sandbox/session/SandboxSession';
 import { createStore } from 'sandbox/ui/Store';
 
+import { type CaptionTimeline, createCaptionTimeline } from './CaptionTimeline';
 import { setProbeEndpoint } from './ServerFFprobeTool';
+
+export { rawAudio } from './AudioSupport';
 
 import 'webgpu-player/style.css';
 import './surface.css';
@@ -31,6 +34,8 @@ const MAX_QUICK_REJOINS = 3;
 const FAILURES_REPORTED = 4;
 // How long a tap's audio stays started for a playback that hasn't taken it yet
 const PRIMED_AUDIO_MILLISECONDS = 60_000;
+// How often the closed captions shown are matched to the clock
+const CAPTION_TICK_MILLISECONDS = 100;
 
 /** A file's playback ends ('ended'); a live stream's never does. */
 export type ReeltineeWebGPUStatus = 'ended' | 'failed' | 'loading' | 'paused' | 'playing';
@@ -42,6 +47,11 @@ type CommonOptions = Readonly<{
     probeURL: string
     /** Called on each playback status change, with the last failure's detail when it fails */
     onStatus?: (status: ReeltineeWebGPUStatus, detail: string | null) => void
+    /**
+     * Called when the closed captions shown change: the CEA-608 CC1 captions the engine reads from the video's A/53 user
+     * data (H.264, HEVC and MPEG-2), as the text of the moment ('' for none), rows separated by newlines
+     */
+    onCaptions?: (text: string) => void
 }>;
 
 /** A live session's raw ingest */
@@ -270,7 +280,35 @@ async function joinLiveEdge(session: Session, store: SessionStore, playlistURL: 
     }
 }
 
-type Engine = Readonly<{ session: Session; store: SessionStore }>;
+type Engine = Readonly<{ captions: CaptionTimeline | null; session: Session; store: SessionStore }>;
+
+/** How long a new session waits for the previous one to close before it starts anyway. */
+const CLOSE_WAIT_MILLISECONDS = 3000;
+
+/**
+ * The closes of the sessions stopped so far. The page has one audio output, which a session holds until it is closed, and
+ * the next session's start fails while another holds it: a stopped session is closed, never only paused, and a new one
+ * waits for that.
+ */
+let closing: Promise<void> = Promise.resolve();
+
+/** Closes a stopped session, giving back its audio output and GPU device. */
+function closeSession(session: Session): void {
+    const closed = session.close().catch((error: unknown): void => {
+        console.warn('[WEBGPU] Closing a session failed:', error);
+    });
+    closing = Promise.all([ closing, closed ]).then((): void => undefined);
+}
+
+/** Waits for the stopped sessions to close, for at most CLOSE_WAIT_MILLISECONDS. */
+async function closed(): Promise<void> {
+    let timer: number | undefined;
+    const timeout = new Promise<void>((resolve): void => {
+        timer = window.setTimeout(resolve, CLOSE_WAIT_MILLISECONDS);
+    });
+    await Promise.race([ closing, timeout ]);
+    window.clearTimeout(timer);
+}
 
 /** Creates a session drawing into the container, with the decoder packages loaded. */
 async function createEngine(options: CommonOptions): Promise<Engine> {
@@ -278,6 +316,7 @@ async function createEngine(options: CommonOptions): Promise<Engine> {
     const packagesLoading = loadDecoderPackages();
     packagesLoading.catch((): void => undefined);
     await configureEngine();
+    await closed();
     setProbeEndpoint(options.probeURL);
     options.container.classList.add('reeltinee-webgpu-surface');
     const store = createStore<SandboxState>(createInitialSandboxState());
@@ -297,9 +336,25 @@ async function createEngine(options: CommonOptions): Promise<Engine> {
         }
     });
     configureCustomDecodeCapabilityBackground({ isPlaybackActive: (): boolean => store.getState().playback.status !== 'idle' });
-    const session = createSandboxSession({ store, surfaceContainer: options.container });
-    await session.addDecoderPackages(await packagesLoading);
-    return { session, store };
+    const timeline: { captions: CaptionTimeline | null } = { captions: null };
+    const session = createSandboxSession({
+        onClosedCaptions: (captions: SandboxClosedCaptions): void => {
+            timeline.captions?.add(captions);
+        },
+        store,
+        surfaceContainer: options.container
+    });
+    const { onCaptions } = options;
+    if (onCaptions) {
+        timeline.captions = createCaptionTimeline((): number => session.getCurrentTimeMicroseconds(), onCaptions, CAPTION_TICK_MILLISECONDS);
+    }
+    try {
+        await session.addDecoderPackages(await packagesLoading);
+    } catch (error: unknown) {
+        timeline.captions?.stop();
+        throw error;
+    }
+    return { captions: timeline.captions, session, store };
 }
 
 /** The controls both kinds of playback share. */
@@ -318,6 +373,9 @@ function controls(engine: Engine, stop: () => void): ReeltineeWebGPUPlayer {
             session.setVolume(volume);
         },
         seek: (seconds: number): void => {
+            // The seek's scan says what shows at the target as soon as it decodes there (an empty caption too): what
+            // the last scan posted no longer shows meanwhile
+            engine.captions?.clear();
             session.seek(secondsToMicroseconds(Math.max(0, seconds)));
         },
         currentTime: (): number => microsecondsToSeconds(session.getCurrentTimeMicroseconds()),
@@ -349,9 +407,14 @@ async function startFile(options: ReeltineeWebGPUFileOptions): Promise<Reeltinee
         options.onStatus?.(toStatus(status), status === 'failed' ? lastFailureDetail(state.failures) : null);
     });
     const stop = (): void => {
+        if (stopped) {
+            return;
+        }
         stopped = true;
+        engine.captions?.stop();
         session.pause();
         session.setMuted(true);
+        closeSession(session);
     };
     // The probe runs on the server, so the media file is only a name
     const media = {
@@ -424,14 +487,21 @@ async function startLive(options: ReeltineeWebGPULiveOptions): Promise<Reeltinee
             return;
         }
         const attempt = ++opening;
+        // A rejoin's clock starts again from its playlist's oldest segment
+        engine.captions?.clear();
         await session.openMedia(media);
         await joinLiveEdge(session, store, options.playlistURL, (): boolean => !stopped && attempt === opening);
     };
     const stop = (): void => {
+        if (stopped) {
+            return;
+        }
         stopped = true;
         window.clearTimeout(rejoinTimer);
+        engine.captions?.stop();
         session.pause();
         session.setMuted(true);
+        closeSession(session);
     };
     try {
         await open();

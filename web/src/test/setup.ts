@@ -3,7 +3,7 @@
 import { afterAll, beforeEach } from 'vitest';
 import { forgetPlayHistory } from '../lib/player';
 
-// The player keeps what it learnt of each item's plays for the page's
+// The player keeps what it learned of each item's plays for the page's
 // life (its retries, the new player failing on it): each test starts
 // without.
 beforeEach(() => forgetPlayHistory());

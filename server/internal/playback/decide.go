@@ -386,6 +386,12 @@ func decideAudio(a AudioTrack, p DeviceProfile, cut bool, why func(string, ...an
 		why("AAC at %d Hz", a.SampleRate)
 	case a.Codec == "aac" && profile != "LC":
 		why("AAC profile %s is not LC", orDefault(a.Profile, "unknown"))
+	// Surround AAC with no named layout carries a PCE (channel
+	// configuration 0), which Chromium's MSE refuses (SourceBuffer error;
+	// Sol Levante on the demo server). FFmpeg's encoder
+	// writes it again as standard 5.1.
+	case a.Codec == "aac" && a.Channels > 2 && a.NoLayout:
+		why("AAC with %d channels and no channel layout", a.Channels)
 	default:
 		plan.Action = Copy
 		plan.Codec = a.Codec

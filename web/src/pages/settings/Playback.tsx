@@ -7,7 +7,7 @@ import { useState } from 'preact/hooks';
 import type { Preferences } from '../../api/types';
 import { Choice, SECTION, SECTION_TITLE, SELECT, SETTING_CONTROL, SETTING_ROWS, SettingRow, Toggle } from '../../components/ui';
 import { languagesWith } from '../../lib/languages';
-import { deviceMaxHeight, HEIGHTS, savePrefs, setDeviceMaxHeight, SKIP_SECONDS, subtitleLanguageOf, usePrefs } from '../../lib/prefs';
+import { deviceMaxHeight, HEIGHTS, savePrefs, setDeviceMaxHeight, subtitleLanguageOf, usePrefs } from '../../lib/prefs';
 import { PrefsIntro } from './common';
 
 const value = (e: Event) => (e.target as HTMLSelectElement).value;
@@ -93,14 +93,6 @@ export function PlaybackSection() {
           >
             <Toggle labelledBy="autoplay-label" checked={p.autoplay_next} onChange={(on) => save({ autoplay_next: on })} />
           </SettingRow>
-          <SettingRow id="skip-label" label="Skip buttons jump" hint="How far the back and forward buttons, and the arrow keys, move.">
-            <Choice
-              labelledBy="skip-label"
-              value={p.skip_seconds}
-              options={SKIP_SECONDS.map((n) => ({ value: n, label: `${n} seconds` }))}
-              onChange={(n) => save({ skip_seconds: n })}
-            />
-          </SettingRow>
         </div>
       </section>
 
@@ -116,7 +108,7 @@ export function PlaybackSection() {
               value={String(p.max_height)}
               onChange={(e) => save({ max_height: Number(value(e)) })}
             >
-              <option value="0">Best available (auto)</option>
+              <option value="0">Auto</option>
               {HEIGHTS.map((h) => (
                 <option key={h} value={h}>
                   Up to {h}p
@@ -141,7 +133,7 @@ export function PlaybackSection() {
               }}
             >
               <option value="">Same as my account</option>
-              <option value="0">Best available</option>
+              <option value="0">Auto</option>
               {HEIGHTS.map((h) => (
                 <option key={h} value={h}>
                   Up to {h}p

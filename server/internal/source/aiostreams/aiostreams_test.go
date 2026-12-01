@@ -101,6 +101,8 @@ func (f *fakeAddon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/catalog/movie/abc1234.tmdb.popular/search=heat%20wave.json":
 		js(map[string]any{"metas": []any{meta("tt0113277", "movie", "Heat", "1995"), meta("tt9999991", "movie", "Heat Wave", "2022"),
 			meta("tt9999992", "movie", "Heatwave", "2020")}})
+	case "/catalog/movie/abc1234.tmdb.popular/search=part.json":
+		js(map[string]any{"metas": []any{meta("tt0000888", "movie", "Part", "2003")}})
 	case "/catalog/movie/abc1234.tmdb.popular/search=late.json":
 		// Empty the first time, as an addon still warming up answers.
 		if f.count(p) == 1 {
@@ -531,7 +533,12 @@ func TestSearch(t *testing.T) {
 	if items, _ := s.Search(ctx, source.Viewer{}, "late", 10); !slices.Equal(ids(items), []string{"movie:tt0000777"}) {
 		t.Fatalf("late, again: %v", ids(items))
 	}
-	// A failing catalog leaves the other's results.
+	// A failing catalog leaves the other's results, which say some are
+	// missing; all failing is an error.
+	f.fail["/catalog/series/abc1234.tmdb.search/search=part.json"] = http.StatusInternalServerError
+	if items, err := s.Search(ctx, source.Viewer{}, "part", 10); !errors.Is(err, source.ErrPartial) || !slices.Equal(ids(items), []string{"movie:tt0000888"}) {
+		t.Fatalf("one failing: %v, %v", ids(items), err)
+	}
 	f.fail["/catalog/series/abc1234.tmdb.search/search=other.json"] = http.StatusInternalServerError
 	f.fail["/catalog/movie/abc1234.tmdb.popular/search=other.json"] = http.StatusInternalServerError
 	_, err = s.Search(ctx, source.Viewer{}, "other", 10)
@@ -769,6 +776,12 @@ func TestMetaAndEpisodes(t *testing.T) {
 	ep, err := s.Detail(ctx, v, eps[0].ID)
 	if err != nil || ep.Title != "Pilot" || ep.Overview != "Walt." {
 		t.Fatalf("episode detail %+v, %v", ep, err)
+	}
+	// An episode names its show and season, for Continue Watching.
+	for _, e := range []source.Item{eps[1], ep.Item} {
+		if e.SeriesID != "series:tt0903747" || e.SeriesTitle != "Breaking Bad" || e.Season != 1 {
+			t.Fatalf("episode's series %q %q %v", e.SeriesID, e.SeriesTitle, e.Season)
+		}
 	}
 	se, err := s.Detail(ctx, v, "season:tt0903747/2")
 	if err != nil || se.Kind != source.KindSeason || se.Number != 2 || se.ParentID != "series:tt0903747" {

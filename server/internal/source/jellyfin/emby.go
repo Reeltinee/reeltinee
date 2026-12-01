@@ -66,7 +66,7 @@ var embyFlavor = flavor{
 		case epLocalTrailers:
 			return u + "/Items/" + item + "/LocalTrailers", q
 		case epStream:
-			// Authorised by the key in the header; the user was checked
+			// Authorized by the key in the header; the user was checked
 			// by PlaybackInfo just before.
 			return "/Videos/" + item + "/stream", url.Values{}
 		case epSimilar:
@@ -106,7 +106,7 @@ func embyID(id string) (string, bool) {
 // sent back with only the position changed. (/Sessions/Playing/Stopped
 // would record a position only for a session signed in as the user, and
 // applies the server's resume thresholds; an API key has no user.)
-func embyProgress(ctx context.Context, c *client, v source.Viewer, item string, played bool, at int64) error {
+func embyProgress(ctx context.Context, c *client, v source.Viewer, item string, played bool, at int64, idle bool) error {
 	if played {
 		return c.call(ctx, http.MethodPost, epPlayed, v, item, nil, nil, nil)
 	}
@@ -122,5 +122,11 @@ func embyProgress(ctx context.Context, c *client, v source.Viewer, item string, 
 	}
 	t, _ := json.Marshal(at)
 	ud["PlaybackPositionTicks"] = t
+	// Emby's resume list is ordered by it, as Jellyfin's is
+	// (jellyfinProgress); an idle write sends back the one it read.
+	if !idle {
+		now, _ := json.Marshal(lastPlayedNow())
+		ud["LastPlayedDate"] = now
+	}
 	return c.call(ctx, http.MethodPost, epUserData, v, item, nil, ud, nil)
 }

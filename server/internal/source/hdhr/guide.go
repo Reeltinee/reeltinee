@@ -102,7 +102,7 @@ func (s *Source) fetchGuide(ctx context.Context) (xmltv.Guide, error) {
 	return g, nil
 }
 
-// guideLookup maps channel numbers and normalised names to XMLTV channel IDs.
+// guideLookup maps channel numbers and normalized names to XMLTV channel IDs.
 type guideLookup struct {
 	numbers map[string][]string
 	names   map[string][]string

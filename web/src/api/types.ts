@@ -34,8 +34,6 @@ export interface Preferences {
   subtitles: 'off' | 'on';
   subtitle_language: string;
   autoplay_next: boolean;
-  /** 5, 10, 15 or 30. */
-  skip_seconds: number;
   /** 0 for the best there is, or 480, 720, 1080. */
   max_height: number;
   data_saver: boolean;
@@ -168,6 +166,8 @@ export interface Page {
 
 export interface Items {
   items: Item[];
+  /** A search a source hadn't answered in time: ask again shortly for its results. */
+  incomplete?: boolean;
 }
 
 export interface Category {
@@ -500,6 +500,12 @@ export interface PlayRequest {
    * not played from its file but the usual way.
    */
   raw_limit?: RawLimit;
+  /**
+   * With raw: audio past the server's table the new player decodes in
+   * this browser (its rawAudio(), webgpu/host/AudioSupport.ts): "he-aac"
+   * is HE-AAC v1 and v2, and AAC whose ADTS headers say Main.
+   */
+  raw_audio?: string[];
   /** Convert the video even if the profile says the device plays it: the second try after the browser refused a ticket. */
   convert?: boolean;
   /** version is the one an earlier ticket chose, kept for its track indexes: not the viewer's pick. */
@@ -558,13 +564,17 @@ export interface SubtitleTrack {
   /**
    * "webvtt": url is a WebVTT file, growing while the session converts.
    * "burn-in": a picture-based track, shown only in a ticket asked for it
-   * (POST /playback's subtitle). "none": a text track a direct ticket
+   * (POST /playback's subtitle). "picture": a picture-based track of a
+   * raw direct ticket, whose url is WebVTT whose cues are pictures
+   * (lib/vtt.ts PictureCue), for the page to draw over the new player's
+   * picture. "none": a text track a direct ticket
    * doesn't serve; a ticket asked for it serves it as WebVTT. "captions":
-   * CEA-608 closed captions (CC1) in the video of an HLS session, shown
-   * as the captions text track hls.js or the browser makes; the index is
-   * the video stream's.
+   * CEA-608 closed captions (CC1) in the video, the index the video
+   * stream's: in an HLS session's, shown as the captions text track hls.js
+   * or the browser makes; on a raw ticket, read and shown by the Reeltinee
+   * engine itself.
    */
-  delivery: 'webvtt' | 'burn-in' | 'captions' | 'none';
+  delivery: 'webvtt' | 'burn-in' | 'picture' | 'captions' | 'none';
   url?: string;
   /** The track the ticket was asked for (a selected burn-in track is in the picture). */
   selected?: boolean;
@@ -584,6 +594,14 @@ export interface RawLimit {
   /** Low data mode's cap: a file taller than this, or of a higher bitrate (bit/s), isn't decoded in the browser. */
   max_height?: number;
   max_bitrate?: number;
+}
+
+/** A picture size a ticket offers (Ticket.qualities). */
+export interface Quality {
+  /** The max_height a play asks for to get it. */
+  height: number;
+  /** Its name in a menu, such as 720p. */
+  label: string;
 }
 
 export interface Ticket {
@@ -630,6 +648,12 @@ export interface Ticket {
    * start_offset_ms). Absent when the source knows none.
    */
   segments?: Segment[];
+  /**
+   * The picture sizes below the source's a player may offer besides Auto,
+   * tallest first; a play asks for one with max_height, converted on the
+   * server. Absent when there is none.
+   */
+  qualities?: Quality[];
   /**
    * A live ticket asked with raw: the session's ingest as copied MPEG-TS
    * segments (a sliding HLS playlist) and its server-side probe
@@ -725,7 +749,7 @@ export interface Programme {
 export interface GuideChannel {
   channel: Item;
   programmes: Programme[];
-  /** The caller may record this channel's programmes (POST /recordings). */
+  /** The caller may record this channel's programs (POST /recordings). */
   recordable?: boolean;
 }
 
@@ -754,7 +778,7 @@ export interface NowNext {
 
 // The DVR (server/internal/api/dvr.go, dvr_settings.go).
 
-/** A programme's mark in the guide: its recording's id and state, or state "series" (no id) for the series rule that will record it. */
+/** A program's mark in the guide: its recording's id and state, or state "series" (no id) for the series rule that will record it. */
 export interface ProgrammeRecording {
   id?: string;
   state: RecordingState | 'series';
@@ -829,7 +853,7 @@ export interface RecordingSeries {
 
 export interface ScheduleRequest {
   channel: string;
-  /** The programme's start, as the guide gives it. */
+  /** The program's start, as the guide gives it. */
   start: string;
   padding_before_min?: number;
   padding_after_min?: number;

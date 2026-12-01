@@ -39,7 +39,7 @@ func TestServeListenErrorStopsFirst(t *testing.T) {
 	}
 }
 
-// Requests get a context cancelled at shutdown (BaseContext), and the
+// Requests get a context canceled at shutdown (BaseContext), and the
 // background wait has its own budget, not what Shutdown left over.
 func TestServeShutdown(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
@@ -86,7 +86,7 @@ func TestServeShutdown(t *testing.T) {
 		t.Fatal("serve did not return")
 	}
 	if !sawCancel.Load() {
-		t.Error("the request's context was not cancelled at shutdown")
+		t.Error("the request's context was not canceled at shutdown")
 	}
 	if !bgClosed.Load() {
 		t.Error("serve returned before background work stopped")

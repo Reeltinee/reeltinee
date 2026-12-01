@@ -1,5 +1,5 @@
 diff --git a/sandbox/src/contracts/SandboxContracts.ts b/sandbox/src/contracts/SandboxContracts.ts
-index 0f6e884..6cb08d4 100644
+index 0f6e884..368fc58 100644
 --- a/sandbox/src/contracts/SandboxContracts.ts
 +++ b/sandbox/src/contracts/SandboxContracts.ts
 @@ -61,6 +61,12 @@ export type LibraryState = Readonly<{
@@ -15,11 +15,70 @@ index 0f6e884..6cb08d4 100644
      subtitleFiles: readonly Readonly<{ file: File; path: string }>[]
  }>;
  
+@@ -412,6 +418,8 @@ export type SandboxSessionCommands = {
+     /** Checks and stores decoder package files, which the next start of the media may decode with; a file the engine refuses is reported */
+     addDecoderPackages: (files: readonly File[]) => Promise<void>
+     addShaderFiles: (files: readonly File[]) => Promise<void>
++    /** Reeltinee's trial: ends the session for good, giving back the page-lifetime audio output and the presenter's device, which the next session needs */
++    close: () => Promise<void>
+     /** The playback clock, cheap enough for every animation frame, which subtitles and the timeline read */
+     getCurrentTimeMicroseconds: () => Microseconds
+     /** The built pass files addBuiltShaderPass takes, as the dev server lists them; a static build lists none and rejects */
 diff --git a/sandbox/src/session/SandboxSession.ts b/sandbox/src/session/SandboxSession.ts
-index 166f640..e74c2bc 100644
+index 166f640..cc8b368 100644
 --- a/sandbox/src/session/SandboxSession.ts
 +++ b/sandbox/src/session/SandboxSession.ts
-@@ -270,6 +270,8 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+@@ -10,7 +10,9 @@ import {
+ import { getWebGPUAudioOutputManager } from 'webgpu-player/audio/output/WebGPUAudioOutputManager';
+ import { createDefaultAudioDownmixSettings } from 'webgpu-player/audio/processing/CustomAudioDownmix';
+ import { DEFAULT_CUSTOM_AUDIO_DOWNMIX_ALGORITHM } from 'webgpu-player/audio/processing/CustomAudioDownmixAlgorithm';
+-import { probeCustomDecodeCapabilities } from 'webgpu-player/capability/CustomDecodeCapabilities';
++import { getDefaultCapabilityProbeStore } from 'webgpu-player/capability/CapabilityProbeStore';
++import { probeCustomDecodeCapabilities, type CustomDecodeCapabilities } from 'webgpu-player/capability/CustomDecodeCapabilities';
++import { getH264ProfileFromJellyfinValue } from 'webgpu-player/capability/H264ProfileCapabilities';
+ import {
+     getAudioMetadataLayout,
+     getCustomPlaybackEligibility,
+@@ -72,6 +74,7 @@ import {
+     type ActiveRoute,
+     type AuthorizationTelemetry,
+     type BuiltShaderPass,
++    type DecoderOverride,
+     type PlaybackState,
+     type PlaybackStatus,
+     type AudioOutputSettings,
+@@ -90,7 +93,7 @@ import { createSandboxDecoderPackages } from './DecoderPackages';
+ import { createFFmpegTool, type FFmpegTool } from './FFmpegTool';
+ import { isContainerVideoStream, type FFprobeStream } from './FFprobeOutput';
+ import { probeMedia, type ProbedMedia } from './MediaProbe';
+-import { createPlaybackMediaSource } from './PlaybackMediaSource';
++import { createPlaybackMediaSource, type PlaybackMediaSource } from './PlaybackMediaSource';
+ import {
+     allowsGPUVideoDecoders,
+     describeUnmetRouteOverride,
+@@ -99,10 +102,21 @@ import {
+ } from './RouteOverride';
+ import { parseWebVTTCues } from './WebVTTCues';
+ 
++/**
++ * Closed captions the engine read from the playing video (CEA-608 CC1 in A/53 user data), each event's text shown from
++ * its time on, in playback microseconds; a batch with fromMicroseconds replaces what earlier batches said from then on.
++ */
++export type SandboxClosedCaptions = Readonly<{
++    events: readonly Readonly<{ text: string, timeMicroseconds: Microseconds }>[]
++    fromMicroseconds: Microseconds | null
++}>;
++
+ export type SandboxSessionOptions = Readonly<{
+     store: SandboxStore
+     /** The full-window element the presenter's surface fills */
+     surfaceContainer: HTMLDivElement
++    /** Takes the closed captions of the current route's video, for its host to show */
++    onClosedCaptions?: (captions: SandboxClosedCaptions) => void
+ }>;
+ 
+ /** One open file's playback: what the probe found, and the engine objects of its current route. */
+@@ -270,6 +284,8 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
      // The tone mapping panel's settings, which replace the automatic ones until media changes
      let renderSettingsOverride: HDRToSDRRenderSettings | null = null;
      let telemetryTimer: ReturnType<typeof globalThis.setInterval> | null = null;
@@ -28,7 +87,7 @@ index 166f640..e74c2bc 100644
  
      const getTool = (): FFmpegTool => {
          tool ??= createFFmpegTool();
-@@ -434,6 +436,7 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+@@ -434,6 +450,7 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
                  frameLoop?.cancel();
                  break;
              case 'error':
@@ -36,7 +95,17 @@ index 166f640..e74c2bc 100644
                  recordFailure('session', event.recoverable ? 'pipeline-error' : 'pipeline-failed', event.message);
                  break;
              case 'static-hdr-metadata': {
-@@ -464,7 +467,9 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+@@ -450,6 +467,9 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+                 }
+                 break;
+             }
++            case 'closed-captions':
++                options.onClosedCaptions?.({ events: event.events, fromMicroseconds: event.fromMicroseconds });
++                break;
+             case 'audio-output-changed':
+             case 'fallback-requested':
+             case 'telemetry':
+@@ -464,7 +484,9 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
          if (!isRouteCurrent(current, controller)) {
              return;
          }
@@ -47,7 +116,7 @@ index 166f640..e74c2bc 100644
          publishPlayback({ status: 'failed' });
          stopRoute(current);
      };
-@@ -548,7 +553,9 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+@@ -548,7 +570,9 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
          const state = store.getState();
          const override = state.route.override;
          const audioTrackIndex = state.tracks.audioTrackIndex;
@@ -58,7 +127,73 @@ index 166f640..e74c2bc 100644
          const mediaSource = {
              ...createPlaybackMediaSource(current.probe.output, current.probe.frames, current.media.path, audioTrackIndex !== null),
              ...(audioTrackIndex === null ? {} : { DefaultAudioStreamIndex: audioTrackIndex })
-@@ -799,6 +806,9 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+@@ -563,7 +587,7 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+         publishPlayback({ status: 'loading' });
+ 
+         const probeStartMilliseconds = performance.now();
+-        const [ capabilities, nativeMediaAudioCapabilities ] = await Promise.all([
++        let [ capabilities, nativeMediaAudioCapabilities ] = await Promise.all([
+             probeCustomDecodeCapabilities(mediaSource),
+             probeCachedNativeMediaAudioCapabilities()
+         ]);
+@@ -592,16 +616,47 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+                 current.audioPrewarm?.audioContext.destination.maxChannelCount ?? null
+             )
+         };
+-        const eligibility = getCustomPlaybackEligibility(playOptions, narrowCapabilitiesForDecoder(capabilities, override.decoder), {
+-            ...narrowPresentationOptionsForTransport(presentationOptions, override.transport),
+-            audioDecoders: decoderPackages.getAudioDecoders(),
+-            audioRenderTarget,
+-            gpuVideoDecoders,
+-            nativeMediaAudioCapabilities,
+-            runtimeAvailability: getCustomPlaybackRuntimeAvailability()
+-        });
++        const decide = (): ReturnType<typeof getCustomPlaybackEligibility> => getCustomPlaybackEligibility(
++            playOptions,
++            narrowCapabilitiesForDecoder(capabilities, override.decoder),
++            {
++                ...narrowPresentationOptionsForTransport(presentationOptions, override.transport),
++                audioDecoders: decoderPackages.getAudioDecoders(),
++                audioRenderTarget,
++                gpuVideoDecoders,
++                nativeMediaAudioCapabilities,
++                runtimeAvailability: getCustomPlaybackRuntimeAvailability()
++            }
++        );
++        let eligibility = decide();
++        // Reeltinee's trial: a refusal that a stored verdict decided is checked again with fresh probes, once. A verdict stored
++        // while another session held the decoder said Chrome couldn't play plain AAC, and its background refresh waits for no
++        // media to play, which the browser's player then was
++        if (!eligibility.eligible && getDefaultCapabilityProbeStore().clearAfterStartFailure()) {
++            [ capabilities, nativeMediaAudioCapabilities ] = await Promise.all([
++                probeCustomDecodeCapabilities(mediaSource),
++                probeCachedNativeMediaAudioCapabilities()
++            ]);
++            if (!isCurrent()) {
++                return;
++            }
++            eligibility = decide();
++        }
+         if (!eligibility.eligible) {
+-            throw failCommand('session', 'ineligible', eligibility.reason);
++            // Reeltinee's trial: an audio refusal names what the page's probes found, which a stored verdict may have kept
++            const audioProbes = eligibility.reason.startsWith('audio-') ?
++                Object.values(capabilities.audio)
++                    .filter((capability): boolean => capability.status !== 'supported')
++                    .map((capability): string => `${capability.codec} ${capability.status} ${capability.reason}`) :
++                [];
++            // Reeltinee's trial: a video refusal names the stream, the H.264 profile probes and the decoder setting
++            let detail: string = eligibility.reason;
++            if (audioProbes.length > 0) {
++                detail = `${eligibility.reason} (audio probes: ${audioProbes.join(', ')})`;
++            } else if (!eligibility.reason.startsWith('audio-')) {
++                detail = `${eligibility.reason} (${describeVideoRefusal(mediaSource, capabilities, override.decoder)})`;
++            }
++            throw failCommand('session', 'ineligible', detail);
+         }
+         // The frame-pool route's session compiles its decoder only once the worker has opened the file, so the compile starts now, alongside the setup
+         void precompileGPUVideoDecoder(presenter, eligibility);
+@@ -799,6 +854,9 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
                  const [ code, ...detail ] = warning.split(': ');
                  recordFailure('probe', code, detail.join(': '));
              }
@@ -68,7 +203,7 @@ index 166f640..e74c2bc 100644
              const current: Playback = {
                  audioPrewarm: null,
                  controller: null,
-@@ -806,7 +816,7 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+@@ -806,7 +864,7 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
                  frameLoop: null,
                  generation: presentationGeneration,
                  input: EMPTY_PRESENTATION_INPUT,
@@ -77,7 +212,7 @@ index 166f640..e74c2bc 100644
                  media,
                  options: null,
                  probe
-@@ -816,13 +826,17 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+@@ -816,13 +874,35 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
                  media: probe.description,
                  playback: { ...store.getState().playback, durationMicroseconds: probe.description.durationMicroseconds },
                  tracks: {
@@ -94,9 +229,52 @@ index 166f640..e74c2bc 100644
              startTelemetry();
 -            await startRoute(current, START_TIME, audioPrewarm);
 +            await startRoute(current, startTime, audioPrewarm);
++        },
++        close: async (): Promise<void> => {
++            // An open still probing or starting sees a newer revision, or no current playback, and lets go of what it took
++            openRevision += 1;
++            stopTelemetry();
++            const current = playback;
++            playback = null;
++            const controller = current?.controller ?? null;
++            if (current) {
++                stopRoute(current);
++            }
++            try {
++                // Its audio output is released once destroy settles; another session's lease waits for that
++                await controller?.destroy();
++            } finally {
++                presenter.destroy();
++                video.remove();
++            }
          },
          pause: (): void => {
              findController('pause-failed')?.pause();
+@@ -978,3 +1058,24 @@ export function createSandboxSession(options: SandboxSessionOptions): SandboxSes
+         }
+     };
+ }
++
++/** Reeltinee's trial: what a video refusal was decided on, for the play report. */
++export function describeVideoRefusal(
++    mediaSource: PlaybackMediaSource,
++    capabilities: Pick<CustomDecodeCapabilities, 'h264Profiles'>,
++    decoder: DecoderOverride
++): string {
++    const video = mediaSource.MediaStreams.find((stream): boolean => stream.Type === 'Video');
++    const stream = video ?
++        `video: ${video.Codec ?? '?'} ${video.Profile ?? '?'} ${video.BitDepth ?? '?'}-bit ${video.Width ?? '?'}x${video.Height ?? '?'}` :
++        'video: none';
++    const profile = video?.Codec === 'h264' ? getH264ProfileFromJellyfinValue(video.Profile) : null;
++    const capability = profile && capabilities.h264Profiles ? capabilities.h264Profiles[profile] : null;
++    let h264 = '';
++    if (capability) {
++        h264 = `; h264 ${profile} probe: ${capability.status} ${capability.reason} ${capability.evidence}`;
++    } else if (video?.Codec === 'h264') {
++        h264 = `; h264 probe: ${profile ? 'none' : 'no such profile'}`;
++    }
++    return `${stream}${h264}; decoder: ${decoder}`;
++}
 diff --git a/src/SymbolDisposePolyfill.ts b/src/SymbolDisposePolyfill.ts
 new file mode 100644
 index 0000000..0e53bf7
@@ -443,8 +621,785 @@ index 586e17c..f2ddb6e 100644
  }
  
  /**
+diff --git a/src/demux/captions/A53ClosedCaptions.ts b/src/demux/captions/A53ClosedCaptions.ts
+new file mode 100644
+index 0000000..68e86aa
+--- /dev/null
++++ b/src/demux/captions/A53ClosedCaptions.ts
+@@ -0,0 +1,244 @@
++// Closed captions as ATSC A/53 carries them in a picture's user data: an H.264 or HEVC SEI's ITU-T T.35 message, or an
++// MPEG-2 picture's user_data, each holding a cc_data() of CEA-608 byte pairs (and CEA-708 packets).
++
++import type { NALUnitLengthSize } from '../NALUnitFraming';
++
++const H264_SEI_NAL_UNIT_TYPE = 6;
++const H264_FIRST_VCL_NAL_UNIT_TYPE = 1;
++const H264_LAST_VCL_NAL_UNIT_TYPE = 5;
++const HEVC_LAST_VCL_NAL_UNIT_TYPE = 31;
++const HEVC_PREFIX_SEI_NAL_UNIT_TYPE = 39;
++const USER_DATA_REGISTERED_ITU_T_T35_PAYLOAD_TYPE = 4;
++// ITU-T T.35 country code of the United States, and the ATSC's terminal provider code
++const T35_UNITED_STATES = 0xB5;
++const T35_ATSC_PROVIDER = 0x0031;
++// ATSC_identifier 'GA94', then user_data_type_code 3: cc_data()
++const ATSC_IDENTIFIER = [ 0x47, 0x41, 0x39, 0x34 ] as const;
++const CC_DATA_USER_DATA_TYPE = 0x03;
++const MPEG_USER_DATA_START_CODE = 0xB2;
++// MPEG-1 and MPEG-2 slice start codes, after which a picture holds no more user data
++const MPEG_FIRST_SLICE_START_CODE = 0x01;
++const MPEG_LAST_SLICE_START_CODE = 0xAF;
++const MAXIMUM_SEI_MESSAGE_COUNT = 64;
++
++/** How a video track's packets frame their pictures, which decides where their captions are. */
++export type ClosedCaptionPacketFormat =
++    | Readonly<{ codec: 'avc' | 'hevc', framing: 'annex-b' }>
++    | Readonly<{ codec: 'avc' | 'hevc', framing: 'length-prefixed', lengthSize: NALUnitLengthSize }>
++    | Readonly<{ codec: 'mpeg2video' }>;
++
++/**
++ * The packet format of a track whose pictures may carry A/53 captions, or null for any other codec. An H.264 or HEVC
++ * track with a decoder description (avcC, hvcC) frames its NAL units by length; one without (MPEG-TS) by start codes.
++ */
++export function getClosedCaptionPacketFormat(codec: string, description: AllowSharedBufferSource | undefined): ClosedCaptionPacketFormat | null {
++    // Mediabunny names MPEG video tracks mpeg1 and mpeg2, the decode routes mpeg1video and mpeg2video
++    if ([ 'mpeg1', 'mpeg2', 'mpeg1video', 'mpeg2video' ].includes(codec)) {
++        return { codec: 'mpeg2video' };
++    }
++    if (codec !== 'avc' && codec !== 'hevc') {
++        return null;
++    }
++    if (description === undefined) {
++        return { codec, framing: 'annex-b' };
++    }
++    const bytes = ArrayBuffer.isView(description) ?
++        new Uint8Array(description.buffer, description.byteOffset, description.byteLength) :
++        new Uint8Array(description);
++    // avcC keeps lengthSizeMinusOne in byte 4, hvcC in byte 21
++    const lengthByteIndex = codec === 'avc' ? 4 : 21;
++    if (bytes.byteLength <= lengthByteIndex) {
++        return null;
++    }
++    return { codec, framing: 'length-prefixed', lengthSize: ((bytes[lengthByteIndex] & 3) + 1) as NALUnitLengthSize };
++}
++
++/** Removes the emulation-prevention bytes of a NAL unit's payload; a malformed one is kept as it is. */
++function toRBSP(data: Uint8Array): Uint8Array {
++    if (!data.some((byteValue: number, byteIndex: number): boolean => byteValue === 3 && byteIndex >= 2 && data[byteIndex - 1] === 0 && data[byteIndex - 2] === 0)) {
++        return data;
++    }
++    const output = new Uint8Array(data.byteLength);
++    let outputByteLength = 0;
++    let zeroCount = 0;
++    for (const byteValue of data) {
++        if (zeroCount >= 2 && byteValue === 3) {
++            zeroCount = 0;
++            continue;
++        }
++        output[outputByteLength] = byteValue;
++        outputByteLength += 1;
++        zeroCount = byteValue === 0 ? zeroCount + 1 : 0;
++    }
++    return output.subarray(0, outputByteLength);
++}
++
++/**
++ * The cc_data() constructs of one A/53 user data structure after its ATSC_identifier ('GA94'): the triplets
++ * (cc_valid and cc_type, then two data bytes) of a cc_data whose process_cc_data_flag is set.
++ */
++function readATSCUserData(data: Uint8Array, offset: number, blocks: Uint8Array[]): void {
++    for (let index = 0; index < ATSC_IDENTIFIER.length; index += 1) {
++        if (data[offset + index] !== ATSC_IDENTIFIER[index]) {
++            return;
++        }
++    }
++    let position = offset + ATSC_IDENTIFIER.length;
++    if (data[position] !== CC_DATA_USER_DATA_TYPE || position + 2 >= data.byteLength) {
++        return;
++    }
++    position += 1;
++    const flags = data[position];
++    // process_cc_data_flag
++    if ((flags & 0x40) === 0) {
++        return;
++    }
++    const ccCount = flags & 0x1F;
++    // flags, then em_data
++    position += 2;
++    const end = Math.min(data.byteLength, position + (ccCount * 3));
++    const tripletByteLength = end - position - ((end - position) % 3);
++    if (tripletByteLength > 0) {
++        blocks.push(data.slice(position, position + tripletByteLength));
++    }
++}
++
++/** Reads one SEI NAL unit's payload (after its header) for user_data_registered_itu_t_t35 messages of A/53 captions. */
++function readSEI(nalUnitPayload: Uint8Array, blocks: Uint8Array[]): void {
++    const rbsp = toRBSP(nalUnitPayload);
++    let offset = 0;
++    for (let messageIndex = 0; messageIndex < MAXIMUM_SEI_MESSAGE_COUNT; messageIndex += 1) {
++        // What is left is the RBSP trailing bits, or nothing
++        if (offset + 2 > rbsp.byteLength || rbsp[offset] === 0x80) {
++            return;
++        }
++        let payloadType = 0;
++        while (rbsp[offset] === 0xFF) {
++            payloadType += 255;
++            offset += 1;
++        }
++        payloadType += rbsp[offset] ?? 0;
++        offset += 1;
++        let payloadSize = 0;
++        while (rbsp[offset] === 0xFF) {
++            payloadSize += 255;
++            offset += 1;
++        }
++        payloadSize += rbsp[offset] ?? 0;
++        offset += 1;
++        const payloadEnd = offset + payloadSize;
++        if (payloadEnd > rbsp.byteLength) {
++            return;
++        }
++        if (
++            payloadType === USER_DATA_REGISTERED_ITU_T_T35_PAYLOAD_TYPE
++            && payloadSize >= 8
++            && rbsp[offset] === T35_UNITED_STATES
++            && ((rbsp[offset + 1] << 8) | rbsp[offset + 2]) === T35_ATSC_PROVIDER
++        ) {
++            readATSCUserData(rbsp.subarray(0, payloadEnd), offset + 3, blocks);
++        }
++        offset = payloadEnd;
++    }
++}
++
++type NALUnitWalk = Readonly<{
++    /** Whether a NAL unit whose header byte this is lies past what is looked for: it is neither visited nor searched for its end */
++    reaches: (headerByte: number) => boolean
++    visit: (nalUnit: Uint8Array) => void
++}>;
++
++function walkLengthPrefixedNALUnits(data: Uint8Array, lengthSize: NALUnitLengthSize, walk: NALUnitWalk): void {
++    let offset = 0;
++    while (offset + lengthSize < data.byteLength) {
++        let length = 0;
++        for (let index = 0; index < lengthSize; index += 1) {
++            length = (length * 256) + data[offset + index];
++        }
++        offset += lengthSize;
++        if (length === 0 || offset + length > data.byteLength || walk.reaches(data[offset])) {
++            return;
++        }
++        walk.visit(data.subarray(offset, offset + length));
++        offset += length;
++    }
++}
++
++function isStartCode(data: Uint8Array, offset: number): boolean {
++    return data[offset] === 0 && data[offset + 1] === 0 && data[offset + 2] === 1;
++}
++
++function walkAnnexBNALUnits(data: Uint8Array, walk: NALUnitWalk): void {
++    let start = -1;
++    for (let offset = 0; offset + 3 < data.byteLength; offset += 1) {
++        if (!isStartCode(data, offset)) {
++            continue;
++        }
++        if (start >= 0) {
++            // A four-byte start code's leading zero belongs to it, not to the unit before
++            let end = offset;
++            while (end > start && data[end - 1] === 0) {
++                end -= 1;
++            }
++            walk.visit(data.subarray(start, end));
++        }
++        start = offset + 3;
++        if (walk.reaches(data[start])) {
++            return;
++        }
++        offset += 2;
++    }
++    if (start >= 0 && start < data.byteLength) {
++        walk.visit(data.subarray(start));
++    }
++}
++
++/** Reads an MPEG-1 or MPEG-2 picture's user_data structures, up to its first slice. */
++function readMPEGUserData(data: Uint8Array, blocks: Uint8Array[]): void {
++    for (let offset = 0; offset + 4 <= data.byteLength; offset += 1) {
++        if (!isStartCode(data, offset)) {
++            continue;
++        }
++        const startCode = data[offset + 3];
++        if (startCode >= MPEG_FIRST_SLICE_START_CODE && startCode <= MPEG_LAST_SLICE_START_CODE) {
++            return;
++        }
++        if (startCode === MPEG_USER_DATA_START_CODE) {
++            readATSCUserData(data, offset + 4, blocks);
++        }
++        offset += 3;
++    }
++}
++
++/**
++ * The A/53 cc_data triplets of one picture's packet, a block per user data structure in the packet's order: three bytes
++ * each, the first holding cc_valid (0x04) and cc_type (0x03: 0 and 1 are CEA-608's fields 1 and 2, 2 and 3 CEA-708's
++ * packets), then cc_data_1 and cc_data_2. An H.264 or HEVC packet is read up to its first coded slice, an MPEG one
++ * up to its first slice, so the picture data itself is not searched.
++ */
++export function extractA53ClosedCaptionData(data: Uint8Array, format: ClosedCaptionPacketFormat): Uint8Array[] {
++    const blocks: Uint8Array[] = [];
++    if (format.codec === 'mpeg2video') {
++        readMPEGUserData(data, blocks);
++        return blocks;
++    }
++    const hevc = format.codec === 'hevc';
++    // A/53 puts captions in an SEI ahead of the picture's slices (in HEVC, a prefix SEI)
++    const reaches = hevc ?
++        (headerByte: number): boolean => ((headerByte >> 1) & 0x3F) <= HEVC_LAST_VCL_NAL_UNIT_TYPE :
++        (headerByte: number): boolean => (headerByte & 0x1F) >= H264_FIRST_VCL_NAL_UNIT_TYPE && (headerByte & 0x1F) <= H264_LAST_VCL_NAL_UNIT_TYPE;
++    const visit = (nalUnit: Uint8Array): void => {
++        if (nalUnit.byteLength < 3) {
++            return;
++        }
++        if (hevc ? ((nalUnit[0] >> 1) & 0x3F) === HEVC_PREFIX_SEI_NAL_UNIT_TYPE : (nalUnit[0] & 0x1F) === H264_SEI_NAL_UNIT_TYPE) {
++            readSEI(nalUnit.subarray(hevc ? 2 : 1), blocks);
++        }
++    };
++    if (format.framing === 'length-prefixed') {
++        walkLengthPrefixedNALUnits(data, format.lengthSize, { reaches, visit });
++    } else {
++        walkAnnexBNALUnits(data, { reaches, visit });
++    }
++    return blocks;
++}
+diff --git a/src/demux/captions/CEA608Decoder.ts b/src/demux/captions/CEA608Decoder.ts
+new file mode 100644
+index 0000000..fae44e8
+--- /dev/null
++++ b/src/demux/captions/CEA608Decoder.ts
+@@ -0,0 +1,262 @@
++// A CEA-608 decoder for one caption channel (CC1 by default): pop-on, roll-up and paint-on captions as the text a
++// screen of 15 rows by 32 columns shows. Colors, underline, italics and positions within a row are not kept: the page
++// draws the text itself.
++
++const ROW_COUNT = 15;
++const COLUMN_COUNT = 32;
++const BASE_ROW = ROW_COUNT - 1;
++
++// The basic character set where it differs from ASCII
++const BASIC_CHARACTERS: Readonly<Record<number, string>> = {
++    0x2A: 'á', 0x5C: 'é', 0x5E: 'í', 0x5F: 'ó', 0x60: 'ú', 0x7B: 'ç', 0x7C: '÷', 0x7D: 'Ñ', 0x7E: 'ñ', 0x7F: '█'
++};
++// Special characters, 0x11 0x30 through 0x3F (0x39 is a transparent space)
++const SPECIAL_CHARACTERS = '®°½¿™¢£♪à èâêîôû';
++// Extended characters, 0x12 and 0x13 0x20 through 0x3F, each replacing the basic character sent before it
++const EXTENDED_CHARACTERS_12 = 'ÁÉÓÚÜü‘¡*\'—©℠•“”ÀÂÇÈÊËëÎÏïÔÙùÛ«»';
++const EXTENDED_CHARACTERS_13 = 'ÃãÍÌìÒòÕõ{}\\^_|~ÄäÖöß¥¤¦ÅåØø┌┐└┘';
++// The rows a preamble address code's first byte (less its channel bit) and its second byte's 0x20 bit address
++const PREAMBLE_ROWS: readonly (readonly [number, number])[] = [
++    [ 11, 11 ], [ 1, 2 ], [ 3, 4 ], [ 12, 13 ], [ 14, 15 ], [ 5, 6 ], [ 7, 8 ], [ 9, 10 ]
++];
++
++type Mode = 'paint-on' | 'pop-on' | 'roll-up' | 'text';
++type Memory = (string | null)[][];
++
++function createMemory(): Memory {
++    return Array.from({ length: ROW_COUNT }, (): (string | null)[] => new Array<string | null>(COLUMN_COUNT).fill(null));
++}
++
++function clearMemory(memory: Memory): void {
++    for (const row of memory) {
++        row.fill(null);
++    }
++}
++
++/** The character a byte of the basic set stands for. */
++function basicCharacter(byteValue: number): string {
++    return BASIC_CHARACTERS[byteValue] ?? String.fromCharCode(byteValue);
++}
++
++/** Decodes the byte pairs of one CEA-608 field into the text its chosen channel shows. */
++export default class CEA608Decoder {
++    private displayed: Memory = createMemory();
++    private nonDisplayed: Memory = createMemory();
++    private mode: Mode = 'pop-on';
++    private rollUpRows = 2;
++    private row = BASE_ROW;
++    private column = 0;
++    // The channel the latest control code named; text belongs to it
++    private dataChannel: 1 | 2 | null = null;
++    // The control code just taken, which its repeat (control codes are sent twice) does not run again
++    private lastControl: number | null = null;
++
++    /** Decodes channel 1 (CC1, or CC3 on field 2) or channel 2 (CC2, CC4). */
++    public constructor(private readonly channel: 1 | 2 = 1) {}
++
++    /** Forgets everything, as at a seek. */
++    public reset(): void {
++        clearMemory(this.displayed);
++        clearMemory(this.nonDisplayed);
++        this.mode = 'pop-on';
++        this.rollUpRows = 2;
++        this.row = BASE_ROW;
++        this.column = 0;
++        this.dataChannel = null;
++        this.lastControl = null;
++    }
++
++    /** The text shown: each row that holds any, trimmed, top to bottom, one per line; '' for none. */
++    public text(): string {
++        const lines: string[] = [];
++        for (const row of this.displayed) {
++            const line = row.map((character: string | null): string => character ?? ' ').join('').trim();
++            if (line !== '') {
++                lines.push(line);
++            }
++        }
++        return lines.join('\n');
++    }
++
++    /** Takes one byte pair as the field sends it, with its parity bits. */
++    public push(firstByte: number, secondByte: number): void {
++        const first = firstByte & 0x7F;
++        const second = secondByte & 0x7F;
++        if (first === 0 && second === 0) {
++            // Padding, which a repeated control code may straddle
++            return;
++        }
++        if (first >= 0x10 && first <= 0x1F) {
++            const code = (first << 8) | second;
++            if (this.lastControl === code) {
++                this.lastControl = null;
++                return;
++            }
++            this.lastControl = code;
++            this.dataChannel = (first & 0x08) === 0 ? 1 : 2;
++            if (this.dataChannel === this.channel) {
++                this.control(first & 0x17, second);
++            }
++            return;
++        }
++        this.lastControl = null;
++        if (first < 0x20 || this.dataChannel !== this.channel || this.mode === 'text') {
++            return;
++        }
++        this.write(basicCharacter(first));
++        if (second >= 0x20) {
++            this.write(basicCharacter(second));
++        }
++    }
++
++    /** The memory text goes to: pop-on loads the one not shown, the other modes write on the screen. */
++    private get target(): Memory {
++        return this.mode === 'pop-on' ? this.nonDisplayed : this.displayed;
++    }
++
++    private write(character: string): void {
++        if (this.mode === 'text') {
++            return;
++        }
++        this.target[this.row][this.column] = character;
++        if (this.column < COLUMN_COUNT - 1) {
++            this.column += 1;
++        }
++    }
++
++    private backspace(): void {
++        if (this.column > 0) {
++            this.column -= 1;
++            this.target[this.row][this.column] = null;
++        }
++    }
++
++    /** Runs a control code: first is its first byte with channel 1's bit pattern (0x10 through 0x17). */
++    private control(first: number, second: number): void {
++        if (second >= 0x40) {
++            this.preambleAddress(first, second);
++            return;
++        }
++        if (second < 0x20) {
++            return;
++        }
++        if (first === 0x11 && second >= 0x30) {
++            this.write(SPECIAL_CHARACTERS[second - 0x30]);
++        } else if (first === 0x11) {
++            // A mid-row code: a style change, which takes a column as a space
++            this.write(' ');
++        } else if (first === 0x12 || first === 0x13) {
++            this.backspace();
++            this.write((first === 0x12 ? EXTENDED_CHARACTERS_12 : EXTENDED_CHARACTERS_13)[second - 0x20]);
++        } else if (first === 0x14 || first === 0x15) {
++            this.miscellaneous(second);
++        } else if (first === 0x17 && second >= 0x21 && second <= 0x23) {
++            // Tab offsets of one to three columns
++            this.column = Math.min(COLUMN_COUNT - 1, this.column + second - 0x20);
++        }
++    }
++
++    private preambleAddress(first: number, second: number): void {
++        const rows = PREAMBLE_ROWS[first & 0x07];
++        const row = ((second & 0x20) === 0 ? rows[0] : rows[1]) - 1;
++        if (this.mode === 'roll-up' && row !== this.row) {
++            this.moveRollUpWindow(row);
++        }
++        this.row = row;
++        // An indent code (0x10 set) moves to a multiple of four columns; a style code to the row's start
++        this.column = (second & 0x10) === 0 ? 0 : ((second & 0x0E) >> 1) * 4;
++    }
++
++    /** Moves the roll-up window's rows so that its base row is row. */
++    private moveRollUpWindow(row: number): void {
++        const rows = Math.min(this.rollUpRows, row + 1);
++        const moved = Array.from({ length: rows }, (_: unknown, index: number): (string | null)[] => {
++            const from = this.row - rows + 1 + index;
++            return from >= 0 ? [ ...this.displayed[from] ] : new Array<string | null>(COLUMN_COUNT).fill(null);
++        });
++        clearMemory(this.displayed);
++        moved.forEach((content: (string | null)[], index: number): void => {
++            this.displayed[row - rows + 1 + index] = content;
++        });
++    }
++
++    private rollUp(rows: number): void {
++        if (this.mode !== 'roll-up') {
++            clearMemory(this.displayed);
++            clearMemory(this.nonDisplayed);
++            this.row = BASE_ROW;
++            this.column = 0;
++        }
++        this.mode = 'roll-up';
++        this.rollUpRows = rows;
++        // Rows above the window are erased
++        for (let row = 0; row <= this.row - rows; row += 1) {
++            this.displayed[row].fill(null);
++        }
++    }
++
++    private carriageReturn(): void {
++        this.column = 0;
++        if (this.mode !== 'roll-up') {
++            return;
++        }
++        const top = Math.max(0, this.row - this.rollUpRows + 1);
++        for (let row = top; row < this.row; row += 1) {
++            this.displayed[row] = this.displayed[row + 1];
++        }
++        this.displayed[this.row] = new Array<string | null>(COLUMN_COUNT).fill(null);
++        if (top > 0) {
++            this.displayed[top - 1].fill(null);
++        }
++    }
++
++    private miscellaneous(second: number): void {
++        switch (second) {
++            case 0x20:
++                // Resume caption loading
++                this.mode = 'pop-on';
++                break;
++            case 0x21:
++                this.backspace();
++                break;
++            case 0x24:
++                // Delete to end of row
++                this.target[this.row].fill(null, this.column);
++                break;
++            case 0x25:
++            case 0x26:
++            case 0x27:
++                this.rollUp(second - 0x23);
++                break;
++            case 0x29:
++                // Resume direct captioning
++                this.mode = 'paint-on';
++                break;
++            case 0x2A:
++            case 0x2B:
++                // Text restart and resume text display: the text service, not captions
++                this.mode = 'text';
++                break;
++            case 0x2C:
++                clearMemory(this.displayed);
++                break;
++            case 0x2D:
++                this.carriageReturn();
++                break;
++            case 0x2E:
++                clearMemory(this.nonDisplayed);
++                break;
++            case 0x2F: {
++                // End of caption: the loaded caption shows
++                const shown = this.displayed;
++                this.displayed = this.nonDisplayed;
++                this.nonDisplayed = shown;
++                this.mode = 'pop-on';
++                break;
++            }
++            default:
++                // Alarm codes, flash on, and the tab and transparency codes of other first bytes
++                break;
++        }
++    }
++}
+diff --git a/src/demux/captions/ClosedCaptionScanner.ts b/src/demux/captions/ClosedCaptionScanner.ts
+new file mode 100644
+index 0000000..17c3700
+--- /dev/null
++++ b/src/demux/captions/ClosedCaptionScanner.ts
+@@ -0,0 +1,101 @@
++// Turns a video track's packets, in decode order, into the closed captions they show: each picture's A/53 cc_data is
++// taken in presentation order (a picture reordered behind later-decoded ones carries the captions of its own time) and
++// decoded as CEA-608 CC1, and each change of the shown text is an event at the picture's time.
++
++import { extractA53ClosedCaptionData, type ClosedCaptionPacketFormat } from './A53ClosedCaptions';
++import CEA608Decoder from './CEA608Decoder';
++
++/** How many pictures wait to be put in presentation order: more than any decoder reorders. */
++const REORDER_DEPTH = 16;
++// cc_valid, and cc_type 0: CEA-608 field 1, which carries CC1 and CC2
++const CC_VALID = 0x04;
++const CC_TYPE_MASK = 0x03;
++const CC_TYPE_FIELD_1 = 0;
++
++/** The captions shown from a time on, in microseconds of the times the packets were pushed with; '' shows none. */
++export type ClosedCaptionEvent = Readonly<{
++    text: string
++    timeMicroseconds: number
++}>;
++
++type PendingPicture = {
++    blocks: Uint8Array[]
++    timeMicroseconds: number
++};
++
++export default class ClosedCaptionScanner {
++    private readonly decoder = new CEA608Decoder();
++    private readonly pending: PendingPicture[] = [];
++    private readonly events: ClosedCaptionEvent[] = [];
++    private shown = '';
++    private carried = false;
++    private reached: number | null = null;
++
++    public constructor(private readonly format: ClosedCaptionPacketFormat) {}
++
++    /** Whether any packet so far carried A/53 captions, even empty ones. */
++    public get hasCaptions(): boolean {
++        return this.carried;
++    }
++
++    /**
++     * The time of the latest picture whose captions are decoded, in the times the packets were pushed with, or null
++     * before the first: what shows up to it is known. Before any packet carried captions, the latest picture pushed
++     * (nothing shows yet).
++     */
++    public get reachedMicroseconds(): number | null {
++        return this.reached;
++    }
++
++    /** Takes a packet's data and time, in decode order. */
++    public push(timeMicroseconds: number, data: Uint8Array): void {
++        const blocks = extractA53ClosedCaptionData(data, this.format);
++        this.carried ||= blocks.length > 0;
++        if (blocks.length === 0 && !this.carried) {
++            this.reach(timeMicroseconds);
++            return;
++        }
++        // Kept sorted by time: a reordered picture goes in before the later ones
++        let index = this.pending.length;
++        while (index > 0 && this.pending[index - 1].timeMicroseconds > timeMicroseconds) {
++            index -= 1;
++        }
++        this.pending.splice(index, 0, { blocks, timeMicroseconds });
++        while (this.pending.length > REORDER_DEPTH) {
++            this.decode(this.pending.shift()!);
++        }
++    }
++
++    /** Decodes the pictures still waiting, as at the track's end. */
++    public flush(): void {
++        for (const picture of this.pending.splice(0)) {
++            this.decode(picture);
++        }
++    }
++
++    /** The events since the last call. */
++    public takeEvents(): ClosedCaptionEvent[] {
++        return this.events.splice(0);
++    }
++
++    private decode(picture: PendingPicture): void {
++        for (const block of picture.blocks) {
++            for (let offset = 0; offset + 3 <= block.byteLength; offset += 3) {
++                const flags = block[offset];
++                if ((flags & CC_VALID) !== 0 && (flags & CC_TYPE_MASK) === CC_TYPE_FIELD_1) {
++                    this.decoder.push(block[offset + 1], block[offset + 2]);
++                }
++            }
++        }
++        const text = this.decoder.text();
++        if (text !== this.shown) {
++            this.shown = text;
++            this.events.push({ text, timeMicroseconds: picture.timeMicroseconds });
++        }
++        this.reach(picture.timeMicroseconds);
++    }
++
++    private reach(timeMicroseconds: number): void {
++        this.reached = this.reached === null ? timeMicroseconds : Math.max(this.reached, timeMicroseconds);
++    }
++}
+diff --git a/src/pipeline/ClosedCaptionScan.ts b/src/pipeline/ClosedCaptionScan.ts
+new file mode 100644
+index 0000000..dc6703b
+--- /dev/null
++++ b/src/pipeline/ClosedCaptionScan.ts
+@@ -0,0 +1,146 @@
++// Reads a video attempt's packets a second time, beside its decode, for the closed captions in their A/53 user data,
++// and posts them as timed text. Its own packet reader keeps it apart from every decode route (the sample cursor hides
++// its packets), and it reads only a little ahead of the pictures the attempt has decoded.
++
++import { PacketReader, type EncodedPacket, type InputVideoTrack } from 'mediabunny';
++
++import type { ClosedCaptionPacketFormat } from '../demux/captions/A53ClosedCaptions';
++import ClosedCaptionScanner, { type ClosedCaptionEvent } from '../demux/captions/ClosedCaptionScanner';
++import { MAXIMUM_CLOSED_CAPTION_EVENTS_PER_MESSAGE } from './DecodeWorkerProtocol';
++
++const PACKET_OPTIONS = { metadataOnly: false } as const;
++/** How far past the latest decoded picture the scan reads, in microseconds. */
++const LOOKAHEAD_MICROSECONDS = 2_000_000;
++/** How long the scan waits for the decode to move on before it looks again, in milliseconds. */
++const PACING_WAIT_MILLISECONDS = 100;
++/** How often at most a batch of events is posted, in milliseconds; a batch holds at most the protocol's events per message. */
++const POST_INTERVAL_MILLISECONDS = 250;
++/**
++ * A track framed by length (MP4, Matroska) whose first packets carry no captions is not read further: its captions are
++ * rare and never offered. MPEG-TS and MPEG-2 are read through, as a channel can begin without them.
++ */
++const LENGTH_PREFIXED_GIVE_UP_PACKET_COUNT = 300;
++
++/**
++ * Captions to show, in playback microseconds. A batch with fromMicroseconds starts a scan there: what an earlier scan
++ * posted from that time on no longer holds.
++ */
++export type ClosedCaptionBatch = Readonly<{
++    events: readonly ClosedCaptionEvent[]
++    fromMicroseconds: number | null
++}>;
++
++export type ClosedCaptionScanOptions = Readonly<{
++    format: ClosedCaptionPacketFormat
++    track: InputVideoTrack
++    /** Where the attempt starts, in the container's microseconds */
++    startTimeMicroseconds: number
++    toPlaybackTime: (containerTimeMicroseconds: number) => number
++    /** The playback time of the attempt's latest decoded picture, or null before its first */
++    decodedUntil: () => number | null
++    /** Whether the attempt has ended */
++    stopped: () => boolean
++    post: (batch: ClosedCaptionBatch) => void
++    now?: () => number
++    wait?: (milliseconds: number) => Promise<void>
++}>;
++
++function defaultWait(milliseconds: number): Promise<void> {
++    return new Promise<void>((resolve: () => void): void => {
++        setTimeout(resolve, milliseconds);
++    });
++}
++
++/**
++ * Scans from the key packet at or before the attempt's start to the track's end or the attempt's, posting the captions
++ * shown from its start on: the first batch begins with what shows at the start, from what the packets before it set up,
++ * posted as soon as the pictures are decoded up to the start (an empty caption too), never held for the next change.
++ * A failure to read ends the scan only: captions never hold up playback.
++ */
++export async function scanClosedCaptions(options: ClosedCaptionScanOptions): Promise<void> {
++    const { format, stopped, toPlaybackTime } = options;
++    const now = options.now ?? ((): number => performance.now());
++    const wait = options.wait ?? defaultWait;
++    const fromMicroseconds = toPlaybackTime(options.startTimeMicroseconds);
++    const reader = new PacketReader(options.track);
++    const scanner = new ClosedCaptionScanner(format);
++    const pending: ClosedCaptionEvent[] = [];
++    let carriedText = '';
++    let reachedStart = false;
++    let firstBatch = true;
++    let lastPostAt = -Infinity;
++    let packetCount = 0;
++
++    const post = (): void => {
++        while (pending.length > 0) {
++            const events = pending.splice(0, MAXIMUM_CLOSED_CAPTION_EVENTS_PER_MESSAGE);
++            options.post({ events, fromMicroseconds: firstBatch ? fromMicroseconds : null });
++            firstBatch = false;
++        }
++        lastPostAt = now();
++    };
++    // What shows at the start goes first, as soon as it is known: the host replaces what an earlier scan posted with it,
++    // and an empty caption is news too (a seek away from a caption, to a stretch without one)
++    const start = (): void => {
++        if (!reachedStart) {
++            reachedStart = true;
++            pending.push({ text: carriedText, timeMicroseconds: fromMicroseconds });
++        }
++    };
++    const take = (): void => {
++        for (const event of scanner.takeEvents()) {
++            const timeMicroseconds = toPlaybackTime(event.timeMicroseconds);
++            if (timeMicroseconds < fromMicroseconds) {
++                if (reachedStart) {
++                    // A picture before the start that came late (reordered) still sets what shows at the start
++                    pending.push({ text: event.text, timeMicroseconds: fromMicroseconds });
++                } else {
++                    carriedText = event.text;
++                }
++                continue;
++            }
++            start();
++            pending.push({ text: event.text, timeMicroseconds });
++        }
++        // The pictures are decoded up to the start: what shows there is known, whether or not a change comes after it
++        const reached = scanner.reachedMicroseconds;
++        if (reached !== null && toPlaybackTime(reached) >= fromMicroseconds) {
++            start();
++        }
++        if (pending.length >= MAXIMUM_CLOSED_CAPTION_EVENTS_PER_MESSAGE || (pending.length > 0 && now() - lastPostAt >= POST_INTERVAL_MILLISECONDS)) {
++            post();
++        }
++    };
++
++    try {
++        const startSeconds = options.startTimeMicroseconds / 1_000_000;
++        let packet: EncodedPacket | null = await reader.getKeyAt(startSeconds, PACKET_OPTIONS) ?? await reader.getFirst(PACKET_OPTIONS);
++        while (packet && !stopped()) {
++            const packetTimeMicroseconds = toPlaybackTime(packet.microsecondTimestamp);
++            while (!stopped() && packetTimeMicroseconds > (options.decodedUntil() ?? fromMicroseconds) + LOOKAHEAD_MICROSECONDS) {
++                post();
++                await wait(PACING_WAIT_MILLISECONDS);
++            }
++            if (stopped()) {
++                return;
++            }
++            scanner.push(packet.microsecondTimestamp, packet.data);
++            packetCount += 1;
++            if (format.codec !== 'mpeg2video' && format.framing === 'length-prefixed'
++                && !scanner.hasCaptions && packetCount >= LENGTH_PREFIXED_GIVE_UP_PACKET_COUNT) {
++                return;
++            }
++            take();
++            packet = await reader.getNext(packet, PACKET_OPTIONS);
++        }
++        if (!packet && !stopped()) {
++            scanner.flush();
++            take();
++            // A track that ends before its start (or holds no caption change after it) still says what shows there
++            start();
++            post();
++        }
++    } catch {
++        // Captions are an extra: the decode reports what failed to read
++    }
++}
 diff --git a/src/pipeline/CustomDecode.worker.ts b/src/pipeline/CustomDecode.worker.ts
-index b88e10b..0e750f4 100644
+index b88e10b..c1f5e01 100644
 --- a/src/pipeline/CustomDecode.worker.ts
 +++ b/src/pipeline/CustomDecode.worker.ts
 @@ -1,10 +1,13 @@
@@ -461,7 +1416,40 @@ index b88e10b..0e750f4 100644
      MpegPsInputFormat,
      MpegTsInputFormat,
      PacketReader,
-@@ -1424,7 +1427,8 @@ async function prepareVideoTrack(
+@@ -22,6 +25,7 @@ import {
+ 
+ import { microsecondsToSeconds, secondsToMicroseconds, type Microseconds } from '../MediaTime';
+ import { hasIncompleteAVIIndex } from '../demux/AVIIndexCoverage';
++import { getClosedCaptionPacketFormat } from '../demux/captions/A53ClosedCaptions';
+ import { iterateAudioSamples, iterateTrackPackets, iterateVideoSamples } from '../demux/TrackIteration';
+ import { readPlaybackTimelineOriginMicroseconds } from '../demux/PlaybackTimelineOrigin';
+ import { findUnsupportedTrackFeature } from '../demux/UnsupportedTrackFeatures';
+@@ -145,6 +149,7 @@ import {
+     scanAV1StaticHDRMetadata
+ } from '../demux/hdr/AV1StaticHDRMetadata';
+ import HEVCDynamicHDRMetadataQueue from '../decode/video/HEVCDynamicHDRMetadataQueue';
++import { scanClosedCaptions, type ClosedCaptionBatch } from './ClosedCaptionScan';
+ import type { HDR10PlusFrameMetadata } from '../demux/hdr/HDR10PlusMetadata';
+ import {
+     requireValidByteRangeResponse,
+@@ -319,6 +324,8 @@ type DecodeRun = {
+     /** Set once the audio stream completes so a video stream that reached its end can end the run */
+     audioStreamFinished: boolean
+     cancelled: boolean
++    /** The playback time of the current video attempt's latest posted picture, which paces its closed caption scan; null before the first */
++    closedCaptionClockMicroseconds: Microseconds | null
+     decodedVideoGeometry: RawVideoFrameGeometry | null
+     enhancementPacketPairer: DolbyVisionEncodedPacketPairer | null
+     frameCredits: number
+@@ -663,6 +670,7 @@ async function waitForFrameCredit(run: DecodeRun): Promise<boolean> {
+ /** Counts a posted frame against the credits its video attempt consumed. */
+ function recordVideoAttemptFramePosted(run: DecodeRun, mediaTimeMicroseconds: Microseconds): void {
+     run.videoAttemptPostedFrameCount += 1;
++    run.closedCaptionClockMicroseconds = mediaTimeMicroseconds;
+     recordTimingEvent('video-frame-output', { mediaTimeMicroseconds });
+ }
+ 
+@@ -1424,7 +1432,8 @@ async function prepareVideoTrack(
          fourCCContainer,
          internalCodecID,
          request,
@@ -471,7 +1459,7 @@ index b88e10b..0e750f4 100644
          videoTrack
      });
      if (focusedTrack) {
-@@ -1790,6 +1794,10 @@ async function prepareAudioTrack(
+@@ -1790,6 +1799,10 @@ async function prepareAudioTrack(
   */
  async function readContainerDurationMicroseconds(input: Input, videoTrack: InputVideoTrack): Promise<Microseconds | null> {
      try {
@@ -482,11 +1470,109 @@ index b88e10b..0e750f4 100644
          const durationSeconds = await input.getDurationFromMetadata([ videoTrack ]);
          if (durationSeconds === null || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
              return null;
+@@ -3381,6 +3394,7 @@ function postGPUDecodePicture(
+     }
+     // A parser's own report outranks the container's, and a decoder's status report outranks both on the page
+     const fields = picture.fields ?? run.videoFrameFields;
++    run.closedCaptionClockMicroseconds = toPlaybackTime(run, packet.timestampMicroseconds);
+     postResponse({
+         data: picture.data,
+         durationMicroseconds: packet.durationMicroseconds,
+@@ -3767,6 +3781,38 @@ function takeTrailingOutputEvents(run: DecodeRun): Uint32Array | null {
+     return outputEvents;
+ }
+ 
++/**
++ * Scans a video attempt's packets for closed captions (CEA-608 in A/53 user data: H.264, HEVC and MPEG-2) beside its
++ * decode, and posts what they show; returns the scan's end, which follows the attempt's. Other codecs carry none.
++ */
++function scanVideoAttemptClosedCaptions(
++    run: DecodeRun,
++    preparedVideoTrack: PreparedVideoTrack,
++    startTimeMicroseconds: Microseconds,
++    attempt: { ended: boolean }
++): Promise<void> {
++    const format = getClosedCaptionPacketFormat(preparedVideoTrack.codec, preparedVideoTrack.decoderConfig.description);
++    if (!format) {
++        return Promise.resolve();
++    }
++    return scanClosedCaptions({
++        decodedUntil: (): number | null => run.closedCaptionClockMicroseconds,
++        format,
++        post: (batch: ClosedCaptionBatch): void => {
++            postResponse({
++                events: batch.events.map((event) => ({ text: event.text, timeMicroseconds: requireMicroseconds(event.timeMicroseconds) })),
++                ...(batch.fromMicroseconds === null ? {} : { fromMicroseconds: requireMicroseconds(batch.fromMicroseconds) }),
++                generation: run.generation,
++                type: 'closed-captions'
++            });
++        },
++        startTimeMicroseconds,
++        stopped: (): boolean => attempt.ended || run.cancelled,
++        toPlaybackTime: (containerTimeMicroseconds: number): number => toPlaybackTime(run, requireMicroseconds(containerTimeMicroseconds)),
++        track: preparedVideoTrack.videoTrack
++    });
++}
++
+ /** Runs one video attempt and reports how it ended unless a newer request replaced it. */
+ async function runVideoAttempt(
+     run: DecodeRun,
+@@ -3778,6 +3824,10 @@ async function runVideoAttempt(
+     run.videoAttemptCancelled = false;
+     run.videoTrackEnded = false;
+     run.videoTrailingOutputEvents = null;
++    run.closedCaptionClockMicroseconds = null;
++    // The scan runs on by itself: a slow read of its own never holds up the next attempt, and it posts nothing once its attempt ended
++    const captionAttempt = { ended: false };
++    void scanVideoAttemptClosedCaptions(run, preparedVideoTrack, startTimeMicroseconds, captionAttempt);
+     try {
+         await streamVideoFrames(run, { ...request, startTimeMicroseconds }, preparedVideoTrack, keyframe);
+         if (!isVideoAttemptStopped(run)) {
+@@ -3805,6 +3855,8 @@ async function runVideoAttempt(
+             });
+         }
+     } finally {
++        // At the track's end the scan reads on to it, to post the captions of the last pictures
++        captionAttempt.ended = !run.videoTrackEnded;
+         await retireVideoAttemptIterators(run);
+         refundVideoAttemptCredits(run);
+     }
+@@ -4413,6 +4465,7 @@ function createDecodeRun(request: Extract<DecodeWorkerRequest, { type: 'start' }
+         audioSampleCredits: request.audioSampleCredits,
+         audioStreamFinished: false,
+         cancelled: false,
++        closedCaptionClockMicroseconds: null,
+         decodedVideoGeometry: null,
+         enhancementPacketPairer: null,
+         frameCredits: request.frameCredits,
 diff --git a/src/pipeline/CustomDecodeSession.ts b/src/pipeline/CustomDecodeSession.ts
-index 59d9aa1..084701c 100644
+index 59d9aa1..2facc62 100644
 --- a/src/pipeline/CustomDecodeSession.ts
 +++ b/src/pipeline/CustomDecodeSession.ts
-@@ -794,6 +794,16 @@ function validateDecodedAudioOutputLayout(
+@@ -66,6 +66,7 @@ import {
+     type DecodeWorkerAudioProgressResponse,
+     type DecodeWorkerAudioObjectCountResponse,
+     type DecodeWorkerAudioSourceFormatResponse,
++    type DecodeWorkerClosedCaptionEvent,
+     type DecodeWorkerFrameResponse,
+     type DecodeWorkerGPUVideoParser,
+     type DecodeWorkerReadyResponse,
+@@ -192,6 +193,14 @@ export type CustomDecodeSessionEvent =
+         generation: number
+         reason: DecodeWorkerVideoInterruptionReason
+         type: 'video-interrupted'
++    }
++    | {
++        /** The captions shown from each event's time on, in playback time */
++        events: readonly DecodeWorkerClosedCaptionEvent[]
++        /** Where a new scan starts: what earlier events said from then on is replaced */
++        fromMicroseconds: Microseconds | null
++        generation: number
++        type: 'closed-captions'
+     };
+ 
+ export type CustomDecodeSessionTelemetry = {
+@@ -794,6 +803,16 @@ function validateDecodedAudioOutputLayout(
      }
  }
  
@@ -503,7 +1589,7 @@ index 59d9aa1..084701c 100644
  function validateAudioDownmixAlgorithm(options: CustomDecodeSessionStartOptions): void {
      if (options.audioDownmixAlgorithm === undefined) {
          return;
-@@ -1003,8 +1013,9 @@ export default class CustomDecodeSession {
+@@ -1003,8 +1022,9 @@ export default class CustomDecodeSession {
          let startRequest: DecodeWorkerStartRequest;
          try {
              startRequest = this.createStartRequest(options);
@@ -515,7 +1601,7 @@ index 59d9aa1..084701c 100644
              return;
          }
          const generationRecord = this.createGenerationRecord(options, startRequest);
-@@ -1610,7 +1621,7 @@ export default class CustomDecodeSession {
+@@ -1610,7 +1630,7 @@ export default class CustomDecodeSession {
          };
          workerRecord.errorHandler = event => {
              event.preventDefault();
@@ -524,7 +1610,7 @@ index 59d9aa1..084701c 100644
          };
          worker.addEventListener('message', workerRecord.messageHandler);
          sessionWorkerFactories.set(worker, this.workerFactory);
-@@ -1648,9 +1659,10 @@ export default class CustomDecodeSession {
+@@ -1648,9 +1668,10 @@ export default class CustomDecodeSession {
                      generationRecord.videoDecoderBackend,
                      idleWorker?.hasRunGeneration ?? false
                  );
@@ -537,7 +1623,7 @@ index 59d9aa1..084701c 100644
                  return;
              }
              this.workerRecord = workerRecord;
-@@ -1662,8 +1674,10 @@ export default class CustomDecodeSession {
+@@ -1662,8 +1683,10 @@ export default class CustomDecodeSession {
          workerRecord.hasRunGeneration = true;
          try {
              this.postRequest(generationRecord, generationRecord.startRequest);
@@ -550,7 +1636,22 @@ index 59d9aa1..084701c 100644
          }
      }
  
-@@ -1958,11 +1972,13 @@ export default class CustomDecodeSession {
+@@ -1915,6 +1938,14 @@ export default class CustomDecodeSession {
+             case 'error':
+                 this.failGeneration(generationRecord, messageValue.failureKind, messageValue.message);
+                 break;
++            case 'closed-captions':
++                this.emitEvent({
++                    events: messageValue.events,
++                    fromMicroseconds: messageValue.fromMicroseconds ?? null,
++                    generation: generationRecord.generation,
++                    type: 'closed-captions'
++                });
++                break;
+         }
+     }
+ 
+@@ -1958,11 +1989,13 @@ export default class CustomDecodeSession {
          }
      }
  
@@ -566,7 +1667,7 @@ index 59d9aa1..084701c 100644
          }
      }
  
-@@ -2046,8 +2062,8 @@ export default class CustomDecodeSession {
+@@ -2046,8 +2079,8 @@ export default class CustomDecodeSession {
          let audioBridgeResult: CustomDecodeAudioBridge | Promise<CustomDecodeAudioBridge>;
          try {
              audioBridgeResult = audioBridgeFactory(audioConfiguration);
@@ -577,7 +1678,7 @@ index 59d9aa1..084701c 100644
              return;
          }
          void Promise.resolve(audioBridgeResult).then(
-@@ -2057,9 +2073,9 @@ export default class CustomDecodeSession {
+@@ -2057,9 +2090,9 @@ export default class CustomDecodeSession {
                  }
                  this.completeReady(generationRecord, videoCodec, audioConfiguration, audioBridge);
              },
@@ -589,6 +1690,121 @@ index 59d9aa1..084701c 100644
                  }
              }
          );
+diff --git a/src/pipeline/CustomPlaybackController.ts b/src/pipeline/CustomPlaybackController.ts
+index db267e8..a71961b 100644
+--- a/src/pipeline/CustomPlaybackController.ts
++++ b/src/pipeline/CustomPlaybackController.ts
+@@ -1808,6 +1808,14 @@ export default class CustomPlaybackController {
+             case 'video-interrupted':
+                 this.handleVideoInterrupted();
+                 break;
++            case 'closed-captions':
++                this.emitEvent({
++                    events: event.events,
++                    fromMicroseconds: event.fromMicroseconds,
++                    generation: event.generation,
++                    type: 'closed-captions'
++                });
++                break;
+         }
+     };
+ 
+diff --git a/src/pipeline/CustomPlaybackControllerTypes.ts b/src/pipeline/CustomPlaybackControllerTypes.ts
+index ef26e80..0c801e0 100644
+--- a/src/pipeline/CustomPlaybackControllerTypes.ts
++++ b/src/pipeline/CustomPlaybackControllerTypes.ts
+@@ -29,7 +29,8 @@ import type {
+     CustomDecodeRawVideoFrameFormat,
+     CustomDecodeVideoDecoderBackend,
+     CustomDecodeVideoOutputMode,
+-    DecodeWorkerAudioConfiguration
++    DecodeWorkerAudioConfiguration,
++    DecodeWorkerClosedCaptionEvent
+ } from './DecodeWorkerProtocol';
+ import type { MediaClockSnapshot, MonotonicTimeSource } from './MediaClock';
+ import type { CustomDecodeMediaSource } from '../demux/CustomDecodeMediaSource';
+@@ -331,6 +332,14 @@ export type CustomPlaybackControllerEvent =
+     | {
+         telemetry: CustomPlaybackTelemetry
+         type: 'telemetry'
++    }
++    | {
++        /** Closed captions read from the video, each shown from its time on (playback time) */
++        events: readonly DecodeWorkerClosedCaptionEvent[]
++        /** Where a new scan starts: what earlier events said from then on is replaced */
++        fromMicroseconds: Microseconds | null
++        generation: number
++        type: 'closed-captions'
+     };
+ 
+ export type CustomPlaybackControllerEventHandler = (event: CustomPlaybackControllerEvent) => void;
+diff --git a/src/pipeline/DecodeWorkerProtocol.ts b/src/pipeline/DecodeWorkerProtocol.ts
+index 48c406a..51abbfc 100644
+--- a/src/pipeline/DecodeWorkerProtocol.ts
++++ b/src/pipeline/DecodeWorkerProtocol.ts
+@@ -622,6 +622,27 @@ export type DecodeWorkerAudioObjectCountResponse = {
+     type: 'audio-object-count'
+ };
+ 
++/** The closed captions shown from a time on, in playback time; empty text shows none. */
++export type DecodeWorkerClosedCaptionEvent = {
++    text: string
++    timeMicroseconds: Microseconds
++};
++
++/**
++ * Carries closed captions the worker read from the video's packets (CEA-608 CC1 in A/53 user data), in presentation order.
++ * A batch with fromMicroseconds starts a new scan there, at a video attempt's start: what earlier batches said from then on is replaced.
++ */
++export type DecodeWorkerClosedCaptionsResponse = {
++    events: readonly DecodeWorkerClosedCaptionEvent[]
++    fromMicroseconds?: Microseconds
++    generation: number
++    type: 'closed-captions'
++};
++
++/** The most closed caption events one response carries, and the longest text of one: a CEA-608 screen is 15 rows of 32 characters. */
++export const MAXIMUM_CLOSED_CAPTION_EVENTS_PER_MESSAGE = 64;
++const MAXIMUM_CLOSED_CAPTION_TEXT_LENGTH = 15 * 33;
++
+ /** Carries a batch of the worker's timing trace events. */
+ export type DecodeWorkerTimingTraceResponse = {
+     events: readonly WorkerTimingTraceEvent[]
+@@ -634,6 +655,7 @@ export type DecodeWorkerResponse =
+     | DecodeWorkerAudioObjectCountResponse
+     | DecodeWorkerAudioProgressResponse
+     | DecodeWorkerAudioSourceFormatResponse
++    | DecodeWorkerClosedCaptionsResponse
+     | DecodeWorkerEndedResponse
+     | DecodeWorkerErrorResponse
+     | DecodeWorkerFrameResponse
+@@ -1505,6 +1527,13 @@ function isNativeAudioMediaResponse(value: Record<string, unknown>): boolean {
+         && durationMicroseconds <= MAXIMUM_NATIVE_AUDIO_SEGMENT_DURATION_MICROSECONDS;
+ }
+ 
++function isClosedCaptionEvent(value: unknown): boolean {
++    return isRecord(value)
++        && typeof value.text === 'string'
++        && value.text.length <= MAXIMUM_CLOSED_CAPTION_TEXT_LENGTH
++        && isMicroseconds(value.timeMicroseconds);
++}
++
+ /** Validates a worker response before it mutates the active session. */
+ export function isDecodeWorkerResponse(value: unknown): value is DecodeWorkerResponse {
+     if (!isRecord(value) || !isGeneration(value.generation)) {
+@@ -1550,6 +1579,12 @@ export function isDecodeWorkerResponse(value: unknown): value is DecodeWorkerRes
+             return isVideoEpoch(value.videoEpoch, true) && hasValidOptionalOutputEvents(value);
+         case 'video-interrupted':
+             return value.reason === 'decoder-reclaimed' && isVideoEpoch(value.videoEpoch, true);
++        case 'closed-captions':
++            return Array.isArray(value.events)
++                && value.events.length > 0
++                && value.events.length <= MAXIMUM_CLOSED_CAPTION_EVENTS_PER_MESSAGE
++                && value.events.every(isClosedCaptionEvent)
++                && (value.fromMicroseconds === undefined || isMicroseconds(value.fromMicroseconds));
+         case 'timing-trace':
+             return Array.isArray(value.events)
+                 && value.events.length > 0
 diff --git a/test/capability/H264ProfileCapabilities.test.ts b/test/capability/H264ProfileCapabilities.test.ts
 index 95007bb..b34d6be 100644
 --- a/test/capability/H264ProfileCapabilities.test.ts
@@ -631,6 +1847,133 @@ index 95007bb..b34d6be 100644
      it('closes every extra frame and rejects ambiguous multi-frame output', async () => {
          const frameClose = vi.fn();
          const decoderClose = vi.fn();
+diff --git a/test/capability/HDR10HEVCReach.test.ts b/test/capability/HDR10HEVCReach.test.ts
+new file mode 100644
+index 0000000..d4d5f8f
+--- /dev/null
++++ b/test/capability/HDR10HEVCReach.test.ts
+@@ -0,0 +1,121 @@
++import { describe, expect, it } from 'vitest';
++
++import CustomDecodeCapabilityProbe, { type CustomDecodeCapabilities } from 'webgpu-player/capability/CustomDecodeCapabilities';
++import { getCustomPlaybackEligibility, getGPUVideoDecodeTarget } from 'webgpu-player/capability/CustomPlaybackEligibility';
++import type { CustomPlaybackRuntimeAvailability } from 'webgpu-player/capability/CustomPlaybackRuntime';
++import type { GPUDecoderOutputFormat } from 'webgpu-player/decode/video/gpu/GPUDecodeFormats';
++import { createGPUVideoDecoderOffer, type GPUVideoDecoderOffer } from 'webgpu-player/decode/video/gpu/GPUVideoDecoderCatalog';
++import { isWebGPUPresentationInput, readPresentationInput } from 'webgpu-player/presentation/PresentationSetup';
++
++import { parseFFprobeOutput } from '../../sandbox/src/session/FFprobeOutput';
++import { createPlaybackMediaSource } from '../../sandbox/src/session/PlaybackMediaSource';
++import { createDecoderProjectVideoPackageForTest } from '../helpers/decoderPackages';
++
++// Reeltinee: an HDR10 HEVC Main 10 film read from its file, as the server's ffprobe answers the sandbox for it, reaches the
++// HEVC package's frame pool, which the host tone-maps, on a browser whose WebCodecs takes no HEVC HDR route.
++const AVAILABLE_RUNTIME: CustomPlaybackRuntimeAvailability = {
++    available: true,
++    environment: {
++        animationFrame: true,
++        audioContext: true,
++        audioData: true,
++        audioDecoder: true,
++        audioWorklet: true,
++        secureContext: true,
++        videoDecoder: true,
++        videoFrame: true,
++        webGPU: true,
++        worker: true
++    },
++    reason: null
++};
++const STREAM_URL = '/api/v1/playback/ticket/file';
++const LARGE_FRAME_POOL_BYTE_LIMIT = 2 ** 31;
++const HEVC_VIDEO_PACKAGE = createDecoderProjectVideoPackageForTest('hevc');
++/* eslint-disable @typescript-eslint/naming-convention -- ffprobe's JSON keys are snake_case */
++// What ffprobe 7.1 prints of x265's HDR10 encode of a 1080p test picture in Matroska (BT.2020, PQ, mastering display and content light level)
++const HDR10_FFPROBE_STREAM = Object.freeze({
++    avg_frame_rate: '24/1',
++    chroma_location: 'left',
++    codec_name: 'hevc',
++    codec_tag_string: '[0][0][0][0]',
++    codec_type: 'video',
++    coded_height: 1_088,
++    coded_width: 1_920,
++    color_primaries: 'bt2020',
++    color_range: 'tv',
++    color_space: 'bt2020nc',
++    color_transfer: 'smpte2084',
++    disposition: { attached_pic: 0, default: 1, forced: 0 },
++    field_order: 'progressive',
++    height: 1_080,
++    index: 0,
++    level: 120,
++    pix_fmt: 'yuv420p10le',
++    profile: 'Main 10',
++    r_frame_rate: '24/1',
++    start_time: '0.000000',
++    width: 1_920
++});
++/* eslint-enable @typescript-eslint/naming-convention */
++
++function createHDR10PlayOptions(stream: Readonly<Record<string, unknown>> = HDR10_FFPROBE_STREAM): Record<string, unknown> {
++    // eslint-disable-next-line @typescript-eslint/naming-convention -- ffprobe's JSON keys are snake_case
++    const output = parseFFprobeOutput(JSON.stringify({ format: { duration: '5.021000', format_name: 'matroska,webm' }, streams: [ stream ] }));
++    const mediaSource = createPlaybackMediaSource(output, [], 'film.mkv', false);
++    return { mediaSource, playMethod: 'DirectPlay', source: { kind: 'url', url: STREAM_URL } };
++}
++
++function createHEVCOffers(): GPUVideoDecoderOffer[] {
++    return HEVC_VIDEO_PACKAGE.manifest.outputFormats.map((format: GPUDecoderOutputFormat): GPUVideoDecoderOffer =>
++        createGPUVideoDecoderOffer(HEVC_VIDEO_PACKAGE, format, LARGE_FRAME_POOL_BYTE_LIMIT));
++}
++
++/** The capabilities of a browser whose WebCodecs decodes no video, as no HEVC HDR route is authorized on it. */
++function probeCapabilitiesWithoutWebCodecs(): Promise<CustomDecodeCapabilities> {
++    return new CustomDecodeCapabilityProbe({ audioDecoder: null, videoDecoder: null }).probe();
++}
++
++describe('HDR10 HEVC films (Reeltinee)', () => {
++    it('reads the probe as 10-bit BT.2020 PQ, a presentable HDR input', () => {
++        const options = createHDR10PlayOptions();
++        const input = readPresentationInput(options);
++
++        expect(input.colorMetadata).toMatchObject({ bitDepth: 10, matrix: 'bt2020-ncl', primaries: 'bt2020', range: 'limited', transfer: 'pq' });
++        expect(isWebGPUPresentationInput(options, input, true)).toBe(true);
++        expect(getGPUVideoDecodeTarget(options)).toEqual({ codec: 'hevc', format: 'I420P10' });
++    });
++
++    it('decodes on the HEVC package\'s frame pool, as HDR, when the host tone-maps frame-pool HDR', async () => {
++        const eligibility = getCustomPlaybackEligibility(createHDR10PlayOptions(), await probeCapabilitiesWithoutWebCodecs(), {
++            allowFramePoolHDR: true,
++            allowRawHDR: false,
++            gpuVideoDecoders: createHEVCOffers(),
++            runtimeAvailability: AVAILABLE_RUNTIME
++        });
++
++        expect(eligibility).toMatchObject({
++            eligible: true,
++            gpuVideoDecoder: { codec: 'hevc', decoderId: HEVC_VIDEO_PACKAGE.id },
++            hdr: true,
++            rawVideoFrameFormat: 'I420P10',
++            videoDecoderBackend: 'gpu',
++            videoOutputMode: 'frame-pool'
++        });
++    });
++
++    it('refuses it without the host\'s tone mapping or the package', async () => {
++        const capabilities = await probeCapabilitiesWithoutWebCodecs();
++
++        expect(getCustomPlaybackEligibility(createHDR10PlayOptions(), capabilities, {
++            allowRawHDR: false,
++            gpuVideoDecoders: createHEVCOffers(),
++            runtimeAvailability: AVAILABLE_RUNTIME
++        })).toMatchObject({ eligible: false });
++        expect(getCustomPlaybackEligibility(createHDR10PlayOptions(), capabilities, {
++            allowFramePoolHDR: true,
++            allowRawHDR: false,
++            runtimeAvailability: AVAILABLE_RUNTIME
++        })).toMatchObject({ eligible: false });
++    });
++});
 diff --git a/test/decode/video/gpu/GPUDecoderPrelude.test.ts b/test/decode/video/gpu/GPUDecoderPrelude.test.ts
 index 3070c30..9701b1f 100644
 --- a/test/decode/video/gpu/GPUDecoderPrelude.test.ts
@@ -725,3 +2068,811 @@ index 0a9db8a..abe2af8 100644
      it('does not apply range validation to a request without a Range header', () => {
          let bodyCancelled = false;
          const response = createResponse(200, null, () => {
+diff --git a/test/demux/captions/ClosedCaptions.test.ts b/test/demux/captions/ClosedCaptions.test.ts
+new file mode 100644
+index 0000000..f5e4cf9
+--- /dev/null
++++ b/test/demux/captions/ClosedCaptions.test.ts
+@@ -0,0 +1,351 @@
++// @vitest-environment node
++
++import { gunzipSync } from 'node:zlib';
++
++import { ALL_FORMATS, BufferSource, Input, PacketReader, type InputVideoTrack } from 'mediabunny';
++import { afterEach, describe, expect, it } from 'vitest';
++
++import {
++    extractA53ClosedCaptionData,
++    getClosedCaptionPacketFormat,
++    type ClosedCaptionPacketFormat
++} from '../../../src/demux/captions/A53ClosedCaptions';
++import CEA608Decoder from '../../../src/demux/captions/CEA608Decoder';
++import ClosedCaptionScanner, { type ClosedCaptionEvent } from '../../../src/demux/captions/ClosedCaptionScanner';
++import { scanClosedCaptions, type ClosedCaptionBatch } from '../../../src/pipeline/ClosedCaptionScan';
++import { H264_A53_CAPTIONS_TS, MPEG2_A53_CAPTIONS_TS } from './captionClips';
++
++// The captions the clips carry (Reeltinee's nal.py cc_script), each control code sent twice: frame 0 loads a pop-on
++// caption, frame 30 a two-row one, frame 55 starts two roll-up rows and frame 80 erases the screen. Each change of
++// the text shows from the frame whose pair makes it, at 1001/30000 s a frame from the clip's first timestamp.
++const FRAME_MICROSECONDS = 1_001_000 / 30;
++const EXPECTED_CAPTIONS: readonly (readonly [number, string])[] = [
++    [ 14, 'Hello, captions ♪' ],
++    [ 45, 'Two rows\nof pop-on' ],
++    // RU2 erases the screen, then each pair of letters shows as it comes; the carriage return at 61 moves the row up
++    [ 55, '' ],
++    [ 57, 'Ro' ],
++    [ 58, 'Roll' ],
++    [ 59, 'Rollin' ],
++    [ 60, 'Rolling' ],
++    [ 63, 'Rolling\nup' ],
++    [ 80, '' ]
++];
++
++const inputs: Input[] = [];
++
++afterEach((): void => {
++    for (const input of inputs.splice(0)) {
++        input.dispose();
++    }
++});
++
++async function openClip(base64: string): Promise<InputVideoTrack> {
++    const bytes = gunzipSync(Buffer.from(base64, 'base64'));
++    const input = new Input({ formats: ALL_FORMATS, source: new BufferSource(new Uint8Array(bytes)) });
++    inputs.push(input);
++    const track = await input.getPrimaryVideoTrack();
++    if (!track) {
++        throw new Error('The clip has no video track');
++    }
++    return track;
++}
++
++async function formatOf(track: InputVideoTrack): Promise<ClosedCaptionPacketFormat> {
++    const config = await track.getDecoderConfig();
++    const codec = await track.getCodec();
++    const format = getClosedCaptionPacketFormat(codec ?? '', config?.description);
++    if (!format) {
++        throw new Error(`No caption format for ${codec}`);
++    }
++    return format;
++}
++
++/** Every packet's captions, scanned in decode order, at frames counted from the first packet's timestamp. */
++async function scanAll(track: InputVideoTrack): Promise<[number, string][]> {
++    const scanner = new ClosedCaptionScanner(await formatOf(track));
++    const reader = new PacketReader(track);
++    const firstTimestamp = (await track.getFirstTimestamp()) * 1_000_000;
++    for (let packet = await reader.getFirst(); packet; packet = await reader.getNext(packet)) {
++        scanner.push(packet.microsecondTimestamp, packet.data);
++    }
++    scanner.flush();
++    return scanner.takeEvents().map((event: ClosedCaptionEvent): [number, string] => [
++        Math.round((event.timeMicroseconds - firstTimestamp) / FRAME_MICROSECONDS),
++        event.text
++    ]);
++}
++
++/** A byte with its odd parity bit, as a field sends it. */
++function parity(byteValue: number): number {
++    let ones = 0;
++    for (let bit = 0; bit < 7; bit += 1) {
++        ones += (byteValue >> bit) & 1;
++    }
++    return ones % 2 === 0 ? byteValue | 0x80 : byteValue;
++}
++
++function feed(decoder: CEA608Decoder, pairs: readonly (readonly [number, number])[]): void {
++    for (const [ first, second ] of pairs) {
++        decoder.push(parity(first), parity(second));
++    }
++}
++
++function text(value: string): [number, number][] {
++    const padded = value.length % 2 === 0 ? value : `${value} `;
++    const pairs: [number, number][] = [];
++    for (let index = 0; index < padded.length; index += 2) {
++        pairs.push([ padded.charCodeAt(index), padded.charCodeAt(index + 1) ]);
++    }
++    return pairs;
++}
++
++describe('A/53 closed captions in real streams', () => {
++    it('reads CEA-608 CC1 from libx264 SEI in MPEG-TS, put in presentation order across B-frames', async () => {
++        const track = await openClip(H264_A53_CAPTIONS_TS);
++        expect(await track.getCodec()).toBe('avc');
++        expect(await formatOf(track)).toEqual({ codec: 'avc', framing: 'annex-b' });
++        expect(await scanAll(track)).toEqual(EXPECTED_CAPTIONS);
++    });
++
++    it('reads CEA-608 CC1 from MPEG-2 picture user data in MPEG-TS', async () => {
++        const track = await openClip(MPEG2_A53_CAPTIONS_TS);
++        expect(await track.getCodec()).toBe('mpeg2');
++        expect(await scanAll(track)).toEqual(EXPECTED_CAPTIONS);
++    });
++
++    it('finds a cc_data block in every H.264 picture, and none in a picture without captions', async () => {
++        const track = await openClip(H264_A53_CAPTIONS_TS);
++        const format = await formatOf(track);
++        const reader = new PacketReader(track);
++        let pictures = 0;
++        for (let packet = await reader.getFirst(); packet; packet = await reader.getNext(packet)) {
++            const blocks = extractA53ClosedCaptionData(packet.data, format);
++            expect(blocks).toHaveLength(1);
++            pictures += 1;
++        }
++        expect(pictures).toBe(90);
++        // An IDR alone (NAL type 5) carries nothing
++        expect(extractA53ClosedCaptionData(new Uint8Array([ 0, 0, 0, 1, 0x65, 0x88, 0x84, 0 ]), format)).toEqual([]);
++    });
++
++    it('scans an attempt from its start beside the decode, carrying in what shows at the start', async () => {
++        const track = await openClip(H264_A53_CAPTIONS_TS);
++        const firstTimestamp = Math.round((await track.getFirstTimestamp()) * 1_000_000);
++        const batches: ClosedCaptionBatch[] = [];
++        // From frame 70, after the roll-up rows came; the key packet before it is frame 45's
++        const startTimeMicroseconds = firstTimestamp + Math.round(70 * FRAME_MICROSECONDS);
++        await scanClosedCaptions({
++            decodedUntil: (): number | null => null,
++            format: await formatOf(track),
++            post: (batch: ClosedCaptionBatch): void => {
++                batches.push(batch);
++            },
++            startTimeMicroseconds,
++            stopped: (): boolean => false,
++            toPlaybackTime: (time: number): number => time - firstTimestamp,
++            track
++        });
++        expect(batches[0].fromMicroseconds).toBe(startTimeMicroseconds - firstTimestamp);
++        expect(batches.slice(1).every((batch: ClosedCaptionBatch): boolean => batch.fromMicroseconds === null)).toBe(true);
++        const events = batches.flatMap((batch: ClosedCaptionBatch): ClosedCaptionEvent[] => [ ...batch.events ]);
++        expect(events.map((event: ClosedCaptionEvent): [number, string] => [ Math.round(event.timeMicroseconds / FRAME_MICROSECONDS), event.text ]))
++            .toEqual([ [ 70, 'Rolling\nup' ], [ 80, '' ] ]);
++    });
++
++    it('posts what shows at the start as soon as the pictures are decoded up to it, before the next change', async () => {
++        const track = await openClip(H264_A53_CAPTIONS_TS);
++        const firstTimestamp = Math.round((await track.getFirstTimestamp()) * 1_000_000);
++        const batches: ClosedCaptionBatch[] = [];
++        // From frame 20, while the pop-on caption of frame 14 shows; the next change is frame 45's. The scan is stopped
++        // once it has read to frame 44, before that change is decoded: a seek there must not wait for it.
++        const startTimeMicroseconds = firstTimestamp + Math.round(20 * FRAME_MICROSECONDS);
++        let readTo = 0;
++        await scanClosedCaptions({
++            decodedUntil: (): number | null => null,
++            format: await formatOf(track),
++            post: (batch: ClosedCaptionBatch): void => {
++                batches.push(batch);
++            },
++            startTimeMicroseconds,
++            stopped: (): boolean => readTo >= 44 * FRAME_MICROSECONDS,
++            toPlaybackTime: (time: number): number => {
++                readTo = Math.max(readTo, time - firstTimestamp);
++                return time - firstTimestamp;
++            },
++            track
++        });
++        expect(batches).toEqual([ {
++            events: [ { text: 'Hello, captions ♪', timeMicroseconds: startTimeMicroseconds - firstTimestamp } ],
++            fromMicroseconds: startTimeMicroseconds - firstTimestamp
++        } ]);
++    });
++
++    it('posts an empty caption at a start after the last change, and at the track\'s end', async () => {
++        const track = await openClip(H264_A53_CAPTIONS_TS);
++        const firstTimestamp = Math.round((await track.getFirstTimestamp()) * 1_000_000);
++        const batches: ClosedCaptionBatch[] = [];
++        // Frame 85: the screen was erased at 80, and nothing changes again before the clip ends at 90
++        const startTimeMicroseconds = firstTimestamp + Math.round(85 * FRAME_MICROSECONDS);
++        await scanClosedCaptions({
++            decodedUntil: (): number | null => null,
++            format: await formatOf(track),
++            post: (batch: ClosedCaptionBatch): void => {
++                batches.push(batch);
++            },
++            startTimeMicroseconds,
++            stopped: (): boolean => false,
++            toPlaybackTime: (time: number): number => time - firstTimestamp,
++            track
++        });
++        expect(batches).toEqual([ {
++            events: [ { text: '', timeMicroseconds: startTimeMicroseconds - firstTimestamp } ],
++            fromMicroseconds: startTimeMicroseconds - firstTimestamp
++        } ]);
++    });
++
++    it('reads no more than two seconds past the decoded pictures', async () => {
++        const track = await openClip(H264_A53_CAPTIONS_TS);
++        const firstTimestamp = Math.round((await track.getFirstTimestamp()) * 1_000_000);
++        const events: ClosedCaptionEvent[] = [];
++        const reachedAtWait: number[] = [];
++        let decodedUntil: number | null = null;
++        await scanClosedCaptions({
++            decodedUntil: (): number | null => decodedUntil,
++            format: await formatOf(track),
++            post: (batch: ClosedCaptionBatch): void => {
++                events.push(...batch.events);
++            },
++            startTimeMicroseconds: firstTimestamp,
++            stopped: (): boolean => false,
++            toPlaybackTime: (time: number): number => time - firstTimestamp,
++            track,
++            wait: (): Promise<void> => {
++                // Each wait finds the decode half a second further on
++                reachedAtWait.push(events.at(-1)?.timeMicroseconds ?? 0);
++                decodedUntil = (decodedUntil ?? 0) + 500_000;
++                return Promise.resolve();
++            }
++        });
++        // It waited once its next packet was past 2 s, having posted the captions it had decoded (the latest pictures
++        // wait to be put in presentation order)
++        expect(reachedAtWait.length).toBeGreaterThan(0);
++        expect(reachedAtWait[0]).toBeGreaterThan(0);
++        expect(reachedAtWait[0]).toBeLessThan(2_000_000);
++        expect(events.map((event: ClosedCaptionEvent): [number, string] => [ Math.round(event.timeMicroseconds / FRAME_MICROSECONDS), event.text ]))
++            .toEqual([ [ 0, '' ], ...EXPECTED_CAPTIONS ]);
++    });
++
++    it('stops when its attempt does', async () => {
++        const track = await openClip(H264_A53_CAPTIONS_TS);
++        const batches: ClosedCaptionBatch[] = [];
++        await scanClosedCaptions({
++            decodedUntil: (): number | null => null,
++            format: await formatOf(track),
++            post: (batch: ClosedCaptionBatch): void => {
++                batches.push(batch);
++            },
++            startTimeMicroseconds: 0,
++            stopped: (): boolean => true,
++            toPlaybackTime: (time: number): number => time,
++            track
++        });
++        expect(batches).toEqual([]);
++    });
++});
++
++describe('getClosedCaptionPacketFormat', () => {
++    it('frames by start codes without a description and by its length size with one', () => {
++        expect(getClosedCaptionPacketFormat('avc', undefined)).toEqual({ codec: 'avc', framing: 'annex-b' });
++        expect(getClosedCaptionPacketFormat('avc', new Uint8Array([ 1, 0x64, 0, 0x28, 0xFF ]))).toEqual({ codec: 'avc', framing: 'length-prefixed', lengthSize: 4 });
++        const hvcC = new Uint8Array(23);
++        hvcC[21] = 0xF1;
++        expect(getClosedCaptionPacketFormat('hevc', hvcC)).toEqual({ codec: 'hevc', framing: 'length-prefixed', lengthSize: 2 });
++        expect(getClosedCaptionPacketFormat('mpeg2video', undefined)).toEqual({ codec: 'mpeg2video' });
++        expect(getClosedCaptionPacketFormat('vp9', undefined)).toBeNull();
++    });
++});
++
++describe('extractA53ClosedCaptionData', () => {
++    const cc = [ 0xC1, 0xFF, 0xFC, 0x94, 0x2C, 0xFF ];
++    const t35 = [ 0xB5, 0x00, 0x31, 0x47, 0x41, 0x39, 0x34, 0x03, ...cc ];
++
++    it('reads an HEVC prefix SEI framed by length', () => {
++        const sei = [ 0x4E, 0x01, 0x04, t35.length, ...t35, 0x80 ];
++        const data = new Uint8Array([ 0, 0, 0, sei.length, ...sei, 0, 0, 0, 3, 0x26, 0x01, 0xAF ]);
++        expect(extractA53ClosedCaptionData(data, { codec: 'hevc', framing: 'length-prefixed', lengthSize: 4 }))
++            .toEqual([ new Uint8Array([ 0xFC, 0x94, 0x2C ]) ]);
++    });
++
++    it('removes emulation-prevention bytes and skips other SEI messages and providers', () => {
++        // A user_data_unregistered message first, then DirecTV's provider code, then A/53 with 0x00 0x00 0x03 inside
++        const a53 = [ 0xB5, 0x00, 0x31, 0x47, 0x41, 0x39, 0x34, 0x03, 0xC1, 0xFF, 0xFC, 0x00, 0x00 ];
++        const escaped = [ 0xB5, 0x00, 0x31, 0x47, 0x41, 0x39, 0x34, 0x03, 0xC1, 0xFF, 0xFC, 0x00, 0x00, 0x03 ];
++        const sei = [
++            0x06,
++            0x05, 0x02, 0xAA, 0xBB,
++            0x04, 0x05, 0xB5, 0x00, 0x2F, 0x03, 0x00,
++            0x04, a53.length, ...escaped, 0x80
++        ];
++        const data = new Uint8Array([ 0, 0, 1, ...sei, 0, 0, 1, 0x65, 0x88 ]);
++        expect(extractA53ClosedCaptionData(data, { codec: 'avc', framing: 'annex-b' })).toEqual([ new Uint8Array([ 0xFC, 0x00, 0x00 ]) ]);
++    });
++
++    it('ignores cc_data whose process flag is clear', () => {
++        const sei = [ 0x06, 0x04, t35.length, ...t35.slice(0, 8), 0x81, ...cc.slice(1), 0x80 ];
++        expect(extractA53ClosedCaptionData(new Uint8Array([ 0, 0, 1, ...sei ]), { codec: 'avc', framing: 'annex-b' })).toEqual([]);
++    });
++});
++
++describe('CEA608Decoder', () => {
++    it('loads a pop-on caption out of sight and shows it at the end of caption', () => {
++        const decoder = new CEA608Decoder();
++        feed(decoder, [ [ 0x14, 0x20 ], [ 0x14, 0x20 ], [ 0x14, 0x70 ], [ 0x14, 0x70 ], ...text('Hi') ]);
++        expect(decoder.text()).toBe('');
++        feed(decoder, [ [ 0x14, 0x2F ], [ 0x14, 0x2F ] ]);
++        expect(decoder.text()).toBe('Hi');
++        // The next end of caption swaps the empty memory in
++        feed(decoder, [ [ 0x14, 0x2F ], [ 0x14, 0x2F ] ]);
++        expect(decoder.text()).toBe('');
++    });
++
++    it('runs a control code sent twice once, and a third time again', () => {
++        const decoder = new CEA608Decoder();
++        feed(decoder, [ [ 0x14, 0x29 ], ...text('ab'), [ 0x14, 0x21 ], [ 0x14, 0x21 ] ]);
++        expect(decoder.text()).toBe('a');
++        feed(decoder, [ [ 0x14, 0x21 ] ]);
++        expect(decoder.text()).toBe('');
++    });
++
++    it('rolls up within its window and drops the rows above it', () => {
++        const decoder = new CEA608Decoder();
++        feed(decoder, [ [ 0x14, 0x25 ], ...text('one'), [ 0x14, 0x2D ], ...text('two') ]);
++        expect(decoder.text()).toBe('one\ntwo');
++        feed(decoder, [ [ 0x14, 0x2D ], ...text('three') ]);
++        expect(decoder.text()).toBe('two\nthree');
++        feed(decoder, [ [ 0x14, 0x26 ], [ 0x14, 0x2D ], ...text('four') ]);
++        expect(decoder.text()).toBe('two\nthree\nfour');
++    });
++
++    it('keeps CC1 apart from CC2, and text mode out', () => {
++        const decoder = new CEA608Decoder();
++        feed(decoder, [ [ 0x14, 0x29 ], ...text('cc1'), [ 0x1C, 0x29 ], ...text('cc2'), [ 0x14, 0x2A ], ...text('txt') ]);
++        expect(decoder.text()).toBe('cc1');
++    });
++
++    it('draws the special and extended characters', () => {
++        const decoder = new CEA608Decoder();
++        // A basic e, replaced by the extended ë; then the basic set's é, and a music note
++        feed(decoder, [ [ 0x14, 0x29 ], [ 0x4E, 0x6F ], [ 0x65, 0 ], [ 0x12, 0x36 ], [ 0x20, 0x5C ], [ 0x11, 0x37 ] ]);
++        expect(decoder.text()).toBe('Noë é♪');
++    });
++
++    it('takes a preamble address code to its row and indent', () => {
++        const decoder = new CEA608Decoder();
++        // Row 1, then row 15 indented by eight columns
++        feed(decoder, [ [ 0x14, 0x29 ], [ 0x11, 0x40 ], ...text('top'), [ 0x14, 0x74 ], ...text('bottom') ]);
++        expect(decoder.text()).toBe('top\nbottom');
++        feed(decoder, [ [ 0x14, 0x2C ] ]);
++        expect(decoder.text()).toBe('');
++    });
++});
+diff --git a/test/demux/captions/captionClips.ts b/test/demux/captions/captionClips.ts
+new file mode 100644
+index 0000000..61eccf4
+--- /dev/null
++++ b/test/demux/captions/captionClips.ts
+@@ -0,0 +1,112 @@
++// Reeltinee's synthetic clips of CEA-608 captions in A/53 user data (its server/internal/playback/testdata/live-captures,
++// made by make.sh there), gzipped and in base64: 3 s of 64x64 video at 29.97 fps, H.264 from libx264 with B-frames and
++// MPEG-2 from FFmpeg's mpeg2video, each in MPEG-TS. Regenerate with:
++//   python3 -c "import gzip,base64,sys; print(base64.b64encode(gzip.compress(open(sys.argv[1],'rb').read(),9,mtime=0)).decode())" <clip>
++
++/** h264-a53-captions.ts */
++export const H264_A53_CAPTIONS_TS = [
++    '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'
++].join('');
++
++/** mpeg2-a53-captions.ts */
++export const MPEG2_A53_CAPTIONS_TS = [
++    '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'
++].join('');
+diff --git a/test/pipeline/CustomDecodeSession.test.ts b/test/pipeline/CustomDecodeSession.test.ts
+index 2d7e689..2504912 100644
+--- a/test/pipeline/CustomDecodeSession.test.ts
++++ b/test/pipeline/CustomDecodeSession.test.ts
+@@ -868,6 +868,25 @@ describe('CustomDecodeSession', () => {
+         expect(rejectedWorker.postedMessages).toHaveLength(0);
+     });
+ 
++    it('forwards the closed captions the worker read, and drops a retired generation\'s', () => {
++        const worker = new MockWorker();
++        const events: CustomDecodeSessionEvent[] = [];
++        const session = new CustomDecodeSession(
++            event => events.push(event),
++            () => worker as unknown as Worker
++        );
++        startSession(session, 31);
++        const captions = [ { text: 'Hello', timeMicroseconds: 1_500_000 }, { text: '', timeMicroseconds: 3_000_000 } ];
++        worker.emitMessage({ events: captions, fromMicroseconds: 1_000_000, generation: 31, type: 'closed-captions' });
++        worker.emitMessage({ events: captions.slice(1), generation: 31, type: 'closed-captions' });
++        worker.emitMessage({ events: captions, generation: 30, type: 'closed-captions' });
++
++        expect(events).toEqual([
++            { events: captions, fromMicroseconds: 1_000_000, generation: 31, type: 'closed-captions' },
++            { events: captions.slice(1), fromMicroseconds: null, generation: 31, type: 'closed-captions' }
++        ]);
++    });
++
+     it('records bounded owned-video startup progress without emitting player events', () => {
+         const worker = new MockWorker();
+         const events: CustomDecodeSessionEvent[] = [];
+diff --git a/test/pipeline/CustomPlaybackController.test.ts b/test/pipeline/CustomPlaybackController.test.ts
+index 057eb35..6d663df 100644
+--- a/test/pipeline/CustomPlaybackController.test.ts
++++ b/test/pipeline/CustomPlaybackController.test.ts
+@@ -2605,6 +2605,21 @@ describe('CustomPlaybackController', () => {
+         expect(harness.controller.playbackState).toBe('fallback');
+     });
+ 
++    it('forwards the closed captions of its generation', async () => {
++        const harness = createControllerHarness(false);
++        void harness.controller.play(createPlayOptions());
++        await flushAsyncWork();
++        const generation = harness.videoDecodeSession.starts[0]?.generation;
++        if (!generation) {
++            throw new Error('Video decode did not start');
++        }
++        const events = [ { text: 'Hello', timeMicroseconds: secondsToMicroseconds(2) } ];
++        harness.videoDecodeSession.emit({ events, fromMicroseconds: null, generation, type: 'closed-captions' });
++        harness.videoDecodeSession.emit({ events, fromMicroseconds: null, generation: generation + 100, type: 'closed-captions' });
++        expect(harness.events.filter(event => event.type === 'closed-captions'))
++            .toEqual([ { events, fromMicroseconds: null, generation, type: 'closed-captions' } ]);
++    });
++
+     it('forwards static HDR metadata before playback becomes ready', async () => {
+         const harness = createControllerHarness(false);
+         const startPromise = harness.controller.play(createPlayOptions());
+diff --git a/test/pipeline/DecodeWorkerProtocol.test.ts b/test/pipeline/DecodeWorkerProtocol.test.ts
+index 8cb16cb..4601b65 100644
+--- a/test/pipeline/DecodeWorkerProtocol.test.ts
++++ b/test/pipeline/DecodeWorkerProtocol.test.ts
+@@ -18,6 +18,7 @@ import {
+     MAX_DECODED_FRAME_CREDITS,
+     MAX_DECODED_RAW_FRAME_CREDITS,
+     MAX_GPU_DECODE_PACKET_CREDITS,
++    MAXIMUM_CLOSED_CAPTION_EVENTS_PER_MESSAGE,
+     MAXIMUM_VIDEO_STARTUP_PROGRESS_PACKET_COUNT,
+     type DecodeWorkerAudioOutputAttachment,
+     type DecodeWorkerGPUVideoParser
+@@ -542,6 +543,23 @@ describe('DecodeWorkerProtocol', () => {
+         })).toBe(false);
+     });
+ 
++    it('accepts closed captions of bounded text and count', () => {
++        const event = { text: 'Two rows\nof pop-on', timeMicroseconds: 1_500_000 };
++        const response = { events: [ event ], fromMicroseconds: 1_000_000, generation: 1, type: 'closed-captions' } as const;
++
++        expect(isDecodeWorkerResponse(response)).toBe(true);
++        expect(isDecodeWorkerResponse({ events: [ { text: '', timeMicroseconds: 0 } ], generation: 1, type: 'closed-captions' })).toBe(true);
++        expect(isDecodeWorkerResponse({ ...response, events: [] })).toBe(false);
++        expect(isDecodeWorkerResponse({ ...response, fromMicroseconds: 0.5 })).toBe(false);
++        expect(isDecodeWorkerResponse({ ...response, events: [ { ...event, text: 7 } ] })).toBe(false);
++        expect(isDecodeWorkerResponse({ ...response, events: [ { ...event, text: 'x'.repeat(496) } ] })).toBe(false);
++        expect(isDecodeWorkerResponse({ ...response, events: [ { ...event, timeMicroseconds: Number.NaN } ] })).toBe(false);
++        expect(isDecodeWorkerResponse({
++            ...response,
++            events: Array.from({ length: MAXIMUM_CLOSED_CAPTION_EVENTS_PER_MESSAGE + 1 }, () => event)
++        })).toBe(false);
++    });
++
+     it.each(REMOVED_VIDEO_DECODER_BACKENDS)('refuses the %s video decoder backend, which only native and gpu replace', (videoDecoderBackend) => {
+         const request = {
+             audioSampleCredits: 0,
+diff --git a/test/sandbox/session/SandboxSession.test.ts b/test/sandbox/session/SandboxSession.test.ts
+index 8cfe308..27703c0 100644
+--- a/test/sandbox/session/SandboxSession.test.ts
++++ b/test/sandbox/session/SandboxSession.test.ts
+@@ -32,7 +32,9 @@ const engineMocks = vi.hoisted(() => ({
+     prewarmLeases: [] as Array<{ close: Mock }>,
+     presenterHandlers: null as { fallback: (generation: number, reason: string, detail: string) => void } | null,
+     presenters: [] as Array<Record<string, Mock>>,
+-    tool: null as { convertSubtitleToWebVTT: Mock, probe: Mock } | null
++    tool: null as { convertSubtitleToWebVTT: Mock, probe: Mock } | null,
++    // Whether the page's negotiation used a stored capability verdict, which a refusal then clears
++    storedVerdictServed: false
+ }));
+ 
+ vi.mock('webgpu-player/presentation/WebGPUPresenter', () => ({
+@@ -43,6 +45,7 @@ vi.mock('webgpu-player/presentation/WebGPUPresenter', () => ({
+         }
+ 
+         attach = vi.fn();
++        destroy = vi.fn();
+         endSession = vi.fn();
+         getActivePresentationPlan = vi.fn(() => null);
+         getDolbyVisionAuthorizationTelemetry = vi.fn(() => null);
+@@ -104,7 +107,10 @@ vi.mock('webgpu-player/pipeline/CustomPlaybackFrameLoop', () => ({
+ }));
+ 
+ vi.mock('webgpu-player/capability/CustomDecodeCapabilities', () => ({
+-    probeCustomDecodeCapabilities: vi.fn(() => Promise.resolve({ rawHDRVideo: {}, video: {} }))
++    probeCustomDecodeCapabilities: vi.fn(() => Promise.resolve({ audio: {}, rawHDRVideo: {}, video: {} }))
++}));
++vi.mock('webgpu-player/capability/CapabilityProbeStore', () => ({
++    getDefaultCapabilityProbeStore: vi.fn(() => ({ clearAfterStartFailure: vi.fn(() => engineMocks.storedVerdictServed) }))
+ }));
+ vi.mock('webgpu-player/capability/NativeMediaAudioCapabilities', () => ({
+     probeCachedNativeMediaAudioCapabilities: vi.fn(() => Promise.resolve({}))
+@@ -265,6 +271,7 @@ describe('SandboxSession', () => {
+         engineMocks.gpuFramePoolByteLimit = null;
+         engineMocks.prewarmLeases.length = 0;
+         engineMocks.presenters.length = 0;
++        engineMocks.storedVerdictServed = false;
+         engineMocks.tool = {
+             convertSubtitleToWebVTT: vi.fn(() => Promise.resolve(SUBTITLE_WEBVTT)),
+             probe: vi.fn((_file: File, options: readonly string[]) => Promise.resolve(
+@@ -275,6 +282,24 @@ describe('SandboxSession', () => {
+         };
+     });
+ 
++    it('hands its host the closed captions of the current route', async () => {
++        const store = createStore<SandboxState>(createInitialSandboxState());
++        const captions: unknown[] = [];
++        const session = createSandboxSession({
++            onClosedCaptions: (batch): void => {
++                captions.push(batch);
++            },
++            store,
++            surfaceContainer: document.createElement('div')
++        });
++        await session.openMedia({ file: new File([ 'media' ], MEDIA_PATH), path: MEDIA_PATH, subtitleFiles: [] });
++        const events = [ { text: 'Hello', timeMicroseconds: requireMicroseconds(2_000_000) } ];
++        const { eventHandler } = getLastController().options as unknown as { eventHandler: (event: unknown) => void };
++        eventHandler({ events, fromMicroseconds: requireMicroseconds(1_000_000), generation: 1, type: 'closed-captions' });
++
++        expect(captions).toEqual([ { events, fromMicroseconds: 1_000_000 } ]);
++    });
++
+     it('probes the file, chooses its route through the eligibility, and plays it from the start on the default audio track', async () => {
+         const harness = createHarness();
+ 
+@@ -339,13 +364,62 @@ describe('SandboxSession', () => {
+         expect(engineMocks.controllers).toEqual([]);
+     });
+ 
++    it('checks a refusal a stored verdict decided again with fresh probes, and plays when they allow it', async () => {
++        const harness = createHarness();
++        engineMocks.storedVerdictServed = true;
++        vi.mocked(getCustomPlaybackEligibility).mockReturnValueOnce({ eligible: false, reason: 'audio-codec-unsupported' } as never);
++        const probes = vi.mocked(probeCustomDecodeCapabilities).mock.calls.length;
++
++        await openMedia(harness);
++
++        expect(vi.mocked(probeCustomDecodeCapabilities).mock.calls.length).toBe(probes + 2);
++        expect(getLastController().play).toHaveBeenCalled();
++        expect(getFailures(harness)).toEqual([]);
++    });
++
++    it('refuses at once when no stored verdict decided it', async () => {
++        const harness = createHarness();
++        engineMocks.eligibility = { eligible: false, reason: 'audio-codec-unsupported' };
++        const probes = vi.mocked(probeCustomDecodeCapabilities).mock.calls.length;
++
++        await expect(openMedia(harness)).rejects.toThrow('ineligible');
++
++        expect(vi.mocked(probeCustomDecodeCapabilities).mock.calls.length).toBe(probes + 1);
++    });
++
++    it('names the audio probes that found no support when the audio is refused', async () => {
++        const harness = createHarness();
++        engineMocks.eligibility = { eligible: false, reason: 'audio-codec-unsupported' };
++        vi.mocked(probeCustomDecodeCapabilities).mockResolvedValueOnce({
++            audio: {
++                aac: { codec: 'aac', codecString: 'mp4a.40.2', reason: 'probe-timeout', status: 'unknown' },
++                opus: { codec: 'opus', codecString: 'opus', reason: 'decode-output-verified', status: 'supported' }
++            },
++            rawHDRVideo: {},
++            video: {}
++        } as never);
++
++        await expect(openMedia(harness)).rejects.toThrow('ineligible');
++
++        expect(getFailures(harness)).toEqual([ {
++            code: 'ineligible',
++            detail: 'audio-codec-unsupported (audio probes: aac unknown probe-timeout)',
++            layer: 'session'
++        } ]);
++    });
++
+     it('records an ineligible file with the eligibility\'s reason', async () => {
+         const harness = createHarness();
+         engineMocks.eligibility = { eligible: false, reason: INELIGIBLE_REASON };
+ 
+         await expect(openMedia(harness)).rejects.toThrow(`ineligible: ${INELIGIBLE_REASON}`);
+ 
+-        expect(getFailures(harness)).toEqual([ { code: 'ineligible', detail: INELIGIBLE_REASON, layer: 'session' } ]);
++        // Reeltinee's trial: a video refusal names its stream and the decoder setting
++        expect(getFailures(harness)).toEqual([ {
++            code: 'ineligible',
++            detail: expect.stringMatching(new RegExp(`^${INELIGIBLE_REASON} \\(video: .*; decoder: auto\\)$`)) as unknown,
++            layer: 'session'
++        } ]);
+         expect(engineMocks.controllers).toEqual([]);
+     });
+ 
+@@ -587,4 +661,53 @@ describe('SandboxSession', () => {
+         expect(getFailures(harness)).toEqual([ { code: PRESENTER_FALLBACK_REASON, detail: PRESENTER_FALLBACK_DETAIL, layer: 'presenter' } ]);
+         expect(harness.store.getState().playback.status).toBe('failed');
+     });
++
++    it('closes for good: the controller is destroyed, and the presenter only once that settles, so the next session can lease the audio output', async () => {
++        const store = createStore<SandboxState>(createInitialSandboxState());
++        const container = document.createElement('div');
++        const session = createSandboxSession({ store, surfaceContainer: container });
++        await session.openMedia({ file: new File([ 'media' ], MEDIA_PATH), path: MEDIA_PATH, subtitleFiles: [] });
++        const controller = getLastController();
++        const presenter = engineMocks.presenters[0];
++        let settleDestroy: () => void = () => undefined;
++        controller.destroy.mockImplementation(() => new Promise<void>((resolve) => {
++            settleDestroy = resolve;
++        }));
++
++        let closed = false;
++        const closing = session.close().then(() => {
++            closed = true;
++        });
++        await Promise.resolve();
++
++        expect(controller.destroy).toHaveBeenCalled();
++        expect(engineMocks.frameLoops[0].destroy).toHaveBeenCalled();
++        expect(engineMocks.prewarmLeases[0].close).toHaveBeenCalled();
++        expect(presenter.destroy).not.toHaveBeenCalled();
++        expect(closed).toBe(false);
++
++        settleDestroy();
++        await closing;
++
++        expect(presenter.destroy).toHaveBeenCalledTimes(1);
++        expect(container.querySelector('video')).toBeNull();
++    });
++
++    it('closes while an open still probes: the open starts no route', async () => {
++        const harness = createHarness();
++        let settleProbe: () => void = () => undefined;
++        const probe = engineMocks.tool!.probe.getMockImplementation()!;
++        engineMocks.tool!.probe.mockImplementationOnce((...args: unknown[]) => new Promise((resolve) => {
++            settleProbe = () => resolve((probe as (...a: unknown[]) => unknown)(...args));
++        }));
++
++        const opening = openMedia(harness);
++        await harness.session.close();
++        settleProbe();
++        await opening;
++
++        expect(engineMocks.controllers).toEqual([]);
++        expect(engineMocks.prewarmLeases[0].close).toHaveBeenCalled();
++        expect(engineMocks.presenters[0].destroy).toHaveBeenCalledTimes(1);
++    });
+ });
+diff --git a/test/sandbox/session/VideoRefusal.test.ts b/test/sandbox/session/VideoRefusal.test.ts
+new file mode 100644
+index 0000000..6c2b17a
+--- /dev/null
++++ b/test/sandbox/session/VideoRefusal.test.ts
+@@ -0,0 +1,37 @@
++import { describe, expect, it } from 'vitest';
++
++import type { PlaybackMediaSource, PlaybackMediaStream } from '../../../sandbox/src/session/PlaybackMediaSource';
++import { describeVideoRefusal } from '../../../sandbox/src/session/SandboxSession';
++
++// Reeltinee's trial: a video refusal's report names what it was decided on
++describe('describeVideoRefusal', () => {
++    const source = (stream: Partial<PlaybackMediaStream> | null): PlaybackMediaSource => ({
++        Container: 'mpegts',
++        Id: 'news',
++        MediaStreams: stream ? [ { Type: 'Video', ...stream } as PlaybackMediaStream ] : []
++    });
++
++    it('names the stream, the H.264 probes and the decoder setting', () => {
++        const detail = describeVideoRefusal(
++            source({ BitDepth: 8, Codec: 'h264', Height: 1080, Profile: 'High', Width: 1920 }),
++            {
++                h264Profiles: {
++                    'constrained-baseline': { evidence: 'decoded-output', reason: 'decode-output-verified', status: 'supported' },
++                    high: { evidence: 'none', reason: 'probe-timeout', status: 'unknown' }
++                } as never
++            },
++            'auto'
++        );
++        expect(detail).toBe(
++            'video: h264 High 8-bit 1920x1080; h264 high probe: unknown probe-timeout none; decoder: auto'
++        );
++    });
++
++    it('leaves out the H.264 probes for other codecs, and says when a value is missing', () => {
++        expect(describeVideoRefusal(source({ BitDepth: null, Codec: 'hevc', Height: 2160, Profile: null, Width: 3840 }), { h264Profiles: undefined }, 'gpu'))
++            .toBe('video: hevc ? ?-bit 3840x2160; decoder: gpu');
++        expect(describeVideoRefusal(source({ BitDepth: 8, Codec: 'h264', Height: 480, Profile: 'High 4:4:4', Width: 640 }), { h264Profiles: undefined }, 'auto'))
++            .toBe('video: h264 High 4:4:4 8-bit 640x480; h264 probe: no such profile; decoder: auto');
++        expect(describeVideoRefusal(source(null), { h264Profiles: undefined }, 'native')).toBe('video: none; decoder: native');
++    });
++});
+diff --git a/test/sandbox/shell/sandboxFakes.ts b/test/sandbox/shell/sandboxFakes.ts
+index cc2497e..a8475c4 100644
+--- a/test/sandbox/shell/sandboxFakes.ts
++++ b/test/sandbox/shell/sandboxFakes.ts
+@@ -19,6 +19,7 @@ export function createFakeSession(): SandboxSessionCommands {
+         addBuiltShaderPass: vi.fn((): Promise<void> => Promise.resolve()),
+         addDecoderPackages: vi.fn((): Promise<void> => Promise.resolve()),
+         addShaderFiles: vi.fn((): Promise<void> => Promise.resolve()),
++        close: vi.fn((): Promise<void> => Promise.resolve()),
+         getCurrentTimeMicroseconds: vi.fn((): Microseconds => START_TIME),
+         listBuiltShaderPasses: vi.fn((): Promise<[]> => Promise.resolve([])),
+         moveShaderFile: vi.fn((): Promise<void> => Promise.resolve()),

@@ -11,7 +11,7 @@ import { api, type Client, errorMessage } from '../api/client';
 import { deleteRecording, deleteSeries, listRecordings, listSeries } from '../api/dvr';
 import type { Recording, RecordingSeries } from '../api/types';
 import { useDVR } from '../components/Record';
-import { Artwork, Badge, BTN_SMALL, ErrorBox, LINK, NAV, PageTitle, PANEL, playHref } from '../components/ui';
+import { Artwork, Badge, BTN_SMALL, ErrorBox, LINK, LiveTVTabs, NAV, PageTitle, PANEL, playHref } from '../components/ui';
 import { expiresLabel, stateLabel } from '../lib/dvr';
 import { bytes, day } from '../lib/format';
 import { timeRange } from '../lib/guide';
@@ -75,8 +75,13 @@ export function Recordings({ client = api }: { client?: Client }) {
   done.sort((a, b) => Date.parse(b.programme_start) - Date.parse(a.programme_start));
 
   return (
-    <div class="max-w-4xl mx-auto pb-8">
-      <PageTitle class="mb-2">Recordings</PageTitle>
+    <div class="pb-8">
+      <div class="flex items-center gap-3 mb-3 min-w-0">
+        <PageTitle class="truncate mr-auto">Live TV</PageTitle>
+        <LiveTVTabs at="recordings" />
+      </div>
+      <div class="max-w-4xl">
+      <h2 class="sr-only">Recordings</h2>
       {dvr && !dvr.enabled && <p class="text-gray-400 mb-4">The DVR is off. An admin can turn it on in Settings, under DVR.</p>}
       {dvr?.enabled && (
         <p class="text-sm text-gray-400 mb-4">
@@ -157,6 +162,7 @@ export function Recordings({ client = api }: { client?: Client }) {
           </ul>
         </section>
       )}
+      </div>
     </div>
   );
 }

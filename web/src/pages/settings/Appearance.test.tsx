@@ -29,7 +29,7 @@ describe('Appearance', () => {
     expect(document.documentElement.dataset.theme).toBe('midCenturyModern');
   });
 
-  it('links the typefaces’ licences', () => {
+  it('links the typefaces’ licenses', () => {
     render(<AppearanceSection />);
     expect(screen.getByRole('link', { name: 'Barlow Condensed' }).getAttribute('href')).toBe('/licenses/Barlow-Condensed-OFL.txt');
     expect(screen.getByRole('link', { name: 'DM Sans' }).getAttribute('href')).toBe('/licenses/DM-Sans-OFL.txt');

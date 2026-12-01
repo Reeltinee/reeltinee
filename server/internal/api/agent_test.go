@@ -96,7 +96,7 @@ func TestAgentUsesTheLibraryAsItsMember(t *testing.T) {
 	// Bob's recording isn't Ann's to cancel.
 	bobs := x.record(x.bob, x.sports, x.game, nil).Recording
 	if _, errText := x.agentTool(ann, "cancel_recording", map[string]any{"id": bobs.ID}); errText == "" {
-		t.Fatal("cancelled someone else's recording")
+		t.Fatal("canceled someone else's recording")
 	}
 	if _, errText := x.agentTool(ann, "cancel_recording", map[string]any{"id": r["id"]}); errText != "" {
 		t.Fatal(errText)
@@ -108,7 +108,7 @@ func TestAgentUsesTheLibraryAsItsMember(t *testing.T) {
 	// written): neither by the agent nor through ?only=scheduled.
 	running := x.record(x.ann, x.news, x.onNow, nil).Recording
 	if _, errText := x.agentTool(ann, "cancel_recording", map[string]any{"id": running.ID}); errText == "" {
-		t.Fatal("cancelled a running recording")
+		t.Fatal("canceled a running recording")
 	}
 	if w := x.do("DELETE", "/api/v1/recordings/"+running.ID+"?only=scheduled", x.ann, nil); w.Code != http.StatusConflict {
 		t.Fatalf("only=scheduled on a running recording: %d %s", w.Code, w.Body)

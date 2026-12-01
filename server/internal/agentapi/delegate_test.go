@@ -73,7 +73,7 @@ func errCode(out map[string]any) string {
 
 func TestDelegateLive(t *testing.T) {
 	e, _ := delegateEnv(t)
-	// The member's own channels, matched by programme words, with filler
+	// The member's own channels, matched by program words, with filler
 	// words ignored and the email's case too.
 	code, out := e.delegate("GET", "/api/v1/delegate/live?q=watch+college+football+live", " Ana@ID.test ")
 	if code != 200 {

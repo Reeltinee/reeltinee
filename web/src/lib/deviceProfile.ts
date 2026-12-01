@@ -23,7 +23,7 @@
 //   - The picture height: the viewer's quality preference sets it.
 //   - Dolby Vision: the server sends a copied HEVC stream as plain hvc1
 //     with no Dolby Vision configuration, so a profile 5 stream would
-//     show in the wrong colours on a device that was told it could have
+//     show in the wrong colors on a device that was told it could have
 //     it. It stays tone-mapped until the server can send it properly.
 
 import type { AudioSupport, DeviceProfile, ProfileName, RawLimit, VideoSupport } from '../api/types';

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -57,6 +58,9 @@ type VideoStream struct {
 	DolbyVision bool
 	Width       int
 	Height      int
+	// SAR is ffprobe's sample_aspect_ratio ("64:45" for a 16:9 DVD), ""
+	// or "0:1" if unknown.
+	SAR string
 	// FrameRate is num/den as FFmpeg writes it ("24000/1001"), "" if
 	// implausible or unknown.
 	FrameRate  string
@@ -83,12 +87,33 @@ func (v VideoStream) FPS() float64 {
 	return float64(num) / float64(den)
 }
 
+// DisplayAspect is the picture's display width over its height, its
+// frame's shape by its sample aspect ratio (square if unknown), 0 if its
+// size is unknown.
+func (v VideoStream) DisplayAspect() float64 {
+	if v.Width <= 0 || v.Height <= 0 {
+		return 0
+	}
+	a := float64(v.Width) / float64(v.Height)
+	n, d, ok := strings.Cut(v.SAR, ":")
+	num, err1 := strconv.Atoi(n)
+	den, err2 := strconv.Atoi(d)
+	if ok && err1 == nil && err2 == nil && num > 0 && den > 0 {
+		a = a * float64(num) / float64(den)
+	}
+	return a
+}
+
 // AudioTrack describes one audio stream.
 type AudioTrack struct {
-	Index      int
-	Codec      string // aac, ac3, eac3, dts, truehd, opus, flac, mp3…
-	Profile    string // "LC", "HE-AAC", "HE-AACv2", "DTS-HD MA"…
-	Channels   int    // 0 if unknown
+	Index    int
+	Codec    string // aac, ac3, eac3, dts, truehd, opus, flac, mp3…
+	Profile  string // "LC", "HE-AAC", "HE-AACv2", "DTS-HD MA"…
+	Channels int    // 0 if unknown
+	// NoLayout: the probe found channels but no named layout (AAC whose
+	// channels a PCE describes). Only a probe sets it; a source's own
+	// description leaves it false.
+	NoLayout   bool
 	SampleRate int
 	Language   string // ISO 639-2 as tagged, lowercase; "und" if untagged
 	Title      string
@@ -225,6 +250,7 @@ type probeStream struct {
 	PixFmt           string            `json:"pix_fmt"`
 	Width            int               `json:"width"`
 	Height           int               `json:"height"`
+	SampleAspect     string            `json:"sample_aspect_ratio"`
 	FieldOrder       string            `json:"field_order"`
 	ColorTransfer    string            `json:"color_transfer"`
 	AvgFrameRate     string            `json:"avg_frame_rate"`
@@ -233,6 +259,7 @@ type probeStream struct {
 	BitsPerRawSample string            `json:"bits_per_raw_sample"`
 	ClosedCaptions   int               `json:"closed_captions"`
 	Channels         int               `json:"channels"`
+	ChannelLayout    string            `json:"channel_layout"`
 	SampleRate       string            `json:"sample_rate"`
 	Disposition      map[string]int    `json:"disposition"`
 	Tags             map[string]string `json:"tags"`
@@ -271,6 +298,7 @@ func ParseProbe(data []byte) (MediaInfo, error) {
 				Codec:      codec,
 				Profile:    s.Profile,
 				Channels:   s.Channels,
+				NoLayout:   s.Channels > 0 && unnamedLayout(s.ChannelLayout),
 				SampleRate: atoi(s.SampleRate),
 				Language:   language(s.Tags),
 				Title:      title(s.Tags),
@@ -310,6 +338,7 @@ func parseVideo(s probeStream, codec string) *VideoStream {
 		PixFmt:  s.PixFmt,
 		Width:   s.Width,
 		Height:  s.Height,
+		SAR:     s.SampleAspect,
 		// tt, bb, tb and bt are interlaced; "progressive" and "unknown" not.
 		Interlaced:     slices.Contains([]string{"tt", "bb", "tb", "bt"}, strings.ToLower(s.FieldOrder)),
 		FrameRate:      frameRate(s.AvgFrameRate, s.RFrameRate),
@@ -470,4 +499,13 @@ func title(tags map[string]string) string {
 func atoi(s string) int {
 	n, _ := strconv.Atoi(strings.TrimSpace(s))
 	return n
+}
+
+// unnamedLayoutText is how FFmpeg spells a layout it has no name for;
+// ffprobe leaves channel_layout out altogether for an unspecified one.
+var unnamedLayoutText = regexp.MustCompile(`^(unknown|[0-9]+ channels)`)
+
+// unnamedLayout reports whether ffprobe's channel_layout names no layout.
+func unnamedLayout(l string) bool {
+	return l == "" || unnamedLayoutText.MatchString(l)
 }

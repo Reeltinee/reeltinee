@@ -18,6 +18,28 @@ export function PageTitle({ children, class: cls = '' }: { children: ComponentCh
   return <h1 class={'text-[28px] sm:text-4xl font-semibold ' + cls}>{children}</h1>;
 }
 
+/**
+ * Live TV's two parts, Guide and Recordings, as one segmented control
+ * beside the page title. Recordings shows while the
+ * DVR is on, and always on the Recordings page itself.
+ */
+export function LiveTVTabs({ at, recordings = true }: { at: 'guide' | 'recordings'; recordings?: boolean }) {
+  if (!recordings) return null;
+  const tab = (on: boolean) =>
+    'flex items-center h-8 sm:h-9 px-3.5 sm:px-4 rounded-full text-[13px] sm:text-sm font-semibold whitespace-nowrap transition-colors ' +
+    (on ? 'bg-surface-raised text-white' : 'text-gray-300 hover:text-white');
+  return (
+    <nav aria-label="Live TV" class="inline-flex flex-shrink-0 p-[3px] rounded-full bg-white/8">
+      <Link href="/channels" aria-current={at === 'guide' ? 'page' : undefined} class={tab(at === 'guide')}>
+        Guide
+      </Link>
+      <Link href="/recordings" aria-current={at === 'recordings' ? 'page' : undefined} class={tab(at === 'recordings')}>
+        Recordings
+      </Link>
+    </nav>
+  );
+}
+
 /** A chip or tab: selected, a white pill. */
 export function chip(on: boolean): string {
   return (
@@ -102,7 +124,7 @@ export function Poster({ src, alt, class: cls }: { src?: string; alt: string; cl
 }
 
 /**
- * A title's own colour, the same every time: the backdrop of a card with
+ * A title's own color, the same every time: the backdrop of a card with
  * no artwork, so a missing poster still looks meant rather than broken.
  */
 export function tint(title: string, lightness = 26): string {
@@ -163,7 +185,7 @@ export function Artwork({
   );
 }
 
-/** A thin bar along the bottom of a card, in the theme's progress colour: how far through it is. */
+/** A thin bar along the bottom of a card, in the theme's progress color: how far through it is. */
 export function Progress({ pct, class: cls = 'absolute inset-x-0 bottom-0' }: { pct: number; class?: string }) {
   const p = Math.max(0, Math.min(100, pct));
   return (

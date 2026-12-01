@@ -16,7 +16,7 @@
 // that only Jellyfin reads; see Open. Such plugins also answer the
 // server's search, which Search runs live.
 //
-// Most of the work is in an unexported client parametrised by a flavor, so
+// Most of the work is in an unexported client parametrized by a flavor, so
 // the Emby source (emby.go) reuses it; see flavor for the differences.
 package jellyfin
 
@@ -53,6 +53,14 @@ type Settings struct {
 	// APIKey is a Jellyfin API key (Dashboard, API Keys), or an Emby one
 	// (Dashboard, Advanced, Security).
 	APIKey string `json:"api_key"`
+	// SSOProvider and SSOIssuer, both or neither (Jellyfin only): the SSO
+	// plugin's OpenID provider name and the issuer it signs people in
+	// with, Reeltinee's own OIDC issuer. With them, an OIDC sign-in by
+	// someone with no account here is given the Jellyfin user the plugin
+	// links to their subject (sso.go). The key must be
+	// an administrator's.
+	SSOProvider string `json:"sso_provider,omitempty"`
+	SSOIssuer   string `json:"sso_issuer,omitempty"`
 }
 
 // Validate checks Jellyfin settings and returns them cleaned up.
@@ -78,6 +86,11 @@ func (s Settings) validate(kind string) (Settings, error) {
 	if s.APIKey == "" {
 		return s, errors.New(kind + ": api_key is required")
 	}
+	s.SSOProvider = strings.TrimSpace(s.SSOProvider)
+	s.SSOIssuer = strings.TrimSpace(s.SSOIssuer)
+	if err := s.validateSSO(kind); err != nil {
+		return s, err
+	}
 	// The key goes inside a quoted header parameter.
 	for _, r := range s.APIKey {
 		if r <= ' ' || r == '"' || r == '\\' || r == 0x7f || r > 0x7e {
@@ -91,6 +104,8 @@ func (s Settings) validate(kind string) (Settings, error) {
 type Source struct {
 	id string
 	c  *client
+	// sso is the SSO plugin's provider and issuer; empty when not set.
+	sso ssoLink
 	// dropStubs is set while the server has an AIOStreams source (see
 	// SetPeerKinds and stub).
 	dropStubs atomic.Bool
@@ -130,6 +145,7 @@ var (
 	_ source.NextUpper       = (*Source)(nil)
 	_ source.Collectioner    = (*Source)(nil)
 	_ source.PeerAware       = (*Source)(nil)
+	_ source.SubjectLinker   = (*Source)(nil)
 )
 
 // New builds a Jellyfin source from its configuration.
@@ -151,7 +167,7 @@ func newSource(cfg source.Config, fl flavor) (*Source, error) {
 	if hc == nil {
 		hc = source.DefaultHTTPClient()
 	}
-	return &Source{id: cfg.ID, c: &client{
+	return &Source{id: cfg.ID, sso: ssoLink{provider: s.SSOProvider, issuer: s.SSOIssuer}, c: &client{
 		flavor:   fl,
 		base:     s.URL,
 		key:      s.APIKey,
@@ -269,10 +285,11 @@ func (s *Source) Detail(ctx context.Context, v source.Viewer, itemID string) (so
 		return source.Detail{}, err
 	}
 	det := s.c.mapDetail(d)
-	if det.OriginalLanguage == "" && d.SeriesID != "" {
-		// Jellyfin keeps an episode's original language on its series.
+	if sid, ok := s.c.flavor.id(d.SeriesID); ok && det.OriginalLanguage == "" {
+		// Jellyfin keeps an episode's original language on its series. The
+		// id goes into a path, so it is checked as every other id is.
 		var series itemDTO
-		if err := s.c.call(ctx, http.MethodGet, epItem, v, d.SeriesID, nil, nil, &series); err == nil {
+		if err := s.c.call(ctx, http.MethodGet, epItem, v, sid, nil, nil, &series); err == nil {
 			det.OriginalLanguage = originalLanguage(series.OriginalLanguage)
 		}
 	}
@@ -370,7 +387,7 @@ func (c *client) children(items []itemDTO, typ, seriesID string, series func(ite
 //
 // It uses POST /Items/{id}/PlaybackInfo, the form current Jellyfin clients
 // use (in 12.x its query parameters other than userId are obsolete in
-// favour of the PlaybackInfoDto body); GET only takes userId.
+// favor of the PlaybackInfoDto body); GET only takes userId.
 //
 // A remote media source (IsRemote, or a Protocol other than File: Gelato
 // and other plugins that resolve to URLs on other hosts) is still read
@@ -696,7 +713,9 @@ const playedAt = 0.95
 // ReportProgress saves the viewer's place on the server. Past 95% of the
 // duration (or when p.Played) the item is marked played and its resume
 // point cleared; otherwise only the position is written, leaving the
-// played flag as the server has it.
+// played flag as the server has it. Each write but an idle one
+// (p.Idle) stamps the item's LastPlayedDate, which orders Continue
+// watching.
 func (s *Source) ReportProgress(ctx context.Context, v source.Viewer, itemID string, p source.Position) error {
 	id, err := s.c.itemID(itemID)
 	if err != nil {
@@ -704,7 +723,7 @@ func (s *Source) ReportProgress(ctx context.Context, v source.Viewer, itemID str
 	}
 	at := max(p.At, 0)
 	played := p.Played || (p.Duration > 0 && float64(at) >= playedAt*float64(p.Duration))
-	return s.c.flavor.progress(ctx, s.c, v, id, played, ticks(at))
+	return s.c.flavor.progress(ctx, s.c, v, id, played, ticks(at), p.Idle)
 }
 
 // MarkUnplayed clears the viewer's played mark. Jellyfin and Emby both
@@ -718,14 +737,18 @@ func (s *Source) MarkUnplayed(ctx context.Context, v source.Viewer, itemID strin
 }
 
 // jellyfinProgress writes Jellyfin's UpdateUserItemDataDto, which changes
-// only the fields present.
-func jellyfinProgress(ctx context.Context, c *client, v source.Viewer, item string, played bool, at int64) error {
+// only the fields present: an idle write leaves LastPlayedDate out.
+func jellyfinProgress(ctx context.Context, c *client, v source.Viewer, item string, played bool, at int64, idle bool) error {
 	var body updateUserData
 	if played {
 		zero, played := int64(0), true
 		body = updateUserData{PlaybackPositionTicks: &zero, Played: &played}
 	} else {
 		body = updateUserData{PlaybackPositionTicks: &at}
+	}
+	if !idle {
+		now := lastPlayedNow()
+		body.LastPlayedDate = &now
 	}
 	return c.call(ctx, http.MethodPost, epUserData, v, item, nil, body, nil)
 }

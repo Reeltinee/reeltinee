@@ -46,15 +46,15 @@ describe('preferences store', () => {
   it('starts from the defaults, and takes the server\'s', async () => {
     expect(prefs()).toEqual(DEFAULTS);
     expect(prefsStatus().ready).toBe(false);
-    await loadPrefs('u1', server({ skip_seconds: 30, clock: '24' }).client);
-    expect(prefs().skip_seconds).toBe(30);
+    await loadPrefs('u1', server({ autoplay_next: false, clock: '24' }).client);
+    expect(prefs().autoplay_next).toBe(false);
     expect(prefs().clock).toBe('24');
     expect(prefsStatus()).toMatchObject({ ready: true, loaded: true, error: '' });
   });
 
   it('reads anything missing or unreadable as the default', () => {
     expect(readPrefs(null)).toEqual(DEFAULTS);
-    expect(readPrefs({ skip_seconds: 7, clock: 'x', hidden_channels: ['a', 3], autoplay_next: false })).toEqual({
+    expect(readPrefs({ skip_seconds: 15, clock: 'x', hidden_channels: ['a', 3], autoplay_next: false })).toEqual({
       ...DEFAULTS,
       hidden_channels: ['a'],
       autoplay_next: false,
@@ -98,13 +98,13 @@ describe('preferences store', () => {
   it('shows a change at once and saves only its keys', async () => {
     const f = server();
     await loadPrefs('u1', f.client);
-    const saving = savePrefs({ skip_seconds: 15 }, f.client);
-    expect(prefs().skip_seconds).toBe(15);
+    const saving = savePrefs({ clock: '24' }, f.client);
+    expect(prefs().clock).toBe('24');
     expect(prefsStatus().saving).toBe(1);
     expect(await saving).toBe(true);
-    expect(f.calls.at(-1)).toMatchObject({ method: 'PATCH', body: { skip_seconds: 15 } });
+    expect(f.calls.at(-1)).toMatchObject({ method: 'PATCH', body: { clock: '24' } });
     expect(prefsStatus()).toMatchObject({ saving: 0, saved: 1, error: '' });
-    expect(prefs().skip_seconds).toBe(15);
+    expect(prefs().clock).toBe('24');
   });
 
   it('puts a refused change back, and says so', async () => {

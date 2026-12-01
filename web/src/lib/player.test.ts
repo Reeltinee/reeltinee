@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AudioTrack, DeviceProfile, MediaVersion, SubtitleTrack } from '../api/types';
+import type { AudioTrack, DeviceProfile, MediaVersion, SubtitleTrack, Ticket } from '../api/types';
 import { FakeEngine, FakeHls, FakeVideo, FakeVTTCue, json, noContent, routedFetch, ticket } from '../test/fakes';
 import {
   browserProfile,
@@ -1237,7 +1237,7 @@ describe('PlaybackController, streamed copies', () => {
     await vi.waitFor(() => expect(c.state.ticket?.id).toBe(next));
   };
 
-  it('plays the first streamed copy when the owned copy fails after its tries, labelled, with its own tries, then the error', async () => {
+  it('plays the first streamed copy when the owned copy fails after its tries, labeled, with its own tries, then the error', async () => {
     const f = server([
       hls('t1', 'only'),
       hls('t2', 'only', { method: 'transcode' }),
@@ -1720,6 +1720,81 @@ describe('PlaybackController, the engine play summary', () => {
   });
 });
 
+describe('PlaybackController, closed captions in the engine', () => {
+  const RAW = { raw_url: '/api/v1/playback/t1/raw.m3u8?exp=1&sig=r', probe_url: '/api/v1/playback/t1/probe?exp=1&sig=p' };
+  const cc = (over: Partial<SubtitleTrack> = {}): SubtitleTrack => ({ index: 0, label: 'Captions (CC1)', delivery: 'captions', ...over });
+
+  async function engineOn(t: Ticket, subtitle?: number) {
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, t),
+      'POST /api/v1/playback/*': () => noContent(),
+      'POST /api/v1/player-plays': () => noContent(),
+      'DELETE /api/v1/playback/*': () => noContent(),
+    });
+    const engine = new FakeEngine();
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), {
+      item: 'src:c1', startMs: 0, client: f.client, profile: 'chrome', ...(subtitle !== undefined ? { subtitle } : {}),
+      newPlayer: { wanted: true, surface: () => document.createElement('div'), load: async () => engine },
+    });
+    await c.start();
+    await vi.waitFor(() => expect(engine.players).toHaveLength(1));
+    engine.status('playing');
+    return { c, f, v, engine };
+  }
+
+  it("draws a channel's captions from the engine while they are chosen, with no new ticket", async () => {
+    const { c, f, engine } = await engineOn(ticket({ live: true, method: 'remux', duration_ms: 0, ...RAW, tracks: { audio: [], subtitles: [cc()] } }));
+    expect(engine.starts[0]).toHaveProperty('onCaptions');
+    engine.captions('HELLO');
+    // Not chosen: nothing shows.
+    expect(c.state.subtitleText).toBe('');
+    c.setSubtitle(0);
+    expect(c.state.subtitleText).toBe('HELLO');
+    engine.captions('Rolling\nup');
+    expect(c.state.subtitleText).toBe('Rolling\nup');
+    c.setSubtitle(null);
+    expect(c.state.subtitleText).toBe('');
+    engine.captions('more');
+    expect(c.state.subtitleText).toBe('');
+    expect(f.calls.filter((x) => x.method === 'POST' && x.url === '/api/v1/playback')).toHaveLength(1);
+    await c.stop();
+    expect(c.state.subtitleText).toBe('');
+  });
+
+  it("draws a film's captions chosen from the start, and its cues no more", async () => {
+    const { c, engine } = await engineOn(
+      ticket({ method: 'direct', ...RAW, tracks: { audio: [], subtitles: [cc({ selected: true })] } }),
+      0,
+    );
+    expect(c.state.mode).toBe('webgpu');
+    engine.captions('A caption');
+    expect(c.state.subtitleText).toBe('A caption');
+    // The file's clock moving on keeps the captions the engine last said.
+    engine.time(5);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(c.state.subtitleText).toBe('A caption');
+    engine.captions('');
+    expect(c.state.subtitleText).toBe('');
+    await c.stop();
+  });
+
+  it('keeps closed caption text as the decoder gave it: brackets and ampersands are words there, not WebVTT', async () => {
+    const { c, engine } = await engineOn(ticket({ live: true, method: 'remux', duration_ms: 0, ...RAW, tracks: { audio: [], subtitles: [cc({ selected: true })] } }), 0);
+    engine.captions('<APPLAUSE> &amp; <i>cheers</i>');
+    expect(c.state.subtitleText).toBe('<APPLAUSE> &amp; <i>cheers</i>');
+    await c.stop();
+  });
+
+  it('ignores captions from a stopped engine', async () => {
+    const { c, engine } = await engineOn(ticket({ live: true, method: 'remux', duration_ms: 0, ...RAW, tracks: { audio: [], subtitles: [cc({ selected: true })] } }), 0);
+    const late = engine.starts[0]!.onCaptions!;
+    await c.stop();
+    late('late');
+    expect(c.state.subtitleText).toBe('');
+  });
+});
+
 describe('PlaybackController, catch-up in the engine', () => {
   const CATCHUP = { start: '2026-11-24T18:00:00Z', stop: '2026-11-24T19:00:00Z' };
   const COPY = { raw_url: '/api/v1/playback/t1/raw.m3u8?exp=1&sig=r', probe_url: '/api/v1/playback/t1/probe?exp=1&sig=p' };
@@ -1787,6 +1862,25 @@ describe('PlaybackController, catch-up in the engine', () => {
     expect(f.calls.some((x) => x.method === 'DELETE' && x.url.startsWith('/api/v1/playback/t1'))).toBe(true);
     await vi.waitFor(() => expect(engine.players).toHaveLength(2));
     expect(engine.starts[1]).toMatchObject({ startAt: 60 });
+  });
+
+  it('takes a Quality pick at once: a new catch-up ticket at the position, its copy held to the size', async () => {
+    const { c, f, engine } = await catchupOn(600_000);
+    await playFor(engine, 2000);
+    const at = c.positionMs();
+    c.setMaxHeight(480);
+    await vi.waitFor(() => expect(tickets(f)).toHaveLength(2));
+    expect(tickets(f)[1]).toMatchObject({ catchup: CATCHUP, max_height: 480, raw: true, raw_limit: { max_height: 480 } });
+    expect(tickets(f)[1]!.start_ms).toBeGreaterThanOrEqual(at - 1000);
+    expect(f.calls.some((x) => x.method === 'DELETE' && x.url.startsWith('/api/v1/playback/t1'))).toBe(true);
+    // Auto again: no height held, in the request or the engine's limit.
+    await vi.waitFor(() => expect(engine.players).toHaveLength(2));
+    await playFor(engine, 1000);
+    c.setMaxHeight(0);
+    await vi.waitFor(() => expect(tickets(f)).toHaveLength(3));
+    expect(tickets(f)[2]).not.toHaveProperty('max_height');
+    expect((tickets(f)[2] as { raw_limit?: { max_height?: number } }).raw_limit?.max_height).toBeUndefined();
+    await c.stop();
   });
 
   it('goes on in a new copy when the playlist ends before the program does', async () => {

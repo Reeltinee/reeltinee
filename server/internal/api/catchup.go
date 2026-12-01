@@ -324,12 +324,11 @@ const catchupCopied = "copied for the Reeltinee engine"
 // else its default) copied into MPEG-TS. why says why it can't be, or is
 // "": the engine can't play what it holds from MPEG-TS, or a burned-in
 // subtitle it can't show, or the video is past req's raw_limit (low data
-// mode's cap included), or the server's height limit holds every play.
+// mode's cap and the viewer's quality pick included), or the server's
+// height limit holds every play. The video's closed captions, which the
+// engine reads from it, are the copy's caption track, as a channel's are.
 func catchupCopy(m playback.MediaInfo, req PlayRequest, limits PlaybackLimits) (d playback.Decision, why string) {
-	lim := req.RawLimit
-	if req.LowData {
-		lim = lowDataRawLimit(lim)
-	}
+	lim := req.rawLimit()
 	if why := rawOverLimit(m.Video, lim); why != "" {
 		return d, why
 	}
@@ -347,13 +346,17 @@ func catchupCopy(m playback.MediaInfo, req PlayRequest, limits PlaybackLimits) (
 	}
 	out := m
 	out.Container = "ts" // what the copy session writes
-	if why := playback.NewPlayerUnplayable(out, audio, req.Subtitle); why != "" {
+	if why := playback.NewPlayerUnplayable(out, audio, req.Subtitle, req.newPlayerCaps()); why != "" {
 		return d, why
 	}
 	d = playback.Decision{Method: playback.Remux, Video: playback.VideoPlan{Action: playback.Copy, Codec: m.Video.Codec},
 		Audio: playback.AudioPlan{Index: -1}, Reasons: []string{catchupCopied}}
 	if a, ok := m.AudioByIndex(audio); ok {
 		d.Audio = playback.AudioPlan{Index: audio, Action: playback.Copy, Codec: a.Codec}
+	}
+	if m.Video.ClosedCaptions {
+		d.Subtitles = []playback.SubtitlePlan{{Index: m.Video.Index, Action: playback.Captions, Label: playback.CaptionsLabel,
+			Selected: req.Subtitle != nil && *req.Subtitle == m.Video.Index}}
 	}
 	return d, ""
 }

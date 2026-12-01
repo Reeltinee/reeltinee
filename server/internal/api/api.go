@@ -87,18 +87,28 @@ type Options struct {
 	// Seerr turns on "Keep in the library" for streamed films and series
 	// (see keep.go; only with the seerr build tag); nil for off.
 	Seerr *Keeper
+	// RecheckSignIn asks the sign-in provider, when it is due, whether
+	// userID is still let in (auth.Service.RecheckUser). The playback
+	// recheck calls it for every user with a ticket, so signed media URLs,
+	// which skip the auth middleware, stop with a provider revocation
+	// rather than at their expiry. Nil skips it.
+	RecheckSignIn func(ctx context.Context, userID string) error
 }
 
 // Service is the library API.
 type Service struct {
-	st    *store.Store
-	log   *slog.Logger
-	cat   *catalog.Catalog
-	sched *catalog.Scheduler
-	res   Resolver
-	reg   *registry
-	img   *imageProxy
-	watch *watch.Store
+	st  *store.Store
+	log *slog.Logger
+	// late keeps the sources' searches that outlast a request (sourcesearch.go).
+	late lateSearches
+	// recheckSignIn: see Options.RecheckSignIn.
+	recheckSignIn func(ctx context.Context, userID string) error
+	cat           *catalog.Catalog
+	sched         *catalog.Scheduler
+	res           Resolver
+	reg           *registry
+	img           *imageProxy
+	watch         *watch.Store
 	// ratings: see Options.Ratings.
 	ratings *ratings.Service
 	// seerr: see Options.Seerr.
@@ -180,7 +190,7 @@ func New(st *store.Store, log *slog.Logger, opts Options) (*Service, error) {
 	}
 	s := &Service{
 		st: st, log: log, cat: opts.Catalog, sched: opts.Scheduler,
-		res: res, img: img, watch: watch.New(st), ratings: opts.Ratings, seerr: opts.Seerr,
+		res: res, img: img, watch: watch.New(st), ratings: opts.Ratings, seerr: opts.Seerr, recheckSignIn: opts.RecheckSignIn,
 		pb: opts.Playback, media: media, plays: plays{tickets: map[string]*ticket{}, probing: map[string]int{}, recheck: make(chan struct{}, 1), live: map[string]*liveLock{},
 			liveFailed: map[string]liveFailure{}, liveProbed: map[string]liveProbe{}, startingUser: map[string]int{}, startingLive: map[string]int{}},
 		baseURL:   strings.TrimRight(opts.BaseURL, "/"),

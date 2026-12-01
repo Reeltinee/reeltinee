@@ -66,7 +66,11 @@
 // fired on the video every FILE_TICK_MS so the page follows. Its WebVTT
 // subtitle is read from the server as it reads it from the file (from a
 // position: again after a seek outside what was read), and the cue
-// showing is state.subtitleText, for the page to draw over the picture.
+// showing is state.subtitleText, for the page to draw over the picture;
+// a picture-based one's (delivery "picture") is state.subtitlePicture.
+// Closed captions chosen (delivery captions) are the new player's own, on
+// a channel and a file alike: it reads them from the video and says what
+// shows (onCaptions), and that is state.subtitleText instead.
 // When it can't start or fails, a new ticket without raw plays where it
 // left off in the usual player, and state.notice says so.
 //
@@ -162,8 +166,8 @@ import {
 } from '../api/playback';
 import type { CatchupRequest, DeviceProfile, MediaVersion, ProfileName, RawLimit, Segment, SubtitleTrack, Ticket } from '../api/types';
 import { browserProfile, measureProfile, rawDecodeLimit } from './deviceProfile';
-import { lowDataHeight, lowDataProfile, lowDataRawLimit } from './lowData';
-import { parseVtt, type Cue } from './vtt';
+import { heightRawLimit, lowDataHeight, lowDataProfile, lowDataRawLimit } from './lowData';
+import { cueText, parseVtt, parseVttFrom, pictureCue, type Cue, type PictureCue } from './vtt';
 import { classifyPixels, judgePicture, PICTURE_CHECK_INTERVAL_MS, type PictureSample } from './pictureCheck';
 import { newPlayerPaused, newPlayerStarted, newPlayerStartFailed, type Engine, type EnginePlayer, type EngineStatus } from './webgpu';
 import { PlayHealth, type PlayEnd } from './playHealth';
@@ -174,6 +178,9 @@ export type HlsClass = typeof HlsType;
 type HlsInstance = InstanceType<HlsClass>;
 
 /** How a ticket is being played. */
+/** How far short of the live window's end a jump to live lands, so the picture doesn't run dry. */
+const LIVE_EDGE_GAP_S = 3;
+
 export type Mode = 'direct' | 'hls.js' | 'native' | 'webgpu';
 
 /**
@@ -199,8 +206,15 @@ export interface PlayerState {
   noticeDetail: string;
   /** The new player plays, but its sound waits for a tap (see the new player above). */
   tapForSound: boolean;
-  /** The subtitle cue showing in the new player, for the page to draw ('' for none). */
+  /**
+   * The subtitle showing in the new player, plain text for the page to draw
+   * as it is ('' for none): a WebVTT cue's with its markup read (cueText),
+   * closed captions exactly as the engine's decoder gave them ("<APPLAUSE>"
+   * is text there, not a tag).
+   */
   subtitleText: string;
+  /** The picture subtitle cue showing in the new player, for the page to draw (null for none). */
+  subtitlePicture: PictureCue | null;
   /** Whether an error may be tried again: false once the item's retries are spent (GAVE_UP). */
   retryable: boolean;
 }
@@ -312,6 +326,10 @@ export const FILE_TICK_MS = 250;
 
 /** How far past what a subtitle read has reached a seek may go before it reads from there instead. */
 const SUBTITLE_AHEAD_MS = 10_000;
+// The longest a ticket waits for the engine to say what audio it decodes past the
+// server's table (rawAudio): the host bounds its probe at 2 s, and a build that
+// doesn't must not hold up the start. Past it the ticket asks with none.
+const RAW_AUDIO_WAIT_MS = 3000;
 
 const HLS_TYPE = 'application/vnd.apple.mpegurl';
 
@@ -470,7 +488,7 @@ export function retryPlan(
   return { ok: true, waitMs: retries === 0 ? 0 : RETRY_BACKOFF_MS * 2 ** (retries - 1) };
 }
 
-/** Forgets what this page learnt of its items' plays: the failed new player, the retries. For tests. */
+/** Forgets what this page learned of its items' plays: the failed new player, the retries. For tests. */
 export function forgetPlayHistory() {
   newPlayerFailedItems.clear();
   attempts.clear();
@@ -585,11 +603,15 @@ export class PlaybackController {
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
   /** The new player plays a file (not a channel). */
   private engineFile = false;
+  /** The new player plays a channel. */
+  private engineLive = false;
+  /** The closed captions the new player says show ('' for none). */
+  private engineCaptions = '';
   private fileTimer: ReturnType<typeof setInterval> | null = null;
   /** A seek in the file the new player hasn't reached yet, which positionMs answers meanwhile. */
   private fileSeek: { ms: number; until: number } | null = null;
   /** The new player's subtitle: its cues so far, and the read in flight from subFrom, reached up to subReached (ms). */
-  private cues: Cue[] = [];
+  private cues: (Cue & { picture?: PictureCue })[] = [];
   private cueKeys = new Set<string>();
   private subAbort: AbortController | null = null;
   private subFrom = 0;
@@ -613,6 +635,8 @@ export class PlaybackController {
   private owned = false;
   /** Streamed copies that failed here, never fallen back on. */
   private failedStreamed = new Set<string>();
+  /** The tallest picture the tickets ask for: opts.maxHeight, then the viewer's Quality pick (setMaxHeight). */
+  private maxHeight: number | undefined;
 
   constructor(video: HTMLVideoElement, opts: ControllerOptions) {
     this.video = video;
@@ -623,6 +647,7 @@ export class PlaybackController {
     this.audio = opts.audio;
     this.subtitle = opts.subtitle ?? null;
     this.version = opts.version;
+    this.maxHeight = opts.maxHeight;
     this.versionPicked = opts.version !== undefined && !!opts.versionPicked;
     this.audioLanguage = opts.audioLanguage;
     this.subtitleLanguage = opts.subtitleLanguage;
@@ -638,6 +663,7 @@ export class PlaybackController {
       noticeDetail: '',
       tapForSound: false,
       subtitleText: '',
+      subtitlePicture: null,
       retryable: true,
     };
   }
@@ -683,7 +709,8 @@ export class PlaybackController {
     this.lastSegment = '';
     this.set({ phase: 'starting', error: '', stalling: false, retryable: true });
     // The new player is loaded first: where it can't run, no raw is asked.
-    if (this.newPlayerOn() && !(await this.loadNewPlayer())) this.newFailed = true;
+    const engine = this.newPlayerOn() ? await this.loadNewPlayer() : null;
+    if (this.newPlayerOn() && !engine) this.newFailed = true;
     // hls.js loads while the server opens the ticket.
     if (!this.newPlayerOn() && this.needsHlsJs()) void this.hlsJs().catch(() => {});
     const profile = this.opts.profile ?? (await (this.opts.measure ?? measureProfile)().catch(() => browserProfile()));
@@ -714,8 +741,13 @@ export class PlaybackController {
       attempts.set(item, [...history.filter((a) => now - a.at < RETRY_WINDOW_MS), { at: now, path }]);
     }
     const decodeLimit = raw ? (this.opts.rawLimit === undefined ? rawDecodeLimit() : this.opts.rawLimit) : null;
-    const limit = raw && lowData ? lowDataRawLimit(decodeLimit) : decodeLimit;
-    const maxHeight = lowData ? lowDataHeight(this.opts.maxHeight) : this.opts.maxHeight;
+    // What it decodes past the server's table in this browser (HE-AAC): without it, the server keeps such audio off it.
+    const rawAudio = raw && engine?.rawAudio ? await bounded(engine.rawAudio(), RAW_AUDIO_WAIT_MS, []) : [];
+    if (this.stopped) return;
+    const maxHeight = lowData ? lowDataHeight(this.maxHeight) : this.maxHeight;
+    // The viewer's Quality pick holds the engine's file too: a taller one
+    // is played the usual way, converted down (the server's rawOverCap).
+    const limit = raw ? heightRawLimit(lowData ? lowDataRawLimit(decodeLimit) : decodeLimit, maxHeight) : null;
     // A position carried from an earlier ticket is in that copy's time:
     // its length goes with it, for the server to scale (Copies' lengths).
     const fromMs = this.opts.catchup ? 0 : this.carriedFromMs;
@@ -740,7 +772,9 @@ export class PlaybackController {
           ...(this.audioLanguage ? { audio_language: this.audioLanguage } : {}),
           ...(this.subtitleLanguage ? { subtitle_language: this.subtitleLanguage } : {}),
           ...(maxHeight ? { max_height: maxHeight } : {}),
-          ...(this.convert ? { convert: true } : raw ? { raw: true, ...(limit ? { raw_limit: limit } : {}) } : {}),
+          ...(this.convert ? { convert: true } : raw
+              ? { raw: true, ...(limit ? { raw_limit: limit } : {}), ...(rawAudio.length > 0 ? { raw_audio: rawAudio } : {}) }
+              : {}),
         },
         this.client,
       );
@@ -1321,6 +1355,11 @@ export class PlaybackController {
         }, this.opts.newPlayerStartMs ?? (file ? NEW_PLAYER_START_MS : NEW_PLAYER_LIVE_START_MS));
       });
       const audio = t.tracks.audio.find((a) => a.selected)?.index;
+      const onCaptions = (text: string) => {
+        if (gen !== this.engineGen || this.stopped) return;
+        this.engineCaptions = text;
+        this.engineTick();
+      };
       const starting = file
         ? engine.start({
             container: box,
@@ -1329,8 +1368,9 @@ export class PlaybackController {
             startAt: Math.max(0, startMs - this.offsetMs) / 1000,
             ...(audio !== undefined ? { audioTrack: audio } : {}),
             onStatus,
+            onCaptions,
           })
-        : engine.start({ container: box, playlistURL: t.raw_url!, probeURL: t.probe_url!, onStatus });
+        : engine.start({ container: box, playlistURL: t.raw_url!, probeURL: t.probe_url!, onStatus, onCaptions });
       const player = await Promise.race([starting, deadline]);
       if (!player || stale()) {
         this.clearEngineStartTimer();
@@ -1355,6 +1395,8 @@ export class PlaybackController {
       if (file) {
         this.engineFile = true;
         this.fileTimer = setInterval(() => this.fileTick(), FILE_TICK_MS);
+      } else {
+        this.engineLive = true;
       }
       // It plays by itself; the video without a source follows, so its
       // paused state (the play button) is right.
@@ -1514,16 +1556,42 @@ export class PlaybackController {
   private fileTick() {
     if (!this.engineFile) return;
     this.video.dispatchEvent(new Event('timeupdate'));
-    const at = this.positionMs() / 1000;
-    const text = this.cues
-      .filter((c) => c.start <= at && at < c.end)
-      .map((c) => c.text)
-      .join('\n');
-    if (text !== this.s.subtitleText) this.set({ subtitleText: text });
+    this.engineTick();
   }
 
-  /** Reads the new player's subtitle from url (a ticket's text<n>.vtt) from fromMs on, as the server writes it. */
-  private readFileSubtitle(url: string, fromMs: number) {
+  /** Whether the chosen subtitle is the video's closed captions. */
+  private captionsChosen(): boolean {
+    const t = this.s.ticket;
+    return !!t && this.subtitle !== null && t.tracks.subtitles.some((x) => x.index === this.subtitle && x.delivery === 'captions');
+  }
+
+  /** Shows what the new player's picture has over it: the closed captions, if chosen, or a file's cue (text or picture) of the moment. */
+  private engineTick() {
+    if (!this.engineFile && !this.engineLive) return;
+    let text = '';
+    let picture: PictureCue | null = null;
+    if (this.captionsChosen()) {
+      text = this.engineCaptions;
+    } else if (this.engineFile) {
+      const at = this.positionMs() / 1000;
+      const now = this.cues.filter((c) => c.start <= at && at < c.end);
+      text = now
+        .filter((c) => !c.picture)
+        .map((c) => cueText(c.text))
+        .join('\n');
+      picture = now.find((c) => c.picture)?.picture ?? null;
+    }
+    if (text !== this.s.subtitleText || picture !== this.s.subtitlePicture) this.set({ subtitleText: text, subtitlePicture: picture });
+  }
+
+  /**
+   * Reads the new player's subtitle s (a ticket's text<n>.vtt, or a
+   * picture<n>.vtt whose cues are pictures) from fromMs on, as the server
+   * writes it.
+   */
+  private readFileSubtitle(s: SubtitleTrack, fromMs: number) {
+    const url = s.url!;
+    const pictures = s.delivery === 'picture';
     this.subAbort?.abort();
     if (this.subTimer) clearTimeout(this.subTimer);
     this.subTimer = null;
@@ -1533,22 +1601,28 @@ export class PlaybackController {
     const from = Math.max(0, Math.floor(fromMs));
     this.subFrom = this.subReached = from;
     this.subDone = false;
-    let taken = 0;
+    // Each read parses only what is new: a picture subtitle's cues add up to megabytes.
+    let next = 0;
     const href = url + (url.includes('?') ? '&' : '?') + 'from=' + from;
     this.client
       .readText(
         href,
         (text) => {
           if (gen !== this.subGen) return;
-          const cues = parseVtt(text);
-          for (const c of cues.slice(taken)) {
+          const read = parseVttFrom(text, next);
+          next = read.next;
+          for (const c of read.cues) {
             this.subReached = Math.max(this.subReached, c.start * 1000);
             const key = `${c.start}|${c.end}|${c.text}`;
             if (this.cueKeys.has(key)) continue;
             this.cueKeys.add(key);
-            this.cues.push(c);
+            if (!pictures) {
+              this.cues.push(c);
+              continue;
+            }
+            const picture = pictureCue(c.text);
+            if (picture) this.cues.push({ ...c, picture });
           }
-          taken = cues.length;
         },
         ac.signal,
       )
@@ -1560,7 +1634,7 @@ export class PlaybackController {
           // Read again from where it got to, unless it was let go of.
           if (gen !== this.subGen || this.subAbort !== ac || ac.signal.aborted) return;
           this.subTimer = setTimeout(
-            () => this.readFileSubtitle(url, Math.max(this.subReached, this.positionMs())),
+            () => this.readFileSubtitle(s, Math.max(this.subReached, this.positionMs())),
             this.opts.subtitleRefreshMs ?? 10_000,
           );
         },
@@ -1675,6 +1749,9 @@ export class PlaybackController {
     this.soundOff = null;
     if (this.s.tapForSound) this.set({ tapForSound: false });
     this.engineFile = false;
+    this.engineLive = false;
+    this.engineCaptions = '';
+    if (this.s.subtitleText) this.set({ subtitleText: '' });
     this.fileSeek = null;
     if (this.fileTimer) clearInterval(this.fileTimer);
     this.fileTimer = null;
@@ -1837,6 +1914,31 @@ export class PlaybackController {
     else this.video.pause();
   }
 
+  /**
+   * Live in the browser's player (hls.js or the browser's own HLS): the
+   * stretch the stream keeps behind its edge (the server's live window,
+   * 3 minutes by default) and where the picture is in it, in seconds of the
+   * video's own time. Moving in it is the browser's alone; the server isn't
+   * asked. Null otherwise: the new player plays live at its edge.
+   */
+  liveWindow(): { start: number; end: number; at: number } | null {
+    const t = this.s.ticket;
+    if (!t?.live || (this.s.mode !== 'hls.js' && this.s.mode !== 'native') || this.s.phase !== 'ready') return null;
+    const r = this.video.seekable;
+    if (!r || r.length === 0) return null;
+    const start = r.start(0);
+    const end = r.end(r.length - 1);
+    if (!Number.isFinite(end) || !(end > start)) return null;
+    return { start, end, at: this.video.currentTime };
+  }
+
+  /** Moves live playback to at (seconds of video time) in the live window, short of its very edge; Infinity is the live edge. */
+  seekLive(at: number) {
+    const w = this.liveWindow();
+    if (!w) return;
+    this.video.currentTime = Math.max(w.start, Math.min(at, w.end - LIVE_EDGE_GAP_S));
+  }
+
   /** Moves by deltaMs from where the player is (or is going). */
   seekBy(deltaMs: number) {
     this.seekTo(this.positionMs() + deltaMs);
@@ -1869,7 +1971,7 @@ export class PlaybackController {
       this.lastMs = target;
       const s = this.shownTrack();
       if (s && (target < this.subFrom || (!this.subDone && target > this.subReached + SUBTITLE_AHEAD_MS))) {
-        this.readFileSubtitle(s.url!, target);
+        this.readFileSubtitle(s, target);
       }
       this.fileTick();
       return;
@@ -2003,8 +2105,9 @@ export class PlaybackController {
   }
 
   /**
-   * Shows a subtitle track, or none (null). A WebVTT track or closed
-   * captions the ticket serves are shown in place; anything else, and
+   * Shows a subtitle track, or none (null). A WebVTT track, a picture
+   * track (the new player's) or closed captions the ticket serves are
+   * shown in place; anything else, and
    * leaving a burned-in track, takes a new ticket at the current position.
    */
   setSubtitle(index: number | null) {
@@ -2018,10 +2121,25 @@ export class PlaybackController {
     const burned = t.tracks.subtitles.find((s) => s.selected && s.delivery === 'burn-in');
     const s = index === null ? null : t.tracks.subtitles.find((x) => x.index === index);
     if (s === undefined) return;
-    if (burned ? s?.index === burned.index : s === null || s.delivery === 'webvtt' || s.delivery === 'captions') {
+    if (burned ? s?.index === burned.index : s === null || s.delivery === 'webvtt' || s.delivery === 'picture' || s.delivery === 'captions') {
       this.showSubtitle();
       return;
     }
+    void this.retry();
+  }
+
+  /**
+   * The viewer picked a quality (0 for Auto): a new ticket at the current
+   * position, a channel's and a catch-up program's too, asking for at most
+   * h, unless it asks for that already. A version Reeltinee chose for the
+   * old size is chosen again, as when low data mode changes.
+   */
+  setMaxHeight(h: number) {
+    if ((this.maxHeight ?? 0) === h) return;
+    this.maxHeight = h || undefined;
+    this.lowDataChanged();
+    const t = this.s.ticket;
+    if (!t || (this.s.phase !== 'ready' && this.s.phase !== 'seeking')) return;
     void this.retry();
   }
 
@@ -2070,12 +2188,13 @@ export class PlaybackController {
     };
   }
 
-  /** The chosen subtitle, if this ticket serves it as WebVTT. */
+  /** The chosen subtitle, if this ticket serves it as WebVTT (as pictures, for the new player). */
   private shownTrack(): SubtitleTrack | null {
     const t = this.s.ticket;
     if (!t || this.subtitle === null) return null;
     const s = t.tracks.subtitles.find((x) => x.index === this.subtitle);
-    return s && s.delivery === 'webvtt' && s.url ? s : null;
+    if (!s?.url) return null;
+    return s.delivery === 'webvtt' || (s.delivery === 'picture' && this.engineFile) ? s : null;
   }
 
   /** Shows the chosen WebVTT subtitle from the start of its file, and hides any other. */
@@ -2083,10 +2202,10 @@ export class PlaybackController {
     this.hideSubtitles();
     this.applyCaptions();
     const s = this.shownTrack();
-    if (this.engineFile) {
+    if (this.engineFile || this.engineLive) {
       // Drawn by the page over the new player's picture.
-      if (s) this.readFileSubtitle(s.url!, this.positionMs());
-      this.fileTick();
+      if (s && this.engineFile) this.readFileSubtitle(s, this.positionMs());
+      this.engineTick();
       return;
     }
     const v = this.video;
@@ -2130,8 +2249,7 @@ export class PlaybackController {
    * video, or Safari's from the playlist), and keeps them off otherwise.
    */
   private applyCaptions() {
-    const t = this.s.ticket;
-    const on = !!t && this.subtitle !== null && t.tracks.subtitles.some((x) => x.index === this.subtitle && x.delivery === 'captions');
+    const on = this.captionsChosen();
     let shown = false;
     for (const x of Array.from(this.video.textTracks ?? [])) {
       if (x.kind !== 'captions') continue;
@@ -2150,7 +2268,7 @@ export class PlaybackController {
     this.subAbort = null;
     this.cues = [];
     this.cueKeys.clear();
-    if (this.s.subtitleText) this.set({ subtitleText: '' });
+    if (this.s.subtitleText || this.s.subtitlePicture) this.set({ subtitleText: '', subtitlePicture: null });
     for (const tt of this.textTracks.values()) {
       tt.mode = 'disabled';
       for (const c of Array.from(tt.cues ?? [])) tt.removeCue(c);
@@ -2209,6 +2327,15 @@ export class PlaybackController {
     // A failure ends by itself when nothing fetches from it.
     await this.endTicket(t, at, keepalive);
   }
+}
+
+/** What p gives, or fallback if it fails or takes longer than ms. */
+function bounded<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(fallback), ms);
+  });
+  return Promise.race([p.catch(() => fallback), late]).finally(() => clearTimeout(timer));
 }
 
 /** An engine error as fully as it says: its name, message and causes. */

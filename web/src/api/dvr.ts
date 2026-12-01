@@ -1,5 +1,5 @@
 // The DVR endpoints of /api/v1 (server/internal/api/dvr.go and
-// dvr_settings.go): recording guide programmes through a source's recorder
+// dvr_settings.go): recording guide programs through a source's recorder
 // (Dispatcharr), the recordings and series rules, and the admin settings.
 
 import { api, type Client } from './client';
@@ -27,7 +27,7 @@ export async function listRecordings(state?: 'scheduled' | 'finished', c: Client
   return r.recordings ?? [];
 }
 
-/** POST /recordings: records one airing, or (series) every airing of the programme on the channel. */
+/** POST /recordings: records one airing, or (series) every airing of the program on the channel. */
 export function scheduleRecording(req: ScheduleRequest, c: Client = api): Promise<ScheduleResult> {
   return c.post<ScheduleResult>('/recordings', req);
 }

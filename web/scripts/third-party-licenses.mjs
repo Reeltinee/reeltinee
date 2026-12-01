@@ -1,4 +1,4 @@
-// Prints the licence texts of what the web app's build ships: every production
+// Prints the license texts of what the web app's build ships: every production
 // dependency in package-lock.json and Tailwind CSS, whose base styles go into the CSS.
 // server/Dockerfile serves the result at /third-party-licenses.txt and copies it into
 // the image's /usr/share/doc/reeltinee.
@@ -10,7 +10,7 @@ import process from 'node:process';
 
 const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
 const bundled = new Set(['node_modules/tailwindcss']);
-const out = ['Reeltinee web app: licences of the code and fonts its build ships', '='.repeat(64)];
+const out = ['Reeltinee web app: licenses of the code and fonts its build ships', '='.repeat(64)];
 for (const [where, meta] of Object.entries(lock.packages)) {
   if (!where || (meta.dev && !bundled.has(where))) continue;
   const dir = where;
@@ -18,7 +18,7 @@ for (const [where, meta] of Object.entries(lock.packages)) {
     ? fs.readdirSync(dir).filter((f) => /^(licen[cs]e|copying|notice)/i.test(f)).sort()
     : [];
   if (files.length === 0) {
-    process.stderr.write(`no licence file in ${where}\n`);
+    process.stderr.write(`no license file in ${where}\n`);
     process.exit(1);
   }
   for (const f of files) {

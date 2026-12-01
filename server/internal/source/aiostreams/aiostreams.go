@@ -166,7 +166,7 @@ func (s *Source) Detail(ctx context.Context, _ source.Viewer, itemID string) (so
 	case source.KindEpisode:
 		for _, v := range m.Videos {
 			if v.ID == id.video {
-				ep := v.item(id.stremio)
+				ep := v.item(id.stremio, m.Name)
 				return source.Detail{Item: ep, Overview: firstNonEmpty(v.Overview, v.Description), Backdrop: m.Background}, nil
 			}
 		}
@@ -289,7 +289,8 @@ func (s *Source) streamID(ctx context.Context, id itemID) (typ, sid string) {
 // Search asks every film and series catalog that supports search, at once,
 // and merges their results by rank (each catalog's first, then each one's
 // second...), once each, up to limit. A catalog that fails is left out
-// unless all do.
+// unless all do; then the results come with source.ErrPartial (a cold
+// film catalog could time out while the series one answered).
 func (s *Source) Search(ctx context.Context, _ source.Viewer, query string, limit int) ([]source.Item, error) {
 	query = strings.TrimSpace(query)
 	if query == "" || limit <= 0 {
@@ -306,10 +307,10 @@ func (s *Source) Search(ctx context.Context, _ source.Viewer, query string, limi
 		}
 	}
 	lists, err := s.catalogs(ctx, cats, query)
-	if err != nil {
+	if err != nil && !errors.Is(err, source.ErrPartial) {
 		return nil, err
 	}
-	return merge(lists, limit), nil
+	return merge(lists, limit), err
 }
 
 // Shelves are Home's rows from AIOStreams: its film and series catalogs
@@ -331,7 +332,7 @@ func (s *Source) Shelves(ctx context.Context, _ source.Viewer, limit int) ([]sou
 		return nil, nil
 	}
 	lists, err := s.catalogs(ctx, cats, "")
-	if err != nil {
+	if err != nil && !errors.Is(err, source.ErrPartial) {
 		return nil, err
 	}
 	now := s.c.now()
@@ -538,6 +539,9 @@ func (s *Source) catalogs(ctx context.Context, cats []catalogDTO, query string) 
 	}
 	if failed > 0 && failed == len(cats) {
 		return nil, errors.Join(errs...)
+	}
+	if failed > 0 {
+		return lists, fmt.Errorf("%w: %w", source.ErrPartial, errors.Join(errs...))
 	}
 	return lists, nil
 }

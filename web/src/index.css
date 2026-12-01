@@ -1,7 +1,7 @@
 @import "tailwindcss";
 @import "./brand/tokens.css";
 /* The brand's two typefaces (SIL OFL 1.1), served from this server: their
-   licences are public/licenses/, linked from Settings > Appearance. */
+   licenses are public/licenses/, linked from Settings > Appearance. */
 @import "@fontsource/dm-sans/400.css";
 @import "@fontsource/dm-sans/500.css";
 @import "@fontsource/dm-sans/700.css";
@@ -23,7 +23,7 @@
   --color-ink-raised: var(--rt-surface-raised);
   --color-surface: var(--rt-surface);
   --color-surface-raised: var(--rt-surface-raised);
-  /* The Live TV guide's: channel cards, programme cells on now and later. */
+  /* The Live TV guide's: channel cards, program cells on now and later. */
   --color-card: var(--rt-surface);
   --color-cell-now: var(--rt-surface);
   --color-cell: color-mix(in oklab, var(--rt-surface) 55%, var(--rt-background));
@@ -54,7 +54,7 @@
 /* Tailwind v3 (the Python UI's CDN build) gave form controls and buttons
    these defaults; keep them so the ported classes look the same. Native
    pieces (scrollbars, a select's list, an unchecked box) are drawn dark,
-   and a checked box or radio takes the theme's action colour. */
+   and a checked box or radio takes the theme's action color. */
 @layer base {
   :root {
     color-scheme: dark;
@@ -86,7 +86,7 @@
     color: var(--rt-text);
   }
   /* Keyboard focus is always visible: the motif's 3px ring in the theme's
-     focus colour, 2px off the control so it shows around a filled button
+     focus color, 2px off the control so it shows around a filled button
      too. In the base layer, so a control that draws its own (a guide
      cell's border) can say so. */
   :focus {
@@ -114,6 +114,11 @@
     outline-offset: 2px;
   }
 }
+/* One card looks selected at a time: while the keyboard is on a card, the
+   pointer's hover ring is dropped. */
+:root:has(.card:focus-visible) .card:hover:not(:focus-visible) {
+  outline: none;
+}
 @media (min-width: 40rem) {
   .card {
     scroll-margin: 8.5rem 3rem 1rem;
@@ -140,19 +145,6 @@
   }
 }
 
-/* The hero's shade: dark at the top for the wordmark, clear in the middle,
-   into the page's navy at the bottom; on a wide screen also from the left,
-   under its left-aligned text. */
-.hero-shade {
-  background: linear-gradient(180deg, color-mix(in srgb, var(--rt-background) 60%, transparent) 0%, color-mix(in srgb, var(--rt-background) 0%, transparent) 20%, color-mix(in srgb, var(--rt-background) 0%, transparent) 45%, color-mix(in srgb, var(--rt-background) 85%, transparent) 80%, var(--rt-background) 100%);
-}
-@media (min-width: 40rem) {
-  .hero-shade {
-    background:
-      linear-gradient(90deg, color-mix(in srgb, var(--rt-background) 85%, transparent) 0%, color-mix(in srgb, var(--rt-background) 30%, transparent) 45%, color-mix(in srgb, var(--rt-background) 0%, transparent) 70%),
-      linear-gradient(180deg, color-mix(in srgb, var(--rt-background) 60%, transparent) 0%, color-mix(in srgb, var(--rt-background) 0%, transparent) 18%, color-mix(in srgb, var(--rt-background) 0%, transparent) 65%, var(--rt-background) 100%);
-  }
-}
 .detail-shade {
   background: linear-gradient(180deg, color-mix(in srgb, var(--rt-background) 50%, transparent) 0%, color-mix(in srgb, var(--rt-background) 0%, transparent) 30%, color-mix(in srgb, var(--rt-background) 0%, transparent) 55%, var(--rt-background) 100%);
 }
@@ -175,13 +167,9 @@
       linear-gradient(180deg, color-mix(in srgb, var(--rt-background) 50%, transparent) 0%, color-mix(in srgb, var(--rt-background) 0%, transparent) 30%, color-mix(in srgb, var(--rt-background) 30%, transparent) 65%, var(--rt-background) 100%);
   }
 }
-.hero-btn {
-  @apply flex flex-1 sm:flex-none items-center justify-center gap-2 h-[46px] sm:h-12 px-4 sm:px-7 rounded-[14px] text-[15px] sm:text-base font-bold whitespace-nowrap;
-}
-
 /* The one set of controls every page is built from (components/ui.tsx
    names them): buttons 40px tall, the primary one filled in the theme's
-   action colour; inputs and selects on translucent cream; panels the
+   action color; inputs and selects on translucent cream; panels the
    theme's surface. */
 @layer components {
   .btn {
@@ -276,7 +264,7 @@
   }
 
   /* An on/off switch (a button with role="switch"): on, it is the theme's
-     action colour with the thumb in the page's background. It looks 26px
+     action color with the thumb in the page's background. It looks 26px
      tall and takes a 44px touch. */
   .switch {
     @apply relative inline-flex flex-shrink-0 w-11 h-[26px] rounded-full bg-white/15 transition-colors;
@@ -333,7 +321,7 @@
 }
 
 /* The player's seek and volume sliders: native ranges with a thin track,
-   the theme's progress colour up to the thumb (--fill, set beside the
+   the theme's progress color up to the thumb (--fill, set beside the
    value; Firefox fills its own), and a cream thumb. */
 .range {
   -webkit-appearance: none;
@@ -441,7 +429,7 @@
 /* The launch intro, "Showtime" (components/LaunchIntro.tsx; timings from
    reeltinee-ios Branding/LAUNCH.md). Every element's resting style is its lit
    state, which reduced motion shows still; the animations run up to it from
-   the first frame, the page's colour. Then the screen opens into the app. */
+   the first frame, the page's color. Then the screen opens into the app. */
 .showtime {
   position: fixed;
   inset: 0;
@@ -589,12 +577,3 @@
   color: var(--rt-highlight);
 }
 
-/* The hero carousel (pages/Home.tsx): slides stacked, the current one shown. */
-.hero-slide {
-  transition: opacity 700ms ease;
-}
-@media (prefers-reduced-motion: reduce) {
-  .hero-slide {
-    transition: none;
-  }
-}

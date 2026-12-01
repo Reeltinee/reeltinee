@@ -259,7 +259,7 @@ func (m metaDTO) episodes(series string, season int) []source.Item {
 	slices.SortStableFunc(vs, func(a, b videoDTO) int { return a.number() - b.number() })
 	out := make([]source.Item, 0, len(vs))
 	for _, v := range vs {
-		out = append(out, v.item(series))
+		out = append(out, v.item(series, m.Name))
 	}
 	return out
 }
@@ -272,7 +272,9 @@ func (v videoDTO) number() int {
 }
 
 // item is the episode v of series.
-func (v videoDTO) item(series string) source.Item {
+// item is the episode, naming its series (seriesTitle, the series meta's
+// name) and season, so Continue Watching can say which show it is from.
+func (v videoDTO) item(series, seriesTitle string) source.Item {
 	it := source.Item{
 		ID:       episodeItemID(series, v.ID),
 		Kind:     source.KindEpisode,
@@ -281,6 +283,10 @@ func (v videoDTO) item(series string) source.Item {
 		Image:    v.Thumbnail,
 		ParentID: seasonItemID(series, int(v.Season)),
 		Remote:   true,
+
+		SeriesID:    seriesItemID(series),
+		SeriesTitle: strings.TrimSpace(seriesTitle),
+		Season:      float64(v.Season),
 	}
 	if t, err := time.Parse(time.RFC3339, v.Released); err == nil {
 		it.Year = t.Year()

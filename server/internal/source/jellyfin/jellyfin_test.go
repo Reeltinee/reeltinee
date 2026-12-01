@@ -759,17 +759,21 @@ func TestSearch(t *testing.T) {
 func TestReportProgress(t *testing.T) {
 	s, f, _ := newTest(t)
 	ctx := context.Background()
+	pinLastPlayed(t)
 	cases := []struct {
 		p    source.Position
 		body string
 	}{
-		{source.Position{At: 90 * time.Second, Duration: 100 * time.Minute}, `{"PlaybackPositionTicks":900000000}`},
-		{source.Position{At: 94 * time.Minute, Duration: 100 * time.Minute}, `{"PlaybackPositionTicks":56400000000}`},
-		{source.Position{At: 95 * time.Minute, Duration: 100 * time.Minute}, `{"PlaybackPositionTicks":0,"Played":true}`},
-		{source.Position{At: 99 * time.Minute, Duration: 100 * time.Minute}, `{"PlaybackPositionTicks":0,"Played":true}`},
-		{source.Position{At: 5 * time.Second}, `{"PlaybackPositionTicks":50000000}`}, // unknown duration
-		{source.Position{At: -time.Second}, `{"PlaybackPositionTicks":0}`},
-		{source.Position{Played: true}, `{"PlaybackPositionTicks":0,"Played":true}`},
+		{source.Position{At: 90 * time.Second, Duration: 100 * time.Minute}, `{"PlaybackPositionTicks":900000000,"LastPlayedDate":"2026-11-29T04:00:00Z"}`},
+		{source.Position{At: 94 * time.Minute, Duration: 100 * time.Minute}, `{"PlaybackPositionTicks":56400000000,"LastPlayedDate":"2026-11-29T04:00:00Z"}`},
+		{source.Position{At: 95 * time.Minute, Duration: 100 * time.Minute}, `{"PlaybackPositionTicks":0,"Played":true,"LastPlayedDate":"2026-11-29T04:00:00Z"}`},
+		{source.Position{At: 99 * time.Minute, Duration: 100 * time.Minute}, `{"PlaybackPositionTicks":0,"Played":true,"LastPlayedDate":"2026-11-29T04:00:00Z"}`},
+		{source.Position{At: 5 * time.Second}, `{"PlaybackPositionTicks":50000000,"LastPlayedDate":"2026-11-29T04:00:00Z"}`}, // unknown duration
+		{source.Position{At: -time.Second}, `{"PlaybackPositionTicks":0,"LastPlayedDate":"2026-11-29T04:00:00Z"}`},
+		{source.Position{Played: true}, `{"PlaybackPositionTicks":0,"Played":true,"LastPlayedDate":"2026-11-29T04:00:00Z"}`},
+		// A paused player's write leaves when the item was last played
+		// as it is.
+		{source.Position{At: 90 * time.Second, Duration: 100 * time.Minute, Idle: true}, `{"PlaybackPositionTicks":900000000}`},
 	}
 	for _, c := range cases {
 		f.reqs, f.bodies = nil, nil
@@ -1167,5 +1171,102 @@ func TestGelatoStubsFollowPeers(t *testing.T) {
 	s.SetPeerKinds([]string{Kind})
 	if s.stub(stub) {
 		t.Error("kept dropping after the aiostreams source went")
+	}
+}
+
+// pinLastPlayed fixes the LastPlayedDate a progress write sends.
+func pinLastPlayed(t *testing.T) {
+	t.Helper()
+	old := lastPlayedNow
+	lastPlayedNow = func() string { return "2026-11-29T04:00:00Z" }
+	t.Cleanup(func() { lastPlayedNow = old })
+}
+
+// The SSO plugin's lookup (sso.go).
+func TestLinkedAccount(t *testing.T) {
+	const iss = "https://id.example.test"
+	var gotPath, gotKey, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotKey = r.URL.Path, r.Header.Get("Authorization")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		switch {
+		case strings.Contains(gotBody, "linked-sub"):
+			w.Write([]byte(`{"user_id":"A1000000-0000-0000-0000-000000000001"}`))
+		case strings.Contains(gotBody, "junk-sub"):
+			w.Write([]byte(`{"user_id":"../../Users"}`))
+		case strings.Contains(gotBody, "down-sub"):
+			w.WriteHeader(http.StatusBadGateway)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	build := func(st Settings) *Source {
+		t.Helper()
+		b, _ := json.Marshal(st)
+		s, err := New(source.Config{ID: "x", Settings: b, HTTP: srv.Client()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := build(Settings{URL: srv.URL, APIKey: testKey, SSOProvider: "Pocket ID", SSOIssuer: iss + "/"})
+	ctx := context.Background()
+
+	id, err := s.LinkedAccount(ctx, iss, "linked-sub")
+	if err != nil || id != movie1 {
+		t.Fatalf("linked: %q %v", id, err)
+	}
+	if gotPath != "/sso/OID/AdminLookup/Pocket ID" || !strings.Contains(gotKey, testKey) || gotBody != `{"sub":"linked-sub"}` {
+		t.Errorf("request %q %q %q", gotPath, gotKey, gotBody)
+	}
+	for sub, want := range map[string]error{"no-link": source.ErrNotFound, "junk-sub": source.ErrNotFound, "down-sub": source.ErrUnavailable} {
+		if _, err := s.LinkedAccount(ctx, iss, sub); !errors.Is(err, want) {
+			t.Errorf("%s: %v, want %v", sub, err, want)
+		}
+	}
+	// Another issuer, or no SSO settings: nothing is asked.
+	gotPath = ""
+	if _, err := s.LinkedAccount(ctx, "https://evil.example.test", "linked-sub"); !errors.Is(err, source.ErrNotFound) || gotPath != "" {
+		t.Errorf("other issuer: %v, asked %q", err, gotPath)
+	}
+	if _, err := build(Settings{URL: srv.URL, APIKey: testKey}).LinkedAccount(ctx, iss, "linked-sub"); !errors.Is(err, source.ErrNotFound) || gotPath != "" {
+		t.Errorf("no settings: %v, asked %q", err, gotPath)
+	}
+}
+
+func TestSSOSettings(t *testing.T) {
+	ok := Settings{URL: "http://jf.lan:8096", APIKey: testKey, SSOProvider: "Pocket ID", SSOIssuer: "https://id.example.test"}
+	if _, err := ok.Validate(); err != nil {
+		t.Errorf("valid: %v", err)
+	}
+	for name, s := range map[string]Settings{
+		"provider only": {URL: ok.URL, APIKey: testKey, SSOProvider: "Pocket ID"},
+		"issuer only":   {URL: ok.URL, APIKey: testKey, SSOIssuer: ok.SSOIssuer},
+		"path in name":  {URL: ok.URL, APIKey: testKey, SSOProvider: "../x", SSOIssuer: ok.SSOIssuer},
+		"bad issuer":    {URL: ok.URL, APIKey: testKey, SSOProvider: "P", SSOIssuer: "id.example.test"},
+	} {
+		if _, err := s.Validate(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if _, err := ok.validate("emby"); err == nil {
+		t.Error("Emby with SSO settings: accepted")
+	}
+}
+
+// An episode names its show and season, so Home's Continue Watching can
+// say whose episode "Hades" is.
+func TestEpisodeNamesItsSeries(t *testing.T) {
+	s, _, _ := newTest(t)
+	season := 1
+	it := s.c.mapItem(itemDTO{ID: episode1, Name: "Hades", Type: "Episode", SeriesID: series1, SeriesName: "Blade Runner 2099",
+		SeasonID: season1, ParentIndexNumber: &season}, "")
+	if it.SeriesID != series1 || it.SeriesTitle != "Blade Runner 2099" || it.Season != 1 || it.ParentID != season1 {
+		t.Errorf("episode %+v", it)
+	}
+	if m := s.c.mapItem(itemDTO{ID: movie1, Name: "Heat", Type: "Movie", SeriesName: "x"}, ""); m.SeriesTitle != "" {
+		t.Errorf("a film named a series: %+v", m)
 	}
 }

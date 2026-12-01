@@ -1,7 +1,7 @@
 // Audio and subtitle tracks for the player's picker: how each reads, and
 // the viewer's choice per item, kept for the browser session.
 
-import type { AudioTrack, SubtitleTrack } from '../api/types';
+import type { AudioTrack, Preferences, SubtitleTrack } from '../api/types';
 
 /**
  * A viewer's choice for one item: an audio stream index, and a subtitle
@@ -17,6 +17,9 @@ export interface TrackChoice {
   versionPicked?: boolean;
   audioLanguage?: string;
   subtitleLanguage?: string;
+  /** The viewer picked a track in the menu, rather than Reeltinee Preferred. */
+  audioPicked?: boolean;
+  subtitlePicked?: boolean;
 }
 
 const KEY = 'reeltinee.tracks.';
@@ -36,6 +39,8 @@ export function loadTrackChoice(item: string): TrackChoice | null {
     if (c.version && v.versionPicked === true) c.versionPicked = true;
     if (str(v.audioLanguage)) c.audioLanguage = str(v.audioLanguage);
     if (str(v.subtitleLanguage)) c.subtitleLanguage = str(v.subtitleLanguage);
+    if (v.audioPicked === true) c.audioPicked = true;
+    if (v.subtitlePicked === true) c.subtitlePicked = true;
     return c;
   } catch {
     return null;
@@ -93,4 +98,25 @@ export function subtitleDetail(s: SubtitleTrack): string {
   if (s.forced) notes.push('Forced');
   if (s.delivery === 'burn-in') notes.push('Burned in');
   return notes.join(' · ');
+}
+
+/**
+ * Reeltinee Preferred's audio: the track the account's playback languages
+ * (Settings, Playback) pick, as the server does for a new play: the first
+ * in the preferred language, else the item's default, else the first.
+ */
+export function preferredAudio(audio: AudioTrack[], p: Pick<Preferences, 'audio_language'>): AudioTrack | undefined {
+  return (p.audio_language ? audio.find((a) => a.language === p.audio_language) : undefined) ?? audio.find((a) => a.default) ?? audio[0];
+}
+
+/**
+ * Reeltinee Preferred's subtitles: with subtitles on in the account, the
+ * first full (not forced) track in their language (the subtitle language,
+ * else the audio's, else English), else a forced one in it; off otherwise.
+ */
+export function preferredSubtitle(subtitles: SubtitleTrack[], p: Pick<Preferences, 'subtitles' | 'audio_language' | 'subtitle_language'>): SubtitleTrack | undefined {
+  if (p.subtitles !== 'on') return undefined;
+  const lang = p.subtitle_language || p.audio_language || 'eng';
+  const inLang = subtitles.filter((x) => x.language === lang);
+  return inLang.find((x) => !x.forced) ?? inLang[0];
 }

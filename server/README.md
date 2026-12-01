@@ -174,10 +174,11 @@ logging it as deprecated, and adopts a data directory's `klieg.db` as
 | `REELTINEE_LIBPLACEBO` | `auto` | HDR tone mapping with `nvenc`: `auto` tone maps on the GPU with FFmpeg's libplacebo filter (Vulkan) if a check at startup finds it working, else on the CPU, and logs which and why. It keeps frames on the GPU when Vulkan and CUDA can share them; otherwise they pass through system memory at no more than 1080p. `host` never shares frames between them; `off` always tone maps on the CPU. If Vulkan fails later, a play that was starting or seeking starts again on the CPU, a live channel restarts on the CPU, and every play after it tone maps on the CPU until the server restarts. Vulkan needs the NVIDIA driver's ICD manifest (`/etc/vulkan/icd.d` or `/usr/share/vulkan/icd.d`) in the container. `vaapi` and `qsv` tone map with their own filters |
 | `REELTINEE_MAX_TRANSCODES` | `4` | sessions that convert video at once (the GPU's limit); one more is a 503 `busy`. `0` is no limit. Also bounds ffprobe runs at once, to twice this (8 with no limit) |
 | `REELTINEE_MAX_HEIGHT` | `1080` with `REELTINEE_HWACCEL=none`, else `0` | the tallest picture a conversion writes (it scales down, never up); `0` is no limit. On the CPU, libx264 can't convert 2160p in real time and needs several GiB to try. HDR tone mapping on the CPU (and libplacebo through system memory) also works at no more than 1080p |
-| `REELTINEE_MAX_HEIGHT_APPLIES_TO` | `conversions` | what `REELTINEE_MAX_HEIGHT` limits. `conversions`: only the picture a conversion writes, so a device that plays a taller picture as it is (4K HEVC HDR10 on a 4K TV, say) is given the original, copied or direct, and only a video converted for some other reason (codec, tone mapping, a burned-in subtitle, the player's retry) is scaled down. The device's own limit, and the play's `max_height`, still refuse a copy. `all`: every play, so a picture taller than the limit is converted even for a device that plays it; this was the only behaviour before this setting |
+| `REELTINEE_MAX_HEIGHT_APPLIES_TO` | `conversions` | what `REELTINEE_MAX_HEIGHT` limits. `conversions`: only the picture a conversion writes, so a device that plays a taller picture as it is (4K HEVC HDR10 on a 4K TV, say) is given the original, copied or direct, and only a video converted for some other reason (codec, tone mapping, a burned-in subtitle, the player's retry) is scaled down. The device's own limit, and the play's `max_height`, still refuse a copy. `all`: every play, so a picture taller than the limit is converted even for a device that plays it; this was the only behavior before this setting |
 | `REELTINEE_PREFER_STREAMED` | `false` | prefer a streamed copy to avoid a conversion: a library film or episode whose owned copy would need its video converted for the device plays a streamed copy instead when one plays without a video conversion and is at least as good (see Streamed copies). `false` (the default): the owned copy always wins. Low data mode's streamed choice follows it too. The Server page shows it only once an AIOStreams source exists, or while it is on |
 | `REELTINEE_PASSTHROUGH` | `on` | pass channels through: a channel whose provider sends HLS the device plays as it is is relayed with no FFmpeg (see Passed through). `off` (or `false`): every channel is read by FFmpeg, as before passthrough. Turn it off if passed-through channels stall where converted ones don't |
 | `CUDA_CACHE_PATH` | `$REELTINEE_DATA_DIR/cuda-cache` with `nvenc` | the NVIDIA driver's cache of compiled CUDA kernels, passed on to FFmpeg. Without a writable one, every conversion that scales on the GPU waits 7 to 10 s for the driver to compile them again. It holds a few MiB and needs no backup |
+| `REELTINEE_LIVE_WINDOW` | `3m` | how far back viewers can pause and rewind live TV: how much of a channel FFmpeg's live playlist keeps, as a Go duration from `1m` to `6h` (`30m`, `2h`). Each live session keeps that much of its channel in `REELTINEE_TRANSCODE_DIR`, at the channel's bitrate: about 2.5 GB an hour for a 5 Mbps channel. A passed-through channel keeps the provider's window instead |
 | `REELTINEE_SUBTITLE_LANGUAGES` | all | the only subtitle languages offered, as ISO 639 codes separated by commas (`en,es,fr`). Each text track is converted alongside the picture, and a film with dozens of them starts slowly. A track that names no language is always offered |
 | `REELTINEE_MAX_SESSIONS` | `16` | plays at once, direct, remux and transcode, a live session shared by several viewers once, plays still starting included; one more is a 503 `busy`, unless it is a user's whose own direct play has gone silent (no read in flight, and no file request or progress report for 30 seconds: an app killed mid-play), which ends to make room. `0` is no limit |
 | `REELTINEE_MDBLIST_API_KEY` | | an [MDBList](https://mdblist.com) API key (a free account's is enough): films' and series' IMDb, Rotten Tomatoes and TMDb scores are fetched in the background and kept (see Ratings). Without it, items have only the scores their sources give. Never logged |
@@ -190,7 +191,7 @@ logging it as deprecated, and adopts a data directory's `klieg.db` as
 | `REELTINEE_DVR_RETENTION_DAYS` | `14` | days after it finished that a recording is deleted; `0` keeps it |
 | `REELTINEE_DVR_RETENTION_GB` | `0` | delete the oldest finished recordings while they take more than this; `0` is no cap |
 | `REELTINEE_DVR_SERIES` | `true` | allow series rules |
-| `REELTINEE_DVR_PADDING_BEFORE` | `1` | minutes recorded before a programme |
+| `REELTINEE_DVR_PADDING_BEFORE` | `1` | minutes recorded before a program |
 | `REELTINEE_DVR_PADDING_AFTER` | `2` | minutes recorded after it |
 | `REELTINEE_DVR_COMMERCIAL_SKIP` | `off` | `off` or `recorder` (Dispatcharr's Comskip) |
 | `REELTINEE_DVR_MAX_CONCURRENT` | `0` | overlapping recordings per source; `0` is its stream limit less one, or none |
@@ -300,13 +301,22 @@ A TV, or anything else awkward to type on, pairs instead:
    `POST /api/v1/auth/pair/lookup` with `{"code"}` shows which device is
    asking (`{device_name, device_kind, expires_in}`) and
    `POST /api/v1/auth/pair/approve` with the same body approves it. A code
-   nobody is waiting with is a 404 `pairing_not_found`. Case, the dash and
-   spaces in the code don't matter.
+   nobody is waiting with is a 404 `pairing_not_found`; one that ran out or
+   was canceled is a 410 `pairing_expired` whose message says how to get a
+   new one. Case, the dash and spaces in the code don't matter.
 3. Meanwhile the device calls `POST /api/v1/auth/pair/poll` with
    `{"device_secret"}` every `interval` seconds (5): `{"status": "pending",
    "interval": 5}` until approved, then once `{"status": "approved", ...}`
    with the tokens and `user` as for a login. After that, or once the code
    has expired, it is a 410 (`pairing_used`, `pairing_expired`).
+4. The code lasts only while the device shows it (owner):
+   leaving its sign-in screen, the device calls `POST
+   /api/v1/auth/pair/cancel` with `{"device_secret"}` (204), and coming back
+   starts again.
+
+A paired device is never an admin, whoever approved it: admin calls answer
+403 `forbidden`, and its `is_admin` is false. It watches, records and keeps
+its own settings.
 
 The signed-in user's own account:
 
@@ -334,7 +344,7 @@ The signed-in user's own account:
   | `audio_language`, `subtitle_language` | a language code of 2 or 3 letters, or `""` | `""` |
   | `subtitles` | `"off"`, `"on"` | `"off"` |
   | `autoplay_next` | true, false | true |
-  | `skip_seconds` | 5, 10, 15, 30 | 10 |
+  | `skip_seconds` | 5, 10, 15, 30 (kept for old clients; no current client reads it) | 10 |
   | `max_height` | 0 (whatever suits the device), 480, 720, 1080 | 0 |
   | `data_saver` | true, false | false |
   | `favorites_first` | true, false | true |
@@ -697,7 +707,9 @@ reasons, versions, segments}`. `method` is `direct` (the file as it is),
 
 - `audio` and `subtitle`: stream indexes from the ticket's tracks.
 - `max_height`: the tallest picture this play may have, if lower than the
-  profile's.
+  profile's. With `raw`, a file, channel or catch-up program taller than
+  it isn't given to the new player as it is but converted down to it; one
+  that fits still is.
 - `version`, `audio_language` and `subtitle_language`: see Versions.
 - `convert: true`: convert the video even if the profile says the device
   plays it as it is. A player sends it on its second try, after it could
@@ -751,16 +763,22 @@ one), except for showing or hiding a `webvtt` subtitle or `captions`:
   the source's size, then scaled and encoded as configured), and counts
   against the transcode limit; it is then `selected`. Hiding it means a
   new ticket without it.
+- `delivery: "picture"`: a picture-based track of a new player's direct
+  ticket (asked for with `raw`, see The new player: films and episodes),
+  which the page draws over the picture. `url` is WebVTT whose cue text is
+  the picture; showing, hiding and switching needs no new ticket.
 - `delivery: "captions"`: CEA-608 closed captions in the video (ATSC A/53
-  SEI, as US broadcast and many IPTV channels carry), labelled
+  SEI, as US broadcast and many IPTV channels carry), labeled
   `Captions (CC1)`, whose `index` is the video stream's. An HLS session
   keeps them in the video (copied, or carried by the encoder from the
   decoded frames) and its master playlist declares them
   (`#EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS`, `INSTREAM-ID="CC1"`), so the
   player shows them as its own captions text track (hls.js reads them from
-  the fMP4 segments; Safari natively). A direct ticket lists them as
-  `"none"`, and asking for them makes the play a remux. Showing and hiding
-  them needs no new ticket. ffprobe only sees captions once it decodes some
+  the fMP4 segments; Safari natively). The Reeltinee engine reads them from
+  the video itself (H.264, HEVC and MPEG-2), so a raw ticket, a channel's or
+  a file's, lists them as `"captions"` too. A direct ticket otherwise lists
+  them as `"none"`, and asking for them makes the play a remux. Showing and
+  hiding them needs no new ticket. ffprobe only sees captions once it decodes some
   video, so a channel or MPEG-TS file is probed decoding its first 120
   packets (`-analyze_frames -read_intervals %+#120`, or `-count_frames` with
   an ffprobe older than 8.0, which has no `-analyze_frames`); other
@@ -1060,7 +1078,8 @@ series the viewer is watching, the newest aired first: Jellyfin's and
 Emby's own Next Up as the viewer, and for shared sources the episode after
 each of the latest 8 episodes finished in Reeltinee's watch state, unless it is
 started or finished too; one per series. Its items carry `series`,
-`series_title` and, where known, `season`. Every Home item has `owned`:
+`series_title` and, where known, `season`, as do `continue_watching`'s
+episodes from Jellyfin and Emby, so an episode can be shown as its show's. Every Home item has `owned`:
 true when it comes from a media library the server holds (Jellyfin, Emby,
 Plex), false for a stream (IPTV, Xtream, AIOStreams). Admins list sessions with
 `GET /api/v1/admin/sessions` and stop one with `DELETE /api/v1/admin/sessions/{id}`.
@@ -1084,7 +1103,9 @@ loopback address and nothing else.
 
 ### Live channels
 
-A channel's ticket has `"live": true`, `duration_ms` 0, and its `url` is always HLS (the new
+A channel's ticket has `"live": true`, `duration_ms` 0, `live_window_seconds` (how far back its
+playlist reaches, `REELTINEE_LIVE_WINDOW`; absent for a passed-through channel, whose window is the
+provider's), and its `url` is always HLS (the new
 player can read the channel another way, below): `remux` when the device plays the channel's codecs,
 `transcode` otherwise. When the device plays the video but not the audio
 (H.264 beside HE-AAC or AC-3, as many cable channels carry), the video is
@@ -1103,8 +1124,9 @@ picture-based tracks (DVB, as European broadcast carries) as `burn-in`,
 which makes the play a transcode (it counts against the transcode limit
 and, being its own session, takes a tuner or connection of its own), and
 its closed captions as `captions`, which change nothing the session writes,
-so viewers with and without captions share a session. Text tracks are not
-offered on a channel (a growing WebVTT file has no live window), nor is
+so viewers with and without captions share a session (the raw ingest keeps
+them as the source sends them, and the Reeltinee engine reads them there).
+Text tracks are not offered on a channel (a growing WebVTT file has no live window), nor is
 teletext. Captions survive a copy and a software (libx264), NVENC or QSV
 H.264 encode, which carry A/53 captions from the decoded frames; VAAPI and
 HEVC encodes may drop them.
@@ -1240,7 +1262,8 @@ ticket's own like its other media URLs, to the ticket:
   most, and runs at most four at once across sessions.
 
 A channel the engine can't play from MPEG-TS (`playback.NewPlayerUnplayable`,
-the table under films below: AAC other than LC, such as HE-AAC) gets
+the table under films below: HE-AAC, say, from a page that doesn't send
+`"raw_audio": ["he-aac"]`) gets
 neither URL: its ticket is the usual one and the page plays it in the browser's
 player at once, without first trying the engine. A session started for such a
 ticket starts with its encoder, and the server logs `playback: live not raw`
@@ -1261,8 +1284,9 @@ has `raw`, whether the play asked for the new player, beside its `method`.
 Another viewer's ticket on the same shared session, even signed, gets 404 for
 both unless it asked for raw too. Neither is an unauthenticated path. The
 web UI serves the player's files at `/webgpu/` and, when its build has them,
-adds `'wasm-unsafe-eval'` and `blob:` scripts and workers to its CSP
-(`webui.CSPWithPlayer`); see Image for how a build gets them.
+adds `'wasm-unsafe-eval'` and `blob:` scripts and workers, and `data:` images
+(a picture subtitle's cues), to its CSP (`webui.CSPWithPlayer`); see Image for
+how a build gets them.
 
 When the new player gives up, the web app posts why:
 `POST /api/v1/player-reports` with `{"reason": "...", "item": "<ref>",
@@ -1333,11 +1357,29 @@ What the player can play, decided from the probe
 | WebM | VP8, VP9, AV1 | Opus, Vorbis |
 | MPEG-TS | H.264, HEVC, MPEG-1, MPEG-2, VC-1 | AAC, MP3, AC-3, E-AC-3, DTS |
 
+AAC is AAC-LC, or a profile ffprobe doesn't name. HE-AAC (v1 and v2) plays
+too where the raw request says its browser decodes it, `"raw_audio":
+["he-aac"]`, and with it AAC Main from MPEG-TS (live channels' HE-AAC often
+has ADTS headers that say Main), not from MKV or MP4, whose decoder
+configuration names Main, which WebCodecs has no codec string for. The web app sends it when the engine's
+`rawAudio()` found that the browser's WebCodecs decodes one frame of
+Main-signaled HE-AAC v2 with SBR and PS (`webgpu/host/AudioSupport.ts`).
+Other AAC profiles (LTP, SSR, the low-delay ones) play the usual way.
+
 Not interlaced HEVC, H.264 deeper than 10 bits, or any video deeper than 12.
-A chosen subtitle must be text: a picture-based one (PGS, DVD, DVB) would be
-burned in and closed captions show only in an HLS player, so those play in the
-usual player. The browser makes the final call: the page falls back to a new
-ticket without raw when the new player can't start or fails.
+HDR is no reason to refuse it: the player tone-maps HDR10 and HLG in the
+page, so an HDR10 HEVC Main 10 film that the device profile would have
+converted to SDR on the server plays from its file instead (within
+`raw_limit`, so not 4K on an iPhone or iPad).
+A chosen subtitle may be text or picture-based (PGS, DVD, DVB): the page draws
+either over the picture. Closed captions in H.264, HEVC or MPEG-2 video are read
+by the player from the video itself and drawn the same way; closed captions in
+other video show only in an HLS player, so with them chosen the item plays in
+the usual player. The browser makes the final call: the page falls back to a new
+ticket without raw when the new player can't start or fails, and there a
+picture-based subtitle is burned in as usual. A catch-up copy for the new player
+is a stream, not a file, so a picture-based subtitle chosen there still plays in
+the usual player.
 
 A raw request may also say what the browser's own decode keeps up with:
 `"raw_limit": {"max_pixel_rate": <width × height × fps>, "max_bit_depth": <bits>}`
@@ -1371,6 +1413,23 @@ Beside the file, the ticket serves, signed as its other URLs:
   transcode slot (FFmpeg decodes only the subtitle), but it does read the
   file through, alongside the player. A track that can't be read is a 502
   `subtitle_failed`.
+- each picture-based subtitle's `url`, `.../picture<index>.vtt?from=<ms>`:
+  that track read the same way (the same pace, the same one read per ticket
+  with the text ones, the same cue times and errors), FFmpeg drawing each of
+  its displays on a transparent canvas (`-filter_complex [0:<index>]null`,
+  its sub2video) and writing a PNG each time the canvas changes, with the
+  frame's time (`-stats_mux_pre`). The server crops each canvas to what it
+  shows and writes it as a WebVTT cue, from when it shows to when the canvas
+  next changes, whose text is JSON: `{"x", "y", "width", "height",
+  "canvas_width", "canvas_height", "aspect", "src"}`, `src` a PNG `data:` URL
+  (with a palette when it has at most 256 colors, as subtitles do) to draw
+  at `x`, `y` on the canvas, which covers the video's picture, and `aspect`
+  that picture's display aspect ratio (from the probe's sample aspect
+  ratio), so the page fits the canvas as the player fits the video. A cue is
+  written once FFmpeg has passed where it ends, which can be as late as the
+  track's next display or two; the read's head start (a 120 s burst, then
+  three times real time) usually covers that, but a display followed by a
+  long silence near where a read starts can show late.
 
 ### Catch-up
 
@@ -1388,8 +1447,8 @@ and be in the archive; anything else is a 404, as is a channel on a source
 the caller can't see.
 
 The ticket is a film's, not a channel's: `"live": false`, `duration_ms` the
-program's length, `start_offset_ms` where it starts, and `"programme":
-{...}` the program; time 0 is the program's start. It is always `remux`
+program's length, `start_offset_ms` where it starts, and
+`"programme": {...}` the program; time 0 is the program's start. It is always `remux`
 or `transcode` (never `direct`), counts toward the caller's limits like a
 film, and its progress is never written. Xtream addresses an archive by
 the minute in the provider's time zone (`server_info.timezone`, cached for
@@ -1440,9 +1499,9 @@ caller can't see gives no channels). `subtitle`, `description`,
 `categories`, `catchup`, `next` and `incomplete` are left out when empty.
 `catchup` marks a program that can be played from the channel's archive
 (see Catch-up). `image` and `backdrop` are the program's artwork (see
-Programme artwork), left out when there is none.
-`GET /api/v1/channels/{ref}/now` is one channel's `{"channel": {...}, "now":
-{programme} | null, "next": {programme} | null}`, with `incomplete` too; a
+Program artwork), left out when there is none.
+`GET /api/v1/channels/{ref}/now` is one channel's
+`{"channel": {...}, "now": {programme} | null, "next": {programme} | null}`, with `incomplete` too; a
 ref that isn't a channel, or is on a source the caller can't see, is a 404.
 
 `GET /api/v1/search?q=&kinds=&limit=` (`{"items": [...]}`, `limit` 20 by
@@ -1479,7 +1538,14 @@ source's), only the first is kept. Every result has `owned`, as in "More
 like this": true for one from the caller's media libraries (Jellyfin, Emby,
 Plex), false for one only streamed or from IPTV. Each source gets 2.5
 seconds, all at once and beside the index's search, so a slow source never
-holds the index's results back (it is just missing from that answer). A
+holds the index's results back. A source that hasn't answered by then goes on
+searching for up to 20 seconds, and the answer says `"incomplete": true`; the
+same search asked again (same words, kinds and limit, as the same account)
+joins it, or for 2 minutes after it finished gets its results at once. The
+web app asks again three times, 3 seconds apart, and says "Still
+searching…" meanwhile (a cold AIOStreams catalog search can take longer). A source that answers with some of its results missing
+(one AIOStreams catalog failed while another answered) also makes the answer
+`"incomplete": true`, and isn't kept, so asking again asks it again. A
 result found only there opens (`GET /api/v1/items/{ref}`, read from the
 server) and plays like any other.
 
@@ -1504,7 +1570,7 @@ Guides are read as providers write them rather than as strict XML: a bare
 in UTF-8, Latin-1 (ISO-8859-1) or Windows-1252 is read; any other declared
 encoding fails the fetch.
 
-#### Programme artwork
+#### Program artwork
 
 A program's `image` (a poster or the guide's own picture) and `backdrop`
 (wide art) come from the first of:
@@ -1594,7 +1660,7 @@ retention_days, quota_recordings, scheduled}`.
 **API** (signed in):
 
 - `POST /api/v1/recordings` with `{"channel": "<channel ref>", "start": "<the
-  programme's start, as the guide gives it>"}`. Optional fields:
+  program's start, as the guide gives it>"}`. Optional fields:
   `padding_before_min`, `padding_after_min`, `shared`, `series` (`"all"` or
   `"new"`) and `keep_last` (with `series`: keep only the newest N finished
   episodes in place of `retention_days`).
@@ -1632,7 +1698,7 @@ retention_days, quota_recordings, scheduled}`.
 - `GET /api/v1/recording-series` lists the series rules.
   `DELETE /api/v1/recording-series/{id}` removes a rule, and Dispatcharr
   drops its upcoming airings; finished ones stay.
-- In the guide, `GuideChannel` and `NowNext` gain `recordable`. A programme
+- In the guide, `GuideChannel` and `NowNext` gain `recordable`. A program
   gains `recording: {id, state, series}`, with state `series` for an airing
   a rule will record that Dispatcharr hasn't scheduled yet.
 - Home gains a `recordings` row after `continue_watching`: finished
@@ -1721,9 +1787,9 @@ no session: a disabled user, or one the OIDC provider no longer admits (the same
   notifications get 202. A request carrying an `Origin` is refused, so no web
   page can drive it. Each token has its own JSON-RPC messages a minute (a batch counts each, at most 20; 60 unless an
   admin changes it), 429 with `Retry-After` past it.
-- **Tools:** `whats_on` (each channel's programme now, its ref and whether
+- **Tools:** `whats_on` (each channel's program now, its ref and whether
   the user may record it), `guide` (a window of up to 48 hours, by channel and
-  title, cut at 80 programmes), `search`, `continue_watching` (with up next),
+  title, cut at 80 programs), `search`, `continue_watching` (with up next),
   `my_list` (the user's Favorites, until an MDBList "My list" row
   exists), `add_to_my_list`, `remove_from_my_list`, `dvr`, `recordings`, and,
   for a token that may record, `record` (one airing, or `series` all or new),
@@ -1751,7 +1817,7 @@ page behind a private proxy that stamps the signed-in person's email). A delegat
 
 | Method and path | What |
 |---|---|
-| `GET /api/v1/delegate/live?q=<words>&limit=<1-20, default 5>` | The member's own channels on now whose name or current programme matches `q` (every word but filler such as watch, live, tv, game, vs), programme matches first: `{"channels": [{"title", "number", "now": {"start", "stop", "title", "subtitle"}, "watch_url"}]}`. `watch_url` plays the channel live in the web app, where the person signs in as usual. |
+| `GET /api/v1/delegate/live?q=<words>&limit=<1-20, default 5>` | The member's own channels on now whose name or current program matches `q` (every word but filler such as watch, live, tv, game, vs), program matches first: `{"channels": [{"title", "number", "now": {"start", "stop", "title", "subtitle"}, "watch_url"}]}`. `watch_url` plays the channel live in the web app, where the person signs in as usual. |
 | `GET /api/v1/delegate/request/{movie\|tv}/{tmdb}` | Where the title stands at Seerr for the member: Keep's `{"state", "release"}`. |
 | `POST /api/v1/delegate/request/{movie\|tv}/{tmdb}` | Requests it through Seerr as the member's own Seerr user, within their quota (seerr builds only; 404 elsewhere). |
 
@@ -1818,6 +1884,18 @@ settings JSON in the sources table, `{"url": "http://jellyfin.lan:8096", "api_ke
 Each Reeltinee user's account on the source (`source_accounts`) is their user ID
 on that server; every request is made as that user.
 
+**Accounts linked through SSO (Jellyfin).** With `"sso_provider"` and
+`"sso_issuer"` in the settings (both or neither), an OIDC sign-in by someone
+with no account on the source is given the Jellyfin user that the SSO plugin
+(homelab jellyfin-plugin-sso) links to their subject. The plugin's provider
+is named by `sso_provider`; `sso_issuer` must be the issuer Reeltinee signs
+them in with, or nothing is asked. Reeltinee asks the plugin's admin lookup,
+`POST /sso/OID/AdminLookup/{provider}` with `{"sub": ...}`, so the API key must
+be an administrator's. The match is by identity only, never by name or
+email. An administrator account is never handed out, nor one another
+Reeltinee user already holds. A lookup that fails or takes over 5 seconds
+waits for the next sign-in. Pending accounts by email still work alongside it.
+
 An item from a plugin such as Gelato (AIOStreams, Stremio) has a remote
 media source: `IsRemote`, or a `Protocol` other than `File`, its `Path` a URL
 on a host Reeltinee usually can't reach. Reeltinee never reads that URL: it plays the
@@ -1839,7 +1917,7 @@ its `LocationType` is `Remote` or its path is a URL or a `.strm` file. The
 path is never stored or logged. A remote copy loses dedup to a local copy
 of the same title, so a film the household owns is listed (and opened) as
 its file, not Gelato's stream. A series is a folder, so a Gelato series is
-seldom recognised this way.
+seldom recognized this way.
 
 Plex support is untested by the maintainers, who run Jellyfin: it is built
 to Plex's API documentation, and reports and pull requests from Plex users

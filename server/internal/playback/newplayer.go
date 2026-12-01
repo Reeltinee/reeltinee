@@ -22,7 +22,8 @@ import (
 // whether the player can play the file at all, Prober.ProbeFile answers
 // the player's ffprobe questions about it (as ServeRawProbe does for a
 // channel), and Manager.StreamSubtitle reads a text subtitle out of it as
-// WebVTT, for the page to draw over the picture.
+// WebVTT, for the page to draw over the picture, as
+// Manager.StreamPictureSubtitle does a picture-based one (picturesubs.go).
 
 // newPlayerVideo and newPlayerAudio are the codecs the new player plays in
 // each container, as ffprobe names them: WebCodecs' video, MPEG-1 and
@@ -47,15 +48,49 @@ var (
 	}
 )
 
-// NewPlayerUnplayable says why the new player can't play m from its file
-// with audio track audio (a stream index, -1 for none) and subtitle track
-// subtitle (nil for none), or "" if it can. A text subtitle is drawn by
-// the page; a picture-based one would have to be burned in, and closed
-// captions are only shown by an HLS player, so either one plays in the
-// usual player. It reads only the probe: the player itself makes the
+// newPlayerCaptionVideo are the video codecs whose closed captions the new
+// player shows: it reads CEA-608 CC1 from their pictures' ATSC A/53 user
+// data (an H.264 or HEVC SEI, an MPEG-2 picture's user_data) as it plays,
+// and the page draws them as it draws a text subtitle.
+var newPlayerCaptionVideo = []string{"h264", "hevc", "mpeg2video"}
+
+// NewPlayerReadsCaptions says whether the new player shows video v's
+// closed captions (newPlayerCaptionVideo); false if it has none.
+func NewPlayerReadsCaptions(v *VideoStream) bool {
+	return v != nil && v.ClosedCaptions && slices.Contains(newPlayerCaptionVideo, v.Codec)
+}
+
+// NewPlayerCaps is what the new player decodes past newPlayerAudio in the
+// browser asking, as its page says (the ticket request's raw_audio).
+type NewPlayerCaps struct {
+	// HEAAC: the browser's WebCodecs decodes HE-AAC v1 and v2, from ADTS
+	// whose headers say AAC Main too (raw_audio "he-aac", which the engine's
+	// host finds by decoding such a frame: webgpu/host/AudioSupport.ts).
+	HEAAC bool
+}
+
+// NewPlayerUnplayable says why the new player can't play m as a stream
+// (a channel, a catch-up copy) with audio track audio (a stream index, -1
+// for none) and subtitle track subtitle (nil for none), or "" if it can,
+// in a browser whose page says it decodes caps. A text subtitle is drawn by
+// the page, and so are closed captions in newPlayerCaptionVideo, which the
+// player reads from the video; a picture-based subtitle would have to be
+// burned in, and closed captions in other video only an HLS player shows,
+// so those play in the usual player. It reads only the probe: the player itself makes the
 // final call, on the browser's own decoders, and the page falls back to
 // the usual player when it can't.
-func NewPlayerUnplayable(m MediaInfo, audio int, subtitle *int) string {
+func NewPlayerUnplayable(m MediaInfo, audio int, subtitle *int, caps NewPlayerCaps) string {
+	return newPlayerUnplayable(m, audio, subtitle, caps, false)
+}
+
+// NewPlayerFileUnplayable is NewPlayerUnplayable for a film or an episode
+// the new player plays from its file, whose picture-based subtitle the
+// page draws too (Manager.StreamPictureSubtitle).
+func NewPlayerFileUnplayable(m MediaInfo, audio int, subtitle *int, caps NewPlayerCaps) string {
+	return newPlayerUnplayable(m, audio, subtitle, caps, true)
+}
+
+func newPlayerUnplayable(m MediaInfo, audio int, subtitle *int, caps NewPlayerCaps, pictures bool) string {
 	v := m.Video
 	videoOK, known := newPlayerVideo[m.Container]
 	switch {
@@ -77,27 +112,46 @@ func NewPlayerUnplayable(m MediaInfo, audio int, subtitle *int) string {
 		if strings.HasPrefix(a.Codec, "pcm_") && (m.Container == "webm" || m.Container == "ts") {
 			return fmt.Sprintf("the new player doesn't play %s audio in %s", a.Codec, m.Container)
 		}
-		// AAC other than LC (HE-AAC, a Main-signalled HE-AAC stream, as some
-		// channels send): the browsers' WebCodecs decoders the engine uses turn it down
-		// ("cannot decode the selected aac audio configuration"), after the
-		// page has waited for the engine to start. An
-		// unknown profile is left to the engine.
-		if a.Codec == "aac" && a.Profile != "" && !strings.EqualFold(a.Profile, "LC") {
+		// AAC other than LC (HE-AAC, a Main-signaled HE-AAC stream, as some
+		// channels send) only where the page says its browser decodes it:
+		// elsewhere the engine would fail to start on it, after the page had
+		// waited for it. An unknown profile is left to the engine.
+		if a.Codec == "aac" && a.Profile != "" && !strings.EqualFold(a.Profile, "LC") && !newPlayerAAC(m.Container, a.Profile, caps) {
 			return fmt.Sprintf("the new player doesn't play AAC %s audio", a.Profile)
 		}
 	}
 	if subtitle == nil {
 		return ""
 	}
-	if *subtitle == v.Index && v.ClosedCaptions {
-		return "closed captions show only in the usual player"
+	if *subtitle == v.Index && v.ClosedCaptions && !slices.Contains(newPlayerCaptionVideo, v.Codec) {
+		return fmt.Sprintf("closed captions in %s video show only in the usual player", v.Codec)
 	}
 	for _, s := range m.Subtitles {
-		if s.Index == *subtitle && s.Bitmap {
+		if s.Index == *subtitle && s.Bitmap && !pictures {
 			return fmt.Sprintf("subtitle track %d is a picture, burned in by the usual player", s.Index)
 		}
 	}
 	return ""
+}
+
+// newPlayerAAC says whether the new player decodes AAC of ffprobe's
+// profile in container where caps says so. HE-AAC v1 and v2 decode
+// wherever the browser's WebCodecs does SBR and PS. AAC Main only from
+// MPEG-TS: the engine gives ADTS audio AAC-LC's codec string, and the
+// decoder reads Main from each ADTS header, while a file's
+// AudioSpecificConfig names Main, which WebCodecs has no codec string for.
+// LTP, SSR and the low-delay profiles never do.
+func newPlayerAAC(container, profile string, caps NewPlayerCaps) bool {
+	if !caps.HEAAC {
+		return false
+	}
+	switch strings.ToLower(profile) {
+	case "he-aac", "he-aacv2":
+		return true
+	case "main":
+		return container == "ts"
+	}
+	return false
 }
 
 // ErrProbeKind: a file probe was asked for something but "streams" or

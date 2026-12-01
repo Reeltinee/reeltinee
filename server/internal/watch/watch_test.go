@@ -146,6 +146,23 @@ func TestContinueWatching(t *testing.T) {
 	if err != nil || len(got) != 2 || got[0].Ref.Item != "movie:3.mkv" {
 		t.Fatalf("limit: %+v %v", got, err)
 	}
+
+	// An idle write (a paused player's) keeps its item's place; a write
+	// that moved brings it to the front.
+	c.Advance(time.Minute)
+	if err := w.Put(ctx, "user1", items[0], source.Position{At: time.Minute, Duration: time.Hour, Idle: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := w.ContinueWatching(ctx, "user1", 10); len(got) != 3 || got[0].Ref.Item != "movie:3.mkv" {
+		t.Fatalf("idle write moved its item: %+v", got)
+	}
+	c.Advance(time.Minute)
+	if err := w.Put(ctx, "user1", items[0], source.Position{At: 2 * time.Minute, Duration: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := w.ContinueWatching(ctx, "user1", 10); len(got) != 3 || got[0].Ref.Item != "movie:1.mkv" || got[0].Position.At != 2*time.Minute {
+		t.Fatalf("moving write: %+v", got)
+	}
 }
 
 func TestFavorites(t *testing.T) {

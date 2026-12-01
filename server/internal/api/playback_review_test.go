@@ -117,7 +117,7 @@ func TestStreamRedirectDropsHeaders(t *testing.T) {
 }
 
 // slowUpstream serves "/media/slow*.mp4" a byte at a time until release
-// closes, signalling started on each request, and "/media/html.mp4" as a
+// closes, signaling started on each request, and "/media/html.mp4" as a
 // page.
 func slowUpstream(f *fixture, started chan<- struct{}, release <-chan struct{}) {
 	mux := http.NewServeMux()

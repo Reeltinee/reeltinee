@@ -80,6 +80,18 @@ export function lowDataRawLimit(lim: RawLimit | null): RawLimit {
 }
 
 /**
+ * lim (none if null) held to maxHeight as well, the viewer's Quality pick:
+ * the new player decodes no file taller, which the server then plays the
+ * usual way, converted down. lim as it is without a pick.
+ */
+export function heightRawLimit(lim: RawLimit | null, maxHeight: number | undefined): RawLimit | null {
+  if (!maxHeight) return lim;
+  const out: RawLimit = { ...(lim ?? {}) };
+  out.max_height = out.max_height && out.max_height < maxHeight ? out.max_height : maxHeight;
+  return out;
+}
+
+/**
  * Calls fn when the browser's connection changes (navigator.connection's
  * change event), where it has one; returns what stops it.
  */

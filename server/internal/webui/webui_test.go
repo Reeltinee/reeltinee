@@ -241,7 +241,7 @@ func TestPlayer(t *testing.T) {
 	if rec := get(t, with, "GET", "/webgpu/wgpud/gone.wasm", nil); rec.Code != 404 {
 		t.Errorf("missing player file: %d", rec.Code)
 	}
-	for _, want := range []string{"'wasm-unsafe-eval'", "https://www.gstatic.com", "worker-src 'self' blob:", "frame-ancestors 'none'", "object-src 'none'"} {
+	for _, want := range []string{"'wasm-unsafe-eval'", "https://www.gstatic.com", "worker-src 'self' blob:", "frame-ancestors 'none'", "object-src 'none'", "img-src 'self' data:;"} {
 		if !strings.Contains(CSPWithPlayer, want) {
 			t.Errorf("CSPWithPlayer lacks %q", want)
 		}

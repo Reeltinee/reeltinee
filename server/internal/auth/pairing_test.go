@@ -117,8 +117,8 @@ func TestPairingExpiry(t *testing.T) {
 	p := e.pairStart("TV")
 	e.clock.Advance(PairingTTL)
 	phone := e.login("ana", "pw-pw-pw")
-	expect(t, e.do(req{method: "POST", path: "/api/v1/auth/pair/lookup", bearer: phone.AccessToken, body: PairCodeRequest{p.Code}}), 404, "pairing_not_found")
-	expect(t, e.do(req{method: "POST", path: "/api/v1/auth/pair/approve", bearer: phone.AccessToken, body: PairCodeRequest{p.Code}}), 404, "pairing_not_found")
+	expect(t, e.do(req{method: "POST", path: "/api/v1/auth/pair/lookup", bearer: phone.AccessToken, body: PairCodeRequest{p.Code}}), 410, "pairing_expired")
+	expect(t, e.do(req{method: "POST", path: "/api/v1/auth/pair/approve", bearer: phone.AccessToken, body: PairCodeRequest{p.Code}}), 410, "pairing_expired")
 	if code, status, _ := e.poll(p.DeviceSecret); code != 410 || status != "pairing_expired" {
 		t.Errorf("poll: %d %s", code, status)
 	}
@@ -187,7 +187,68 @@ func TestPairingInheritsApproverSignIn(t *testing.T) {
 	if at := decode[Me](t, w).Session.SignedInAt; !at.Equal(signedIn) {
 		t.Errorf("TV signed in at %v, want the approver's %v", at, signedIn)
 	}
-	expect(t, e.do(req{method: "POST", path: "/api/v1/test/admin", bearer: tv.AccessToken}), 200, "")
-	e.clock.Advance(11 * time.Minute)
-	expect(t, e.do(req{method: "POST", path: "/api/v1/test/admin", bearer: tv.AccessToken}), 403, "reauth_required")
+	// Admin calls are refused outright now: a paired TV is never an admin
+	// (TestPairedTVIsNeverAdmin, owner).
+	expect(t, e.do(req{method: "POST", path: "/api/v1/test/admin", bearer: tv.AccessToken}), 403, "forbidden")
+}
+
+// Owner rule 1: "The code lasts while it is on
+// screen, if you navigate away it is expired and a new one is needed."
+func TestPairingCodeEndsWhenTheTVLeavesTheScreen(t *testing.T) {
+	e := newEnv(t)
+	e.user("ana", "pw-pw-pw", false)
+	phone := e.login("ana", "pw-pw-pw")
+	p := e.pairStart("TV")
+	expect(t, e.do(req{method: "POST", path: "/api/v1/auth/pair/cancel", body: PairPollRequest{p.DeviceSecret}}), 204, "")
+	expect(t, e.do(req{method: "POST", path: "/api/v1/auth/pair/approve", bearer: phone.AccessToken, body: PairCodeRequest{p.Code}}), 410, "pairing_expired")
+	if code, status, _ := e.poll(p.DeviceSecret); code != 410 || status != "pairing_expired" {
+		t.Errorf("poll after cancel: %d %s", code, status)
+	}
+	// Coming back makes a new code, which works.
+	q := e.pairStart("TV")
+	expect(t, e.do(req{method: "POST", path: "/api/v1/auth/pair/approve", bearer: phone.AccessToken, body: PairCodeRequest{q.Code}}), 200, "")
+	// Canceling is quiet about secrets it doesn't know, and can't undo an approval.
+	expect(t, e.do(req{method: "POST", path: "/api/v1/auth/pair/cancel", body: PairPollRequest{"kd_unknown"}}), 204, "")
+	expect(t, e.do(req{method: "POST", path: "/api/v1/auth/pair/cancel", body: PairPollRequest{q.DeviceSecret}}), 204, "")
+	if code, status, _ := e.poll(q.DeviceSecret); code != 200 || status != "approved" {
+		t.Errorf("approved poll after a late cancel: %d %s", code, status)
+	}
+}
+
+// Owner rule 4: a paired TV is never an admin, even when an admin
+// approves it; it still watches (GET /me works) but admin calls are refused.
+func TestPairedTVIsNeverAdmin(t *testing.T) {
+	e := newEnv(t)
+	e.user("root", "pw-pw-pw", true)
+	admin := e.login("root", "pw-pw-pw")
+	expect(t, e.do(req{method: "POST", path: "/api/v1/test/admin", bearer: admin.AccessToken}), 200, "")
+	p := e.pairStart("TV")
+	expect(t, e.do(req{method: "POST", path: "/api/v1/auth/pair/approve", bearer: admin.AccessToken, body: PairCodeRequest{p.Code}}), 200, "")
+	code, _, tv := e.poll(p.DeviceSecret)
+	if code != 200 || tv.User == nil || tv.User.IsAdmin {
+		t.Fatalf("pairing answer: %d %+v", code, tv.User)
+	}
+	expect(t, e.do(req{method: "POST", path: "/api/v1/test/admin", bearer: tv.AccessToken}), 403, "forbidden")
+	w := e.do(req{method: "GET", path: "/api/v1/me", bearer: tv.AccessToken})
+	expect(t, w, 200, "")
+	if me := decode[Me](t, w); me.IsAdmin {
+		t.Error("/me says the paired TV is an admin")
+	}
+}
+
+// Owner rule 5: "expired codes display exactly that, they're
+// expired you need a refresh and the steps to do it"; a wrong code stays
+// "not found".
+func TestExpiredCodeSaysItExpiredWithSteps(t *testing.T) {
+	e := newEnv(t)
+	e.user("ana", "pw-pw-pw", false)
+	phone := e.login("ana", "pw-pw-pw")
+	p := e.pairStart("TV")
+	e.clock.Advance(PairingTTL + time.Minute)
+	w := e.do(req{method: "POST", path: "/api/v1/auth/pair/lookup", bearer: phone.AccessToken, body: PairCodeRequest{p.Code}})
+	expect(t, w, 410, "pairing_expired")
+	if !strings.Contains(w.Body.String(), "go back and open sign-in again") {
+		t.Errorf("no steps in %s", w.Body.String())
+	}
+	expect(t, e.do(req{method: "POST", path: "/api/v1/auth/pair/lookup", bearer: phone.AccessToken, body: PairCodeRequest{"ZZZZ-ZZZZ"}}), 404, "pairing_not_found")
 }

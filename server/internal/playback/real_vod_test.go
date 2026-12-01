@@ -44,7 +44,7 @@ Reeltinee subtitle three
 `
 
 // The burned-in DVD subtitle: an opaque white box, shown from 1 s to
-// 15 s, over a dark grey picture.
+// 15 s, over a dark gray picture.
 const (
 	burnX, burnY, burnW, burnH = 540, 600, 200, 40
 	burnBackground             = "color=c=0x202020:size=1280x720:rate=30"
@@ -172,10 +172,10 @@ func writeVobSub(t *testing.T, dir string) string {
 	return path
 }
 
-// spu is a DVD subpicture unit: a w×h box of colour 1 (palette entry 1,
+// spu is a DVD subpicture unit: a w×h box of color 1 (palette entry 1,
 // opaque) at x, y, shown at once and hidden after dur.
 func spu(x, y, w, h int, dur time.Duration) []byte {
-	// Every line is one run of w pixels of colour 1, in the 16-bit run
+	// Every line is one run of w pixels of color 1, in the 16-bit run
 	// code (000000nn nnnnnnCC); both fields read the same lines.
 	line := []byte{byte(w >> 6 & 0x03), byte(w&0x3f<<2 | 1)}
 	pix := bytes.Repeat(line, (h+1)/2)
@@ -186,7 +186,7 @@ func spu(x, y, w, h int, dur time.Duration) []byte {
 	b = append(b, pix...)
 	b = append(b,
 		0, 0, byte(second>>8), byte(second), // at once; next sequence
-		0x03, 0x00, 0x10, // colours: pixel 1 → palette 1, pixel 0 → palette 0
+		0x03, 0x00, 0x10, // colors: pixel 1 → palette 1, pixel 0 → palette 0
 		0x04, 0x00, 0xf0, // alpha: pixel 1 opaque, pixel 0 transparent
 		0x05, byte(x>>4), byte(x&0x0f<<4|x2>>8), byte(x2), byte(y>>4), byte(y&0x0f<<4|y2>>8), byte(y2),
 		0x06, 0, 4, 0, 4, // both fields' lines start at offset 4

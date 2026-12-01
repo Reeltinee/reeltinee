@@ -26,6 +26,10 @@ const KINDS = [
 const LIMITS = [25, 50, 100];
 
 /** Reads ?kinds=movie,series; none (or all) means every kind. */
+
+/** How often, and how far apart, an incomplete search is asked again. */
+const SEARCH_RETRIES = 3;
+const SEARCH_RETRY_MS = 3000;
 export function parseKinds(raw: string | null): Set<string> {
   const valid = new Set<string>(KINDS.map((k) => k.value));
   const ks = (raw ?? '').split(',').filter((k) => valid.has(k));
@@ -65,6 +69,21 @@ export function Search({ query }: { query: URLSearchParams }) {
     refetched.current.stops.add(stop);
     reload(true);
   }, [q, key, loadedKey, loading, stop, now, reload]);
+
+  // A source that hadn't answered in time (a cold streaming catalog) goes on searching on the
+  // server: ask again a few times, a few seconds apart, without clearing what is shown
+  // ("Blade Runner" showed "No results").
+  const [retried, setRetried] = useState<{ key: string; n: number }>({ key: '', n: 0 });
+  const tries = retried.key === key ? retried.n : 0;
+  const searching = !!res.data?.incomplete && loadedKey === key && tries < SEARCH_RETRIES;
+  useEffect(() => {
+    if (!q || loading || !searching) return;
+    const t = setTimeout(() => {
+      setRetried({ key, n: tries + 1 });
+      reload(true);
+    }, SEARCH_RETRY_MS);
+    return () => clearTimeout(t);
+  }, [q, key, loading, searching, tries, reload]);
 
   function go(t: string, ks: Set<string>, l: number) {
     const p = new URLSearchParams();
@@ -195,7 +214,12 @@ export function Search({ query }: { query: URLSearchParams }) {
                 )}
               </section>
             ))}
-            {total === 0 && <p class="text-gray-400">No results found for "{q}"</p>}
+            {searching && (
+              <p class="text-gray-400" role="status">
+                Still searching…
+              </p>
+            )}
+            {total === 0 && !searching && <p class="text-gray-400">No results found for "{q}"</p>}
           </>
         )}
       </div>

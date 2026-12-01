@@ -10,7 +10,7 @@ import (
 )
 
 // command builds an FFmpeg or ffprobe process in its own process group.
-// Cancelling ctx sends SIGTERM to the whole group, so FFmpeg can finish
+// Canceling ctx sends SIGTERM to the whole group, so FFmpeg can finish
 // its playlist; if it is still running grace later, os/exec kills it, and
 // wait kills whatever is left of the group. Windows has no process
 // groups; there the process alone is killed.

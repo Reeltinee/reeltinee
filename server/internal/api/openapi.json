@@ -505,6 +505,36 @@
         }
       }
     },
+    "/api/v1/auth/pair/cancel": {
+      "post": {
+        "summary": "Cancel a TV pairing",
+        "tags": [
+          "Auth"
+        ],
+        "description": "From the TV as it leaves its sign-in screen: the code stops working at once, and entering it answers 410 pairing_expired. 204 whether or not a pending code had that secret. Since 1.4.0.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairPollRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Canceled, or nothing to cancel."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
     "/api/v1/auth/pair/lookup": {
       "post": {
         "summary": "Look up a TV pairing code",
@@ -558,6 +588,9 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
           }
         }
       }
@@ -615,6 +648,9 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
           }
         }
       }
@@ -2089,7 +2125,7 @@
         "tags": [
           "Library"
         ],
-        "description": "The continue_watching, recordings, favorites, recently_added, top_rated, on_now and recent_channels rows, in that order, each present even when empty. Between favorites and recently_added come the \"Because you watched\" rows (because_you_watched, because_you_watched_2, ...), up to REELTINEE_RECOMMENDATION_ROWS of them and only those with something in them: films and series like one the viewer played lately (finished or partway, an episode standing for its series), which is the row's because. After them, still before recently_added, come the sources' shelves (shelf_<source id>_<shelf id>, such as AIOStreams's trending catalogs), each titled as its source names it and only those with something in them; a source that is slow or fails is left out, and a shelf's title the viewer can see in the index is shown as the index's copy. on_now is live channels: the viewer's favorite channels, then the ones they watch most, then the ones everyone watches most, else the first channels by number. recent_channels is the channels the viewer watched, most recent first. recordings is the finished recordings the viewer sees, newest first (kind recording), empty while the DVR is off.",
+        "description": "The continue_watching, up_next, recordings, favorites, recently_added, top_rated, on_now, recent_channels, start_series, new_films and new_series rows, in that order, each present even when empty. Between favorites and recently_added come the \"Because you watched\" rows (because_you_watched, because_you_watched_2, ...), up to REELTINEE_RECOMMENDATION_ROWS of them and only those with something in them: films and series like one the viewer played lately (finished or partway, an episode standing for its series), which is the row's because. After them, still before recently_added, come the sources' shelves (shelf_<source id>_<shelf id>, such as AIOStreams's trending catalogs), each titled as its source names it and only those with something in them; a source that is slow or fails is left out, and a shelf's title the viewer can see in the index is shown as the index's copy. on_now is live channels: the viewer's favorite channels, then the ones they watch most, then the ones everyone watches most, else the first channels by number. recent_channels is the channels the viewer watched, most recent first. After recent_channels come start_series, new_films and new_series, each present even when empty. start_series is series to start: series from the viewer's media libraries (from everything when they have none), best rated first, rated ones only, less those they have finished or begun (in their history, continue_watching or up_next). new_films and new_series are recently_added split by kind: the newest films, and the newest series (which the apps call New episodes). top_rated is the best rated films the viewer hasn't started or finished, rated ones only. recordings is the finished recordings the viewer sees, newest first (kind recording), empty while the DVR is off.",
         "security": [
           {
             "bearerAuth": []
@@ -4804,7 +4840,7 @@
         }
       },
       "post": {
-        "summary": "Record a guide programme",
+        "summary": "Record a guide program",
         "tags": [
           "Library"
         ],
@@ -4816,7 +4852,7 @@
             "cookieAuth": []
           }
         ],
-        "description": "Records one airing, or with series every airing (or only new ones) of the programme on the channel. The same airing asked for again answers 200 with the recording already scheduled. Errors (409 unless said): dvr_disabled; record_forbidden (403); series_forbidden (403); not_recordable (the channel's source can't record); programme_not_found (404); programme_ended; quota_exceeded; recording_conflict (more overlapping recordings than the source allows); recorder_refused (the recorder's reason); source_unavailable (502).",
+        "description": "Records one airing, or with series every airing (or only new ones) of the program on the channel. The same airing asked for again answers 200 with the recording already scheduled. Errors (409 unless said): dvr_disabled; record_forbidden (403); series_forbidden (403); not_recordable (the channel's source can't record); programme_not_found (404); programme_ended; quota_exceeded; recording_conflict (more overlapping recordings than the source allows); recorder_refused (the recorder's reason); source_unavailable (502).",
         "requestBody": {
           "required": true,
           "content": {
@@ -6118,7 +6154,7 @@
             "name": "q",
             "in": "query",
             "required": true,
-            "description": "1 to 200 characters. Every word but filler (watch, live, tv, on, now, the, game, vs, ...) must be in the channel's name or the programme's title or subtitle.",
+            "description": "1 to 200 characters. Every word but filler (watch, live, tv, on, now, the, game, vs, ...) must be in the channel's name or the program's title or subtitle.",
             "schema": {
               "type": "string"
             }
@@ -6260,7 +6296,7 @@
             }
           }
         },
-        "description": "The member's own channels on now whose name or current programme matches q, programme matches first, each with a link that plays it live. Read-only. Delegates: server/README.md \"Delegates\"."
+        "description": "The member's own channels on now whose name or current program matches q, program matches first, each with a link that plays it live. Read-only. Delegates: server/README.md \"Delegates\"."
       }
     },
     "/api/v1/delegate/request/{kind}/{tmdb}": {
@@ -7022,7 +7058,7 @@
           },
           "recordable": {
             "type": "boolean",
-            "description": "The caller may record this channel's programmes (POST /api/v1/recordings)."
+            "description": "The caller may record this channel's programs (POST /api/v1/recordings)."
           }
         }
       },
@@ -7097,7 +7133,7 @@
           },
           "recordable": {
             "type": "boolean",
-            "description": "The caller may record this channel's programmes."
+            "description": "The caller may record this channel's programs."
           }
         }
       },
@@ -7166,7 +7202,7 @@
       },
       "Home": {
         "type": "object",
-        "description": "The continue_watching, up_next, recordings, favorites, recently_added, top_rated, on_now and recent_channels rows, in that order, with any because_you_watched rows after favorites, then any shelf_ rows from the sources, then coming_soon (titles yet to come out, from the same catalogs, soonest first, up to 20) when it has any, then todays_pick when a theme has enough in it.",
+        "description": "The continue_watching, up_next, recordings, favorites, recently_added, top_rated, on_now, recent_channels, start_series, new_films and new_series rows, in that order, with any because_you_watched rows after favorites, then any shelf_ rows from the sources, then coming_soon (titles yet to come out, from the same catalogs, soonest first, up to 20) when it has any, then todays_pick when a theme has enough in it.",
         "required": [
           "rows"
         ],
@@ -7217,11 +7253,11 @@
           },
           "max_height": {
             "type": "integer",
-            "description": "Tallest picture wanted, in pixels."
+            "description": "Tallest picture wanted, in pixels. With raw, a file, channel or catch-up program taller than it is converted down to it rather than played as it is."
           },
           "subtitle": {
             "type": "integer",
-            "description": "A subtitle stream index from the ticket's tracks. A text track makes a direct play a remux (served as WebVTT); a picture-based track is burned in by transcoding; closed captions (the video stream's index) make a direct play a remux that keeps them. A live channel offers only burn-in tracks and closed captions. Unknown indexes and teletext are ignored."
+            "description": "A subtitle stream index from the ticket's tracks. A text track makes a direct play a remux (served as WebVTT); a picture-based track is burned in by transcoding, except in a direct ticket asked for with raw, which serves it as pictures (delivery picture); closed captions (the video stream's index) make a direct play a remux that keeps them. A live channel offers only burn-in tracks and closed captions. Unknown indexes and teletext are ignored."
           },
           "catchup": {
             "$ref": "#/components/schemas/CatchupRequest",
@@ -7446,15 +7482,16 @@
             "enum": [
               "webvtt",
               "burn-in",
+              "picture",
               "captions",
               "none"
             ],
             "type": "string",
-            "description": "webvtt: served at url; burn-in: drawn into the picture of a ticket asked for it; captions: CEA-608 closed captions (CC1) in the video of an HLS session, declared in its master playlist (index is the video stream's); none: not served by this ticket, ask for it with subtitle."
+            "description": "webvtt: served at url; burn-in: drawn into the picture of a ticket asked for it; picture: a picture-based track (PGS, DVD, DVB) of a direct ticket with raw_url, served at url as WebVTT whose cue text is a JSON object {x, y, width, height, canvas_width, canvas_height, aspect, src}: src a PNG data: URL drawn at x, y (width by height) on a canvas_width by canvas_height canvas that covers the video's picture, whose display aspect ratio is aspect; captions: CEA-608 closed captions (CC1) in the video of an HLS session, declared in its master playlist (index is the video stream's); none: not served by this ticket, ask for it with subtitle."
           },
           "url": {
             "type": "string",
-            "description": "Signed URL of the WebVTT file, when delivery is webvtt. On a direct ticket with raw_url, the track read from the file from the item position in from (ms, default 0), its cue times the item's, written as it is read; a new read ends the ticket's one before."
+            "description": "Signed URL of the WebVTT file, when delivery is webvtt or picture. On a direct ticket with raw_url, the track read from the file from the item position in from (ms, default 0), its cue times the item's, written as it is read (a picture cue once its end is read); a new read ends the ticket's one before."
           },
           "selected": {
             "type": "boolean",
@@ -7555,6 +7592,13 @@
           "streamed_preferred": {
             "type": "boolean",
             "description": "The server chose this streamed copy itself, to avoid converting the owned copy's video (prefer_streamed, or low data mode). A player that can't play it asks again with owned (and no version) for the owned copy, converted."
+          },
+          "qualities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Quality"
+            },
+            "description": "The picture sizes below the source's a player may offer besides Auto, tallest first (1080p, 720p, 480p, within the server's height limit); a play asks for one with max_height, and each is converted on the server. Auto is a play without max_height. Absent when there is none."
           },
           "segments": {
             "type": "array",
@@ -9424,12 +9468,12 @@
           "padding_before_min": {
             "type": "integer",
             "minimum": 0,
-            "description": "Minutes recorded before a programme starts (REELTINEE_DVR_PADDING_BEFORE, default 1), unless a recording asks for its own. Dispatcharr's own pre-offset adds to it."
+            "description": "Minutes recorded before a program starts (REELTINEE_DVR_PADDING_BEFORE, default 1), unless a recording asks for its own. Dispatcharr's own pre-offset adds to it."
           },
           "padding_after_min": {
             "type": "integer",
             "minimum": 0,
-            "description": "Minutes recorded after a programme ends (REELTINEE_DVR_PADDING_AFTER, default 2), unless a recording asks for its own. Dispatcharr's own post-offset adds to it."
+            "description": "Minutes recorded after a program ends (REELTINEE_DVR_PADDING_AFTER, default 2), unless a recording asks for its own. Dispatcharr's own post-offset adds to it."
           },
           "commercial_skip": {
             "type": "string",
@@ -9548,7 +9592,7 @@
                 "type": "null"
               }
             ],
-            "description": "Minutes recorded before a programme starts (REELTINEE_DVR_PADDING_BEFORE, default 1), unless a recording asks for its own. Dispatcharr's own pre-offset adds to it. null goes back to the environment's."
+            "description": "Minutes recorded before a program starts (REELTINEE_DVR_PADDING_BEFORE, default 1), unless a recording asks for its own. Dispatcharr's own pre-offset adds to it. null goes back to the environment's."
           },
           "padding_after_min": {
             "anyOf": [
@@ -9560,7 +9604,7 @@
                 "type": "null"
               }
             ],
-            "description": "Minutes recorded after a programme ends (REELTINEE_DVR_PADDING_AFTER, default 2), unless a recording asks for its own. Dispatcharr's own post-offset adds to it. null goes back to the environment's."
+            "description": "Minutes recorded after a program ends (REELTINEE_DVR_PADDING_AFTER, default 2), unless a recording asks for its own. Dispatcharr's own post-offset adds to it. null goes back to the environment's."
           },
           "commercial_skip": {
             "anyOf": [
@@ -10068,7 +10112,7 @@
           "start": {
             "type": "string",
             "format": "date-time",
-            "description": "The programme's start, as the guide gives it."
+            "description": "The program's start, as the guide gives it."
           },
           "padding_before_min": {
             "type": "integer",
@@ -10090,7 +10134,7 @@
               "all",
               "new"
             ],
-            "description": "Record every airing of the programme on the channel, or only those the guide marks new, instead of this one."
+            "description": "Record every airing of the program on the channel, or only those the guide marks new, instead of this one."
           },
           "keep_last": {
             "type": "integer",
@@ -10450,6 +10494,23 @@
           "overridden": {
             "type": "boolean",
             "description": "An admin's choice overrides the default."
+          }
+        }
+      },
+      "Quality": {
+        "type": "object",
+        "required": [
+          "height",
+          "label"
+        ],
+        "properties": {
+          "height": {
+            "type": "integer",
+            "description": "The max_height a play asks for to get it."
+          },
+          "label": {
+            "type": "string",
+            "description": "Its name in a menu, such as 720p."
           }
         }
       }

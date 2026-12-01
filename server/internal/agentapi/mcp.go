@@ -23,7 +23,7 @@ const maxBatch = 20
 // MCPVersions are the MCP protocol versions spoken, newest first.
 var MCPVersions = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
 
-const instructions = `Reeltinee, the household's TV and films, as the member this token belongs to: you see and record only what they may. Times are RFC 3339; pass a programme's start exactly as the guide gives it to record it. My list is the member's Favorites. A recording holds a provider connection while it runs, so mention warnings (overlaps, quota) to the person. You can cancel a recording that hasn't started; stopping or deleting one is the member's own decision.`
+const instructions = `Reeltinee, the household's TV and films, as the member this token belongs to: you see and record only what they may. Times are RFC 3339; pass a program's start exactly as the guide gives it to record it. My list is the member's Favorites. A recording holds a provider connection while it runs, so mention warnings (overlaps, quota) to the person. You can cancel a recording that hasn't started; stopping or deleting one is the member's own decision.`
 
 type tool struct {
 	name, description string
@@ -45,10 +45,10 @@ func props(required []string, p map[string][2]string) map[string]any {
 }
 
 var tools = []tool{
-	{name: "whats_on", readOnly: true, description: "What is on the member's channels right now, with each channel's ref and whether they may record it. Filter by channel or programme name.",
-		schema: props(nil, map[string][2]string{"query": {"string", "Optional: part of a channel name or programme title, e.g. \"football\" or \"BBC\"."}, "limit": {"integer", "At most this many channels, 1 to 100 (default 30)."}})},
-	{name: "guide", readOnly: true, description: "The TV guide for a window: programmes with start and stop on the member's channels, filtered by channel and/or title.",
-		schema: props(nil, map[string][2]string{"channel": {"string", "Optional: a channel ref, number, or part of its name."}, "query": {"string", "Optional: part of a programme title."}, "from": {"string", "Window start, RFC 3339 (default now)."}, "hours": {"integer", "Window length in hours, 1 to 48 (default 6)."}})},
+	{name: "whats_on", readOnly: true, description: "What is on the member's channels right now, with each channel's ref and whether they may record it. Filter by channel or program name.",
+		schema: props(nil, map[string][2]string{"query": {"string", "Optional: part of a channel name or program title, e.g. \"football\" or \"BBC\"."}, "limit": {"integer", "At most this many channels, 1 to 100 (default 30)."}})},
+	{name: "guide", readOnly: true, description: "The TV guide for a window: programs with start and stop on the member's channels, filtered by channel and/or title.",
+		schema: props(nil, map[string][2]string{"channel": {"string", "Optional: a channel ref, number, or part of its name."}, "query": {"string", "Optional: part of a program title."}, "from": {"string", "Window start, RFC 3339 (default now)."}, "hours": {"integer", "Window length in hours, 1 to 48 (default 6)."}})},
 	{name: "search", readOnly: true, description: "Search the member's films, series and channels by title.",
 		schema: props([]string{"query"}, map[string][2]string{"query": {"string", "1 to 200 characters."}, "kinds": {"string", "Optional, comma-separated: movie, series, channel."}})},
 	{name: "continue_watching", readOnly: true, description: "What the member has partway through, and the next episodes of series they're watching.", schema: props(nil, nil)},
@@ -60,8 +60,8 @@ var tools = []tool{
 	{name: "dvr", readOnly: true, description: "The DVR as it concerns the member: whether they may record, series rules, padding, retention and their quota.", schema: props(nil, nil)},
 	{name: "recordings", readOnly: true, description: "Recordings the member can see: scheduled (default, not over yet), finished, or all.",
 		schema: props(nil, map[string][2]string{"state": {"string", "scheduled, finished or all."}})},
-	{name: "record", record: true, description: "Record a programme from the guide on the member's behalf, or every airing of it (series). Within the member's quota and the DVR's rules; warnings say about overlaps.",
-		schema: props([]string{"channel", "start"}, map[string][2]string{"channel": {"string", "The channel's ref, from whats_on or guide."}, "start": {"string", "The programme's start, exactly as the guide gave it."}, "series": {"string", "Optional: all (every airing) or new (only new episodes)."}})},
+	{name: "record", record: true, description: "Record a program from the guide on the member's behalf, or every airing of it (series). Within the member's quota and the DVR's rules; warnings say about overlaps.",
+		schema: props([]string{"channel", "start"}, map[string][2]string{"channel": {"string", "The channel's ref, from whats_on or guide."}, "start": {"string", "The program's start, exactly as the guide gave it."}, "series": {"string", "Optional: all (every airing) or new (only new episodes)."}})},
 	{name: "cancel_recording", record: true, description: "Cancel a recording that hasn't started yet (at least two minutes out). Stopping a running recording or deleting a finished one is the member's own decision, in their app.",
 		schema: props([]string{"id"}, map[string][2]string{"id": {"string", "The recording's id, from recordings."}})},
 	{name: "cancel_series", record: true, description: "Remove a series rule the member made; its upcoming airings are dropped, finished episodes stay.",
@@ -578,7 +578,7 @@ func (s *Service) run(ctx context.Context, name string, args map[string]any) (an
 		}
 		res := map[string]any{"from": from.Format(time.RFC3339), "to": to.Format(time.RFC3339), "channels": orEmpty(out)}
 		if count >= 80 {
-			res["note"] = "cut at 80 programmes: narrow by channel, title or a shorter window"
+			res["note"] = "cut at 80 programs: narrow by channel, title or a shorter window"
 		}
 		return res, nil
 	case "search":

@@ -71,7 +71,7 @@ function Unavailable({ kind, failure, error, retry }: { kind: Kind; failure: unk
   );
 }
 
-/** The backdrop, or with none the poster's colours blurred over the title's tint. */
+/** The backdrop, or with none the poster's colors blurred over the title's tint. */
 function Backdrop({ d }: { d: DetailT }) {
   const [failed, setFailed] = useState('');
   const wide = d.backdrop && failed !== d.backdrop ? d.backdrop : undefined;

@@ -61,7 +61,7 @@ type RecordRequest struct {
 	ChannelID string
 	// Start and Stop are what to record, padding included.
 	Start, Stop time.Time
-	// Programme is the guide's programme, without padding.
+	// Programme is the guide's program, without padding.
 	Programme Programme
 }
 
@@ -75,7 +75,7 @@ type Recording struct {
 	// Start and Stop are what is recorded, padding included.
 	Start, Stop time.Time
 	State       RecordingState
-	// The programme, as the recorder was told of it or found it in its
+	// The program, as the recorder was told of it or found it in its
 	// own guide; any of them may be empty.
 	Title, Subtitle, Description string
 	EPGID                        string
@@ -103,7 +103,7 @@ type Recorder interface {
 	OpenRecording(ctx context.Context, id string) (Stream, error)
 }
 
-// SeriesRule asks for every airing of a programme on a channel to be
+// SeriesRule asks for every airing of a program on a channel to be
 // recorded, or only those the guide marks as new.
 type SeriesRule struct {
 	ChannelID string

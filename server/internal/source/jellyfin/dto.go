@@ -78,7 +78,15 @@ type userDataDTO struct {
 type updateUserData struct {
 	PlaybackPositionTicks *int64 `json:"PlaybackPositionTicks,omitempty"`
 	Played                *bool  `json:"Played,omitempty"`
+	// LastPlayedDate orders the viewer's resume list (Resuming), which
+	// Home's Continue watching row shows newest first. A position alone
+	// doesn't change it, so a film played now kept its old place in the
+	// row.
+	LastPlayedDate *string `json:"LastPlayedDate,omitempty"`
 }
+
+// lastPlayedNow is LastPlayedDate for a progress written now.
+var lastPlayedNow = func() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 
 type playbackInfoRequest struct {
 	UserID string `json:"UserId"`
@@ -298,6 +306,10 @@ func (c *client) mapItem(d itemDTO, category string) source.Item {
 		it.ParentID = firstNonEmpty(d.SeriesID, d.ParentID)
 	case source.KindEpisode:
 		it.ParentID = firstNonEmpty(d.SeasonID, d.ParentID)
+		it.SeriesID, it.SeriesTitle = d.SeriesID, d.SeriesName
+		if d.ParentIndexNumber != nil {
+			it.Season = float64(*d.ParentIndexNumber)
+		}
 	}
 	return it
 }

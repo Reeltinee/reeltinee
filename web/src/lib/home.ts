@@ -1,7 +1,9 @@
-// The Home page's choices, apart from any UI: the channels a person has
-// played lately (kept in this browser), which channels the "On now" row
-// shows, and the hero's slides: a channel live now, then titles from the
-// library. Times are epoch milliseconds.
+// The Home page's choices, apart from any UI: the
+// channels a person has played lately (kept in this browser), the
+// Continue Watching row's cards (what they were watching, the next
+// episodes, then their channels live now), Unfinished series with Start a
+// series, Your channels, and New films and New episodes. Times are epoch
+// milliseconds.
 //
 // This browser's recent channels are in localStorage. A newer server also
 // sends its own lists in GET /home, after the four rows every server has:
@@ -14,8 +16,10 @@ import type { Home, HomeItem, Item, NowNext, Programme } from '../api/types';
 const RECENT_KEY = 'reeltinee.recentChannels';
 /** How many recent channels are kept. */
 export const RECENT_MAX = 12;
-/** How many cards the "On now" row shows at most. */
-export const ON_NOW_MAX = 12;
+/** How many live cards Continue Watching ends with at most. */
+export const LIVE_IN_ROW = 3;
+/** How many channels Your channels asks about at most. */
+export const YOUR_CHANNELS_MAX = 12;
 
 /** The channels played lately, newest first. */
 export function recentChannels(): string[] {
@@ -48,40 +52,85 @@ export function favoriteChannels(home: Home | undefined): HomeItem[] {
   return (home?.rows.find((r) => r.id === 'favorites')?.items ?? []).filter((it) => it.kind === 'channel');
 }
 
-/**
- * The channels the "On now" row shows, less those hidden from the guide:
- * the server's on_now row when it sends one, else the favorite channels,
- * or the recent ones when there are none.
- */
-export function onNowRefs(favorites: Item[], recent: string[], hidden: string[], max = ON_NOW_MAX, server?: Item[]): string[] {
+/** refs without the hidden ones and repeats, at most max. */
+function keep(refs: string[], hidden: string[], max: number): string[] {
   const out = new Set(hidden);
-  const keep = (refs: string[]) => refs.filter((r) => !out.has(r));
-  const fromServer = server ? keep(server.map((c) => c.ref)) : [];
-  const favs = keep(favorites.map((f) => f.ref));
-  const refs = fromServer.length ? fromServer : favs.length ? favs : keep(recent);
-  return [...new Set(refs)].slice(0, max);
+  return [...new Set(refs.filter((r) => r && !out.has(r)))].slice(0, max);
 }
-
-/** The On now row's channels for home (see onNowRefs). */
-export function homeOnNowRefs(home: Home | undefined, recent: string[], hidden: string[]): string[] {
-  return onNowRefs(favoriteChannels(home), recent, hidden, ON_NOW_MAX, channelRow(home, 'on_now'));
-}
-
-/** How many channels are asked about for the live slide, beyond the On now row's. */
-export const LIVE_ASK = 4;
 
 /**
- * The channels that may give the hero its live slide, likeliest first:
- * this browser's recent channels, the server's recent_channels, then its
- * on_now row; less those hidden from the guide.
+ * The channels Continue Watching's live cards may come from: the ones the
+ * person was watching, this browser's recent channels then the server's
+ * recent_channels; with none, the server's on_now row (favorites, then
+ * their usual channels). Less those hidden from the guide. Twice
+ * LIVE_IN_ROW are asked about, as some will have nothing on.
  */
-export function liveCandidates(home: Home | undefined, recent: string[], hidden: string[]): string[] {
-  const out = new Set(hidden);
-  const refs = [...recent, ...(channelRow(home, 'recent_channels') ?? []).map((c) => c.ref), ...(channelRow(home, 'on_now') ?? []).map((c) => c.ref)];
-  return [...new Set(refs.filter((r) => !out.has(r)))];
+export function rowLiveRefs(home: Home | undefined, recent: string[], hidden: string[]): string[] {
+  const row = (id: string) => (channelRow(home, id) ?? []).map((c) => c.ref);
+  const watched = keep([...recent, ...row('recent_channels')], hidden, LIVE_IN_ROW * 2);
+  return watched.length ? watched : keep(row('on_now'), hidden, LIVE_IN_ROW * 2);
 }
 
-/** The programme p, if it is on at now. */
+/**
+ * Your channels (owner): the favorite channels, then the
+ * ones the person watches most (the server's recent_channels), then the
+ * most watched (on_now's order), so the row stays filled; less the hidden
+ * ones. A channel live in Continue Watching stays here too.
+ */
+export function yourChannelRefs(home: Home | undefined, hidden: string[]): string[] {
+  const row = (id: string) => (channelRow(home, id) ?? []).map((c) => c.ref);
+  return keep([...favoriteChannels(home).map((c) => c.ref), ...row('recent_channels'), ...row('on_now')], hidden, YOUR_CHANNELS_MAX);
+}
+
+/** A row's films and series (no channels), or undefined when the server didn't send it. */
+function titleRow(home: Home | undefined, id: string): HomeItem[] | undefined {
+  return home?.rows.find((r) => r.id === id)?.items.filter((it) => it.kind !== 'channel');
+}
+
+/**
+ * Start a series: the server's start_series row, series
+ * from the libraries not started yet, best rated first, less any already in
+ * Unfinished series. Shown after the unfinished ones, in the same row.
+ */
+export function startSeries(home: Home | undefined): HomeItem[] {
+  const begun = new Set(unfinishedSeries(home).map((it) => it.series));
+  return (titleRow(home, 'start_series') ?? []).filter((it) => !begun.has(it.ref));
+}
+
+/** A Start a series card's line: "Start S1 E1 · ★ 8.5", the rating left out when unknown. */
+export function startLine(it: HomeItem): string {
+  return it.rating ? `Start S1 E1 · ★ ${it.rating.toFixed(1)}` : 'Start S1 E1';
+}
+
+/**
+ * New films and New episodes: the server's new_films and new_series rows;
+ * from an older server without them, recently_added split by kind.
+ */
+export function newTitles(home: Home | undefined): { films: HomeItem[]; series: HomeItem[] } {
+  const films = titleRow(home, 'new_films');
+  const series = titleRow(home, 'new_series');
+  const recent = titleRow(home, 'recently_added') ?? [];
+  return {
+    films: films ?? recent.filter((it) => it.kind === 'movie'),
+    series: series ?? recent.filter((it) => it.kind === 'series'),
+  };
+}
+
+/**
+ * Top rated you haven't seen: the server's top_rated row, which leaves out
+ * what the person started or finished, less anything Continue Watching has.
+ */
+export function topRatedUnseen(home: Home | undefined): HomeItem[] {
+  const cont = new Set((titleRow(home, 'continue_watching') ?? []).map((it) => it.ref));
+  return (titleRow(home, 'top_rated') ?? []).filter((it) => !cont.has(it.ref));
+}
+
+/** Favorites: the films and series in the server's favorites row (its channels are under Your channels). */
+export function favoriteTitles(home: Home | undefined): HomeItem[] {
+  return titleRow(home, 'favorites') ?? [];
+}
+
+/** The program p, if it is on at now. */
 export function airing(p: Programme | null | undefined, now: number): Programme | undefined {
   if (!p) return undefined;
   const s = Date.parse(p.start);
@@ -97,82 +146,65 @@ export function progressOf(p: Programme, now: number): number {
   return Math.max(0, Math.min(100, ((now - s) / (e - s)) * 100));
 }
 
-/** A card in the "On now" row: a channel and what's on it now, if the guide knows. */
-export interface OnNowCard {
+/** A channel live now: its channel, what's on and what's next. */
+export interface LiveCard {
+  kind: 'live';
   channel: Item;
-  now?: Programme;
+  now: Programme;
+  next?: Programme;
 }
 
-/**
- * The "On now" row's cards, in refs' order: each channel whose now-and-next
- * has come back. One that failed or hasn't answered is left out.
- */
-export function onNowCards(refs: string[], nn: ReadonlyMap<string, NowNext>, now: number): OnNowCard[] {
-  const out: OnNowCard[] = [];
+/** A card in Continue Watching: a title to resume, the next episode of a series, or a channel live now. */
+export type ContinueCard = { kind: 'resume'; item: HomeItem } | { kind: 'next'; item: HomeItem } | LiveCard;
+
+/** The channels of refs with something on now, in refs' order, at most max. Those that haven't answered are left out. */
+export function liveCards(refs: string[], nn: ReadonlyMap<string, NowNext>, now: number, max = refs.length): LiveCard[] {
+  const out: LiveCard[] = [];
   for (const ref of refs) {
     const d = nn.get(ref);
-    if (d) out.push({ channel: d.channel, now: airing(d.now, now) });
+    const on = airing(d?.now, now);
+    if (d && on && out.length < max) out.push({ kind: 'live', channel: d.channel, now: on, next: d.next ?? undefined });
   }
   return out;
 }
 
-export type HomeHero =
-  | { kind: 'live'; channel: Item; programme: Programme }
-  | { kind: 'title'; item: HomeItem; resuming: boolean };
-
-/** The most slides the hero carousel shows. */
-export const MAX_SLIDES = 4;
-/** The most library slides after the first. */
-const MORE_TITLES = 2;
-
 /**
- * The hero carousel's slides: the first of candidates with something on
- * now (as far as nn knows), then the library's pick (title, Watch's
- * pickHero) and up to two more from Continue watching and Recently added.
- * No title twice, MAX_SLIDES at most.
+ * Continue Watching's cards: the server's continue_watching row in its
+ * order (what was played last first), then its up_next episodes not
+ * already there, then up to LIVE_IN_ROW channels live now from liveRefs.
  */
-export function heroSlides(
-  candidates: string[],
-  nn: ReadonlyMap<string, NowNext>,
-  now: number,
-  home: Home | undefined,
-  title: { item: HomeItem; resuming: boolean } | undefined,
-): HomeHero[] {
-  const out: HomeHero[] = [];
-  for (const ref of candidates) {
-    const d = nn.get(ref);
-    const on = airing(d?.now, now);
-    if (d && on) {
-      out.push({ kind: 'live', channel: d.channel, programme: on });
-      break;
-    }
-  }
-  const seen = new Set<string>();
-  if (title) {
-    out.push({ kind: 'title', ...title });
-    seen.add(title.item.ref);
-  }
-  const row = (id: string) => home?.rows.find((r) => r.id === id)?.items ?? [];
-  const more: HomeHero[] = [];
-  for (const [id, resuming] of [['continue_watching', true], ['recently_added', false]] as const) {
-    for (const item of row(id)) {
-      if (more.length >= MORE_TITLES || seen.has(item.ref) || item.kind === 'channel') continue;
-      seen.add(item.ref);
-      more.push({ kind: 'title', item, resuming });
-    }
-  }
-  return [...out, ...more].slice(0, MAX_SLIDES);
+export function continueCards(home: Home | undefined, liveRefs: string[], nn: ReadonlyMap<string, NowNext>, now: number): ContinueCard[] {
+  const row = (id: string) => (home?.rows.find((r) => r.id === id)?.items ?? []).filter((it) => it.kind !== 'channel');
+  const cont = row('continue_watching');
+  const out: ContinueCard[] = cont.map((item) => ({ kind: 'resume', item }));
+  const seen = new Set(cont.map((it) => it.ref));
+  for (const item of row('up_next')) if (!seen.has(item.ref)) out.push({ kind: 'next', item });
+  return [...out, ...liveCards(liveRefs, nn, now, LIVE_IN_ROW)];
 }
 
-/** A slide's spoken name: "Live, 11 CBS, Football" or the title. */
-export function slideLabel(s: HomeHero): string {
-  if (s.kind === 'live') return `Live, ${s.channel.number ? s.channel.number + ' ' : ''}${s.channel.title}, ${s.programme.title}`;
-  return s.item.title;
+/**
+ * Unfinished series. The server has no such row, so it is made from up_next:
+ * the next episode of each series the person has started and not finished,
+ * which the server already sends once per series. Each card is the series
+ * (series_title, opening its page) with that next episode under it. A
+ * continue_watching episode names only its parent (a season or the series),
+ * not the series' title, so it isn't grouped here: it is in Continue
+ * Watching already.
+ */
+export function unfinishedSeries(home: Home | undefined): HomeItem[] {
+  const seen = new Set<string>();
+  const out: HomeItem[] = [];
+  for (const it of home?.rows.find((r) => r.id === 'up_next')?.items ?? []) {
+    if (!it.series || seen.has(it.series)) continue;
+    seen.add(it.series);
+    out.push(it);
+  }
+  return out;
 }
 
 /**
  * When to ask again for a set of now-and-nexts: just after the first
- * programme on now ends (or the next begins), within 5 seconds and 10
+ * program on now ends (or the next begins), within 5 seconds and 10
  * minutes; sooner while a guide is still loading.
  */
 export function refreshIn(nn: Iterable<NowNext>, now: number): number {

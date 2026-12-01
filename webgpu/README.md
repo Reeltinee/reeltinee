@@ -69,7 +69,7 @@ Some GPUs can come out of the decode with an empty picture, solid green (zero YU
 plays. So once a play starts, the web app reads back a tiny copy of the picture four times over
 about 2.4 s, then stops (`web/src/lib/pictureCheck.ts`); a picture of that solid green on every
 sample while the clock moves is a failed start, and the browser's player takes over. Another solid
-colour (a channel opening on black or a slate) is left alone.
+color (a channel opening on black or a slate) is left alone.
 
 ## Channels
 
@@ -80,17 +80,44 @@ ticket (`server/README.md` describes them):
 - `raw_url` is `/api/v1/playback/{id}/raw.m3u8`, a live HLS playlist of the channel's MPEG-TS as
   the source sends it: 1-second segments, the last two minutes. The player plays it instead of the
   session's HLS. A ticket without it (the server could not start the raw ingest, or the engine
-  can't play the channel: AAC other than LC, such as HE-AAC, which browsers' WebCodecs refuse) plays
-  in the browser's player.
+  can't play the channel: HE-AAC where the browser's WebCodecs doesn't decode it, see HE-AAC below)
+  plays in the browser's player.
 - `probe_url` is `/api/v1/playback/{id}/probe`. The engine's sandbox session probes its media with
   ffmpeg.wasm (GPL); Reeltinee answers that probe on the server instead (`?kind=streams|frame`, ffprobe
   on the third newest listed segment), so the page loads no ffmpeg.
 - Playback starts about 6 s behind the newest segment. A stream that falls behind the playlist's
   window rejoins at the live edge.
+- Closed captions (`delivery: "captions"`) are the engine's own: it reads CEA-608 CC1 from the
+  video's ATSC A/53 user data (an H.264 or HEVC SEI, an MPEG-2 picture's user data) as it plays and
+  tells the page the text of the moment (`onCaptions`), which the page draws over the picture as it
+  draws a film's subtitle. Turning them on or off needs no new ticket.
 - If the player can't start, hasn't started playing within 35 s, shows only the solid green of an
   empty decode, fails before it has played (a stream it can't read fails the same way again, so it
   isn't rejoined), or gives up after three quick rejoins in a row, the same ticket plays in the browser's player, and the
   page says so in a short sentence, with the reason behind its Details. The Reeltinee engine is not tried again for that play until the viewer turns it back on.
+
+## HE-AAC
+
+Many channels send HE-AAC (AAC-LC with SBR, and v2 with PS too), often with ADTS headers that say
+AAC Main at the core rate, and some films carry it. The engine decodes it with the browser's
+WebCodecs `AudioDecoder`, as it does AAC-LC: `mediabunny.patch` gives ADTS audio whose headers say
+Main AAC-LC's codec string, `mp4a.40.2` (WebCodecs has none for Main, so the decoder was refused
+before it saw a frame), and a decoder given ADTS reads each header itself. Chromium's does SBR and
+PS, and decodes the Main-signaled stream; the browsers' WebCodecs that don't would fail the start.
+
+So the host's `rawAudio()` (`host/AudioSupport.ts`) decodes one embedded frame of HE-AAC v2 whose
+header says Main, configured as Mediabunny configures ADTS, once per page, and answers `['he-aac']`
+when it comes out at twice the core rate in stereo and `mp4a.40.5` and `mp4a.40.29` are supported.
+The web app sends that as the raw request's `raw_audio`, and only then does the server give HE-AAC
+a raw ticket (and AAC Main from MPEG-TS; `server/README.md`, the table under films). An older
+build without `rawAudio()` sends nothing, so such channels and files play in the browser's player
+as before.
+
+The engine also has a way to decode audio WebCodecs lacks, a decoder package, but it chooses one
+only for a codec its capability probe found unsupported, and AAC-LC is supported everywhere, so an
+AAC package would need a per-profile capability first. Building one (FFmpeg's native AAC decoder,
+LGPL, behind the engine's audio decoder interface, as `wma` is) needs the pinned Emscripten, which
+this was written without; where WebCodecs lacks SBR the channel still plays in the browser's player.
 
 ## Catch-up
 
@@ -124,13 +151,26 @@ gives the usual ticket, so the page plays it the usual way without a word.
 - H.264, HEVC, VP9 and AV1 decode through WebCodecs, MPEG-2, VC-1, MPEG-4 Part 2 and the audio
   browsers lack in the decoder packages: E-AC-3 (with AC-3), TrueHD, DTS and WMA. HEVC the browser
   can't decode, 10-bit HDR included, falls back to the HEVC package on the GPU. HDR10 and HLG are
-  tone-mapped as for a channel.
+  tone-mapped to SDR in the page, as for a channel: an HDR10 HEVC Main 10 film takes the browser's
+  WebCodecs decoder where the engine's own check authorizes its HDR route on that device, and
+  otherwise the HEVC package, which decodes Main 10 into 10-bit planes for the tone mapping (the
+  route `diagnostics()` names is then `gpu/frame-pool gpu-decoder`). So such a film no longer
+  needs the server's conversion on a desktop; on an iPhone or iPad a 4K one still plays in the
+  browser's player (below). The engine test `test/capability/HDR10HEVCReach.test.ts` (in
+  `engine.patch`) holds that route for the server's probe of an x265 HDR10 file.
 - Playback starts at the resume position with the ticket's audio track. Seeking, the time and the
   end are the player's; the page reports progress and watch state from them, and shows the
   next-episode card as usual. Another audio track is a new ticket at the position.
 - A text subtitle is read from the file as WebVTT by the server, from the position, as it reads
   (again after a seek outside what it has read), and the page draws the cue over the picture. A
-  picture-based subtitle or closed captions play in the browser's player.
+  picture-based subtitle (PGS, DVD, DVB) is read the same way: FFmpeg draws its displays and the
+  server sends each as a cropped PNG with where it goes on the subtitle's canvas
+  (`server/README.md`, delivery `picture`), and the page draws it in an SVG fitted to the video's
+  display aspect as the engine fits the picture (`web/src/components/PictureSubtitle.tsx`).
+  Closed captions in H.264, HEVC or MPEG-2 video are read by the engine, as for a channel, and drawn
+  the same way. Closed captions in other video play in the browser's player, and so does a
+  picture-based subtitle on a channel or a catch-up copy (a stream, not a file). In the browser's
+  player, after a fallback, a picture-based subtitle is burned in as before.
 - If the player can't start, fails, shows only the solid green of an empty decode, or hasn't started playing within
   20 s, the page takes a new ticket without raw where it left off, plays it in the browser's player
   and says so, with the reason behind Details. That film or episode then plays in the browser's player
@@ -149,12 +189,21 @@ gives the usual ticket, so the page plays it the usual way without a word.
 ## Files
 
 - `host/main.ts`: the module the web app imports as `/webgpu/reeltinee-webgpu.js`:
-  `isSupported()`, `start({container, playlistURL, probeURL, onStatus})` for a channel and
-  `start({container, fileURL, probeURL, startAt, audioTrack, onStatus})` for a file, with
-  `primeAudio()` and `diagnostics()`. The player it answers with plays, pauses, sets the volume,
+  `isSupported()`, `start({container, playlistURL, probeURL, onStatus, onCaptions})` for a channel and
+  `start({container, fileURL, probeURL, startAt, audioTrack, onStatus, onCaptions})` for a file, with
+  `primeAudio()` and `diagnostics()`. `onCaptions(text)` is called whenever the closed captions
+  shown at the player's clock change ('' for none, rows on their own lines). The player it answers with plays, pauses, sets the volume,
   seeks (`seek(seconds)`) and tells `currentTime()` and `duration()`; a file's reports `'ended'`
   at its end.
 - `host/ServerFFprobeTool.ts`: stands in for the sandbox's `FFmpegTool`.
+- `host/AudioSupport.ts`: `rawAudio()`, what the engine decodes in this browser beyond the server's
+  table (HE-AAC, above), which `host/main.ts` exports. One 2 s deadline holds the whole probe: a raw
+  ticket waits for it.
+- `host/CaptionTimeline.ts`: the closed captions the engine read, shown as the clock reaches them,
+  with two minutes of history behind the clock. A seek clears it; the seek's scan then says what
+  shows at the target as soon as it decodes there, an empty caption too.
+  `host/AudioSupport.ts` and this need no engine: `host/host.test.ts` tests them with the web app's
+  vitest (`cd web && npx vitest run --root ../webgpu/host --environment jsdom`).
 - `host/surface.css`: the host's style for the element the picture fills.
 - `vite.config.mjs`: builds the host from an engine checkout.
 - `engine.patch`: Reeltinee's changes to the engine at `0d97a0f`: live HLS from MPEG-TS segments, a
@@ -163,8 +212,17 @@ gives the usual ticket, so the page plays it the usual way without a word.
   audio track, defining `Symbol.dispose` before Mediabunny's locks (a browser without it failed a
   file's first read with "Object not disposable"), and an H.264 profile check that accepts a decoder
   padding the coded size as long as the visible rectangle is the probe's (Chromium's software decoder
-  answers the 64x64 probe with 64x66, so every H.264 play was refused there). These are candidates to
-  contribute upstream.
+  answers the 64x64 probe with 64x66, so every H.264 play was refused there), and a session `close()`
+  that destroys its controller and presenter (the host closes every session it stops: the page has one
+  audio output, which a session only paused kept, so the next start failed with "The shared audio worklet
+  output is already leased"), and closed captions: each video attempt reads its
+  packets a second time beside the decode (a little ahead of the decoded pictures), takes the A/53
+  cc_data of H.264 and HEVC SEI and MPEG-2 user data in presentation order, decodes CEA-608 CC1 (pop-on,
+  roll-up, paint-on) and posts the text shown from each time on (`closed-captions`), which the sandbox
+  session hands its host (`onClosedCaptions`). It also re-checks, with fresh probes, a refusal that a
+  stored capability verdict decided, and names the audio probes behind an audio refusal. These are
+  candidates to contribute upstream. It also adds a test, `HDR10HEVCReach.test.ts`, that an HDR10 HEVC
+  film's probe reaches the HEVC package's tone-mapped frame pool.
 - `mediabunny.patch`: Reeltinee's change to the engine's Mediabunny fork (its `vendor/mediabunny`
   submodule, at the commit the engine pins): an HLS packet lookup before the first segment's
   timestamp searches that segment, so a track that starts ahead of the playlist's timeline (AAC's
@@ -173,10 +231,13 @@ gives the usual ticket, so the page plays it the usual way without a word.
   demuxer keeps parameter sets that come ahead of an access unit delimiter (some live streams, ABC
   News Live's among them, send SPS, PPS, AUD, SEI, IDR), and hands the decoder that access unit with
   the delimiter first, as Chromium's WebCodecs needs to read it as a key frame. Before, it dropped
-  the parameter sets ("could not extract AVCDecoderConfigurationRecord").
+  the parameter sets ("could not extract AVCDecoderConfigurationRecord"). And ADTS audio whose
+  headers say AAC Main gets the codec string `mp4a.40.2` instead of `mp4a.40.1`, which no
+  WebCodecs accepts (see HE-AAC above).
 - `check-captures.mjs`: `build.sh` runs it on the built Mediabunny: two synthetic clips with live
   channels' bitstream quirks (`server/internal/playback/testdata/live-captures`) must give their
-  video and audio configurations and a first key packet.
+  video and audio configurations (`mp4a.40.2` for the one whose ADTS headers say Main) and a first
+  key packet.
 - `build.sh`: builds the archive of everything served at `/webgpu/`.
 - `NOTICE`: the licenses of what the archive serves. `eac3.wasm`, `truehd.wasm` and `wma.wasm` hold
   FFmpeg's AC-3, E-AC-3, MLP and WMA decoders and `dts.wasm` libdcadec (all LGPL-2.1-or-later), whose source is in

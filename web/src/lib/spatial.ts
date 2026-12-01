@@ -21,7 +21,7 @@ const cy = (b: Box) => (b.top + b.bottom) / 2;
  * The index of the box to move to from `from`, or -1. Sideways stays in
  * from's row (boxes it overlaps vertically), taking the nearest. Up and
  * down take the nearest row in that direction, then the box in it nearest
- * from's centre, so moving down and up again comes back to a card above.
+ * from's center, so moving down and up again comes back to a card above.
  */
 export function pick(from: Box, boxes: Box[], dir: Dir): number {
   let best = -1;
@@ -55,9 +55,8 @@ export function pick(from: Box, boxes: Box[], dir: Dir): number {
 
 /**
  * The [data-nav] elements in root that focus may move to from `at`: laid
- * out, and not inside an inert subtree. The Home hero keeps its hidden
- * carousel slides laid out (stacked under the current one) but inert, and
- * focus() on a button in one does nothing, so they must not be picked.
+ * out, and not inside an inert subtree: focus() on a button in one does
+ * nothing, so they must not be picked.
  */
 export function candidates(root: ParentNode, at: Element): HTMLElement[] {
   return [...root.querySelectorAll<HTMLElement>('[data-nav]')].filter(

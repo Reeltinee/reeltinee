@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { R_PATH } from '../brand/launchArt';
+import { R_BULBS, R_PATH } from '../brand/launchArt';
 import { INTRO_MAX_MS, INTRO_MIN_MS, markIntroReady, resetIntro } from '../lib/intro';
 import { LaunchIntro, OPEN_MS, showtimeLayout } from './LaunchIntro';
 
@@ -30,7 +30,7 @@ describe('showtimeLayout', () => {
     expect(l.logo.y + l.logo.h).toBeLessThanOrEqual(l.screen.y);
     expect(l.screen.y + l.screen.h).toBeLessThan(l.horizon);
     expect(Math.round(l.screen.w / l.screen.h * 9)).toBe(16);
-    // Grown from its centre by `open`, the screen covers the display.
+    // Grown from its center by `open`, the screen covers the display.
     const cx = l.screen.x + l.screen.w / 2;
     const cy = l.screen.y + l.screen.h / 2;
     expect(cx - (l.screen.w / 2) * l.open).toBeLessThanOrEqual(0);
@@ -55,7 +55,7 @@ describe('LaunchIntro', () => {
     render(<LaunchIntro onDone={() => {}} />);
     const intro = screen.getByRole('img', { name: 'Reeltinee' });
     expect([...intro.querySelectorAll('path')].filter((p) => p.getAttribute('d') === R_PATH && !p.classList.contains('st-r-glow'))).toHaveLength(1);
-    expect(intro.querySelectorAll('.st-bulb')).toHaveLength(17);
+    expect(intro.querySelectorAll('.st-bulb')).toHaveLength(R_BULBS.length);
   });
 
   it('opens once the logo is lit and the page is ready, then ends', () => {

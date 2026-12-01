@@ -388,7 +388,7 @@ func recordingID(id string) (int, error) {
 	return n, nil
 }
 
-// Schedule implements source.Recorder. The guide programme goes along as
+// Schedule implements source.Recorder. The guide program goes along as
 // custom_properties.program, as Dispatcharr's own guide sends it: its
 // title names the file, and Dispatcharr adds its own pre- and post-offsets
 // (Settings, DVR) to r.Start and r.Stop, on top of Reeltinee's padding.
@@ -470,11 +470,11 @@ func (r *Recorder) SkipCommercials(ctx context.Context, id string) error {
 }
 
 // AddSeries implements source.SeriesRecorder: a rule for the title on the
-// programme's EPG channel, pinned to the channel, then evaluated so its
+// program's EPG channel, pinned to the channel, then evaluated so its
 // airings in Dispatcharr's guide are scheduled at once.
 func (r *Recorder) AddSeries(ctx context.Context, s source.SeriesRule) error {
 	if s.EPGID == "" || s.Title == "" {
-		return fmt.Errorf("%w: a series needs the channel's guide ID and the programme's title", source.ErrRecordRefused)
+		return fmt.Errorf("%w: a series needs the channel's guide ID and the program's title", source.ErrRecordRefused)
 	}
 	ch, err := r.ch.ToRecorder(ctx, r.c, s.ChannelID)
 	if err != nil {

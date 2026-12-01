@@ -299,14 +299,14 @@ func TestReviewGuideBounds(t *testing.T) {
 		source.Programme{EPGID: "late", Start: to, Stop: to.Add(time.Hour)})
 	idx := newGuideIndex(progs, from, to)
 	if _, ok := idx["old"]; ok {
-		t.Error("a programme before the span kept")
+		t.Error("a program before the span kept")
 	}
 	if _, ok := idx["late"]; ok {
-		t.Error("a programme after the span kept")
+		t.Error("a program after the span kept")
 	}
 	w := idx.window("a", from, to)
 	if len(w) != guideMaxPerChannel {
-		t.Errorf("%d programmes in a window, want %d", len(w), guideMaxPerChannel)
+		t.Errorf("%d programs in a window, want %d", len(w), guideMaxPerChannel)
 	}
 	if d := w[0].Description; len(d) > guideMaxDescription || !strings.HasPrefix(strings.Repeat("é", guideMaxDescription), d) {
 		t.Errorf("description of %d bytes", len(d))
@@ -317,7 +317,7 @@ func TestReviewGuideBounds(t *testing.T) {
 		many[i] = source.Programme{EPGID: "b", Start: from, Stop: to}
 	}
 	if n := len(newGuideIndex(many, from, to)["b"]); n != guideMaxProgrammes {
-		t.Errorf("%d programmes kept, want %d", n, guideMaxProgrammes)
+		t.Errorf("%d programs kept, want %d", n, guideMaxProgrammes)
 	}
 
 	for failures, want := range map[int]time.Duration{0: time.Minute, 1: time.Minute, 2: 2 * time.Minute,

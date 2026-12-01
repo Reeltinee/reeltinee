@@ -1,5 +1,5 @@
 // The launch intro, "Showtime" (reeltinee-ios Branding/LAUNCH.md): a drive-in
-// at dusk comes up out of the page's colour, the bulbs light one after
+// at dusk comes up out of the page's color, the bulbs light one after
 // another round the marquee R, "eeltinee" writes itself in, the swoosh
 // draws and the starburst twinkles; then the drive-in screen glows on and
 // opens to fill the display with the app. It covers the app only while the
@@ -26,13 +26,13 @@ const STILL_MS = 200;
 
 const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
 
-/** The scene's colours per theme (LAUNCH.md, Scene). */
+/** The scene's colors per theme (LAUNCH.md, Scene). */
 const SCENES: Record<Theme, { sky: [string, string, string]; band: string; trees: string; ground: string; face: string; cream: string; swoosh: string }> = {
   midCenturyModern: { sky: ['#102B2D', '#0E5A5A', '#0E7C7B'], band: '#E9774A', trees: '#15484A', ground: '#0B2022', face: '#D94A3A', cream: '#F7E9DB', swoosh: '#D94A3A' },
   sunsetMatinee: { sky: ['#201521', '#3B1E47', '#5A2A6C'], band: '#C54E30', trees: '#36243D', ground: '#170F18', face: '#C54E30', cream: '#F6E8D6', swoosh: '#C54E30' },
 };
 const GOLD = '#F6B347';
-/** The launch colour: the first frame is exactly it, whatever the theme. */
+/** The launch color: the first frame is exactly it, whatever the theme. */
 const INK = '#102B2D';
 
 const STARS: [number, number][] = [
@@ -47,7 +47,7 @@ export interface Layout {
   unit: number;
   screen: { x: number; y: number; w: number; h: number };
   logo: { x: number; y: number; w: number; h: number };
-  /** How far the screen grows, from its centre, to cover the display. */
+  /** How far the screen grows, from its center, to cover the display. */
   open: number;
 }
 

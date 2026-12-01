@@ -203,7 +203,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	lib, err := api.New(st, log, api.Options{Catalog: cat, Scheduler: sched, Key: key, Playback: pb, Ratings: scores, Seerr: keep,
+	lib, err := api.New(st, log, api.Options{Catalog: cat, Scheduler: sched, Key: key, Playback: pb, Ratings: scores, Seerr: keep, RecheckSignIn: authn.RecheckUser,
 		ImageCacheDir: cfg.ImageCacheDir, ImageCacheBytes: int64(cfg.ImageCacheMB) << 20,
 		ReportDir:       filepath.Join(cfg.DataDir, "player-reports"),
 		BaseURL:         cfg.BaseURL.String(),
@@ -232,6 +232,7 @@ func run() error {
 	}
 	sched.Targets = lib.Targets
 	authn.OnAccountsApplied(lib.AccountsApplied)
+	authn.OnOIDCSignIn(lib.BindLinkedAccounts)
 	var background sync.WaitGroup
 	background.Go(func() {
 		if err := sched.Run(ctx); err != nil {
@@ -355,6 +356,7 @@ func startPlayback(c config.Playback, log *slog.Logger) (*api.Playback, playback
 		// plays too, a shared live session once), ending a user's oldest
 		// play only once their new one has started.
 		MaxTranscodes: c.MaxTranscodes,
+		LiveWindow:    c.LiveWindow,
 		Policy:        relay.Policy(),
 		Log:           log,
 	})
@@ -362,7 +364,7 @@ func startPlayback(c config.Playback, log *slog.Logger) (*api.Playback, playback
 		relay.Close()
 		return nil, playback.PlaceboOff, nil, err
 	}
-	log.Info("playback", "ffmpeg", ffmpeg, "hwaccel", c.HWAccel, "libplacebo", enc.Libplacebo.String(), "max_height", c.MaxHeight, "max_height_applies_to", c.MaxHeightAppliesTo, "prefer_streamed", c.PreferStreamed, "passthrough", c.Passthrough, "subtitle_languages", c.SubtitleLanguages, "work_dir", c.TranscodeDir)
+	log.Info("playback", "ffmpeg", ffmpeg, "hwaccel", c.HWAccel, "libplacebo", enc.Libplacebo.String(), "max_height", c.MaxHeight, "max_height_applies_to", c.MaxHeightAppliesTo, "prefer_streamed", c.PreferStreamed, "passthrough", c.Passthrough, "subtitle_languages", c.SubtitleLanguages, "live_window", m.LiveWindow(), "work_dir", c.TranscodeDir)
 	pb := &api.Playback{
 		Manager:            m,
 		Prober:             &playback.Prober{FFprobe: ffprobe, Policy: relay.Policy(), Log: log, MaxRuns: probeRuns(c.MaxTranscodes)},

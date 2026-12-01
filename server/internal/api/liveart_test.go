@@ -10,7 +10,7 @@ import (
 	"github.com/reeltinee/reeltinee/internal/source"
 )
 
-// A programme title matches a film or series exactly as normalized, with
+// A program title matches a film or series exactly as normalized, with
 // the guide's year when it gives one, a series only for an episode; news
 // and the like are never matched; each title's result, a miss included,
 // is cached.
@@ -75,7 +75,7 @@ func TestArtMatch(t *testing.T) {
 	}
 }
 
-// The guide gives each programme its guide icon, else the poster and then
+// The guide gives each program its guide icon, else the poster and then
 // the backdrop of the film it matches, through the image proxy; now/next
 // does too.
 func TestGuideArt(t *testing.T) {

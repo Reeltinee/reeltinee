@@ -158,6 +158,7 @@ database, so keep the backup until you are happy.
   decides, and each kind of source. It also covers building from source.
 - [`server/docs/client-api.md`](server/docs/client-api.md): the API contract native apps
   depend on, its versioning rules, and each app's minimum server version.
+- [`docs/quality.md`](docs/quality.md): Auto, how Reeltinee picks a stream, and choosing a quality.
 - [`webgpu/README.md`](webgpu/README.md): the Reeltinee engine.
 - [`ffmpeg/README.md`](ffmpeg/README.md): the FFmpeg build inside the image.
 - [`CHANGELOG.md`](CHANGELOG.md), [`ROADMAP.md`](ROADMAP.md),
@@ -166,8 +167,9 @@ database, so keep the backup until you are happy.
 ## Known limitations
 
 - amd64 only.
-- The Reeltinee engine does not play HDR10 HEVC films (they play in the browser's
-  player, tone mapped on the server), and does not AirPlay. Its
+- The Reeltinee engine tone maps HDR10 and HLG to SDR in the page; a 4K HDR
+  HEVC film on an iPhone or iPad plays in the browser's player instead. The
+  engine does not AirPlay. Its
   picture-in-picture needs Chrome or Edge (Document Picture-in-Picture), or a
   browser that can pop out a stream of its canvas (Safari); Firefox has
   neither, and on iPhone and iPad the window holds its last frame once you
@@ -194,7 +196,7 @@ and Google's Cast library in Chromium browsers.
 - **You are responsible for having the right to watch what you add.** An
   HDHomeRun tuner, your own Jellyfin, Emby or Plex library, and a TV service
   you subscribe to that offers Xtream or M3U access are the uses it is built
-  for. Many IPTV services sold online carry channels they have no licence to
+  for. Many IPTV services sold online carry channels they have no license to
   resell, and watching or relaying them is illegal in many countries.
   Reeltinee can't tell the difference, and its maintainers won't help you find
   sources: issues asking for them are closed.

@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/reeltinee/reeltinee/internal/catalog"
@@ -49,14 +51,90 @@ import (
 // names the source and the source's own ID, which the source's Detailer
 // and Player resolve on demand (see item and play).
 
-// sourceSearchTimeout bounds each source's search.
+// sourceSearchTimeout bounds how long a search waits for each source.
+//
+// A source that answers later isn't wasted (a cold
+// AIOStreams catalog search can take longer, and "Blade Runner" showed "No
+// results"). Its search goes on in the background for up to
+// lateSearchTimeout, and what it finds is kept for lateSearchKeep. The
+// response says it is incomplete, so the app asks again, and the same
+// search (same source, account, words, kinds and limit) is then answered
+// from what was kept, or joins the search still under way.
 var sourceSearchTimeout = 2500 * time.Millisecond
+
+const (
+	lateSearchTimeout = 20 * time.Second
+	lateSearchKeep    = 2 * time.Minute
+)
+
+// lateSearch is one source's search, shared by the requests that ask for
+// it while it runs and for lateSearchKeep after it finished.
+type lateSearch struct {
+	done  chan struct{}
+	items []source.Item
+	err   error
+	until time.Time // set when done: kept until then
+}
+
+// lateSearches holds the sources' searches by key.
+type lateSearches struct {
+	mu sync.Mutex
+	m  map[string]*lateSearch
+}
+
+// get returns the search for key, starting it with run when there is
+// none (or the kept one expired, or failed).
+func (l *lateSearches) get(key string, run func(context.Context) ([]source.Item, error)) *lateSearch {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.m == nil {
+		l.m = map[string]*lateSearch{}
+	}
+	for k, e := range l.m {
+		if !e.until.IsZero() && now.After(e.until) {
+			delete(l.m, k)
+		}
+	}
+	if e, ok := l.m[key]; ok {
+		return e
+	}
+	e := &lateSearch{done: make(chan struct{})}
+	l.m[key] = e
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), lateSearchTimeout)
+		items, err := run(ctx)
+		cancel()
+		l.mu.Lock()
+		e.items, e.err = items, err
+		if err != nil {
+			// Not kept: the next request asks again.
+			delete(l.m, key)
+		} else {
+			e.until = time.Now().Add(lateSearchKeep)
+		}
+		l.mu.Unlock()
+		close(e.done)
+	}()
+	return e
+}
+
+func lateSearchKey(sourceID, account, q string, kinds []source.ItemKind, limit int) string {
+	ks := make([]string, len(kinds))
+	for i, k := range kinds {
+		ks[i] = string(k)
+	}
+	return strings.Join([]string{sourceID, account, strings.ToLower(strings.Join(strings.Fields(q), " ")),
+		strings.Join(ks, ","), strconv.Itoa(limit)}, "\x00")
+}
 
 // sourceHits are one source's results.
 type sourceHits struct {
 	order int
 	v     visible
 	items []source.Item
+	// partial: the source answered without some of its results.
+	partial bool
 }
 
 // sourceSearch is the sources' searches for one request, under way.
@@ -65,6 +143,9 @@ type sourceSearch struct {
 	cancel  context.CancelFunc
 	pending int
 	results chan sourceHits
+	// late is set once a source missed the deadline: its search goes on,
+	// and the response says it is incomplete.
+	late bool
 }
 
 // startSourceSearch asks every source of a's that searches, at once.
@@ -85,18 +166,32 @@ func (s *Service) startSourceSearch(ctx context.Context, a *access, q string, ki
 	ss := &sourceSearch{pending: len(vs), results: make(chan sourceHits, len(vs))}
 	ss.ctx, ss.cancel = context.WithTimeout(ctx, sourceSearchTimeout)
 	for i, v := range vs {
-		go func() {
-			items, err := v.src.(source.Searcher).Search(ss.ctx, v.viewer(a.userID), q, limit)
+		viewer := v.viewer(a.userID)
+		e := s.late.get(lateSearchKey(v.id, viewer.Account, q, kinds, limit), func(ctx context.Context) ([]source.Item, error) {
+			items, err := v.src.(source.Searcher).Search(ctx, viewer, q, limit)
 			switch {
 			case err == nil:
-			case ss.ctx.Err() != nil:
-				s.log.Debug("source search cut short", "source", v.id, "err", redactText(err.Error()))
 			case errors.Is(err, source.ErrNoAccount):
+			case errors.Is(err, source.ErrPartial):
+				s.log.Info("source search partial", "source", v.id, "err", redactText(err.Error()))
 			default:
 				s.log.Warn("source search failed", "source", v.id, "err", redactText(err.Error()))
 			}
+			return items, err
+		})
+		go func() {
+			var items []source.Item
+			var partial bool
+			select {
+			case <-e.done:
+				items = slices.Clone(e.items)
+				partial = errors.Is(e.err, source.ErrPartial)
+			case <-ss.ctx.Done():
+				// Late: wait() has stopped listening and marked the search.
+				return
+			}
 			items = slices.DeleteFunc(items, func(it source.Item) bool { return it.ID == "" || !slices.Contains(want, it.Kind) })
-			ss.results <- sourceHits{order: i, v: v, items: items}
+			ss.results <- sourceHits{order: i, v: v, items: items, partial: partial}
 		}()
 	}
 	return ss
@@ -110,8 +205,11 @@ func (ss *sourceSearch) wait() []sourceHits {
 	for ; ss.pending > 0; ss.pending-- {
 		select {
 		case h := <-ss.results:
+			// A partial answer isn't kept (lateSearches), so asking again asks the source again.
+			ss.late = ss.late || h.partial
 			out = append(out, h)
 		case <-ss.ctx.Done():
+			ss.late = ss.late || ss.pending > 0
 			ss.pending = 0
 			return sortHits(out)
 		}

@@ -330,15 +330,32 @@ func TestJellyfinSearch(t *testing.T) {
 	sourceSearchTimeout = 100 * time.Millisecond
 	t.Cleanup(func() { sourceSearchTimeout = old })
 	x.jf.mu.Lock()
-	x.jf.searchDelay = 10 * time.Second
+	x.jf.searchDelay = 600 * time.Millisecond
 	x.jf.mu.Unlock()
+	// A limit of its own, so the searches above (kept for a while) don't answer it.
+	slow := func() Items {
+		w := x.do("GET", "/api/v1/search?q=heat&limit=19", x.ann, nil)
+		expect(t, w, http.StatusOK, "")
+		return decode[Items](t, w)
+	}
 	start := time.Now()
-	items = x.search(x.ann, "q=heat")
+	res := slow()
 	if took := time.Since(start); took > 3*time.Second {
 		t.Errorf("search took %s", took)
 	}
-	if got := titles(items); !slices.Equal(got, []string{"Heat"}) {
-		t.Errorf("slow search %v", got)
+	if got := titles(res.Items); !slices.Equal(got, []string{"Heat"}) || !res.Incomplete {
+		t.Errorf("slow search %v, incomplete %v", got, res.Incomplete)
+	}
+	// The source's search went on: asked again once it has answered, the
+	// same search has its results at once, and is complete.
+	time.Sleep(800 * time.Millisecond)
+	start = time.Now()
+	res = slow()
+	if took := time.Since(start); took > 300*time.Millisecond {
+		t.Errorf("the kept search took %s", took)
+	}
+	if got := titles(res.Items); !slices.Contains(got, "Heat 2") || res.Incomplete {
+		t.Errorf("search again %v, incomplete %v", got, res.Incomplete)
 	}
 }
 

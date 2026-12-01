@@ -28,7 +28,7 @@ func TestParseWithBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(g.Programmes) != 1 {
-		t.Fatalf("%d programmes kept, want 1", len(g.Programmes))
+		t.Fatalf("%d programs kept, want 1", len(g.Programmes))
 	}
 	d := g.Programmes[0].Description
 	if len(d) > MaxDescription || len(d) < MaxDescription-1 || !strings.HasPrefix(strings.Repeat("ü", MaxDescription), d) {
@@ -36,7 +36,7 @@ func TestParseWithBounds(t *testing.T) {
 	}
 	all, err := Parse(strings.NewReader(b.String()))
 	if err != nil || len(all.Programmes) != 3 {
-		t.Errorf("Parse kept %d programmes, %v", len(all.Programmes), err)
+		t.Errorf("Parse kept %d programs, %v", len(all.Programmes), err)
 	}
 
 	b.Reset()
@@ -47,7 +47,7 @@ func TestParseWithBounds(t *testing.T) {
 	b.WriteString("</tv>")
 	g, err = Parse(strings.NewReader(b.String()))
 	if err != nil || len(g.Programmes) != MaxProgrammes {
-		t.Errorf("kept %d programmes, want %d (%v)", len(g.Programmes), MaxProgrammes, err)
+		t.Errorf("kept %d programs, want %d (%v)", len(g.Programmes), MaxProgrammes, err)
 	}
 }
 
@@ -75,7 +75,7 @@ func TestParseLenient(t *testing.T) {
 	}
 }
 
-// A programme's icon is kept when absolute, resolved against the guide's
+// A program's icon is kept when absolute, resolved against the guide's
 // URL when relative (never carrying the URL's credentials), and dropped
 // when relative with no URL to resolve it against or not http(s); its
 // date gives a year, and an episode number or sub-title marks an episode.
@@ -107,7 +107,7 @@ func TestParseIcon(t *testing.T) {
 		{"", 0, false},
 	}
 	if len(g.Programmes) != len(want) {
-		t.Fatalf("%d programmes", len(g.Programmes))
+		t.Fatalf("%d programs", len(g.Programmes))
 	}
 	for i, w := range want {
 		p := g.Programmes[i]

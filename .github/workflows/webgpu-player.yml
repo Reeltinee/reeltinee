@@ -114,7 +114,7 @@ jobs:
           tags: ${{ steps.names.outputs.image }}:${{ steps.names.outputs.tag }}
           labels: |
             org.opencontainers.image.title=reeltinee-webgpu-player
-            org.opencontainers.image.description=The Reeltinee engine's files (webgpu/build.sh); licences and sources in its licenses/NOTICE
+            org.opencontainers.image.description=The Reeltinee engine's files (webgpu/build.sh); licenses and sources in its licenses/NOTICE
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           provenance: false

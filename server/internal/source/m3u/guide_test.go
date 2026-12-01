@@ -57,11 +57,11 @@ func TestParseGuide(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(progs) != 1 {
-		t.Fatalf("got %d programmes", len(progs))
+		t.Fatalf("got %d programs", len(progs))
 	}
 	p := progs[0]
 	if p.EPGID != "ch1" || p.Title != "Show" || p.Subtitle != "Ep 1" || p.Description != "About it" {
-		t.Errorf("programme = %+v", p)
+		t.Errorf("program = %+v", p)
 	}
 	if len(p.Categories) != 2 || p.Categories[0] != "News" || p.Categories[1] != "Politics" {
 		t.Errorf("categories = %v", p.Categories)

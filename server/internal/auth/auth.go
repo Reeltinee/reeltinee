@@ -121,6 +121,9 @@ type Service struct {
 	// onAccounts is told of the sources an OIDC sign-in mapped a pending
 	// account on (see OnAccountsApplied).
 	onAccounts func(sourceIDs []string)
+	// onSignedIn is told of each OIDC sign-in, before its session is
+	// handed over (see OnOIDCSignIn).
+	onSignedIn func(ctx context.Context, userID, issuer, subject string)
 
 	// Sign-in limits: strict per account and address, so a guesser can't
 	// lock the owner out from elsewhere; a looser ceiling per account
@@ -273,7 +276,9 @@ func (s *Service) cleanup(ctx context.Context) error {
 		for _, q := range []string{
 			`DELETE FROM sessions WHERE expires_at <= ?1`,
 			`DELETE FROM access_tokens WHERE expires_at <= ?1`,
-			`DELETE FROM pairings WHERE expires_at <= ?1`,
+			// Kept an hour past expiry, so entering a code that ran out (or
+			// was canceled) says it expired rather than "no such code".
+			`DELETE FROM pairings WHERE expires_at <= ?1 - 3600`,
 			// A rotated token older than RefreshTTL couldn't be used anyway.
 			`DELETE FROM refresh_tokens WHERE rotated_at <= ?2`,
 		} {
@@ -310,6 +315,10 @@ type Session struct {
 	linked      bool
 	oidcChecked time.Time
 }
+
+// Paired reports whether the session is a TV signed in by pairing: never
+// an admin, whoever approved it (owner).
+func (s *Session) Paired() bool { return s != nil && s.Method == MethodPairing }
 
 type ctxKey int
 

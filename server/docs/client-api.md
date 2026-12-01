@@ -1,8 +1,9 @@
 # Client API contract
 
 Reeltinee's native apps live in their own repositories and talk to the server only
-through the HTTP API described here. Today that is one app: the iPhone and
-Apple TV app, [Reeltinee for iPhone and Apple TV](https://github.com/reeltinee/reeltinee-ios). A client never reads the server's
+through the HTTP API described here. Today those are
+[Reeltinee for iPhone and Apple TV](https://github.com/reeltinee/reeltinee-ios) and
+[Reeltinee for Android TV and Google TV](https://github.com/reeltinee/reeltinee-android). A client never reads the server's
 database, files or configuration, and the server never ships client code.
 
 The full API, admin calls included, is the OpenAPI document the server serves
@@ -45,6 +46,7 @@ screen.
 | Client | Minimum server | API version | Where it is pinned |
 |---|---|---|---|
 | iPhone and Apple TV (`reeltinee-ios`) | **0.21.0** | 1 | `ServerCompat.minimumVersion`, `Shared/ServerCompat.swift` |
+| Android TV and Google TV (`reeltinee-android`) | **0.21.0** | 1 | `ServerCompat.MINIMUM_VERSION`, `app/src/main/kotlin/io/github/reeltinee/app/api/ServerCompat.kt` |
 
 A client raises its minimum when it starts using an endpoint or field that
 an older release lacks, and updates this table and the "Since" column below
@@ -66,12 +68,18 @@ in the same change.
 Native apps sign in by **pairing**, like a TV app:
 
 1. `POST /api/v1/auth/pair/start` with `{"device_name", "device_kind"}`
-   (`iphone`, `appletv`). The answer is `{code, device_secret, expires_in, interval}`.
+   (`iphone`, `appletv`, `androidtv`). The answer is `{code, device_secret, expires_in, interval}`.
 2. The app shows the code and the address `<server>/pair?code=<code>`.
    Someone signed in to Reeltinee in a browser approves it there.
 3. The app polls `POST /api/v1/auth/pair/poll` with `{"device_secret"}`
    every `interval` seconds. It gets `pending` until approved, then
    `approved` with `access_token`, `refresh_token`, `expires_in` and `user`.
+4. Leaving the sign-in screen, the app calls `POST /api/v1/auth/pair/cancel`
+   with `{"device_secret"}` (1.4.0): the code lasts only while it is on
+   screen, and coming back starts again. A code entered after it ran out or
+   was canceled answers 410 `pairing_expired`.
+
+A paired app is never an admin (1.4.0), whoever approved it.
 
 After that:
 
@@ -93,16 +101,19 @@ Errors are JSON, `{"error": {"code": string, "message": string}}`, with a
 status code. A client shows `message` when it has nothing better. `429` comes
 with `Retry-After` (seconds) when the server is busy starting a stream.
 
-## Endpoints the iPhone and Apple TV app uses
+## Endpoints the native apps use
 
 Paths are relative to the server address the viewer typed. "Since" is the
-first release with the endpoint.
+first release with the endpoint. The Android TV app uses the same set except
+the recordings (it doesn't record yet), and sends its own device profile
+object with each play request.
 
 | Method | Path | Since | Use |
 |---|---|---|---|
 | GET | /api/v1/server | 0.1.0 | Discovery and version check (no token) |
 | POST | /api/v1/auth/pair/start | 0.1.0 | Start pairing (no token) |
 | POST | /api/v1/auth/pair/poll | 0.1.0 | Poll pairing (no token) |
+| POST | /api/v1/auth/pair/cancel | 1.4.0 | End the code on leaving sign-in (no token) |
 | POST | /api/v1/auth/refresh | 0.1.0 | Rotate tokens (no token) |
 | POST | /api/v1/auth/logout | 0.1.0 | Sign out |
 | GET | /api/v1/home | 0.1.0 | Home rows |
@@ -117,8 +128,8 @@ first release with the endpoint.
 | GET | /api/v1/series/{ref}/seasons/{season}/episodes | 0.1.0 | Episodes |
 | GET | /api/v1/search | 0.1.0 | Search |
 | GET | /api/v1/items/{ref} | 0.1.0 | Title detail |
-| PUT | /api/v1/items/{ref}/favorite | 0.1.0 | Favourite |
-| DELETE | /api/v1/items/{ref}/favorite | 0.1.0 | Unfavourite |
+| PUT | /api/v1/items/{ref}/favorite | 0.1.0 | Favorite |
+| DELETE | /api/v1/items/{ref}/favorite | 0.1.0 | Unfavorite |
 | PUT | /api/v1/items/{ref}/played | 0.1.0 | Mark watched |
 | DELETE | /api/v1/items/{ref}/played | 0.1.0 | Mark unwatched |
 | GET | /api/v1/items/{ref}/next | 0.5.0 | Up next |
@@ -133,7 +144,7 @@ first release with the endpoint.
 | GET | /api/v1/images/{ref} | 0.1.0 | Artwork, by the paths the server returns |
 | GET | /api/v1/dvr | 0.19.0 | Whether recording is offered |
 | GET | /api/v1/recordings | 0.19.0 | Recordings |
-| POST | /api/v1/recordings | 0.19.0 | Record a programme |
+| POST | /api/v1/recordings | 0.19.0 | Record a program |
 | GET | /api/v1/recordings/{id} | 0.19.0 | A recording |
 | DELETE | /api/v1/recordings/{id} | 0.19.0 | Delete a recording |
 | GET | /api/v1/recording-series | 0.19.0 | Series rules |
@@ -153,5 +164,5 @@ calls:
 ## What stays out of clients
 
 Sources and their credentials, users and policies, private addresses, and the
-server's licences and configuration all stay on the server. A client has no
+server's licenses and configuration all stay on the server. A client has no
 built-in server address. The viewer types their own on first run.

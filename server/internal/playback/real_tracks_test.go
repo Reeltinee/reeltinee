@@ -33,7 +33,7 @@ type trackClip string
 const (
 	// H.264 with two AAC-LC tracks: English stereo, then Spanish mono.
 	clipTwoAudio trackClip = "two-audio"
-	// A dark grey H.264 picture, AAC, and a DVB subtitle (the opaque
+	// A dark gray H.264 picture, AAC, and a DVB subtitle (the opaque
 	// white box of the VOD burn-in test) shown all through.
 	clipDVBSub trackClip = "dvbsub"
 	// H.264 carrying the CEA-608 caption captionText (CC1) in SEI, and AAC.

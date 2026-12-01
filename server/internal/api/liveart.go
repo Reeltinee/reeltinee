@@ -13,25 +13,25 @@ import (
 	"github.com/reeltinee/reeltinee/internal/source"
 )
 
-// Programme artwork.
+// Program artwork.
 //
-// A guide programme's image and backdrop come from the first of:
+// A guide program's image and backdrop come from the first of:
 //
 //  1. Its guide icon (XMLTV <icon src>, source.Programme.Icon) as image,
 //     with no backdrop.
 //  2. A film or series in the index the caller may see whose title matches
-//     the programme's exactly, as catalog.MatchTitle normalizes titles
+//     the program's exactly, as catalog.MatchTitle normalizes titles
 //     (case, punctuation, apostrophes, a leading "The", spaces, an "XX -"
 //     prefix and a trailing "(YYYY)"): its poster as image and, once
 //     fetched, its backdrop. When the guide gives a year (XMLTV <date>) the
-//     film or series must have that year. A programme the guide marks as an
+//     film or series must have that year. A program the guide marks as an
 //     episode (an episode number or sub-title) matches only a series, by
 //     its title, and its date is not compared: it is the episode's, not the
 //     series'. Nothing is guessed: a title that doesn't normalize to the
 //     same string is no match.
 //  3. Nothing: clients show the channel's own image (channel.image).
 //
-// Programmes that are rarely a film or series in a library are never
+// Programs that are rarely a film or series in a library are never
 // matched: those with a category with the word news, sport, sports or
 // weather, and those whose title has the word news, live, sportscenter or
 // weather (artSkipped).
@@ -39,7 +39,7 @@ import (
 // A guide request never waits for any of this. The titles to match are
 // read from the index (catalog.Titles) into memory in the background, at
 // most every artIndexRefresh, and matched in memory; until the first read
-// is done programmes simply have no matched art. Each normalized title's
+// is done programs simply have no matched art. Each normalized title's
 // result (the candidates, or none) is cached for artTTL, at most
 // artMaxTitles of them, and the cache is emptied when the titles are read
 // again. A backdrop isn't in the index: it is read from the item's source
@@ -50,7 +50,7 @@ import (
 // and a candidate is used only if its scope is one of the caller's.
 //
 // AIOStreams isn't asked: it has no index, and a search per title would
-// be a remote call per programme.
+// be a remote call per program.
 
 const (
 	artIndexRefresh = 15 * time.Minute
@@ -68,7 +68,7 @@ const (
 	artFetchTimeout = 10 * time.Second
 )
 
-// artCandidate is one film or series a programme title can match.
+// artCandidate is one film or series a program title can match.
 type artCandidate struct {
 	key    catalog.ItemKey
 	kind   source.ItemKind
@@ -87,7 +87,7 @@ type artBackdrop struct {
 	until time.Time
 }
 
-// liveArt matches programmes to the index's films and series.
+// liveArt matches programs to the index's films and series.
 type liveArt struct {
 	mu        sync.Mutex
 	index     map[string][]artCandidate // by normalized title

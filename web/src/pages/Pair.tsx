@@ -8,9 +8,13 @@ import type { PairDevice } from '../api/types';
 import { BTN_PRIMARY, BTN_SECONDARY, ErrorBox, INPUT, LINK, Notice, PageTitle, PANEL } from '../components/ui';
 import { Link } from '../lib/router';
 
-function pairError(err: unknown): string {
+/** What to say when a code isn't accepted. An expired code says exactly that, with the steps to get a new one (owner). */
+export function pairError(err: unknown): string {
   if (err instanceof ApiError) {
-    if (err.code === 'pairing_not_found') return 'No TV is waiting with that code. Check the code on the TV; codes last ten minutes.';
+    if (err.code === 'pairing_expired')
+      return 'That code has expired. On the TV, go back and open sign-in again for a new code, then enter the new one here.';
+    if (err.code === 'pairing_not_found')
+      return 'No TV is waiting with that code. Check the code on the TV and try again; a code works only while the TV shows it.';
     if (err.code === 'rate_limited') return 'Too many tries. Wait a minute and try again.';
     return err.message;
   }

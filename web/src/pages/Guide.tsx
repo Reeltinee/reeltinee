@@ -1,8 +1,9 @@
-// Live TV (/channels), design B: a hero for the programme selected (what
+// Live TV (/channels), design B: the page title with its Guide | Recordings
+// control, a hero for the program selected (what
 // is on now on the first channel until a cell is chosen; its art, a LIVE
 // badge, the time left, Watch live and Record), filter chips (All,
 // Favorites, then the channel categories) and a time grid: channels as
-// rows of cards (logo, number) and programmes as rounded cells placed by
+// rows of cards (logo, number) and programs as rounded cells placed by
 // time, the part of what's on already watched shaded, a "now" line with a
 // dot, half-hour marks, scrolling sideways through the window. Earlier,
 // Now and Later move the window. Pages of channels load as the grid
@@ -26,9 +27,15 @@
 // page's row has them) and the clock times are written in. The Favorites
 // chip shows only those channels.
 //
-// With the DVR on, a programme that will record has a red dot; the hero
+// Under 640 px (a phone) the page is a now/next list instead (PhoneList): one row a channel, with what's on, how far through,
+// when it ends and what's next; a tap plays it, and its chevron (or a long
+// press) opens the grid for the day at that channel (?grid=1&channel=). No
+// hero, no Earlier/Now/Later; search is in the phone's header.
+//
+// With the DVR on, a program that will record has a red dot; the hero
 // has Record, Record series and Cancel (components/Record.tsx), and R
-// records the focused programme. Recordings lists them all.
+// records the focused program. Recordings, the other half of the Guide |
+// Recordings control, lists them all.
 
 import { pageTitle } from '../brand/theme';
 import type { Ref } from 'preact';
@@ -36,9 +43,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { api, errorMessage, type Client } from '../api/client';
 import { getGuide } from '../api/guide';
 import type { Category, DVRInfo, GuideChannel, Home, Item, Programme, ProgrammeRecording } from '../api/types';
-import { PlayIcon, SearchIcon } from '../components/Icons';
+import { ChevronIcon, PlayIcon, SearchIcon } from '../components/Icons';
 import { RecordControls, RecordDot, useDVR } from '../components/Record';
-import { Badge, BTN_SECONDARY, BTN_SMALL, ErrorBox, Poster, tint } from '../components/ui';
+import { Badge, BTN_SECONDARY, BTN_SMALL, ErrorBox, LiveTVTabs, PageTitle, Poster, tint } from '../components/ui';
 import {
   anchorOf,
   arrangeChannels,
@@ -61,6 +68,7 @@ import {
   timeRange,
 } from '../lib/guide';
 import { span } from '../lib/format';
+import { progressOf } from '../lib/home';
 import { applyChange, type MarkChange, markOf, NO_CHANGES, upcoming } from '../lib/dvr';
 import { useClock, useGet } from '../lib/hooks';
 import { usePrefs } from '../lib/prefs';
@@ -208,6 +216,19 @@ export function visibleRows(scrollTop: number, viewport: number, rows: number, o
 }
 
 const viewportWidth = () => (typeof window === 'undefined' ? 1024 : window.innerWidth);
+/** Narrower than this (Tailwind's sm) is a phone: the now/next list. */
+export const PHONE_MAX_W = 640;
+
+/** Whether the window is phone-narrow, following resizes. */
+function useNarrow(): boolean {
+  const [narrow, setNarrow] = useState(() => viewportWidth() < PHONE_MAX_W);
+  useEffect(() => {
+    const on = () => setNarrow(viewportWidth() < PHONE_MAX_W);
+    window.addEventListener('resize', on);
+    return () => window.removeEventListener('resize', on);
+  }, []);
+  return narrow;
+}
 
 /** Channel column width: a logo-and-number card on a phone, with the name wider. */
 function channelWidth(): number {
@@ -262,6 +283,10 @@ export function Guide({ query, client = api }: { query: URLSearchParams; client?
   // is then an empty one in the address.
   // The Favorites chip: all channels, only the favorite ones shown.
   const favMode = query.get('favorites') === '1';
+  // A phone: the now/next list, or the grid for the day at one channel.
+  const narrow = useNarrow();
+  const dayGuide = narrow && query.get('grid') === '1';
+  const list = narrow && !dayGuide;
   const category = favMode ? '' : (query.get('category') ?? prefs.guide_category);
   /** What the rows are filtered by: a new one starts at the top left. */
   const filterKey = favMode ? '\u2605' : category;
@@ -520,6 +545,21 @@ export function Guide({ query, client = api }: { query: URLSearchParams; client?
     }
   }, [channels, pages.next, moveTo, startCol, win.from]);
 
+  // The day guide opened from the phone's list: the grid at that channel.
+  const wantChannel = dayGuide ? query.get('channel') : null;
+  const shownChannel = useRef<string | null>(null);
+  useEffect(() => {
+    if (!wantChannel || shownChannel.current === wantChannel || channels.length === 0) return;
+    const row = channels.findIndex((c) => c.channel.ref === wantChannel);
+    if (row < 0 && pages.next) return; // maybe on a later page
+    shownChannel.current = wantChannel;
+    restored.current = true;
+    if (row >= 0) {
+      anchor.current = Math.max(Date.now(), win.from);
+      moveTo({ row, col: startCol(row) });
+    }
+  }, [wantChannel, channels, pages.next, moveTo, startCol, win.from]);
+
   const play = useCallback(
     (ref: string) => {
       setChannelOrder(channels.map((c) => c.channel.ref));
@@ -601,7 +641,7 @@ document.querySelector<HTMLElement>('nav .nav-link.active, nav .nav-link')?.focu
       }
       case 'r':
       case 'R': {
-        // Records the focused programme, as the details panel's button.
+        // Records the focused program, as the details panel's button.
         const b = details.current?.querySelector<HTMLButtonElement>('[data-record]:not(:disabled)');
         if (!b) return;
         b.click();
@@ -864,11 +904,16 @@ document.querySelector<HTMLElement>('nav .nav-link.active, nav .nav-link')?.focu
 
   return (
     <div class="flex flex-col h-full min-w-0">
-      {detail ? (
+      <div class="flex items-center gap-3 mb-3 min-w-0">
+        <div class="flex items-baseline gap-2 min-w-0 mr-auto">
+          <PageTitle class="truncate">{heading}</PageTitle>
+          <span class="text-xs text-gray-500 flex-shrink-0">{count}</span>
+        </div>
+        <LiveTVTabs at="guide" recordings={!!dvr?.enabled} />
+      </div>
+      {detail && !narrow && (
         <GuideHero
           heroRef={details}
-          heading={heading}
-          count={count}
           channel={detail.channel}
           programme={detail.programme}
           recordable={detail.recordable}
@@ -880,11 +925,6 @@ document.querySelector<HTMLElement>('nav .nav-link.active, nav .nav-link')?.focu
           onCatchup={() => detail.programme && playCatchup(detail.channel.ref, detail.programme)}
           client={client}
         />
-      ) : (
-        <div class="flex items-baseline gap-2 mb-3 min-w-0">
-          <h1 class="text-2xl sm:text-3xl font-bold truncate">{heading}</h1>
-          <span class="text-xs text-gray-500 flex-shrink-0">{count}</span>
-        </div>
       )}
 
       <div class="flex flex-col lg:flex-row lg:items-center gap-2 lg:gap-4 mb-2 sm:mb-3">
@@ -909,6 +949,7 @@ document.querySelector<HTMLElement>('nav .nav-link.active, nav .nav-link')?.focu
             </button>
           ))}
         </div>
+        {!list && (
         <div
           ref={toolbar}
           role="toolbar"
@@ -939,12 +980,8 @@ document.querySelector<HTMLElement>('nav .nav-link.active, nav .nav-link')?.focu
             <SearchIcon class="w-4 h-4 sm:hidden" />
             <span class="hidden sm:inline">Search</span>
           </Link>
-          {dvr?.enabled && (
-            <Link href="/recordings" class={timeBtn}>
-              Recordings
-            </Link>
-          )}
         </div>
+        )}
       </div>
 
       {pages.incomplete && (
@@ -967,7 +1004,27 @@ document.querySelector<HTMLElement>('nav .nav-link.active, nav .nav-link')?.focu
         )}
       </ErrorBox>
 
-      {empty ? (
+      {list && !empty && !(pages.error && channels.length === 0) ? (
+        <PhoneList
+          channels={channels}
+          favorites={favorites}
+          now={now}
+          onBoundary={syncNow}
+          loading={pages.loading}
+          more={!!pages.next}
+          onMore={pages.loadMore}
+          onPlay={(ref) => {
+            setChannelOrder(channels.map((c) => c.channel.ref));
+            setLastChannel(ref);
+          }}
+          dayHref={(ref) => {
+            const q = new URLSearchParams(query);
+            q.set('grid', '1');
+            q.set('channel', ref);
+            return '/channels?' + q.toString();
+          }}
+        />
+      ) : empty ? (
         <div class="flex-1 flex items-center justify-center bg-card/60 rounded-2xl text-center text-gray-400 p-6">
           <div>
             {favMode ? (
@@ -1055,16 +1112,176 @@ document.querySelector<HTMLElement>('nav .nav-link.active, nav .nav-link')?.focu
   );
 }
 
+/** A long press, ms: opens a channel's day guide from the phone's list. */
+const LONG_PRESS_MS = 500;
+
+/** What's on a channel now and next, from its programs in the window. */
+export function nowNextOf(gc: GuideChannel, now: number): { now?: Programme; next?: Programme } {
+  const at = gc.programmes.findIndex((p) => Date.parse(p.start) <= now && now < Date.parse(p.stop));
+  if (at >= 0) {
+    const stop = Date.parse(gc.programmes[at]!.stop);
+    return { now: gc.programmes[at], next: gc.programmes.find((p) => Date.parse(p.start) >= stop) };
+  }
+  return { next: gc.programmes.find((p) => Date.parse(p.start) > now) };
+}
+
 /**
- * The hero for the programme selected: its art (or the channel's logo on
+ * Live TV on a phone: one row a channel (its logo, number and name, what's
+ * on, an airtime bar with when it ends, and what's next). The row plays the
+ * channel; the chevron, or a long press on the row, opens the day's grid at
+ * it. The rows change at the programs' own ends, not on the next tick.
+ */
+function PhoneList({
+  channels,
+  favorites,
+  now,
+  onBoundary,
+  loading,
+  more,
+  onMore,
+  onPlay,
+  dayHref,
+}: {
+  channels: GuideChannel[];
+  favorites: ReadonlySet<string> | null;
+  now: number;
+  onBoundary: () => void;
+  loading: boolean;
+  more: boolean;
+  onMore: () => void;
+  onPlay: (ref: string) => void;
+  dayHref: (ref: string) => string;
+}) {
+  const rows = channels.map((gc) => ({ gc, ...nowNextOf(gc, now) }));
+  // The next program boundary among the rows: refresh then.
+  const boundary = rows.reduce((t, r) => {
+    const end = r.now ? Date.parse(r.now.stop) : r.next ? Date.parse(r.next.start) : Infinity;
+    return end > now && end < t ? end : t;
+  }, Infinity);
+  useEffect(() => {
+    if (!Number.isFinite(boundary)) return;
+    const t = setTimeout(onBoundary, Math.max(0, boundary - Date.now()) + 250);
+    return () => clearTimeout(t);
+  }, [boundary, onBoundary]);
+
+  // More channels as the end of the list comes into view.
+  const end = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = end.current;
+    if (!el || !more || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && onMore(), { rootMargin: '600px' });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [more, onMore, channels.length]);
+
+  // A long press opens the day guide; the click that ends it doesn't play.
+  const press = useRef<{ timer: ReturnType<typeof setTimeout>; fired: boolean } | null>(null);
+  const startPress = (ref: string) => {
+    cancelPress();
+    const p = { fired: false, timer: setTimeout(() => {
+      p.fired = true;
+      navigate(dayHref(ref));
+    }, LONG_PRESS_MS) };
+    press.current = p;
+  };
+  const cancelPress = () => {
+    if (press.current && !press.current.fired) clearTimeout(press.current.timer);
+  };
+
+  return (
+    <div class="flex-1 min-h-0 overflow-y-auto -mx-4 px-4" data-testid="phone-list">
+      <ul aria-label="Channels on now">
+        {rows.map(({ gc, now: on, next }) => {
+          const c = gc.channel;
+          const name = (c.number !== undefined ? c.number + ' ' : '') + c.title;
+          const pct = on ? progressOf(on, now) : 0;
+          return (
+            <li key={c.ref} class="flex items-center gap-1 border-b border-white/[.06]">
+              <Link
+                href={guidePlayHref(c.ref)}
+                onClick={(e: MouseEvent) => {
+                  if (press.current?.fired) {
+                    e.preventDefault();
+                    press.current = null;
+                    return;
+                  }
+                  onPlay(c.ref);
+                }}
+                onPointerDown={() => startPress(c.ref)}
+                onPointerUp={cancelPress}
+                onPointerLeave={cancelPress}
+                onPointerCancel={cancelPress}
+                onContextMenu={(e: MouseEvent) => e.preventDefault()}
+                class="flex-1 min-w-0 flex items-center gap-3 py-2.5 rounded-xl select-none [-webkit-touch-callout:none]"
+                data-testid="channel-row"
+              >
+                <span
+                  class="w-16 h-16 flex-shrink-0 rounded-xl flex items-center justify-center overflow-hidden"
+                  style={{ backgroundColor: tint(c.title, 22) }}
+                  aria-hidden="true"
+                >
+                  {c.image ? (
+                    <Poster src={c.image} alt="" class="max-w-[80%] max-h-[80%] object-contain" />
+                  ) : (
+                    <span class="text-sm font-bold text-white/80 truncate px-1">{c.number ?? c.title.slice(0, 4)}</span>
+                  )}
+                </span>
+                <span class="flex-1 min-w-0">
+                  <span class="block text-xs text-muted truncate">
+                    {favorites?.has(c.ref) && <span aria-label="Favorite">★ </span>}
+                    {name}
+                  </span>{' '}
+                  <span class="block font-bold text-gray-100 truncate">{on ? on.title : 'No information'}</span>{' '}
+                  {on && (
+                    <span class="flex items-center gap-2 mt-1">
+                      <span class="flex-1 h-[3px] rounded-full bg-white/15 overflow-hidden" aria-hidden="true">
+                        <span class="block h-full bg-highlight" style={{ width: `${pct}%` }} data-testid="airtime" />
+                      </span>
+                      <span class="text-xs text-muted tabular-nums flex-shrink-0">ends {timeOfDay(Date.parse(on.stop))}</span>
+                    </span>
+                  )}{' '}
+                  {next && (
+                    <span class="block mt-0.5 text-xs text-muted truncate">
+                      Next {timeOfDay(Date.parse(next.start))} · {next.title}
+                    </span>
+                  )}
+                </span>
+              </Link>
+              <Link
+                href={dayHref(c.ref)}
+                class="flex-shrink-0 w-10 h-10 -mr-2 flex items-center justify-center rounded-full text-muted hover:text-white"
+                aria-label={`${name}: today's guide`}
+                title="Today's guide"
+              >
+                <ChevronIcon class="w-5 h-5 -rotate-90" />
+              </Link>
+            </li>
+          );
+        })}
+      </ul>
+      <div ref={end} class="p-3 text-center text-sm text-gray-400">
+        {loading ? (
+          <span role="status">{channels.length ? 'Loading more channels…' : 'Loading the guide…'}</span>
+        ) : (
+          more && (
+            <button type="button" class={BTN_SECONDARY} onClick={onMore}>
+              Load more channels
+            </button>
+          )
+        )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The hero for the program selected: its art (or the channel's logo on
  * the channel's tint) shading into the page, LIVE and the time left for
  * what's on now, its title, episode and description, Watch live and the
  * record buttons. Also the page's title and channel count.
  */
 function GuideHero({
   heroRef,
-  heading,
-  count,
   channel,
   programme,
   recordable,
@@ -1077,8 +1294,6 @@ function GuideHero({
   client,
 }: {
   heroRef: Ref<HTMLElement>;
-  heading: string;
-  count: string;
   channel: Item;
   programme: Programme | undefined;
   recordable: boolean | undefined;
@@ -1110,7 +1325,7 @@ function GuideHero({
       ref={heroRef}
       aria-labelledby="guide-hero-title"
       data-testid="guide-details"
-      class="relative flex-shrink-0 overflow-hidden -mx-4 -mt-3 sm:mx-0 sm:mt-0 sm:rounded-2xl mb-2 sm:mb-3 min-h-[248px] lg:min-h-[264px] flex flex-col justify-end pt-14 pb-4 px-4 sm:px-6 sm:pb-5"
+      class="relative flex-shrink-0 overflow-hidden -mx-4 sm:mx-0 sm:rounded-2xl mb-2 sm:mb-3 min-h-[200px] lg:min-h-[232px] flex flex-col justify-end pt-8 pb-4 px-4 sm:px-6 sm:pb-5"
       style={{ backgroundColor: tint(channel.title, 20) }}
     >
       {art ? (
@@ -1131,10 +1346,6 @@ function GuideHero({
         )
       )}
       <div class="guide-hero-shade absolute inset-0" aria-hidden="true" />
-      <div class="absolute top-0 inset-x-0 flex items-baseline gap-2 min-w-0 px-4 pt-3 sm:px-6 sm:pt-4">
-        <h1 class="text-xl sm:text-2xl font-bold truncate">{heading}</h1>
-        <span class="text-xs text-gray-300 flex-shrink-0">{count}</span>
-      </div>
       <div class="relative flex flex-col gap-1.5 sm:w-[640px] sm:max-w-full">
         <div aria-live="polite" class="flex flex-col gap-1.5">
           <p class="flex items-center gap-2 min-w-0 text-[13px] text-gray-300">

@@ -9,7 +9,7 @@
 //
 // The optional XMLTV guide is matched to the lineup by channel number (the
 // XMLTV <lcn> or a numeric display-name), then, when name_match is on, by a
-// normalised channel name. The parsed lineup and guide are cached for a
+// normalized channel name. The parsed lineup and guide are cached for a
 // short time, like the M3U adapter's.
 package hdhr
 
@@ -62,7 +62,7 @@ var errTooLarge = errors.New("body too large")
 type settings struct {
 	URL      string `json:"url"`
 	GuideURL string `json:"guide_url"`
-	// NameMatch enables the fallback match on normalised channel names.
+	// NameMatch enables the fallback match on normalized channel names.
 	NameMatch bool `json:"name_match"`
 }
 

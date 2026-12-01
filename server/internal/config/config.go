@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config is the server's settings.
@@ -99,7 +100,7 @@ type DVR struct {
 	// Series allows series rules (every airing, or new ones only).
 	Series bool
 	// PaddingBefore and PaddingAfter are minutes recorded before a
-	// programme starts and after it ends.
+	// program starts and after it ends.
 	PaddingBefore, PaddingAfter int
 	// CommercialSkip is off, or recorder: Reeltinee asks the recorder to
 	// find the commercials once a recording finishes.
@@ -157,6 +158,12 @@ type Playback struct {
 	// SubtitleLanguages are the only subtitle languages offered and
 	// converted (ISO 639 codes); all of them if empty.
 	SubtitleLanguages []string
+	// LiveWindow is how much of a channel FFmpeg's live playlist keeps:
+	// how far back a viewer can pause and rewind live TV
+	// (REELTINEE_LIVE_WINDOW). It costs disk in the transcode directory
+	// for each live session, at the channel's bitrate. A passed-through
+	// channel keeps the provider's window. Zero is the default, 3 minutes.
+	LiveWindow time.Duration
 	// CUDACacheDir is where the NVIDIA driver keeps the CUDA filters'
 	// compiled kernels (see startPlayback).
 	CUDACacheDir string
@@ -196,6 +203,14 @@ func (o OIDC) Enabled() bool { return o.Issuer != "" && o.ClientID != "" }
 
 // DatabasePath is the SQLite file inside DataDir.
 func (c Config) DatabasePath() string { return filepath.Join(c.DataDir, Database) }
+
+// The bounds of REELTINEE_LIVE_WINDOW: under a minute leaves too few
+// segments for a player joining late, and 6 hours of a channel is tens of
+// gigabytes per session.
+const (
+	MinLiveWindow = time.Minute
+	MaxLiveWindow = 6 * time.Hour
+)
 
 // Database is the database's file name in the data directory.
 const Database = "reeltinee.db"
@@ -285,6 +300,14 @@ func Load(getenv func(string) string) (Config, error) {
 	c.Playback.MaxHeightAppliesTo = strings.ToLower(get("REELTINEE_MAX_HEIGHT_APPLIES_TO", MaxHeightConversions))
 	c.Playback.PreferStreamed = boolean("REELTINEE_PREFER_STREAMED", false)
 	c.Playback.Passthrough = boolean("REELTINEE_PASSTHROUGH", true)
+	if v := get("REELTINEE_LIVE_WINDOW", ""); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < MinLiveWindow || d > MaxLiveWindow {
+			errs = append(errs, fmt.Errorf("REELTINEE_LIVE_WINDOW: want a duration from %v to %v such as 30m, got %q", MinLiveWindow, MaxLiveWindow, v))
+		} else {
+			c.Playback.LiveWindow = d
+		}
+	}
 	for _, l := range strings.FieldsFunc(get("REELTINEE_SUBTITLE_LANGUAGES", ""), func(r rune) bool { return r == ',' || r == ' ' }) {
 		c.Playback.SubtitleLanguages = append(c.Playback.SubtitleLanguages, strings.ToLower(l))
 	}

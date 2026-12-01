@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/reeltinee/reeltinee/internal/playback"
 	"github.com/reeltinee/reeltinee/internal/playback/playbacktest"
 	"github.com/reeltinee/reeltinee/internal/source"
 	_ "github.com/reeltinee/reeltinee/internal/source/xtream"
@@ -176,15 +177,15 @@ func TestCatchupXtream(t *testing.T) {
 		return out
 	}
 	if got := marked(one.Programmes); !slices.Equal(got, []string{"Earlier"}) || len(one.Programmes) < 3 {
-		t.Errorf("one's catch-up programmes %v of %v", got, progTitles(one.Programmes))
+		t.Errorf("one's catch-up programs %v of %v", got, progTitles(one.Programmes))
 	}
 	if got := marked(two.Programmes); len(got) != 0 {
-		t.Errorf("two's catch-up programmes %v", got)
+		t.Errorf("two's catch-up programs %v", got)
 	}
 	q = url.Values{"from": {ancient.Add(-time.Hour).Format(time.RFC3339)}, "to": {ancient.Add(2 * time.Hour).Format(time.RFC3339)}}
 	g = decode[Guide](t, f.do("GET", "/api/v1/guide?"+q.Encode(), ann, nil))
 	if ps := g.Channels[0].Programmes; len(ps) != 1 || ps[0].Title != "Ancient" || ps[0].Catchup {
-		t.Errorf("a programme older than the archive: %+v", ps)
+		t.Errorf("a program older than the archive: %+v", ps)
 	}
 	// Channel lists say so too.
 	w = f.do("GET", "/api/v1/channels", ann, nil)
@@ -304,6 +305,22 @@ func TestCatchupXtream(t *testing.T) {
 		t.Errorf("over the raw limit: %+v", tk)
 	}
 	expect(t, f.do("DELETE", "/api/v1/playback/"+tk.ID, ann, nil), http.StatusNoContent, "")
+	// The viewer's quality pick below the picture holds it too; one it
+	// fits doesn't.
+	w = catchup(ann, archived, map[string]any{"start": earlier}, "raw", true, "max_height", 480)
+	expect(t, w, http.StatusCreated, "")
+	tk = decode[Ticket](t, w)
+	if tk.Method != "transcode" || tk.RawURL != "" {
+		t.Errorf("picked at 480p: %+v", tk)
+	}
+	expect(t, f.do("DELETE", "/api/v1/playback/"+tk.ID, ann, nil), http.StatusNoContent, "")
+	w = catchup(ann, archived, map[string]any{"start": earlier}, "raw", true, "max_height", 1080)
+	expect(t, w, http.StatusCreated, "")
+	tk = decode[Ticket](t, w)
+	if tk.RawURL == "" || !slices.Contains(tk.Reasons, catchupCopied) {
+		t.Errorf("picked at 1080p: %+v", tk)
+	}
+	expect(t, f.do("DELETE", "/api/v1/playback/"+tk.ID, ann, nil), http.StatusNoContent, "")
 
 	// What the guide and the archive don't allow.
 	for _, c := range []struct {
@@ -315,7 +332,7 @@ func TestCatchupXtream(t *testing.T) {
 	}{
 		{"no start", archived, map[string]any{}, http.StatusBadRequest, "bad_request"},
 		{"stop before start", archived, map[string]any{"start": earlier, "stop": earlier.Add(-time.Minute)}, http.StatusBadRequest, "bad_request"},
-		{"not a programme's start", archived, map[string]any{"start": earlier.Add(time.Minute)}, http.StatusNotFound, "not_found"},
+		{"not a program's start", archived, map[string]any{"start": earlier.Add(time.Minute)}, http.StatusNotFound, "not_found"},
 		{"another stop", archived, map[string]any{"start": earlier, "stop": base}, http.StatusNotFound, "not_found"},
 		{"still on", archived, map[string]any{"start": now.Add(-30 * time.Minute).Truncate(time.Second)}, http.StatusConflict, "not_ended"},
 		{"not yet on", archived, map[string]any{"start": now.Add(30 * time.Minute).Truncate(time.Second)}, http.StatusNotFound, "not_found"},
@@ -396,4 +413,44 @@ func TestCatchupLimits(t *testing.T) {
 
 	expect(t, f.do("DELETE", "/api/v1/playback/"+tk.ID, bob, nil), http.StatusNoContent, "")
 	f.play(ann, source.Ref{Source: src, Item: "live-2"}, remuxProfile)
+}
+
+// A catch-up copy of a program whose video carries closed captions the
+// engine reads lists them as its captions track, selected when asked for,
+// as a channel's ticket does: the page shows the engine's captions only
+// for a track it lists. In video the engine
+// reads none from, chosen captions aren't copied at all.
+func TestCatchupCopyCaptions(t *testing.T) {
+	m, err := playback.ParseProbe([]byte(tracksProbe))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []*int{nil, ptrInt(0)} {
+		d, why := catchupCopy(m, PlayRequest{Raw: true, Subtitle: sub}, PlaybackLimits{})
+		if why != "" || len(d.Subtitles) != 1 {
+			t.Fatalf("subtitle %v: %q %+v", sub, why, d.Subtitles)
+		}
+		sp := d.Subtitles[0]
+		if sp.Index != 0 || sp.Action != playback.Captions || sp.Label != playback.CaptionsLabel || sp.Selected != (sub != nil) {
+			t.Errorf("subtitle %v: %+v", sub, sp)
+		}
+		f := newFixture(t, 0)
+		tj := f.svc.ticketJSON(&ticket{id: "t1", raw: true, copied: true, session: &playback.Session{}}, m, d)
+		if st := tj.Tracks.Subtitles; len(st) != 1 || st[0].Delivery != "captions" || st[0].Selected != (sub != nil) {
+			t.Errorf("subtitle %v: ticket tracks %+v", sub, st)
+		}
+	}
+	vc1 := m
+	v := *m.Video
+	v.Codec = "vc1"
+	vc1.Video = &v
+	if _, why := catchupCopy(vc1, PlayRequest{Raw: true, Subtitle: ptrInt(0)}, PlaybackLimits{}); why == "" {
+		t.Error("VC-1 captions copied")
+	}
+	d, _ := catchupCopy(vc1, PlayRequest{Raw: true}, PlaybackLimits{})
+	f := newFixture(t, 0)
+	tj := f.svc.ticketJSON(&ticket{id: "t1", raw: true, copied: true, session: &playback.Session{}}, vc1, d)
+	if st := tj.Tracks.Subtitles; len(st) != 1 || st[0].Delivery != "none" {
+		t.Errorf("VC-1 copy's captions %+v", st)
+	}
 }

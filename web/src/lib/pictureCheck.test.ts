@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { classifyPixels, isZeroYuvGreen, judgePicture, PICTURE_CHECK_MIN_ADVANCE_S, PICTURE_CHECK_SAMPLES, type PictureSample } from './pictureCheck';
 
-/** A 16x9 sample of one colour, or of colours from at(i). */
+/** A 16x9 sample of one color, or of colors from at(i). */
 function pixels(at: (i: number) => [number, number, number, number]): Uint8ClampedArray {
   const px = new Uint8ClampedArray(16 * 9 * 4);
   for (let i = 0; i < 16 * 9; i++) px.set(at(i), i * 4);
@@ -10,9 +10,9 @@ function pixels(at: (i: number) => [number, number, number, number]): Uint8Clamp
 const solid = (r: number, g: number, b: number, a = 255) => pixels(() => [r, g, b, a]);
 
 describe('the picture check', () => {
-  it('tells a solid colour, a picture and a readback that read nothing', () => {
+  it('tells a solid color, a picture and a readback that read nothing', () => {
     expect(classifyPixels(solid(0, 135, 0))).toEqual({ kind: 'uniform', rgb: [0, 135, 0] });
-    // Compression noise is still one colour.
+    // Compression noise is still one color.
     expect(classifyPixels(pixels((i) => [i % 2 ? 4 : 0, 130 + (i % 5), 2, 255]))).toMatchObject({ kind: 'uniform' });
     // A gradient or any detail is a picture.
     expect(classifyPixels(pixels((i) => [i, 255 - i, 40, 255]))).toEqual({ kind: 'picture' });
@@ -39,7 +39,7 @@ describe('the picture check', () => {
     expect(judgePicture(all(green), 2.4)).toEqual({ verdict: 'failed', reason: 'the picture stayed solid green (an empty decode)' });
   });
 
-  it('passes one that stays black or another solid colour: a broadcast can open on black or a slate', () => {
+  it('passes one that stays black or another solid color: a broadcast can open on black or a slate', () => {
     expect(judgePicture(all(black), 2.4)).toEqual({ verdict: 'ok' });
     expect(judgePicture(all({ kind: 'uniform', rgb: [16, 16, 200] }), 2.4)).toEqual({ verdict: 'ok' });
   });

@@ -433,7 +433,7 @@ describe('PlaybackController, new player', () => {
     await c.stop();
   });
 
-  /** A 16x9 RGBA sample of one colour, or with detail. */
+  /** A 16x9 RGBA sample of one color, or with detail. */
   const solidSample = (rgb: [number, number, number]) => {
     const px = new Uint8ClampedArray(16 * 9 * 4);
     for (let i = 0; i < 16 * 9; i++) px.set([...rgb, 255], i * 4);
@@ -765,6 +765,12 @@ describe('PlaybackController, new player', () => {
 describe('PlaybackController, new player on a film', () => {
   const FILE = (id: string) => `/api/v1/playback/${id}/file?exp=9&sig=f`;
   const VTT = 'WEBVTT\n\n00:01:00.000 --> 00:01:02.000\nHello\n\n00:01:05.000 --> 00:01:06.000\n<i>there</i>\n\n';
+  const PICTURE = {
+    x: 100, y: 900, width: 400, height: 60, canvas_width: 1920, canvas_height: 1080, aspect: 16 / 9,
+    src: 'data:image/png;base64,iVBORw0KGgo=',
+  };
+  const PICTURE_VTT = `WEBVTT\n\n00:01:00.000 --> 00:01:02.000\n${JSON.stringify(PICTURE)}\n\n` +
+    '00:01:03.000 --> 00:01:04.000\n{"not": "a picture"}\n\n';
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -789,10 +795,10 @@ describe('PlaybackController, new player on a film', () => {
     } = {},
   ) {
     let n = 0;
-    const posts: { raw?: boolean; start_ms?: number; audio?: number }[] = [];
+    const posts: { raw?: boolean; start_ms?: number; audio?: number; subtitle?: number }[] = [];
     const f = routedFetch({
       'POST /api/v1/playback': (c) => {
-        const body = c.body as { raw?: boolean; start_ms?: number; audio?: number };
+        const body = c.body as { raw?: boolean; start_ms?: number; audio?: number; subtitle?: number };
         posts.push(body);
         const id = 't' + ++n;
         const raw = body.raw && !opts.refuse;
@@ -808,7 +814,12 @@ describe('PlaybackController, new player on a film', () => {
                 { index: 1, label: 'English', codec: 'truehd', selected: body.audio === undefined || body.audio === 1 },
                 { index: 2, label: 'French', codec: 'ac3', selected: body.audio === 2 },
               ],
-              subtitles: [{ index: 3, label: 'English', delivery: 'webvtt', url: `/api/v1/playback/${id}/text3.vtt?exp=9&sig=v` }],
+              subtitles: [
+                { index: 3, label: 'English', delivery: 'webvtt', url: `/api/v1/playback/${id}/text3.vtt?exp=9&sig=v` },
+                raw
+                  ? { index: 4, label: 'English (PGS)', delivery: 'picture', url: `/api/v1/playback/${id}/picture4.vtt?exp=9&sig=w`, selected: body.subtitle === 4 }
+                  : { index: 4, label: 'English (PGS)', delivery: 'burn-in', selected: body.subtitle === 4 },
+              ],
             },
             ...(raw ? { raw_url: FILE(id), probe_url: `/api/v1/playback/${id}/probe?exp=9&sig=p` } : {}),
           }),
@@ -816,7 +827,8 @@ describe('PlaybackController, new player on a film', () => {
       },
       'POST /api/v1/playback/*': () => noContent(),
       'DELETE /api/v1/playback/*': (c) => (opts.onStop ? opts.onStop(c.url) : noContent()),
-      'GET /api/v1/playback/*': () => new Response(VTT, { status: 200, headers: { 'Content-Type': 'text/vtt' } }),
+      'GET /api/v1/playback/*': (c) =>
+        new Response(c.url.includes('/picture4.vtt') ? PICTURE_VTT : VTT, { status: 200, headers: { 'Content-Type': 'text/vtt' } }),
     });
     const engine = opts.engine === undefined ? new FakeEngine() : opts.engine;
     const surface = document.createElement('div');
@@ -1028,7 +1040,8 @@ describe('PlaybackController, new player on a film', () => {
     expect(c.state.subtitleText).toBe('Hello');
     engine.time(65.5);
     vi.advanceTimersByTime(FILE_TICK_MS);
-    expect(c.state.subtitleText).toBe('<i>there</i>');
+    // A WebVTT cue's markup is read here: the page draws the text as it is (closed captions are never WebVTT).
+    expect(c.state.subtitleText).toBe('there');
     engine.time(70);
     vi.advanceTimersByTime(FILE_TICK_MS);
     expect(c.state.subtitleText).toBe('');
@@ -1046,6 +1059,45 @@ describe('PlaybackController, new player on a film', () => {
     await c.stop();
   });
 
+  it('draws a picture subtitle cue by cue, switches subtitles in place, and burns it in when it falls back', async () => {
+    const { c, engine, f, posts } = setup({ subtitle: 4, startMs: 55_000 });
+    await c.start();
+    expect(posts[0]).toMatchObject({ raw: true, subtitle: 4 });
+    expect(c.state.mode).toBe('webgpu');
+    const reads = (name: string) => f.calls.filter((x) => x.method === 'GET' && x.url.includes(name));
+    await vi.waitFor(() => expect(reads('/picture4.vtt')).toHaveLength(1));
+    expect(reads('/picture4.vtt')[0]!.url).toBe('/api/v1/playback/t1/picture4.vtt?exp=9&sig=w&from=55000');
+    engine.time(60.5);
+    await vi.advanceTimersByTimeAsync(FILE_TICK_MS);
+    expect(c.state.subtitlePicture).toEqual(PICTURE);
+    expect(c.state.subtitleText).toBe('');
+    // A cue that isn't a picture is left out.
+    engine.time(63.5);
+    vi.advanceTimersByTime(FILE_TICK_MS);
+    expect(c.state.subtitlePicture).toBeNull();
+    expect(c.state.subtitleText).toBe('');
+    // The text track, and back: no new ticket.
+    c.setSubtitle(3);
+    await vi.waitFor(() => expect(reads('/text3.vtt')).toHaveLength(1));
+    engine.time(60.5);
+    await vi.advanceTimersByTimeAsync(FILE_TICK_MS);
+    expect(c.state.subtitleText).toBe('Hello');
+    expect(c.state.subtitlePicture).toBeNull();
+    c.setSubtitle(4);
+    await vi.waitFor(() => expect(reads('/picture4.vtt')).toHaveLength(2));
+    await vi.advanceTimersByTimeAsync(FILE_TICK_MS);
+    expect(c.state.subtitlePicture).toEqual(PICTURE);
+    expect(c.state.subtitleText).toBe('');
+    expect(posts).toHaveLength(1);
+    // The usual player burns it in, from a ticket asked for it.
+    engine.status('failed', 'decode error');
+    await vi.waitFor(() => expect(c.state.ticket?.id).toBe('t2'));
+    expect(posts[1]).toMatchObject({ subtitle: 4 });
+    expect(posts[1]!.raw).toBeUndefined();
+    expect(c.state.subtitlePicture).toBeNull();
+    await c.stop();
+  });
+
   it('sends what its decode keeps up with here, and nothing where nothing limits it', async () => {
     const limited = setup({ rawLimit: { max_pixel_rate: 1920 * 1080 * 60 } });
     await limited.c.start();
@@ -1056,6 +1108,45 @@ describe('PlaybackController, new player on a film', () => {
     await free.c.start();
     expect(free.posts[0]).not.toHaveProperty('raw_limit');
     await free.c.stop();
+  });
+
+  it('sends the audio past the table it decodes here (HE-AAC), and none from a build that tells none', async () => {
+    const heAAC = new FakeEngine();
+    const rawAudio = vi.fn(async () => ['he-aac']);
+    Object.assign(heAAC, { rawAudio });
+    const decodes = setup({ engine: heAAC, item: 'src:he' });
+    await decodes.c.start();
+    expect(decodes.posts[0]).toMatchObject({ raw: true, raw_audio: ['he-aac'] });
+    await decodes.c.stop();
+    // A build without rawAudio, or one whose probe fails: nothing, and the server keeps HE-AAC off it.
+    const older = setup({ item: 'src:he2' });
+    await older.c.start();
+    expect(older.posts[0]).toMatchObject({ raw: true });
+    expect(older.posts[0]).not.toHaveProperty('raw_audio');
+    await older.c.stop();
+    const failing = new FakeEngine();
+    Object.assign(failing, { rawAudio: vi.fn(async () => Promise.reject(new Error('probe'))) });
+    const failed = setup({ engine: failing, item: 'src:he3' });
+    await failed.c.start();
+    expect(failed.posts[0]).not.toHaveProperty('raw_audio');
+    await failed.c.stop();
+  });
+
+  it('asks without raw_audio when the engine never says what it decodes, rather than waiting on it', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const stalled = new FakeEngine();
+      Object.assign(stalled, { rawAudio: vi.fn(() => new Promise<string[]>(() => {})) });
+      const s = setup({ engine: stalled, item: 'src:he4' });
+      const started = s.c.start();
+      await vi.advanceTimersByTimeAsync(3000);
+      await started;
+      expect(s.posts[0]).toMatchObject({ raw: true });
+      expect(s.posts[0]).not.toHaveProperty('raw_audio');
+      await s.c.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("sends low data mode's cap with what its decode keeps up with, so a file over it isn't decoded here", async () => {

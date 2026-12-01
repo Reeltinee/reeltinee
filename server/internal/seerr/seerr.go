@@ -408,14 +408,11 @@ func (c *Client) call(ctx context.Context, m Member, method, path string, body, 
 	}
 	req.Header.Set("X-Api-Key", tok)
 	req.Header.Set("X-Reeltinee-User-Subject", m.Subject)
-	req.Header.Set("X-Klieg-User-Subject", m.Subject) // the name before the rename; remove after 0.30
 	if m.Email != "" {
 		req.Header.Set("X-Reeltinee-User-Email", m.Email)
-		req.Header.Set("X-Klieg-User-Email", m.Email) // the name before the rename; remove after 0.30
 	}
 	if m.Username != "" {
 		req.Header.Set("X-Reeltinee-User-Name", m.Username)
-		req.Header.Set("X-Klieg-User-Name", m.Username) // the name before the rename; remove after 0.30
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {

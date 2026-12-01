@@ -39,6 +39,50 @@ afterEach(() => {
 });
 
 describe('Search', () => {
+  it('says it is still searching while a source is slow, then shows what the source found', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const film: Item = { ref: 'aio:bladerunner', kind: 'movie', title: 'Blade Runner', year: 1982, source };
+      let call = 0;
+      const fetch = vi.fn(async (_input: RequestInfo | URL) => {
+        call++;
+        return call === 1 ? json(200, { items: [], incomplete: true }) : json(200, { items: [film] });
+      });
+      vi.stubGlobal('fetch', fetch);
+      render(<Search query={new URLSearchParams('q=blade runner')} />);
+      // Not "No results" while a source is still searching.
+      await screen.findByText('Still searching…');
+      expect(screen.queryByText(/No results/)).toBeNull();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3500);
+      });
+      await screen.findByRole('link', { name: /Blade Runner/ });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(screen.queryByText('Still searching…')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gives up asking after a few tries and says nothing was found', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const fetch = vi.fn(async (_input: RequestInfo | URL) => json(200, { items: [], incomplete: true }));
+      vi.stubGlobal('fetch', fetch);
+      render(<Search query={new URLSearchParams('q=nothing')} />);
+      await screen.findByText('Still searching…');
+      for (let i = 0; i < 4; i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3500);
+        });
+      }
+      expect(fetch).toHaveBeenCalledTimes(4);
+      await screen.findByText(/No results found/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('leaves out channels the person has hidden', async () => {
     await givePrefs({ hidden_channels: ['src:c7'] });
     try {
@@ -88,7 +132,7 @@ describe('Search', () => {
     expect(channelOrder()).toEqual(['src:c101', 'src:c7']);
   });
 
-  it('leaves out a programme that has ended', async () => {
+  it('leaves out a program that has ended', async () => {
     const now = Date.now();
     stubSearch([
       {
@@ -148,7 +192,7 @@ describe('Search', () => {
       now: { start: iso(start), stop: iso(stop), title },
     });
 
-    it('refetches after the programme on now ends and shows the next one', async () => {
+    it('refetches after the program on now ends and shows the next one', async () => {
       const fetch = stubSearchSeq(
         [channel('Old Show', T0 - 15 * MINUTE, T0 + MINUTE)],
         [channel('New Show', T0 + MINUTE, T0 + 60 * MINUTE)],
@@ -164,7 +208,7 @@ describe('Search', () => {
       expect(screen.queryByText('Old Show')).toBeNull();
     });
 
-    it('does not refetch again while the server keeps returning the same ended programme', async () => {
+    it('does not refetch again while the server keeps returning the same ended program', async () => {
       const fetch = stubSearchSeq([channel('Ended', T0 - 15 * MINUTE, T0 + MINUTE)]);
       render(<Search query={new URLSearchParams('q=bake')} />);
       await settle();
@@ -177,7 +221,7 @@ describe('Search', () => {
       expect(fetch).toHaveBeenCalledTimes(2);
     });
 
-    it('does not refetch when there is no live programme', async () => {
+    it('does not refetch when there is no live program', async () => {
       const fetch = stubSearch([{ ref: 'src:m1', kind: 'movie', title: 'A Movie', source }]);
       render(<Search query={new URLSearchParams('q=bake&kinds=movie')} />);
       await settle();

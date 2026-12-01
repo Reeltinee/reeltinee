@@ -1,5 +1,5 @@
-// The app's line icons, drawn in currentColor so a link's colour (and its
-// active state) colours its icon.
+// The app's line icons, drawn in currentColor so a link's color (and its
+// active state) colors its icon.
 
 import type { ComponentChildren } from 'preact';
 

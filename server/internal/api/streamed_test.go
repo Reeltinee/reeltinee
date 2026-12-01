@@ -172,7 +172,7 @@ func streamedOnes(tk Ticket) []MediaVersion {
 }
 
 // An owned film's ticket lists AIOStreams's streams of it, matched by its
-// exact IMDb ID, after every owned version, at most maxStreamed, labelled
+// exact IMDb ID, after every owned version, at most maxStreamed, labeled
 // streamed; Reeltinee chooses an owned version, even one to convert, while
 // any may play.
 func TestStreamedVersions(t *testing.T) {

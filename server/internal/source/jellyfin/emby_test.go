@@ -469,11 +469,22 @@ func TestEmbyReportProgress(t *testing.T) {
 	// Without user data only the position is sent.
 	f.reset()
 	f.noData = true
+	pinLastPlayed(t)
 	if err := s.ReportProgress(ctx, viewer, eMovie, source.Position{At: -time.Second}); err != nil {
 		t.Fatal(err)
 	}
-	if f.bodies[1] != `{"PlaybackPositionTicks":0}` {
+	if f.bodies[1] != `{"LastPlayedDate":"2026-11-29T04:00:00Z","PlaybackPositionTicks":0}` {
 		t.Errorf("body %s", f.bodies[1])
+	}
+	// An idle write (a paused player's) leaves LastPlayedDate as Emby has
+	// it.
+	f.reset()
+	f.noData = true
+	if err := s.ReportProgress(ctx, viewer, eMovie, source.Position{At: time.Second, Idle: true}); err != nil {
+		t.Fatal(err)
+	}
+	if f.bodies[1] != `{"PlaybackPositionTicks":10000000}` {
+		t.Errorf("idle body %s", f.bodies[1])
 	}
 
 	// Past 95%, or when played, the item is marked played; nothing else.

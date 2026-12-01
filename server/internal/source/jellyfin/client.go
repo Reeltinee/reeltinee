@@ -84,12 +84,12 @@ const (
 type flavor struct {
 	name string // the source kind, and the prefix of errors: "jellyfin"
 	// path places the user and item for an operation. item is already
-	// validated and normalised; user is a validated user ID.
+	// validated and normalized; user is a validated user ID.
 	path func(ep endpoint, user, item string) (string, url.Values)
 	// id checks a user or item ID and returns it in the form paths use.
 	id func(string) (string, bool)
 	// progress writes the viewer's place in an item: played, or at ticks.
-	progress func(ctx context.Context, c *client, v source.Viewer, item string, played bool, at int64) error
+	progress func(ctx context.Context, c *client, v source.Viewer, item string, played bool, at int64, idle bool) error
 	// segments reads where an item's intro, recap and credits are.
 	segments func(ctx context.Context, c *client, v source.Viewer, item string) ([]source.Segment, error)
 	// tokenHeader, if set, carries the key too, beside Authorization.
@@ -130,7 +130,7 @@ var jellyfinFlavor = flavor{
 		case epFavorite:
 			return "/UserFavoriteItems/" + item, q
 		case epStream:
-			// Authorised by the key in the header; the user was checked
+			// Authorized by the key in the header; the user was checked
 			// by PlaybackInfo just before.
 			return "/Videos/" + item + "/stream", url.Values{}
 		case epSegments:
@@ -239,6 +239,13 @@ func (c *client) call(ctx context.Context, method string, ep endpoint, v source.
 	for k, vs := range extra {
 		q[k] = vs
 	}
+	return c.do(ctx, method, path, q, body, out)
+}
+
+// do makes one request to path on the server with Reeltinee's key. call is
+// the way for anything a viewer sees; do alone is for the few admin calls
+// that act for no viewer (the SSO plugin's lookup, sso.go).
+func (c *client) do(ctx context.Context, method, path string, q url.Values, body, out any) error {
 	u := c.base + path
 	if len(q) > 0 {
 		u += "?" + q.Encode()

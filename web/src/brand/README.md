@@ -6,12 +6,16 @@ The web app's look comes from the brand that reeltinee-ios keeps in `Branding/`
 | File | What it is |
 |---|---|
 | `reeltinee.json` | The design tokens, a byte-for-byte copy of reeltinee-ios `Branding/tokens/reeltinee.json`. Never edit it here. |
-| `tokens.css` | CSS variables (`--rt-*`) generated from it by `node scripts/brand-tokens.mjs`. `index.css` maps Tailwind's colour names onto them. |
+| `tokens.css` | CSS variables (`--rt-*`) generated from it by `node scripts/brand-tokens.mjs`. `index.css` maps Tailwind's color names onto them. |
 | `theme.ts` | The name people see (`APP_NAME`), the tagline, and the two themes (Mid-Century Modern by default, Sunset Matinee), chosen per device in Settings, Appearance. |
 
 The artwork in `public/brand/` (the wordmarks, the drive-in scenery) and the
 icons in `public/icons/` come from the same `Branding/` directory, unchanged
-apart from resizing the icons.
+apart from resizing the icons: the wordmarks from `Branding/assets/logos/`
+(`*-small.svg` for the bars, the full one for sign-in), the icons from
+`Branding/assets/icons/ios-mid-century.png` (16 and 32 px from
+`ios-mid-century-small.png`). `src/brand/launchArt.ts`'s `R_BULBS` is the full
+set in `Shared/MarqueeGeometry.generated.swift`.
 
 ## Keeping the tokens in sync
 
@@ -33,5 +37,5 @@ disagree, so a copy without the regenerated CSS can't merge.
 Barlow Condensed (display) and DM Sans (interface), both SIL OFL 1.1, come
 from the `@fontsource/*` packages and are bundled into the build, so the
 server serves them itself (`font-src 'self'`); nothing loads from a CDN. Their
-licences are `public/licenses/`, linked from Settings, Appearance. Lobster
+licenses are `public/licenses/`, linked from Settings, Appearance. Lobster
 Two appears only inside the wordmark artwork, never as live text.

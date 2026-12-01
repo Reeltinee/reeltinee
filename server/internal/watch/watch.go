@@ -75,8 +75,8 @@ func (s *Store) Put(ctx context.Context, userID string, ref source.Ref, p source
 			position_ms = excluded.position_ms,
 			duration_ms = excluded.duration_ms,
 			played      = excluded.played,
-			updated_at  = excluded.updated_at`,
-		userID, ref.Source, ref.Item, positionMs, durationMs, played, s.now().Unix())
+			updated_at  = CASE WHEN ? THEN watch_state.updated_at ELSE excluded.updated_at END`,
+		userID, ref.Source, ref.Item, positionMs, durationMs, played, s.now().Unix(), p.Idle)
 	return err
 }
 

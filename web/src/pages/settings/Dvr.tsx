@@ -55,8 +55,8 @@ export function DvrSection({ client = api }: { client?: Client }) {
 const NUMBERS: { key: Key; label: string; hint: string}[] = [
   { key: 'retention_days', label: 'Delete recordings after', hint: 'Days after a recording finishes; 0 keeps them until someone deletes them.' },
   { key: 'retention_gb', label: 'Keep recordings under', hint: 'Gigabytes; past it the oldest are deleted first. 0 for no cap.' },
-  { key: 'padding_before_min', label: 'Start early by', hint: 'Minutes recorded before a programme starts.' },
-  { key: 'padding_after_min', label: 'End late by', hint: 'Minutes recorded after a programme ends.' },
+  { key: 'padding_before_min', label: 'Start early by', hint: 'Minutes recorded before a program starts.' },
+  { key: 'padding_after_min', label: 'End late by', hint: 'Minutes recorded after a program ends.' },
   { key: 'max_concurrent', label: 'Recordings at once', hint: "Per source; 0 for its stream limit less one, kept for live TV." },
   { key: 'quota_recordings', label: 'Scheduled recordings per person', hint: '0 for no limit. Admins have none.' },
   { key: 'quota_gb', label: 'Space per person', hint: "Gigabytes of a person's finished recordings; 0 for no limit." },
@@ -159,7 +159,7 @@ function DvrForm({ initial, client }: { initial: DVRSettingsState; client: Clien
             'Shared: everyone who can see the channel. Private: whoever recorded it, and admins.',
             select('visibility', [['shared', 'Shared'], ['private', 'Private'], ['per_recording', 'Chosen per recording']]),
           )}
-          {row('series', 'Series recordings', 'Record every airing of a programme on a channel.', toggle('series'))}
+          {row('series', 'Series recordings', 'Record every airing of a program on a channel.', toggle('series'))}
           {row(
             'commercial_skip',
             'Commercials',

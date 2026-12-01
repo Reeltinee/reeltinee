@@ -302,7 +302,7 @@ type Programme struct {
 	Description string    `json:"description,omitempty"`
 	Categories  []string  `json:"categories,omitempty"`
 	Catchup     bool      `json:"catchup,omitempty"`
-	// Image is the programme's artwork (its guide icon, or the poster of
+	// Image is the program's artwork (its guide icon, or the poster of
 	// the film or series it matches) and Backdrop wide artwork (the
 	// match's backdrop), both image API paths, absent when there is none:
 	// a client then shows the channel's image. See liveart.go.
@@ -313,7 +313,7 @@ type Programme struct {
 	Recording *ProgrammeRecording `json:"recording,omitempty"`
 }
 
-// programmeJSON describes p, a programme on a channel of v's.
+// programmeJSON describes p, a program on a channel of v's.
 func (s *Service) programmeJSON(a *access, v visible, p source.Programme) Programme {
 	out := Programme{Start: p.Start.UTC(), Stop: p.Stop.UTC(), Title: p.Title, Subtitle: p.Subtitle,
 		Description: p.Description, Categories: p.Categories}
@@ -325,7 +325,7 @@ func (s *Service) programmeJSON(a *access, v visible, p source.Programme) Progra
 type GuideChannel struct {
 	Channel    Item        `json:"channel"`
 	Programmes []Programme `json:"programmes"`
-	// Recordable: the caller may record this channel's programmes
+	// Recordable: the caller may record this channel's programs
 	// (POST /api/v1/recordings).
 	Recordable bool `json:"recordable,omitempty"`
 }

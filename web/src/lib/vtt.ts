@@ -27,8 +27,40 @@ export function parseVtt(text: string): Cue[] {
   const lines = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n');
   if (!lines[0]?.startsWith('WEBVTT')) return [];
   const complete = text.endsWith('\n\n') || text.endsWith('\r\n\r\n');
+  return parseBlocks(lines, 1, complete);
+}
+
+/**
+ * The cues of a growing WebVTT file that are complete past offset from
+ * (0 for the whole file), and the offset to read on from next time: for a
+ * file read as it grows, so each read parses only what is new, not the
+ * file again (a picture subtitle's cues are images, megabytes in all).
+ */
+export function parseVttFrom(text: string, from = 0): { cues: Cue[]; next: number } {
+  // The end of the last complete block: just after the last blank line,
+  // looked for only in what is new since from (a blank line may straddle
+  // it), never the whole file again: a lastIndexOf that finds nothing
+  // (CRLF in an LF file) would read every megabyte before it.
+  const end = Math.max(lastEnd(text, '\n\n', from), lastEnd(text, '\r\n\r\n', from));
+  if (end <= from) return { cues: [], next: from };
+  const lines = text.slice(from, end).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n');
+  if (from === 0) {
+    if (!lines[0]?.startsWith('WEBVTT')) return { cues: [], next: 0 };
+    return { cues: parseBlocks(lines, 1, true), next: end };
+  }
+  return { cues: parseBlocks(lines, 0, true), next: end };
+}
+
+/** Just after the last sep in text that ends past from, or -1; reads only from just before from on. */
+function lastEnd(text: string, sep: string, from: number): number {
+  let end = -1;
+  for (let i = text.indexOf(sep, Math.max(0, from - sep.length + 1)); i >= 0; i = text.indexOf(sep, i + 1)) end = i + sep.length;
+  return end;
+}
+
+/** The cues of lines from line i on; the last block counts only if complete. */
+function parseBlocks(lines: string[], i: number, complete: boolean): Cue[] {
   const cues: Cue[] = [];
-  let i = 1;
   while (i < lines.length) {
     // One block: up to the next blank line.
     const start = i;
@@ -44,6 +76,39 @@ export function parseVtt(text: string): Cue[] {
     if (cue.end > cue.start && cue.text !== '') cues.push(cue);
   }
   return cues;
+}
+
+/**
+ * A picture subtitle's cue (server/README.md, delivery "picture"): src, a
+ * PNG, drawn at x, y (width by height) on a canvas_width by canvas_height
+ * canvas that covers the video's picture, whose display aspect is aspect.
+ */
+export interface PictureCue {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  canvas_width: number;
+  canvas_height: number;
+  aspect: number;
+  src: string;
+}
+
+/** A picture subtitle cue's text read, or null if it isn't one. */
+export function pictureCue(text: string): PictureCue | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof v !== 'object' || v === null) return null;
+  const c = v as Record<string, unknown>;
+  const nums = ['x', 'y', 'width', 'height', 'canvas_width', 'canvas_height', 'aspect'] as const;
+  if (!nums.every((k) => typeof c[k] === 'number' && Number.isFinite(c[k]))) return null;
+  if (typeof c.src !== 'string' || !c.src.startsWith('data:image/png;base64,')) return null;
+  if ((c.canvas_width as number) <= 0 || (c.canvas_height as number) <= 0 || (c.aspect as number) <= 0) return null;
+  return c as unknown as PictureCue;
 }
 
 const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', nbsp: ' ', lrm: '‎', rlm: '‏' };

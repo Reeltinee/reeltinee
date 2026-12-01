@@ -82,6 +82,21 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe('Recordings, in the Guide | Recordings segment', () => {
+  it('is Live TV with Recordings selected in its Guide | Recordings segment', async () => {
+    setup([rec({ id: 'done' })]);
+    await screen.findAllByTestId('recording-row');
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Live TV');
+    const segment = screen.getByRole('navigation', { name: 'Live TV' });
+    const parts = within(segment).getAllByRole('link');
+    expect(parts.map((a) => [a.textContent, a.getAttribute('href'), a.getAttribute('aria-current')])).toEqual([
+      ['Guide', '/channels', null],
+      ['Recordings', '/recordings', 'page'],
+    ]);
+    expect(segment.parentElement!.contains(screen.getByRole('heading', { level: 1 }))).toBe(true);
+  });
+});
+
 describe('Recordings', () => {
   it('lists scheduled, then recorded, then series rules', async () => {
     setup([

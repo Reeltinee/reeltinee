@@ -188,7 +188,7 @@ func TestImageCacheExpiry(t *testing.T) {
 	w := e.get(e.adult, "/x.png")
 	// Browsers keep it only for as long as the cache will.
 	if age := maxAge(t, w); w.Code != http.StatusOK || age < 3600 || age > 3660 {
-		t.Errorf("ageing entry: %d, %v", w.Code, w.Header())
+		t.Errorf("aging entry: %d, %v", w.Code, w.Header())
 	}
 	if n := e.hits.Load(); n != 1 {
 		t.Fatalf("%d upstream requests, want 1", n)

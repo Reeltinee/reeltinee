@@ -24,6 +24,9 @@ import (
 const (
 	// homeRow bounds each home row.
 	homeRow = 20
+	// continueRowCap is how many items Continue watching shows (owner,
+	// 2026-11-29: "12 is good").
+	continueRowCap = 12
 	// progressRefs bounds the copies in progress fed to the catalog's
 	// dedup (catalog.Access.Progress).
 	progressRefs = 500
@@ -142,16 +145,14 @@ func (s *Service) progressRefs(ctx context.Context, userID string) ([]source.Ref
 // only its ref, kind and title when its source can describe it. Owned is
 // true for an item from one of the caller's media libraries
 // (source.IsLibrary: Jellyfin, Emby, Plex), false for one only streamed
-// (AIOStreams) or from IPTV. Series, SeriesTitle and Season name an
-// up_next episode's series and season.
+// (AIOStreams) or from IPTV. An episode's Series, SeriesTitle and Season
+// (on Item) name its show, in up_next and, where the source says, in
+// continue_watching.
 type HomeItem struct {
 	Item
-	PositionMs  int64   `json:"position_ms,omitempty"`
-	DurationMs  int64   `json:"duration_ms,omitempty"`
-	Owned       bool    `json:"owned"`
-	Series      string  `json:"series,omitempty"`
-	SeriesTitle string  `json:"series_title,omitempty"`
-	Season      float64 `json:"season,omitempty"`
+	PositionMs int64 `json:"position_ms,omitempty"`
+	DurationMs int64 `json:"duration_ms,omitempty"`
+	Owned      bool  `json:"owned"`
 }
 
 // HomeRow is one row of GET /api/v1/home. Because is the film or series
@@ -166,7 +167,7 @@ type HomeRow struct {
 // Home is GET /api/v1/home: continue_watching, up_next (see
 // discover.go), recordings (finished recordings the caller sees, newest
 // first; see dvr.go), favorites, recently_added, top_rated, on_now and
-// recent_channels, in that order, each present even when empty. The
+// recent_channels, then start_series, new_films and new_series, in that order, each present even when empty. The
 // "Because you watched" rows (because_you_watched, because_you_watched_2,
 // ...; see recommend.go) come after favorites, only those with something
 // in them, then the sources' shelves (shelf_<source>_<shelf>; see
@@ -186,12 +187,13 @@ func (s *Service) home(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	// The rows don't depend on each other, and some ask the sources.
-	var cont, upNext, recs, favs, top, recent, onNow, recentCh []HomeItem
+	var cont, upNext, recs, favs, top, recent, newFilms, newSeries, start, onNow, recentCh []HomeItem
 	rows := []struct {
 		items *[]HomeItem
 		build func(context.Context, *access) ([]HomeItem, error)
 	}{{&cont, s.continueRow}, {&upNext, s.upNextRow}, {&recs, s.recordingsRow}, {&favs, s.favoritesRow}, {&top, s.topRatedRow},
-		{&recent, s.recentRow}, {&onNow, s.onNowRow}, {&recentCh, s.recentChannelsRow}}
+		{&recent, s.recentRow}, {&newFilms, s.newFilmsRow}, {&newSeries, s.newSeriesRow}, {&start, s.startSeriesRow},
+		{&onNow, s.onNowRow}, {&recentCh, s.recentChannelsRow}}
 	errs := make([]error, len(rows)+2)
 	var because, shelves []HomeRow
 	var pick, soon HomeRow
@@ -214,8 +216,9 @@ func (s *Service) home(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	start = notStarted(start, cont, upNext)
 	var rated []*Item
-	for _, row := range [][]HomeItem{cont, favs, top, recent, pick.Items} {
+	for _, row := range [][]HomeItem{cont, favs, top, recent, newFilms, newSeries, start, pick.Items} {
 		for i := range row {
 			rated = append(rated, &row[i].Item)
 		}
@@ -242,9 +245,12 @@ func (s *Service) home(w http.ResponseWriter, r *http.Request) {
 	}
 	out = append(out,
 		HomeRow{ID: "recently_added", Title: "Recently added", Items: recent},
-		HomeRow{ID: "top_rated", Title: "Top rated", Items: top},
+		HomeRow{ID: "top_rated", Title: "Top rated you haven't seen", Items: top},
 		HomeRow{ID: "on_now", Title: "On now", Items: onNow},
 		HomeRow{ID: "recent_channels", Title: "Recently watched", Items: recentCh},
+		HomeRow{ID: "start_series", Title: "Start a series", Items: start},
+		HomeRow{ID: "new_films", Title: "New films", Items: newFilms},
+		HomeRow{ID: "new_series", Title: "New episodes", Items: newSeries},
 	)
 	for _, row := range out {
 		for i := range row.Items {
@@ -365,7 +371,7 @@ func (s *Service) continueRow(ctx context.Context, a *access) ([]HomeItem, error
 	for i, e := range es {
 		refs[i] = e.Ref
 	}
-	items, at, err := s.resolveRow(ctx, a, refs, homeRow, nil)
+	items, at, err := s.resolveRow(ctx, a, refs, continueRowCap, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -509,21 +515,111 @@ func (s *Service) recentRow(ctx context.Context, a *access) ([]HomeItem, error) 
 	return out, nil
 }
 
-// topRatedRow is the best-rated films in the catalog.
+// topRatedRow is the best-rated films in the catalog the viewer hasn't
+// started or finished ("Top rated you haven't seen").
 func (s *Service) topRatedRow(ctx context.Context, a *access) ([]HomeItem, error) {
-	p, err := s.cat.List(ctx, source.KindMovie, catalog.ListOptions{Access: a.catalog, Sort: catalog.SortRating, Limit: homeRow})
+	mine, err := s.watchedRefs(ctx, a, true)
 	if err != nil {
 		return nil, err
 	}
+	p, err := s.cat.List(ctx, source.KindMovie, catalog.ListOptions{Access: a.catalog, Sort: catalog.SortRating, Limit: homeRow, Exclude: mine})
+	if err != nil {
+		return nil, err
+	}
+	return ratedOnly(s.entriesJSON(a, p.Items)), nil
+}
+
+// ratedOnly is items up to the first unrated one: unrated titles sort
+// last, and they aren't "top rated" or "best rated".
+func ratedOnly(items []Item) []HomeItem {
 	out := []HomeItem{}
-	for _, it := range s.entriesJSON(a, p.Items) {
+	for _, it := range items {
 		if it.Rating == 0 {
-			// Unrated films sort last; they aren't "top rated".
 			break
 		}
 		out = append(out, HomeItem{Item: it})
 	}
-	return out, nil
+	return out
+}
+
+// newFilmsRow is the newest films in the catalog: recently_added's films.
+func (s *Service) newFilmsRow(ctx context.Context, a *access) ([]HomeItem, error) {
+	return s.newestRow(ctx, a, source.KindMovie)
+}
+
+// newSeriesRow is the newest series in the catalog: recently_added's
+// series, which Home calls New episodes.
+func (s *Service) newSeriesRow(ctx context.Context, a *access) ([]HomeItem, error) {
+	return s.newestRow(ctx, a, source.KindSeries)
+}
+
+func (s *Service) newestRow(ctx context.Context, a *access, kind source.ItemKind) ([]HomeItem, error) {
+	p, err := s.cat.List(ctx, kind, catalog.ListOptions{Access: a.catalog, Sort: catalog.SortAdded, Limit: homeRow})
+	if err != nil {
+		return nil, err
+	}
+	return homeItems(s.entriesJSON(a, p.Items)), nil
+}
+
+// startSeriesRow is series to start ("Start a series"):
+// series from the viewer's media libraries (source.IsLibrary; with none,
+// from everything the index lists), best rated first, rated only, less
+// those they have finished or, as far as their history says, started.
+// Home then drops the series of continue_watching and up_next too (see
+// notStarted), so it asks for more than a row's worth.
+func (s *Service) startSeriesRow(ctx context.Context, a *access) ([]HomeItem, error) {
+	acc := a.catalog
+	if owned := a.ownedSources(); len(owned) > 0 {
+		acc.Scopes = nil
+		for _, sc := range a.catalog.Scopes {
+			if slices.Contains(owned, sc.SourceID) {
+				acc.Scopes = append(acc.Scopes, sc)
+			}
+		}
+	}
+	mine, err := s.watchedRefs(ctx, a, true)
+	if err != nil {
+		return nil, err
+	}
+	plays, err := s.recentPlays(ctx, a)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range plays {
+		if p.series != "" {
+			mine = append(mine, source.Ref{Source: p.ref.Source, Item: p.series})
+		}
+	}
+	p, err := s.cat.List(ctx, source.KindSeries, catalog.ListOptions{Access: acc, Sort: catalog.SortRating, Limit: 2 * homeRow, Exclude: mine})
+	if err != nil {
+		return nil, err
+	}
+	return ratedOnly(s.entriesJSON(a, p.Items)), nil
+}
+
+// notStarted is start less the series an item of cont or upNext is of,
+// at most a row's worth.
+func notStarted(start []HomeItem, cont, upNext []HomeItem) []HomeItem {
+	begun := map[string]bool{}
+	for _, it := range slices.Concat(cont, upNext) {
+		if it.Series != "" {
+			begun[it.Series] = true
+		}
+		if it.Kind == string(source.KindSeries) {
+			begun[it.Ref] = true
+		}
+	}
+	out := []HomeItem{}
+	for _, it := range start {
+		if len(out) == homeRow {
+			break
+		}
+		if begun[it.Ref] || slices.ContainsFunc(it.AlsoIn, func(c Copy) bool { return begun[c.Ref] }) {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
 }
 
 // sortedSources are the visible sources in position order.

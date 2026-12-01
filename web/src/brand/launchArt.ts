@@ -1,5 +1,5 @@
 // The launch scene's logo geometry, copied from reeltinee-ios Branding/ so the web draws the same lockup: the marquee R (tools/brand.py
-// R_PATH and R_BULBS), the cut-out "eeltinee" script and swoosh
+// R_PATH; the bulbs are the full set from Shared/MarqueeGeometry.generated.swift, computed by Branding/tools/marquee.py), the cut-out "eeltinee" script and swoosh
 // (assets/launch/script-*.svg, swoosh-*.svg) on the wordmark's 754x245
 // canvas, and the kit's starburst (kit/artwork/starburst.svg, 120 box).
 // One R: the marquee R is the R of "Reeltinee".
@@ -8,7 +8,7 @@ export const LOCKUP_W = 754;
 export const LOCKUP_H = 245;
 
 export const R_PATH = "M52 20 H142 C192 20 214 48 205 84 C200 108 183 125 159 135 L207 205 H150 L109 143 H91 L74 205 H22 L66 62 H39 Z M105 61 L93 105 H129 C146 105 157 96 160 82 C163 69 154 61 138 61 Z";
-export const R_BULBS: [number, number][] = [[65, 41], [94, 41], [123, 41], [151, 42], [177, 55], [183, 80], [169, 105], [144, 122], [111, 123], [76, 83], [68, 111], [59, 141], [50, 171], [42, 190], [139, 152], [155, 175], [170, 191]];
+export const R_BULBS: [number, number][] = [[73, 40.5], [97.757, 40.5], [122.513, 40.5], [147.178, 41.87], [170.183, 49.07], [182.918, 68.402], [179.067, 92.292], [163.583, 111.349], [142, 123], [117.248, 123.476], [92.496, 123.952], [83.223, 61.697], [78.653, 85.965], [71.656, 109.712], [64.659, 133.459], [57.662, 157.207], [50.665, 180.954], [139.303, 144.888], [153.91, 164.876], [168.516, 184.864]];
 
 export const SCRIPT_TRANSFORM = "translate(213 179) scale(0.179 -0.179)";
 export const SCRIPT_PATHS: { t: string; d: string }[] = [

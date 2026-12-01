@@ -28,6 +28,7 @@ func (s *Service) Register(api *httpapi.Server) {
 	api.HandleFunc("GET /api/v1/auth/oidc/callback", s.oidcCallback)
 	api.HandleFunc("POST /api/v1/auth/pair/start", s.pairStartHandler)
 	api.HandleFunc("POST /api/v1/auth/pair/poll", s.pairPoll)
+	api.HandleFunc("POST /api/v1/auth/pair/cancel", s.pairCancel)
 	api.Handle("POST /api/v1/auth/pair/lookup", s.RequireUser(http.HandlerFunc(s.pairLookup)))
 	api.Handle("POST /api/v1/auth/pair/approve", s.RequireUser(http.HandlerFunc(s.pairApprove)))
 	api.Handle("GET /api/v1/me", s.RequireUser(http.HandlerFunc(s.me)))
@@ -74,6 +75,12 @@ func (s *Service) RequireAdmin(h http.Handler) http.Handler {
 	return s.RequireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if acting(r.Context()) || !UserFrom(r.Context()).IsAdmin {
 			httpapi.Error(w, http.StatusForbidden, "forbidden", "admins only")
+			return
+		}
+		// A paired TV watches, records and keeps its own settings, never
+		// admin, whoever approved it (owner).
+		if SessionFrom(r.Context()).Paired() {
+			httpapi.Error(w, http.StatusForbidden, "forbidden", "a paired TV can't make admin changes; use a phone or computer")
 			return
 		}
 		if s.now().Sub(SessionFrom(r.Context()).LastAuthAt) > AdminReauth {
@@ -438,7 +445,10 @@ func (s *Service) refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fail := func(err error) {
-		if viaCookie {
+		// No cookie came (a cross-site POST carries none of the Lax
+		// cookies): clear nothing unless the app itself asked, so another
+		// site can't sign the browser out.
+		if viaCookie && (token != "" || csrfOK(r)) {
 			s.clearSessionCookies(w)
 		}
 		s.authError(w, err)
@@ -492,7 +502,13 @@ func (s *Service) logout(w http.ResponseWriter, r *http.Request) {
 		}
 		s.log.Info("signed out", "session_id", sid)
 	}
-	s.clearSessionCookies(w)
+	// Cookies are cleared only for the browser app: a cookie came (it
+	// passed the CSRF check above) or the CSRF header did. Another site's
+	// form POST carries neither, even with a token of its own in the body,
+	// so it can't sign the browser out.
+	if csrfOK(r) || hasCookie(s.readCookie(r, accessCookie)) || hasCookie(s.readCookie(r, refreshCookie)) {
+		s.clearSessionCookies(w)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -565,7 +581,7 @@ func (s *Service) me(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpapi.JSON(w, http.StatusOK, Me{
-		ID: u.ID, Username: u.Username, DisplayName: u.DisplayName, Email: u.Email, IsAdmin: u.IsAdmin,
+		ID: u.ID, Username: u.Username, DisplayName: u.DisplayName, Email: u.Email, IsAdmin: u.IsAdmin && !sess.Paired(),
 		Groups:      groups,
 		HasPassword: &hasPassword,
 		Session:     &MeSession{ID: sess.ID, Method: sess.Method, SignedInAt: sess.LastAuthAt.UTC()},
@@ -672,7 +688,9 @@ func (s *Service) changePassword(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		ended, _ = res.RowsAffected()
-		return nil
+		// A TV pairing approved before the change can't be collected after it.
+		_, err = tx.ExecContext(ctx, `DELETE FROM pairings WHERE user_id = ? AND status = 'approved'`, u.ID)
+		return err
 	})
 	if errors.Is(err, errChanged) {
 		httpapi.Error(w, http.StatusConflict, "conflict", "the password was changed elsewhere just now; try again")

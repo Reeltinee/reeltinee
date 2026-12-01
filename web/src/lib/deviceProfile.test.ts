@@ -183,4 +183,13 @@ describe('the new player decode limit', () => {
     expect(MOBILE_RAW_PIXEL_RATE).toBeGreaterThanOrEqual(1920 * 1080 * 30);
     expect(rawDecodeLimit(CHROME_MAC, 0)).toBeNull();
   });
+
+  it('leaves desktops unlimited, so a 4K HDR10 HEVC film plays in the engine there and not on an iPad', () => {
+    const edgeWindows = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0 Safari/537.36 Edg/142.0';
+    const safariMac = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Safari/605.1.15';
+    expect(rawDecodeLimit(edgeWindows, 0)).toBeNull();
+    expect(rawDecodeLimit(safariMac, 0)).toBeNull();
+    // The same Safari with touch points is an iPad, where 4K is past the limit and plays in the browser's player.
+    expect(rawDecodeLimit(safariMac, 5)!.max_pixel_rate).toBeLessThan(3840 * 2160 * 24);
+  });
 });

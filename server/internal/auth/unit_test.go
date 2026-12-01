@@ -319,7 +319,7 @@ func TestPasswordBusy(t *testing.T) {
 	cancel()
 	hashWait = time.Minute
 	if _, err := HashPassword(cctx, "pw"); !errors.Is(err, context.Canceled) {
-		t.Errorf("cancelled: %v", err)
+		t.Errorf("canceled: %v", err)
 	}
 	maxHashWaiters = 0
 	start := time.Now()

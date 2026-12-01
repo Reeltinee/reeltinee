@@ -268,7 +268,7 @@ func TestPassRewrite(t *testing.T) {
 		t.Errorf("master: %q\n%s", got, out)
 	}
 	// Low-latency HLS comes out as plain HLS: its whole segments, no parts,
-	// hints or blocking reloads the session wouldn't honour.
+	// hints or blocking reloads the session wouldn't honor.
 	got = nil
 	out = passRewrite("#EXTM3U\n#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=3\n#EXT-X-PART-INF:PART-TARGET=1\n"+
 		"#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-PART:DURATION=1,URI=\"p.m4s\"\n#EXTINF:4,\ns.ts\n"+

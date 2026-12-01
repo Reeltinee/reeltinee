@@ -190,7 +190,7 @@ func TestStartCancelledReleasesFFmpeg(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	if len(tm.Sessions()) != 0 {
-		t.Error("cancelled session still listed")
+		t.Error("canceled session still listed")
 	}
 	waitDead(t, tm.fake, "pids")
 }

@@ -46,8 +46,9 @@ describe('candidates', () => {
     });
   };
 
-  // The Home hero: slides stacked in one place, all but the current one inert.
-  const hero = () => {
+  // Panels stacked in one place, all but the current one inert. Not Home:
+  // Home has no rotating hero (owner).
+  const stackedPanels = () => {
     document.body.innerHTML = `
       <div id="root">
         <div><button data-nav id="current" data-x="0" data-y="0">Watch live</button></div>
@@ -60,14 +61,14 @@ describe('candidates', () => {
 
   it('leaves out elements in an inert subtree and elements not laid out', () => {
     layOut();
-    const root = hero();
+    const root = stackedPanels();
     const ids = candidates(root, document.getElementById('card')!).map((el) => el.id);
     expect(ids).toEqual(['current']);
   });
 
-  it('moves up from a card into the visible hero slide, not a hidden one', () => {
+  it('moves up from a card into the visible panel, not a hidden one', () => {
     layOut();
-    const root = hero();
+    const root = stackedPanels();
     root.addEventListener('keydown', arrowNav as EventListener);
     const card = document.getElementById('card')!;
     card.focus();

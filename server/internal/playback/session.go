@@ -54,7 +54,7 @@ type Config struct {
 	MaxPerUser    int
 	MaxTranscodes int
 	// LiveWindow is how much of a live channel its playlist keeps (older
-	// segments are deleted); 3 minutes if zero.
+	// segments are deleted); DefaultLiveWindow if zero.
 	LiveWindow time.Duration
 	// LiveSilence is how long a live ingest may send nothing, once its
 	// output began, before the pipeline reconnects; 15 seconds if zero.
@@ -132,10 +132,20 @@ type Manager struct {
 	// in Vulkan: later runs tone map on the CPU, until a restart detects
 	// again (DetectPlacebo).
 	placeboFailed atomic.Bool
+	// longProbe holds the item keys of the channels whose encoder needed
+	// the long probe (Job.LongProbe): their later runs start with it.
+	longProbe sync.Map
 }
 
 // encoder is the Encoder for a new run: Config.Encoder, without
 // libplacebo once it failed.
+// DefaultLiveWindow is how much of a channel a live playlist keeps unless
+// REELTINEE_LIVE_WINDOW says otherwise.
+const DefaultLiveWindow = 3 * time.Minute
+
+// LiveWindow is how much of a channel FFmpeg's live playlists keep.
+func (m *Manager) LiveWindow() time.Duration { return m.c.LiveWindow }
+
 func (m *Manager) encoder() Encoder {
 	e := m.c.Encoder
 	if m.placeboFailed.Load() {
@@ -162,6 +172,33 @@ func (s *Session) placeboFailedIn(r *run) {
 	}
 }
 
+// missingParameters matches what FFmpeg writes (at -loglevel error) when
+// its probe of the video ended before the stream's parameter sets: slices
+// naming a PPS or SPS it hasn't seen, and a muxer refusing a picture with
+// no size.
+var missingParameters = regexp.MustCompile(`non-existing [PS]PS|dimensions not set`)
+
+// needsLongProbe reports whether the channel with item key item needed
+// the long probe before.
+func (m *Manager) needsLongProbe(item string) bool {
+	_, ok := m.longProbe.Load(item)
+	return ok
+}
+
+// probeFailedIn checks live run r's failure: if r had the short probe and
+// FFmpeg's errors say the video's parameters came after it, r is marked
+// to be started again, and the channel gets the long probe from now on.
+// Called after r failed, before r.done is closed.
+func (s *Session) probeFailedIn(r *run) {
+	if s.live == nil || r.rawOnly || r.longProbe || !missingParameters.MatchString(r.stderr.String()) {
+		return
+	}
+	r.probeFailed = true
+	s.m.longProbe.Store(s.itemKey, struct{}{})
+	s.m.log.Warn("playback: the channel's video parameters came after the probe; starting again with the long probe",
+		"session", s.id, "run", r.n, "item", s.itemKey)
+}
+
 // NewManager makes WorkDir, deletes session directories an earlier
 // process left there, and starts reaping idle sessions.
 func NewManager(c Config) (*Manager, error) {
@@ -176,7 +213,7 @@ func NewManager(c Config) (*Manager, error) {
 	setDefault(&c.SeekTimeout, 40*time.Second)
 	setDefault(&c.SegmentWait, 10*time.Second)
 	setDefault(&c.StopGrace, 5*time.Second)
-	setDefault(&c.LiveWindow, 3*time.Minute)
+	setDefault(&c.LiveWindow, DefaultLiveWindow)
 	setDefault(&c.LiveSilence, 15*time.Second)
 	if c.Log == nil {
 		c.Log = slog.New(slog.DiscardHandler)
@@ -329,6 +366,10 @@ type run struct {
 	ing    *liveIngest // a live run's ingest
 	// placebo: the run tone maps with libplacebo.
 	placebo bool
+	// longProbe: the run's video input probes for up to joinedProbe.
+	// probeFailed: a live run without it exited before its first segment
+	// for want of the video's parameters; set before done is closed.
+	longProbe, probeFailed bool
 	// rawOnly: a live run with no encoder, only the ingest and its raw
 	// segmenter; it lasts as long as the ingest.
 	rawOnly bool
@@ -692,6 +733,7 @@ func (s *Session) startRun(at time.Duration) (*run, error) {
 		StartNumber:     startNumber,
 		Discontinuity:   old != nil && s.live != nil,
 		Joined:          s.parent != nil,
+		LongProbe:       s.live != nil && m.needsLongProbe(s.itemKey),
 	}
 	var args []string
 	var err error
@@ -722,7 +764,8 @@ func (s *Session) startRun(at time.Duration) (*run, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &run{n: n, start: at, files: files, cancel: cancel, done: make(chan struct{}), stderr: newRing(32 << 10),
-		placebo: slices.ContainsFunc(args, func(a string) bool { return strings.Contains(a, "libplacebo=") }), rawOnly: rawOnly}
+		placebo: slices.ContainsFunc(args, func(a string) bool { return strings.Contains(a, "libplacebo=") }), rawOnly: rawOnly,
+		longProbe: job.Joined || job.LongProbe}
 	// A raw-only run has no encoder: the ingest is its process.
 	var cmd *exec.Cmd
 	if !rawOnly {
@@ -850,6 +893,7 @@ func (s *Session) startRun(at time.Duration) (*run, error) {
 		}
 		if r.err != nil && ctx.Err() == nil {
 			s.placeboFailedIn(r)
+			s.probeFailedIn(r)
 		}
 		close(r.done)
 		if r.err != nil && ctx.Err() == nil {
@@ -861,6 +905,12 @@ func (s *Session) startRun(at time.Duration) (*run, error) {
 			// goes on, tone mapped on the CPU. While the session is
 			// still starting, startReady may have restarted it already.
 			s.restartLive(r, "GPU tone mapping failed")
+			return
+		}
+		if s.live != nil && ctx.Err() == nil && r.probeFailed {
+			// Once more, with the long probe; startReady may have
+			// restarted it already.
+			s.restartLive(r, "the video's parameters came after the probe")
 			return
 		}
 		if on != nil && ctx.Err() == nil {
@@ -945,20 +995,35 @@ func (s *Session) waitCovered(ctx context.Context, r *run, at, timeout time.Dura
 }
 
 // startReadyRun starts a run at position at and waits for its first
-// segments. If the run tone mapped with libplacebo and exited after
-// Vulkan failed, it tries once more, tone mapping on the CPU.
+// segments. If the run exited in a way another try fixes (retryable), it
+// tries once more.
 func (s *Session) startReadyRun(ctx context.Context, at, timeout time.Duration) (*run, error) {
 	r, err := s.startRun(at)
 	if err != nil {
 		return nil, err
 	}
 	err = s.waitReady(ctx, r, timeout)
-	if err == nil || !r.placebo || !r.exited() || !s.m.placeboFailed.Load() || ctx.Err() != nil {
+	if err == nil || !s.retryable(r) || ctx.Err() != nil {
 		return r, err
 	}
-	s.m.log.Warn("playback: starting again without libplacebo", "session", s.id, "run", r.n)
+	return s.retryRun(ctx, r, at, timeout)
+}
+
+// retryable reports whether run r exited in a way another try fixes: it
+// tone mapped with libplacebo and Vulkan failed (the next run tone maps on
+// the CPU), or its probe ended before the video's parameters (the next
+// run probes longer).
+func (s *Session) retryable(r *run) bool {
+	return r.exited() && ((r.placebo && s.m.placeboFailed.Load()) || r.probeFailed)
+}
+
+// retryRun starts a run again at at in place of r, which failed in a way
+// another try fixes, and waits for its first segments.
+func (s *Session) retryRun(ctx context.Context, r *run, at, timeout time.Duration) (*run, error) {
+	s.m.log.Warn("playback: starting again", "session", s.id, "run", r.n, "without_libplacebo", r.placebo && s.m.placeboFailed.Load(),
+		"long_probe", r.probeFailed)
 	var nr *run
-	err = nil
+	var err error
 	if s.live != nil {
 		// The run's waiter restarts a live run too (restartLive):
 		// whichever comes first replaces r, and the other uses its run.

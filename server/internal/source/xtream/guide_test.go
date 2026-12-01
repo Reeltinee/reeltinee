@@ -47,7 +47,7 @@ func TestGuide(t *testing.T) {
 	}
 	if len(progs) != 2 || progs[0].Title != "Morning" || progs[0].EPGID != "news.uk" || progs[1].Title != "Noon" ||
 		progs[0].Description != "The news." || len(progs[0].Categories) != 1 {
-		t.Fatalf("programmes %+v", progs)
+		t.Fatalf("programs %+v", progs)
 	}
 	// Only the window's programs are kept from the parse; the source
 	// keeps no copy of its own (the API caches the guide).

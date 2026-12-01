@@ -1,11 +1,11 @@
-# Acknowledgements
+# Acknowledgments
 
 Reeltinee is built on other people's work. This page says whose it is, what Reeltinee
 takes from each, and under which license. If anything here is wrong or
 missing, that is a bug; please report it.
 
 Reeltinee's own code is licensed under the [Apache License 2.0](LICENSE).
-The container image carries the full licence texts of the Go modules compiled
+The container image carries the full license texts of the Go modules compiled
 into the server and of the web app's dependencies in
 `/usr/share/doc/reeltinee/THIRD_PARTY_LICENSES-server.txt` and
 `THIRD_PARTY_LICENSES-web.txt`, generated at build time
@@ -62,7 +62,7 @@ The web app (`web/`) is built into the server and bundles these libraries:
 | [Barlow Condensed](https://github.com/jpt/barlow), by The Barlow Project Authors, through [Fontsource](https://fontsource.org/) | SIL Open Font License 1.1 |
 | [DM Sans](https://github.com/googlefonts/dm-fonts), by The DM Sans Project Authors, through [Fontsource](https://fontsource.org/) | SIL Open Font License 1.1 |
 
-The two typefaces are served by the server with the web app; their licence
+The two typefaces are served by the server with the web app; their license
 texts are in `web/public/licenses/` and are linked from Settings, Appearance.
 
 Its style sheet is generated at build time by
@@ -155,7 +155,7 @@ Lobster Two (SIL Open Font License 1.1); the font itself is not shipped.
 The banner, the brand files and the screenshots are Reeltinee's own and are
 licensed with the rest of the repository (Apache License 2.0). The names
 "Reeltinee" and its logo identify this project: forks should use their own.
-The screenshots in `docs/screenshots` show the web app with an invented catalogue
+The screenshots in `docs/screenshots` show the web app with an invented catalog
 (made-up films, channels and people, drawn or gradient art); no real film,
 poster or broadcast appears in them. The test clips in
 `server/internal/playback/testdata/live-captures` are generated from FFmpeg's

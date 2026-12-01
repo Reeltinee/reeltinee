@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func env(m map[string]string) func(string) string {
@@ -152,14 +153,14 @@ func TestPlaybackSettings(t *testing.T) {
 		"REELTINEE_TRANSCODE_DIR": "/scratch", "REELTINEE_FFMPEG": "/opt/ff/ffmpeg", "REELTINEE_FFPROBE": "/opt/ff/ffprobe",
 		"REELTINEE_HWACCEL": "NVENC", "REELTINEE_MAX_SESSIONS": "10", "REELTINEE_MAX_SESSIONS_PER_USER": "2", "REELTINEE_MAX_TRANSCODES": "5",
 		"REELTINEE_LIBPLACEBO": "Host", "REELTINEE_SUBTITLE_LANGUAGES": "EN, es,fr", "REELTINEE_MAX_HEIGHT_APPLIES_TO": "All", "REELTINEE_PREFER_STREAMED": "false",
-		"REELTINEE_PASSTHROUGH": "off",
+		"REELTINEE_PASSTHROUGH": "off", "REELTINEE_LIVE_WINDOW": "30m",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	want = Playback{TranscodeDir: "/scratch", CUDACacheDir: "/data/cuda-cache", FFmpeg: "/opt/ff/ffmpeg", FFprobe: "/opt/ff/ffprobe", HWAccel: "nvenc",
 		Libplacebo: "host", MaxSessions: 10, MaxSessionsPerUser: 2, MaxTranscodes: 5, MaxHeightAppliesTo: "all",
-		SubtitleLanguages: []string{"en", "es", "fr"}}
+		SubtitleLanguages: []string{"en", "es", "fr"}, LiveWindow: 30 * time.Minute}
 	if !reflect.DeepEqual(c.Playback, want) {
 		t.Errorf("set %+v", c.Playback)
 	}
@@ -186,9 +187,25 @@ func TestPlaybackSettings(t *testing.T) {
 		}
 	}
 	for k, v := range map[string]string{"REELTINEE_HWACCEL": "cuda", "REELTINEE_MAX_TRANSCODES": "-1", "REELTINEE_MAX_SESSIONS": "lots", "REELTINEE_MAX_HEIGHT": "tall", "REELTINEE_LIBPLACEBO": "on",
-		"REELTINEE_MAX_HEIGHT_APPLIES_TO": "every_play", "REELTINEE_PREFER_STREAMED": "sometimes", "REELTINEE_PASSTHROUGH": "never"} {
+		"REELTINEE_MAX_HEIGHT_APPLIES_TO": "every_play", "REELTINEE_PREFER_STREAMED": "sometimes", "REELTINEE_PASSTHROUGH": "never",
+		"REELTINEE_LIVE_WINDOW": "2 hours"} {
 		if _, err := Load(env(map[string]string{k: v})); err == nil || !strings.Contains(err.Error(), k) {
 			t.Errorf("%s=%s: %v", k, v, err)
+		}
+	}
+}
+
+// The live window: a duration within its bounds, or the default.
+func TestLiveWindow(t *testing.T) {
+	for v, want := range map[string]time.Duration{"": 0, "3m": 3 * time.Minute, " 2h ": 2 * time.Hour, "1m": time.Minute, "6h": 6 * time.Hour} {
+		c, err := Load(env(map[string]string{"REELTINEE_LIVE_WINDOW": v}))
+		if err != nil || c.Playback.LiveWindow != want {
+			t.Errorf("REELTINEE_LIVE_WINDOW=%q: %v, %v; want %v", v, c.Playback.LiveWindow, err, want)
+		}
+	}
+	for _, v := range []string{"30s", "7h", "-5m", "120"} {
+		if _, err := Load(env(map[string]string{"REELTINEE_LIVE_WINDOW": v})); err == nil || !strings.Contains(err.Error(), "REELTINEE_LIVE_WINDOW") {
+			t.Errorf("REELTINEE_LIVE_WINDOW=%q: %v", v, err)
 		}
 	}
 }

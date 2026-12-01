@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { audioDetail, channelName, loadTrackChoice, saveTrackChoice, subtitleDetail } from './tracks';
+import { audioDetail, channelName, loadTrackChoice, preferredAudio, preferredSubtitle, saveTrackChoice, subtitleDetail } from './tracks';
 
 afterEach(() => sessionStorage.clear());
 
@@ -45,5 +45,31 @@ describe('track details', () => {
     expect(channelName(3)).toBe('3 ch');
     expect(subtitleDetail({ index: 3, label: 'English', delivery: 'burn-in', forced: true })).toBe('Forced · Burned in');
     expect(subtitleDetail({ index: 3, label: 'English', delivery: 'webvtt' })).toBe('');
+  });
+});
+
+describe('Reeltinee Preferred', () => {
+  const audio = [
+    { index: 1, label: 'English', codec: 'aac', language: 'eng', default: true },
+    { index: 2, label: 'French', codec: 'ac3', language: 'fre' },
+  ];
+  const subtitles = [
+    { index: 3, label: 'French (forced)', language: 'fre', forced: true, delivery: 'none' as const },
+    { index: 4, label: 'French', language: 'fre', delivery: 'none' as const },
+    { index: 5, label: 'English', language: 'eng', delivery: 'none' as const },
+  ];
+
+  it("picks the audio in the account's language, else the default, else the first", () => {
+    expect(preferredAudio(audio, { audio_language: 'fre' })?.index).toBe(2);
+    expect(preferredAudio(audio, { audio_language: 'spa' })?.index).toBe(1);
+    expect(preferredAudio([audio[1]!], { audio_language: '' })?.index).toBe(2);
+    expect(preferredAudio([], { audio_language: 'fre' })).toBeUndefined();
+  });
+
+  it('picks full subtitles in the subtitle language, else the audio language, only with subtitles on', () => {
+    expect(preferredSubtitle(subtitles, { subtitles: 'off', audio_language: 'fre', subtitle_language: 'fre' })).toBeUndefined();
+    expect(preferredSubtitle(subtitles, { subtitles: 'on', audio_language: 'eng', subtitle_language: 'fre' })?.index).toBe(4);
+    expect(preferredSubtitle(subtitles, { subtitles: 'on', audio_language: 'eng', subtitle_language: '' })?.index).toBe(5);
+    expect(preferredSubtitle([subtitles[0]!], { subtitles: 'on', audio_language: 'fre', subtitle_language: '' })?.index).toBe(3);
   });
 });

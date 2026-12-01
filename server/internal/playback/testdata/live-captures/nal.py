@@ -4,6 +4,8 @@
   nal.py ps-before-aud IN.ts OUT.ts  move each H.264 access unit's SPS and PPS ahead of its AUD
   nal.py adts-main IN.aac OUT.aac    rewrite every ADTS header's profile bits to AAC Main
   nal.py types FILE.ts               print each H.264 access unit's NAL unit types, one per line
+  nal.py a53cc IN.h264 OUT.h264      give each access unit of an Annex B H.264 stream without B-frames
+                                     an A/53 SEI carrying CEA-608 CC1 (cc_script's captions)
 
 ps-before-aud permutes whole start-code-plus-NAL chunks inside each video PES, so every PES keeps
 its length and the TS packets keep their layout, timestamps and continuity counters.
@@ -97,6 +99,68 @@ def types(src):
         print(' '.join(str(nal_type(c)) for c in chunks(raw[h:])))
 
 
+def odd_parity(b):
+    return b | (0 if bin(b).count('1') % 2 else 0x80)
+
+
+def cc_script():
+    """CEA-608 CC1 byte pairs, one per frame: two pop-on captions, then two roll-up rows, then an erase.
+
+    Control codes are sent twice, as encoders do. The text each one shows, as FFmpeg's decoder and the
+    engine's read it, is in README.md."""
+    ctl = lambda lo: [(0x14, lo), (0x14, lo)]  # noqa: E731
+    pac = lambda hi, lo: [(hi, lo), (hi, lo)]  # noqa: E731
+
+    def text(s):
+        s += ' ' * (len(s) % 2)
+        return [(ord(s[i]), ord(s[i + 1])) for i in range(0, len(s), 2)]
+
+    RCL, EDM, CR, EOC, RU2 = 0x20, 0x2C, 0x2D, 0x2F, 0x25
+    script = []
+
+    def at(frame, pairs):
+        script.extend([(0x80, 0x80)] * (frame - len(script)))
+        script.extend(pairs)
+
+    # Pop-on, row 15: "Hello, captions ♪" (0x11 0x37 is the music note)
+    at(0, ctl(RCL) + pac(0x14, 0x70) + text('Hello, captions ') + [(0x11, 0x37), (0x11, 0x37)] + ctl(EOC))
+    # Pop-on, rows 14 and 15
+    at(30, ctl(RCL) + pac(0x14, 0x50) + text('Two rows') + pac(0x14, 0x70) + text('of pop-on') + ctl(EOC))
+    # Roll-up, two rows: the base row (15) rolls up on a carriage return
+    at(55, ctl(RU2) + text('Rolling') + ctl(CR) + text('up'))
+    at(80, ctl(EDM))
+    return [(odd_parity(a), odd_parity(b)) for a, b in script]
+
+
+def a53_sei(pair):
+    """An H.264 SEI NAL unit (with its start code) of one A/53 cc_data: the CC1 pair and an empty field 2."""
+    cc = bytes([0xC2, 0xFF, 0xFC, *pair, 0xFD, 0x80, 0x80, 0xFF])  # process_cc_data, cc_count 2; em_data
+    payload = bytes([0xB5, 0x00, 0x31]) + b'GA94' + b'\x03' + cc
+    rbsp = bytes([4, len(payload)]) + payload + b'\x80'
+    out, zeros = bytearray(), 0
+    for b in rbsp:  # emulation prevention
+        if zeros >= 2 and b <= 3:
+            out.append(3)
+            zeros = 0
+        out.append(b)
+        zeros = zeros + 1 if b == 0 else 0
+    return b'\x00\x00\x00\x01\x06' + bytes(out)
+
+
+def a53cc(src, dst):
+    cs = chunks(open(src, 'rb').read())
+    script = cc_script()
+    out, frame = bytearray(), -1
+    for c in cs:
+        out += c
+        if nal_type(c) == AUD:
+            frame += 1
+            out += a53_sei(script[frame] if frame < len(script) else (0x80, 0x80))
+    if frame + 1 < len(script):
+        sys.exit(f'{frame + 1} frames, the captions need {len(script)}')
+    open(dst, 'wb').write(out)
+
+
 if __name__ == '__main__':
     cmd, *args = sys.argv[1:]
-    {'ps-before-aud': ps_before_aud, 'adts-main': adts_main, 'types': types}[cmd](*args)
+    {'ps-before-aud': ps_before_aud, 'adts-main': adts_main, 'types': types, 'a53cc': a53cc}[cmd](*args)

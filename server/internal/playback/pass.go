@@ -495,7 +495,9 @@ func (m *Manager) servePassSegment(w http.ResponseWriter, r *http.Request, s *Se
 			return
 		}
 	}
-	s.prune(2 * m.c.LiveWindow)
+	// The provider's playlist decides a passed-through channel's window, so
+	// a long REELTINEE_LIVE_WINDOW doesn't keep hours of it here.
+	s.prune(2 * min(m.c.LiveWindow, DefaultLiveWindow))
 	f, err := os.Open(file)
 	if err != nil {
 		httpapi.Error(w, http.StatusNotFound, "not_found", "no such file")

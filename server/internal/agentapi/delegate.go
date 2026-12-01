@@ -119,7 +119,7 @@ func (s *Service) delegateFor(token string) *Delegate {
 	return found
 }
 
-// memberEmail is the request's member email, normalised, or "" if absent,
+// memberEmail is the request's member email, normalized, or "" if absent,
 // repeated or malformed.
 func memberEmail(r *http.Request) string {
 	vals := r.Header.Values(MemberEmailHeader)
@@ -261,8 +261,8 @@ func liveWords(q string) []string {
 	return out
 }
 
-// liveMatch: every word is in the channel's name or the programme's title
-// or subtitle. Channels whose programme matches come first (rank 0).
+// liveMatch: every word is in the channel's name or the program's title
+// or subtitle. Channels whose program matches come first (rank 0).
 func liveMatch(words []string, channel string, on *programme) (bool, int) {
 	ch := strings.ToLower(channel)
 	var prog string

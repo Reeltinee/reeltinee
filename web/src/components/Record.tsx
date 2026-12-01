@@ -1,4 +1,4 @@
-// The record buttons of a guide programme, shared by the guide's details
+// The record buttons of a guide program, shared by the guide's details
 // panel and the player's now/next: Record, Record series, and Cancel or
 // Stop series once it will record. They show only when the DVR is on, the
 // caller may record and the channel can be recorded (the server's
@@ -17,7 +17,7 @@ export function useDVR(client: Client = api, enabled = true): DVRInfo | undefine
   return useGet<DVRInfo>(enabled ? '/dvr' : null, undefined, client).data;
 }
 
-/** The red dot of a programme that will record, or is recording. */
+/** The red dot of a program that will record, or is recording. */
 export function RecordDot({ mark }: { mark: ProgrammeRecording | undefined }) {
   if (!upcoming(mark)) return null;
   const now = mark!.state === 'recording';
@@ -88,7 +88,7 @@ export function RecordControls({
     run(async () => {
       await deleteRecording(id, client);
       onChange({ kind: 'airing', channel, start: programme.start, mark: null });
-      return mark?.state === 'recording' ? 'Stopped; what was recorded is kept.' : 'Cancelled.';
+      return mark?.state === 'recording' ? 'Stopped; what was recorded is kept.' : 'Canceled.';
     });
   const stopSeries = (id: string) =>
     run(async () => {

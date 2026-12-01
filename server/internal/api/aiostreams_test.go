@@ -242,7 +242,7 @@ func TestAIOStreamsHome(t *testing.T) {
 	rows := x.home(x.ann)
 	movies, series := "shelf_"+x.aio+"_movie_tmdb_trending", "shelf_"+x.aio+"_series_tmdb_trending"
 	ids := rowIDs(rows)
-	want := []string{"continue_watching", "up_next", "recordings", "favorites", movies, series, "coming_soon", "recently_added", "top_rated", "on_now", "recent_channels"}
+	want := []string{"continue_watching", "up_next", "recordings", "favorites", movies, series, "coming_soon", "recently_added", "top_rated", "on_now", "recent_channels", "start_series", "new_films", "new_series"}
 	if !slices.Equal(ids, want) {
 		t.Fatalf("rows %v, want %v", ids, want)
 	}
@@ -283,7 +283,7 @@ func TestAIOStreamsHome(t *testing.T) {
 
 	// The variable unset: Home without the rows, and a warning.
 	t.Setenv(aioEnv, "")
-	if ids := rowIDs(x.home(x.ann)); slices.Contains(ids, movies) || slices.Contains(ids, "coming_soon") || len(ids) != 8 {
+	if ids := rowIDs(x.home(x.ann)); slices.Contains(ids, movies) || slices.Contains(ids, "coming_soon") || len(ids) != 11 {
 		t.Fatalf("rows %v with the addon failing", ids)
 	}
 	if !strings.Contains(x.logs.String(), "home: shelves unavailable") {
@@ -300,7 +300,7 @@ func TestAIOStreamsHome(t *testing.T) {
 	if took := time.Since(start); took > 3*time.Second {
 		t.Errorf("home took %s", took)
 	}
-	if slices.Contains(ids, movies) || len(ids) != 8 {
+	if slices.Contains(ids, movies) || len(ids) != 11 {
 		t.Fatalf("rows %v with a slow addon", ids)
 	}
 	select {

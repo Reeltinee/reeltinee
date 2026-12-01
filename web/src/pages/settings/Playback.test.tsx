@@ -22,10 +22,11 @@ const keeps = () => vi.spyOn(api, 'patch').mockImplementation(async (_p, body) =
 
 describe('Settings, Playback', () => {
   it('shows the preferences in force', async () => {
-    await givePrefs({ audio_language: 'fre', skip_seconds: 30, max_height: 720, data_saver: true });
+    await givePrefs({ audio_language: 'fre', max_height: 720, data_saver: true });
     render(<PlaybackSection />);
     expect((screen.getByLabelText('Preferred audio language') as HTMLSelectElement).value).toBe('fre');
-    expect(screen.getByRole('radio', { name: '30 seconds' }).getAttribute('aria-checked')).toBe('true');
+    // Skips are fixed at 10 s back and 30 s forward: no setting.
+    expect(screen.queryByText('Skip buttons jump')).toBeNull();
     expect((screen.getByLabelText('Quality') as HTMLSelectElement).value).toBe('720');
     expect(screen.getByRole('switch', { name: 'Data saver' }).getAttribute('aria-checked')).toBe('true');
     expect(screen.getByRole('switch', { name: 'Play the next episode automatically' }).getAttribute('aria-checked')).toBe('true');
@@ -39,12 +40,10 @@ describe('Settings, Playback', () => {
     await givePrefs();
     const patch = keeps();
     render(<PlaybackSection />);
-    fireEvent.click(screen.getByRole('radio', { name: '15 seconds' }));
-    expect(patch).toHaveBeenCalledWith('/me/preferences', { skip_seconds: 15 });
-    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Saved'));
-    expect(screen.getByRole('radio', { name: '15 seconds' }).getAttribute('aria-checked')).toBe('true');
     fireEvent.click(screen.getByRole('switch', { name: 'Play the next episode automatically' }));
     expect(patch).toHaveBeenLastCalledWith('/me/preferences', { autoplay_next: false });
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Saved'));
+    expect(screen.getByRole('switch', { name: 'Play the next episode automatically' }).getAttribute('aria-checked')).toBe('false');
     fireEvent.change(screen.getByLabelText('Quality'), { target: { value: '1080' } });
     expect(patch).toHaveBeenLastCalledWith('/me/preferences', { max_height: 1080 });
   });

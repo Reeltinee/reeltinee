@@ -83,7 +83,16 @@ func rawSegmentPattern(run, gen int) string {
 // reading it carries on across the break instead of finding its place
 // gone (a sequence that started over at 0 left an Apple TV waiting for
 // segments it had already played, until it gave up on the channel).
-func RawArgs(n, gen, start int) []string {
+//
+// H.264 gets its parameter sets (SPS, PPS) ahead of every keyframe. A
+// channel may send them only with its IDR pictures and mark other
+// I-pictures as keyframes too (open GOPs: a news channel's every half second), and
+// the segmenter cuts at any keyframe; FFmpeg's MPEG-TS muxer repeats them
+// only ahead of IDR pictures. A segment cut at another keyframe then had
+// none: the raw probe of it found no picture size or profile, and the
+// Reeltinee engine refused the channel (codec-unsupported), or its
+// demuxer found no decoder configuration.
+func RawArgs(n, gen, start int, videoCodec string) []string {
 	flags := "delete_segments+temp_file"
 	var number []string
 	if start > 0 {
@@ -92,9 +101,13 @@ func RawArgs(n, gen, start int) []string {
 	}
 	args := []string{"-hide_banner", "-nostdin", "-loglevel", "error",
 		"-fflags", "+discardcorrupt", "-protocol_whitelist", "pipe", "-f", "mpegts", "-i", "pipe:0",
-		"-map", "0:v:0", "-map", "0:a?", "-c", "copy",
+		"-map", "0:v:0", "-map", "0:a?", "-c", "copy"}
+	if videoCodec == "h264" {
+		args = append(args, "-bsf:v", "dump_extra=freq=keyframe")
+	}
+	args = append(args,
 		"-f", "hls", "-hls_time", strconv.Itoa(rawSegmentSeconds), "-hls_list_size", strconv.Itoa(rawWindowSegments),
-		"-hls_flags", flags, "-hls_segment_type", "mpegts"}
+		"-hls_flags", flags, "-hls_segment_type", "mpegts")
 	args = append(args, number...)
 	return append(args, "-hls_segment_filename", rawSegmentPattern(n, gen), rawPlaylistFile(n, gen))
 }
@@ -192,7 +205,11 @@ func (g *liveIngest) attachRaw() (*rawSegmenter, error) {
 	if err != nil {
 		return nil, err
 	}
-	args := RawArgs(g.r.n, k.gen, s.rawStart())
+	codec := ""
+	if s.media.Video != nil {
+		codec = s.media.Video.Codec
+	}
+	args := RawArgs(g.r.n, k.gen, s.rawStart(), codec)
 	cmd := command(g.ctx, m.c.FFmpeg, args, m.c.Env, s.dir, m.c.StopGrace)
 	cmd.Stdin = pr
 	cmd.Stderr = k.stderr
@@ -651,9 +668,12 @@ func (s *Session) startHLS() error {
 	if err == nil {
 		m.log.Info("playback: live encoder started for HLS", "session", s.id, "run", r.n)
 		err = s.waitReady(context.Background(), r, m.c.StartTimeout)
-		// A run that failed in Vulkan is replaced by its waiter
-		// (restartLive): wait for that one.
-		if cur := s.current(); err != nil && cur != nil && cur != r && !cur.rawOnly {
+		// A run that failed in Vulkan, or whose probe ended before the
+		// video's parameters, is replaced by its waiter (restartLive) or
+		// here, whichever comes first: wait for that one.
+		if err != nil && s.retryable(r) {
+			_, err = s.retryRun(context.Background(), r, 0, m.c.StartTimeout)
+		} else if cur := s.current(); err != nil && cur != nil && cur != r && !cur.rawOnly {
 			err = s.waitReady(context.Background(), cur, m.c.StartTimeout)
 		}
 	}

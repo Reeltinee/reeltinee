@@ -70,7 +70,7 @@ export function Login({ next }: { next: string }) {
     <main class="drive-in h-full flex items-center justify-center p-4 overflow-y-auto">
       <div class="w-full max-w-sm p-6 sm:p-8 rounded-[24px] bg-ink/90 border border-white/10 shadow-xl shadow-black/40 backdrop-blur">
         <h1 class="flex justify-center">
-          <Wordmark class="h-14" />
+          <Wordmark class="h-14" large />
         </h1>
         <p class="eyebrow text-center text-[13px] mt-3 mb-7">{TAGLINE}</p>
         <ErrorBox class="mb-5 text-center">{error}</ErrorBox>

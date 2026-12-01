@@ -94,6 +94,20 @@ export const KINDS: Record<string, KindDef> = {
         required: true,
         hint: 'Jellyfin Dashboard, API Keys',
       },
+      {
+        key: 'sso_provider',
+        label: 'SSO provider',
+        type: 'text',
+        placeholder: 'Pocket ID',
+        hint: 'Optional, with SSO issuer: the SSO plugin’s provider name. A first sign-in is given the Jellyfin user linked to it (the API key must be an admin’s).',
+      },
+      {
+        key: 'sso_issuer',
+        label: 'SSO issuer',
+        type: 'url',
+        placeholder: 'https://id.example.org',
+        hint: 'Optional: the OIDC issuer Reeltinee and the plugin both sign in with.',
+      },
     ],
   },
   emby: {

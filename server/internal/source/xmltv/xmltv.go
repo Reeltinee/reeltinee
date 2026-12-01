@@ -65,7 +65,7 @@ type xmlProgramme struct {
 const (
 	// MaxDescription caps a program's description, in bytes.
 	MaxDescription = 2 << 10
-	// MaxIcon caps a programme icon's URL, in bytes; a longer one is
+	// MaxIcon caps a program icon's URL, in bytes; a longer one is
 	// dropped.
 	MaxIcon = 2 << 10
 	// MaxProgrammes caps the programs kept from one guide; the rest are

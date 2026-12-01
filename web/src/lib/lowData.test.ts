@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  heightRawLimit,
   LOW_DATA_BITRATE,
   LOW_DATA_HEIGHT,
   lowDataAuto,
@@ -87,5 +88,15 @@ describe('low data mode', () => {
     expect(lowDataProfile('safari')).toBe('safari');
     expect(lowDataRawLimit(null)).toEqual({ max_height: 720, max_bitrate: 4_000_000 });
     expect(lowDataRawLimit({ max_pixel_rate: 1, max_height: 480 })).toEqual({ max_pixel_rate: 1, max_height: 480, max_bitrate: 4_000_000 });
+  });
+});
+
+describe('heightRawLimit', () => {
+  it('holds the engine\'s limit to the Quality pick, keeping a lower cap and the other fields', () => {
+    expect(heightRawLimit(null, undefined)).toBeNull();
+    expect(heightRawLimit({ max_pixel_rate: 1000 }, 0)).toEqual({ max_pixel_rate: 1000 });
+    expect(heightRawLimit(null, 720)).toEqual({ max_height: 720 });
+    expect(heightRawLimit({ max_pixel_rate: 1000, max_height: 1080 }, 720)).toEqual({ max_pixel_rate: 1000, max_height: 720 });
+    expect(heightRawLimit({ max_height: 480 }, 720)).toEqual({ max_height: 480 });
   });
 });

@@ -94,7 +94,13 @@ func (s *Service) upNextRow(ctx context.Context, a *access) ([]HomeItem, error) 
 		if n.Item.ID == "" || len(items) == homeRow {
 			continue
 		}
-		it := HomeItem{Item: s.itemJSON(v, n.Item), SeriesTitle: n.SeriesTitle, Season: n.Season}
+		it := HomeItem{Item: s.itemJSON(v, n.Item)}
+		if n.SeriesTitle != "" {
+			it.SeriesTitle = n.SeriesTitle
+		}
+		if n.Season != 0 {
+			it.Season = n.Season
+		}
 		if n.SeriesID != "" {
 			it.Series = source.Ref{Source: v.id, Item: n.SeriesID}.String()
 		}

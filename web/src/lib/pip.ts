@@ -115,7 +115,7 @@ function reallyHidden(win: Window): boolean {
 }
 
 // Frames asked for while a window is open get ids below zero, which no
-// browser hands out, and stay ours until they run or are cancelled, also
+// browser hands out, and stay ours until they run or are canceled, also
 // after the window closes: the new player asks for each frame after the
 // last, and one lost with a closed window would stop it for good.
 function drawing(win: Window): Drawing {

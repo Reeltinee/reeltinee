@@ -1,11 +1,11 @@
 # The Go server: a static binary, with the web app (web/) built and embedded,
 # on Reeltinee's FFmpeg image (ffmpeg/, built by .github/workflows/ffmpeg-image.yml), which brings
-# ffmpeg and ffprobe on PATH, the VAAPI/QSV drivers and FFmpeg's licences
+# ffmpeg and ffprobe on PATH, the VAAPI/QSV drivers and FFmpeg's licenses
 # under /opt/ffmpeg/licenses. That image is amd64 only for now, so this one is
 # too. Built from the repository root, which holds both server/ and web/:
 #   docker buildx build --platform linux/amd64 -f server/Dockerfile .
 # (server/Dockerfile.dockerignore keeps the context to those two, and the
-# licence and acknowledgements). The
+# license and acknowledgements). The
 # builders run natively and the Go one cross-compiles.
 #
 # The Reeltinee engine is not built here: the release workflow unpacks its
@@ -44,16 +44,13 @@ COPY --from=web /web/dist ./internal/webui/dist
 # server/internal/api/keep.go), which the published image leaves out.
 ARG GO_TAGS=""
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -tags "$GO_TAGS" -ldflags "-s -w -X main.version=$VERSION" -o /out/bin/reeltinee ./cmd/reeltinee && \
-    ln -s reeltinee /out/bin/klieg
-# The licences of the Go code compiled in (the standard library and each module).
+    go build -trimpath -tags "$GO_TAGS" -ldflags "-s -w -X main.version=$VERSION" -o /out/bin/reeltinee ./cmd/reeltinee
+# The licenses of the Go code compiled in (the standard library and each module).
 RUN GOOS=$TARGETOS GOARCH=$TARGETARCH sh third-party-licenses.sh "$GO_TAGS" > /out/THIRD_PARTY_LICENSES-server.txt
 
 FROM ${RUN_IMAGE}
-# /usr/local/bin/klieg is a link to it: the name before the rename, for a
-# deployment that still runs the binary by that path (remove after 0.30).
 COPY --from=build --chmod=0555 /out/bin/ /usr/local/bin/
-# Reeltinee's licence and the notices of what it is built on, for whoever gets
+# Reeltinee's license and the notices of what it is built on, for whoever gets
 # the image (the FFmpeg base keeps its own under /opt/ffmpeg).
 COPY --chmod=0444 LICENSE ACKNOWLEDGEMENTS.md /usr/share/doc/reeltinee/
 COPY --from=build --chmod=0444 /out/THIRD_PARTY_LICENSES-server.txt /usr/share/doc/reeltinee/

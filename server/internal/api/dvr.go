@@ -113,7 +113,7 @@ type RecordingSeriesList struct {
 }
 
 // ScheduleRequest is POST /api/v1/recordings: the airing of a guide
-// programme on a channel, by the channel's ref and the programme's start
+// program on a channel, by the channel's ref and the program's start
 // as the guide gives it.
 type ScheduleRequest struct {
 	Channel string `json:"channel"`
@@ -125,7 +125,7 @@ type ScheduleRequest struct {
 	// Shared counts only when the server's visibility is per_recording;
 	// true if absent.
 	Shared *bool `json:"shared,omitempty"`
-	// Series records every airing of the programme on the channel ("all")
+	// Series records every airing of the program on the channel ("all")
 	// or only those the guide marks new ("new") instead of this one.
 	Series string `json:"series,omitempty"`
 	// KeepLast, with Series: keep only the newest this many finished
@@ -169,8 +169,8 @@ type DVRInfo struct {
 	Scheduled       int `json:"scheduled"`
 }
 
-// ProgrammeRecording marks a guide programme the caller sees a recording
-// of: ID and State are the recording's; a programme a series rule will
+// ProgrammeRecording marks a guide program the caller sees a recording
+// of: ID and State are the recording's; a program a series rule will
 // record, not yet scheduled by the recorder, has State "series" and no ID.
 type ProgrammeRecording struct {
 	ID     string `json:"id,omitempty"`
@@ -609,7 +609,7 @@ func (s *Service) createRecording(w http.ResponseWriter, r *http.Request) {
 	}
 	start, err := time.Parse(time.RFC3339, req.Start)
 	if err != nil {
-		badRequest(w, "start must be the programme's start, RFC 3339")
+		badRequest(w, "start must be the program's start, RFC 3339")
 		return
 	}
 	ref, v, ok := s.refIn(w, d.a, req.Channel)
@@ -643,12 +643,12 @@ func (s *Service) createRecording(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if prog == nil {
-		httpapi.Error(w, http.StatusNotFound, "programme_not_found", "the guide has no programme at that time on this channel")
+		httpapi.Error(w, http.StatusNotFound, "programme_not_found", "the guide has no program at that time on this channel")
 		return
 	}
 	now := time.Now()
 	if !prog.Stop.After(now) {
-		httpapi.Error(w, http.StatusConflict, "programme_ended", "this programme has ended")
+		httpapi.Error(w, http.StatusConflict, "programme_ended", "this program has ended")
 		return
 	}
 	shared := d.set.Visibility != visibilityPrivate
@@ -712,7 +712,7 @@ func (s *Service) createRecording(w http.ResponseWriter, r *http.Request) {
 		Shared: shared, Title: prog.Title, Subtitle: prog.Subtitle, Description: prog.Description, EPGID: e.EPGID,
 		ProgStart: prog.Start, ProgStop: prog.Stop, Start: want.Start, Stop: want.Stop, State: got.State, CreatedAt: now,
 		Owner: currentUser(r).Username}
-	// The recorder's times win: it starts a recording of a programme on
+	// The recorder's times win: it starts a recording of a program on
 	// now at once.
 	if !got.Start.IsZero() && !got.Stop.IsZero() {
 		x.Start, x.Stop = got.Start, got.Stop
@@ -819,7 +819,7 @@ func (s *Service) insertRec(ctx context.Context, x recRow) error {
 	return err
 }
 
-// createSeries makes a series rule for the programme prog on channel e.
+// createSeries makes a series rule for the program prog on channel e.
 func (s *Service) createSeries(w http.ResponseWriter, r *http.Request, d *dvrView, v visible, ref source.Ref,
 	e catalog.Entry, prog source.Programme, req ScheduleRequest, shared bool) {
 	if req.Series != "all" && req.Series != "new" {
@@ -995,9 +995,9 @@ func (s *Service) deleteRecording(w http.ResponseWriter, r *http.Request) {
 
 // errStarted: a cancel that may only touch scheduled recordings found one
 // that has started, or is about to.
-var errStarted = errors.New("the recording has started or is about to; only one that hasn't can be cancelled this way")
+var errStarted = errors.New("the recording has started or is about to; only one that hasn't can be canceled this way")
 
-// cancelMargin is how far ahead a recording must start to be cancelled
+// cancelMargin is how far ahead a recording must start to be canceled
 // with ?only=scheduled, so nothing begins between the check and the delete.
 const cancelMargin = 2 * time.Minute
 
@@ -1205,17 +1205,17 @@ func (s *Service) recordingsRow(ctx context.Context, a *access) ([]HomeItem, err
 	return out, nil
 }
 
-// recAiring names a programme on a channel.
+// recAiring names a program on a channel.
 type recAiring struct {
 	source, channel string
 	start           int64
 }
 
-// seriesKey names a series rule's programmes.
+// seriesKey names a series rule's programs.
 type seriesKey struct{ source, epg, title string }
 
 // guideMarks are the recordings and series rules the user sees, to mark
-// the guide's programmes with; nil when the DVR is off.
+// the guide's programs with; nil when the DVR is off.
 type guideMarks struct {
 	recs   map[recAiring]ProgrammeRecording
 	series map[seriesKey]string
@@ -1250,7 +1250,7 @@ func (s *Service) guideMarksFor(ctx context.Context, a *access, from, to time.Ti
 	return g, nil
 }
 
-// mark is the recording of programme p on channel item of source v.
+// mark is the recording of program p on channel item of source v.
 func (g *guideMarks) mark(v visible, item, epgID string, p source.Programme, now time.Time) *ProgrammeRecording {
 	if g == nil {
 		return nil

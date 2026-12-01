@@ -8,8 +8,13 @@
 package playbacktest
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/png"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -35,7 +40,7 @@ import (
 //	endfail  like latefail, but end the playlist first (as FFmpeg does
 //	         when the muxer fails)
 //	fail     print the input URL and a secret to stderr, exit 1
-//	silent   write nothing, sleep until signalled
+//	silent   write nothing, sleep until signaled
 //
 // Every run appends its arguments to FAKE_DIR/args and its PID to
 // FAKE_DIR/pids (a grandchild's goes to FAKE_DIR/children).
@@ -43,7 +48,7 @@ import (
 // A live channel's ingest (its last argument is pipe:1) appends its
 // arguments to FAKE_DIR/ingest_args instead, and writes an MPEG-TS video
 // packet to stdout every FAKE_DELAY with timestamps 1/30 s apart until
-// signalled; with FAKE_PTS_JUMP=n, the first ingest of the test jumps
+// signaled; with FAKE_PTS_JUMP=n, the first ingest of the test jumps
 // 100 seconds ahead at its n'th packet; with FAKE_INGEST_SILENT=n, the
 // first ingest of the test sends nothing after its n'th packet, its
 // connection held open, as an upstream that stalls. In fail mode it fails as fail
@@ -55,6 +60,13 @@ import (
 // instead, writes a WebVTT file with one cue at its -ss (or 0) and exits;
 // in fail mode it fails as fail does.
 //
+// A picture subtitle read (-f image2pipe to pipe:1) appends its arguments
+// to FAKE_DIR/pic_args instead, and writes canvases of 16x8 to stdout,
+// their stats to file descriptor 3: an empty one at its -ss (or 0), a
+// 4x2 white box at (8, 4) then, and an empty one a second later; in fail
+// mode it fails as fail does. With FAKE_PIC=bad, the third is bytes that
+// aren't a PNG, after which it waits to be signaled.
+//
 // A raw segmenter (-hls_segment_type mpegts) appends its arguments to
 // FAKE_DIR/raw_args instead of args, drains stdin and writes MPEG-TS
 // segments with no init segment.
@@ -63,6 +75,9 @@ import (
 // ICD), "host" (Vulkan works but can't share frames with CUDA), "lost"
 // (works, then the device is lost), "slow" (probes never answer) or, if
 // unset, "interop" (all works).
+// FAKE_PARAMS=late makes a session run that reads the live pipe with the
+// short probe fail as FFmpeg does when the video's parameter sets come
+// after it ("dimensions not set", exit 234).
 // Run with -filters, fake FFmpeg lists filters, libplacebo among them
 // unless FAKE_NO_LIBPLACEBO is set. A probe (its last argument is "-",
 // the null output) appends its arguments to FAKE_DIR/probe_args and
@@ -114,6 +129,10 @@ func fakeFFmpeg() {
 		fakeSubtitle(args)
 		return
 	}
+	if ArgAfter(args, "-f") == "image2pipe" && args[len(args)-1] == "pipe:1" {
+		fakePictureSubtitle(args)
+		return
+	}
 	if len(args) > 0 && args[len(args)-1] == "pipe:1" {
 		fakeIngest(args)
 		return
@@ -154,6 +173,12 @@ func fakeFFmpeg() {
 		appendLine("args", strings.ReplaceAll(strings.Join(args, "\x1f"), "\n", "\x1e"))
 	}
 	appendLine("pids", strconv.Itoa(os.Getpid()))
+	if !raw && os.Getenv("FAKE_PARAMS") == "late" && slices.Contains(args, "pipe:0") && ArgAfter(args, "-probesize") == "500000" {
+		// A channel whose parameter sets come after the short probe.
+		fmt.Fprint(os.Stderr, "[h264 @ 0x1] non-existing PPS 0 referenced\n[mp4 @ 0x2] dimensions not set\n"+
+			"[out#0/hls @ 0x3] Could not write header (incorrect codec parameters ?): Invalid argument\n")
+		os.Exit(234)
+	}
 	mode := os.Getenv("FAKE_MODE")
 	if raw && mode != "fail" {
 		mode = "forever"
@@ -313,7 +338,7 @@ func drain(f *os.File, name string) {
 	}
 }
 
-// fakeIngest writes video packets to stdout until signalled.
+// fakeIngest writes video packets to stdout until signaled.
 func fakeIngest(args []string) {
 	appendLine("ingest_args", strings.ReplaceAll(strings.Join(args, "\x1f"), "\n", "\x1e"))
 	appendLine("pids", strconv.Itoa(os.Getpid()))
@@ -445,6 +470,45 @@ func fakeSubtitle(args []string) {
 		return fmt.Sprintf("%02d:%02d:%02d.%03d", int(d.Hours()), int(d.Minutes())%60, int(d.Seconds())%60, d.Milliseconds()%1000)
 	}
 	fmt.Printf("WEBVTT\n\n%s --> %s\nHello\n\n", stamp(at), stamp(at+time.Second))
+}
+
+func fakePictureSubtitle(args []string) {
+	appendLine("pic_args", strings.ReplaceAll(strings.Join(args, "\x1f"), "\n", "\x1e"))
+	if os.Getenv("FAKE_MODE") == "fail" {
+		fmt.Fprintf(os.Stderr, "[http] %s: Server returned 403 Forbidden\n", ArgAfter(args, "-i"))
+		os.Exit(1)
+	}
+	from, _ := strconv.ParseFloat(ArgAfter(args, "-ss"), 64)
+	us := int64(from * 1e6)
+	stats := os.NewFile(3, "stats")
+	canvas := func(box bool) []byte {
+		img := image.NewNRGBA(image.Rect(0, 0, 16, 8))
+		if box {
+			draw.Draw(img, image.Rect(8, 4, 12, 6), image.NewUniform(color.White), image.Point{}, draw.Src)
+		}
+		var b bytes.Buffer
+		png.Encode(&b, img)
+		return b.Bytes()
+	}
+	for _, f := range []struct {
+		at  int64
+		box bool
+	}{{us, false}, {us, true}, {us + 1_000_000, false}} {
+		b := canvas(f.box)
+		if f.at > us && os.Getenv("FAKE_PIC") == "bad" {
+			b = []byte("not a png")
+		}
+		fmt.Fprintf(stats, "%d 1/1000000 %d\n", f.at, len(b))
+		os.Stdout.Write(b)
+	}
+	if os.Getenv("FAKE_PIC") == "bad" {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+		select {
+		case <-sig:
+		case <-time.After(30 * time.Second):
+		}
+	}
 }
 
 // fakeFFprobe prints FAKE_PROBE_JSON (or FAKE_PROBE_ALT_JSON for an input

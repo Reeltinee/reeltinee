@@ -1,7 +1,7 @@
 // Appearance: the theme, Mid-Century Modern (the default) or Sunset Matinee,
-// as two cards; the chosen one has the focus-coloured outline and a check.
+// as two cards; the chosen one has the focus-colored outline and a check.
 // The theme is this device's (brand/theme.ts), so it shows at once and
-// needs no saving. Below, the typefaces' licences.
+// needs no saving. Below, the typefaces' licenses.
 
 import { useRef } from 'preact/hooks';
 import { APP_NAME, setTheme, THEMES, themeTokens, useTheme, type Theme } from '../../brand/theme';
@@ -15,7 +15,7 @@ function Check() {
   );
 }
 
-/** A small picture of a theme: its background, a card and a filled button, in its own colours. */
+/** A small picture of a theme: its background, a card and a filled button, in its own colors. */
 function Swatch({ theme }: { theme: Theme }) {
   const t = themeTokens(theme);
   return (

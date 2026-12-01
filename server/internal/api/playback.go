@@ -260,6 +260,10 @@ type ticket struct {
 	sessionID string
 	ref       source.Ref
 	src       visible
+	// streamSrc is a streamed copy's own source (AIOStreams), which the
+	// media comes through; nil when that is src. Its access is rechecked
+	// as src's is.
+	streamSrc *visible
 	title     string
 	method    playback.Method
 	reasons   []string
@@ -309,9 +313,13 @@ type ticket struct {
 	token   string
 	// textSubs are the text subtitle streams a raw direct ticket reads
 	// as WebVTT, their cue times less subOrigin (see
-	// playback.SubtitleArgs).
-	textSubs  []int
-	subOrigin time.Duration
+	// playback.SubtitleArgs). pictureSubs are its picture-based ones,
+	// read as WebVTT cues of images (playback.StreamPictureSubtitle) on a
+	// canvas over a picture of display aspect picAspect.
+	textSubs    []int
+	pictureSubs []int
+	picAspect   float64
+	subOrigin   time.Duration
 	// probeMu serializes a raw direct ticket's probes; probes keeps each
 	// kind's answer. subCancel ends its subtitle read in flight, if any:
 	// one runs at a time.
@@ -332,9 +340,11 @@ type ticket struct {
 	reads      int  // direct reads in flight
 	position   time.Duration
 	paused     bool
-	reported   bool      // a position has been reported
-	dirty      bool      // ...and not yet written
-	written    time.Time // last write
+	reported   bool          // a position has been reported
+	dirty      bool          // ...and not yet written
+	written    time.Time     // last write
+	wrote      bool          // a position has been written
+	writtenAt  time.Duration // the position last written
 	ended      bool
 }
 
@@ -375,6 +385,8 @@ type plays struct {
 	probing map[string]int
 	// recheck asks RunPlayback to check every ticket's access now.
 	recheck chan struct{}
+	// providerCheck is set while recheckProviders' pass runs.
+	providerCheck atomic.Bool
 	// live serializes starting each live channel (see lockLive), and
 	// liveFailed keeps a channel's failed start for viewers who waited.
 	live       map[string]*liveLock
@@ -452,6 +464,32 @@ type RawLimit struct {
 	MaxBitrate int64 `json:"max_bitrate,omitempty"`
 }
 
+// rawLimit is req's RawLimit held to low data mode's cap and to the
+// viewer's quality pick (MaxHeight): the new player doesn't play a file
+// or stream taller than the pick, which is converted down to it instead.
+// A picture that already fits stays raw.
+func (req PlayRequest) rawLimit() *RawLimit {
+	lim := req.RawLimit
+	if req.LowData {
+		lim = lowDataRawLimit(lim)
+	}
+	if req.MaxHeight > 0 && (lim == nil || lim.MaxHeight == 0 || req.MaxHeight < lim.MaxHeight) {
+		out := RawLimit{}
+		if lim != nil {
+			out = *lim
+		}
+		out.MaxHeight = req.MaxHeight
+		lim = &out
+	}
+	return lim
+}
+
+// newPlayerCaps is what req's page says the new player decodes past its
+// table (RawAudio); names it doesn't know are ignored.
+func (req PlayRequest) newPlayerCaps() playback.NewPlayerCaps {
+	return playback.NewPlayerCaps{HEAAC: slices.Contains(req.RawAudio, "he-aac")}
+}
+
 // rawAssumedFPS stands for a frame rate the probe doesn't know, for
 // rawOverLimit: most films and episodes are 24 to 30 frames a second.
 const rawAssumedFPS = 30
@@ -499,10 +537,12 @@ type PlayRequest struct {
 	Audio   *int            `json:"audio,omitempty"`
 	// Subtitle is a subtitle stream index from the ticket's tracks: a
 	// text track is served as WebVTT (a direct play becomes a remux), a
-	// "burn-in" one is burned into the picture (a transcode), and
+	// "burn-in" one is burned into the picture (a transcode; a raw direct
+	// ticket serves it as pictures instead, "picture"), and
 	// "captions" (the video's closed captions; its index is the video
 	// stream's) are shown by the player from the video (a direct play
-	// becomes a remux). A channel offers burn-in and captions tracks
+	// becomes a remux, unless the new player plays the file with raw and
+	// reads them itself). A channel offers burn-in and captions tracks
 	// only.
 	Subtitle  *int `json:"subtitle,omitempty"`
 	MaxHeight int  `json:"max_height,omitempty"`
@@ -532,6 +572,11 @@ type PlayRequest struct {
 	// played from its file but the usual way (see rawOverLimit). The web
 	// app sends it from the device class (on mobile WebKit, 1080p60).
 	RawLimit *RawLimit `json:"raw_limit,omitempty"`
+	// RawAudio, with Raw, is audio past the new player's table that its
+	// page says the browser decodes: "he-aac" is HE-AAC v1 and v2, and AAC
+	// whose ADTS headers say Main (webgpu/host/AudioSupport.ts). Without
+	// it, such audio plays the usual way (playback.NewPlayerUnplayable).
+	RawAudio []string `json:"raw_audio,omitempty"`
 	// Convert asks for the video converted even if the profile says the
 	// device plays it as it is: the player's second try after it could
 	// not play a ticket (see playback.DecideOptions.Convert). Not for
@@ -588,9 +633,14 @@ type Ticket struct {
 	// (playback's pass.go): url is the provider's own stream, renamed, and
 	// there is no raw_url. A player that can't play it asks again with
 	// convert, which converts it.
-	Passthrough bool     `json:"passthrough,omitempty"`
-	Tracks      Tracks   `json:"tracks"`
-	Reasons     []string `json:"reasons"`
+	Passthrough bool `json:"passthrough,omitempty"`
+	// LiveWindowSeconds is how far back a channel's playlist reaches
+	// (REELTINEE_LIVE_WINDOW), so a player sizes its rewind window to it.
+	// Absent when the server doesn't set the window: not a channel, a
+	// passed-through channel (the provider's window), a catch-up program.
+	LiveWindowSeconds int      `json:"live_window_seconds,omitempty"`
+	Tracks            Tracks   `json:"tracks"`
+	Reasons           []string `json:"reasons"`
 	// Programme is the past program a catch-up ticket plays: a finite,
 	// seekable session whose time 0 is the program's start.
 	Programme *Programme `json:"programme,omitempty"`
@@ -609,6 +659,12 @@ type Ticket struct {
 	// avoid converting the owned copy (prefer.go). A player that can't
 	// play it asks again with owned, for the owned copy converted.
 	StreamedPreferred bool `json:"streamed_preferred,omitempty"`
+	// Qualities are the picture sizes below the source's a player may
+	// offer besides Auto (PlayRequest.MaxHeight), tallest first; each is
+	// converted on the server. Absent when there is none (a source no
+	// taller than the smallest, or no video). Auto, the request without
+	// max_height, plays the source as it is wherever the device can.
+	Qualities []Quality `json:"qualities,omitempty"`
 	// Segments are the stretches of the item a player can offer to skip
 	// (its intro, a recap, a preview, the credits), in order, in item
 	// positions like start_ms: the player's time 0 is StartOffsetMs.
@@ -664,10 +720,14 @@ type AudioTrack struct {
 // SubtitleTrack is one subtitle track. Delivery is "webvtt" (URL is a
 // WebVTT file, and the HLS master lists it as a rendition), "burn-in"
 // (a picture-based track, shown only when a new ticket asks for it with
-// POST /playback's subtitle, burned into the picture), "captions" (the
+// POST /playback's subtitle, burned into the picture), "picture" (a
+// picture-based track of a raw direct ticket: URL is WebVTT whose cues
+// are images, playback.PictureCue, for the new player's page to draw;
+// no new ticket to show or hide it), "captions" (the
 // closed captions, CEA-608 CC1, carried in the HLS video and declared in
-// its master as CLOSED-CAPTIONS: the player shows or hides them, with no
-// new ticket), or "none" (a text track or captions a direct play doesn't
+// its master as CLOSED-CAPTIONS, or on a raw ticket in the video the new
+// player reads: the player shows or hides them, with no new ticket), or
+// "none" (a text track or captions a direct play doesn't
 // serve: ask for it with subtitle and the new ticket is a remux that
 // does). Selected marks the track the ticket was asked for; a selected
 // "burn-in" track is in the picture.
@@ -993,6 +1053,10 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 		start: start, startAt: start, started: time.Now(), versions: withStreamed(vc, one, streamed.wait(streamedGrace), sv), segments: segments(media.Duration),
 		trailer: req.Trailer, streamed: sv != nil, preferred: preferred,
 	}
+	if sv != nil && sv.src.loaded != v.loaded {
+		ss := sv.src
+		t.streamSrc = &ss
+	}
 	t.runtime = runtime
 	if t.reasons == nil {
 		t.reasons = []string{}
@@ -1011,9 +1075,15 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 			// long as the ticket lasts.
 			t.raw, t.relayed, t.token, t.revoke = true, relayed, token, pr.revoke
 			for _, sp := range decision.Subtitles {
-				if sp.Action == playback.WebVTT {
+				switch sp.Action {
+				case playback.WebVTT:
 					t.textSubs = append(t.textSubs, sp.Index)
+				case playback.BurnIn:
+					t.pictureSubs = append(t.pictureSubs, sp.Index)
 				}
+			}
+			if media.Video != nil {
+				t.picAspect = media.Video.DisplayAspect()
 			}
 			if media.Container == "ts" {
 				t.subOrigin = media.StartTime
@@ -1133,11 +1203,7 @@ func (s *Service) planPlay(v visible, ref source.Ref, p probed, profile playback
 	// The new player plays the file itself, whatever the device profile
 	// says of it, when it can.
 	if req.Raw {
-		rawLimit := req.RawLimit
-		if req.LowData {
-			rawLimit = lowDataRawLimit(rawLimit)
-		}
-		if why := newPlayerVOD(v, stream, media, d, rawLimit, lim); why == "" {
+		if why := newPlayerVOD(v, stream, media, d, req.rawLimit(), req.newPlayerCaps(), lim); why == "" {
 			pl.decision.Method, pl.decision.Reasons, pl.raw = playback.Direct, nil, true
 		} else {
 			pl.notRaw = why
@@ -1211,10 +1277,12 @@ var newPlayerSources = []string{"jellyfin", "emby", "plex"}
 
 // newPlayerVOD says why the new player can't play stream, probed as m and
 // decided as d (its audio and subtitle tracks), from its file through a
-// direct ticket, or "" if it can (see playback.NewPlayerUnplayable). The
+// direct ticket, or "" if it can (see playback.NewPlayerFileUnplayable;
+// caps is what the page says it decodes past its table). The
 // server's height limit (limits) stops it only when it holds every play
 // (REELTINEE_MAX_HEIGHT_APPLIES_TO=all), as it stops a copy in Decide.
-func newPlayerVOD(v visible, stream source.Stream, m playback.MediaInfo, d playback.Decision, lim *RawLimit, limits PlaybackLimits) string {
+func newPlayerVOD(v visible, stream source.Stream, m playback.MediaInfo, d playback.Decision, lim *RawLimit,
+	caps playback.NewPlayerCaps, limits PlaybackLimits) string {
 	if why := rawOverLimit(m.Video, lim); why != "" {
 		return why
 	}
@@ -1238,7 +1306,7 @@ func newPlayerVOD(v visible, stream source.Stream, m playback.MediaInfo, d playb
 			sub = &sp.Index
 		}
 	}
-	return playback.NewPlayerUnplayable(m, d.Audio.Index, sub)
+	return playback.NewPlayerFileUnplayable(m, d.Audio.Index, sub, caps)
 }
 
 // startError answers a failed Manager.Start.
@@ -1739,6 +1807,30 @@ func (t *ticket) urlTTL() time.Duration {
 	return mediaURLTTL(t.duration - at)
 }
 
+// Quality is one picture size a player may offer (Ticket.Qualities).
+type Quality struct {
+	// Height is the max_height a play asks for to get it.
+	Height int `json:"height"`
+	// Label names it in a menu ("720p").
+	Label string `json:"label"`
+}
+
+// qualityHeights are the sizes players offer, the same as the account's
+// and device's quality setting (web lib/prefs.ts HEIGHTS).
+var qualityHeights = []int{1080, 720, 480}
+
+// qualities are the sizes in qualityHeights below a source height tall,
+// and within the server's height limit (limit, 0 for none).
+func qualities(tall, limit int) []Quality {
+	var out []Quality
+	for _, h := range qualityHeights {
+		if h < tall && (limit == 0 || h <= limit) {
+			out = append(out, Quality{Height: h, Label: fmt.Sprintf("%dp", h)})
+		}
+	}
+	return out
+}
+
 func (s *Service) ticketJSON(t *ticket, m playback.MediaInfo, d playback.Decision) Ticket {
 	out := Ticket{
 		ID: t.id, Method: string(t.method), DurationMs: t.duration.Milliseconds(), Reasons: t.reasons, Live: t.live,
@@ -1749,6 +1841,9 @@ func (s *Service) ticketJSON(t *ticket, m playback.MediaInfo, d playback.Decisio
 		out.StartMs = t.startAt.Milliseconds()
 	}
 	out.Passthrough = t.live && d.Pass
+	if t.live && !d.Pass && s.pb != nil && s.pb.Manager != nil {
+		out.LiveWindowSeconds = int(s.pb.Manager.LiveWindow().Seconds())
+	}
 	if t.method == playback.Direct {
 		out.URL = s.signedURL(t, "file")
 	} else {
@@ -1767,6 +1862,13 @@ func (s *Service) ticketJSON(t *ticket, m playback.MediaInfo, d playback.Decisio
 		out.RawURL = s.signedURL(t, playback.RawPlaylist)
 		out.ProbeURL = s.signedURL(t, playback.RawProbe)
 	}
+	if m.Video != nil {
+		limit := 0
+		if s.pb != nil {
+			limit = s.pb.Limits().MaxHeight
+		}
+		out.Qualities = qualities(m.Video.Height, limit)
+	}
 	selected := d.Audio.Index
 	for _, a := range m.Audio {
 		label := playback.TrackLabel(a.Language, a.Title)
@@ -1780,10 +1882,25 @@ func (s *Service) ticketJSON(t *ticket, m playback.MediaInfo, d playback.Decisio
 		st := SubtitleTrack{Index: sp.Index, Language: sp.Language, Label: sp.Label, Forced: sp.Forced,
 			Default: sp.Default, Delivery: "none", Selected: sp.Selected}
 		switch {
+		case t.raw && t.session == nil && sp.Action == playback.BurnIn:
+			// Read from the file as pictures, for the new player's page
+			// to draw (servePictureSubtitle).
+			st.Delivery = "picture"
+			st.URL = s.signedURL(t, rawPictureFile(sp.Index))
 		case sp.Action == playback.BurnIn:
 			st.Delivery = "burn-in"
 		case sp.Action == playback.Captions:
-			if t.session != nil {
+			// In an HLS session's video; or, on a file or catch-up copy
+			// only the new player plays (raw), read from the video by the
+			// player itself, which reads them from some codecs only. In
+			// other video they are "none", so choosing them asks for a
+			// ticket that shows them.
+			switch {
+			case t.raw && (t.session == nil || t.copied):
+				if playback.NewPlayerReadsCaptions(m.Video) {
+					st.Delivery = "captions"
+				}
+			case t.session != nil:
 				st.Delivery = "captions"
 			}
 		case t.raw && t.session == nil && sp.Action == playback.WebVTT:
@@ -1901,6 +2018,8 @@ func (s *Service) serveMedia(w http.ResponseWriter, r *http.Request, t *ticket) 
 		s.serveFileProbe(w, r, t)
 	case t.raw && t.session == nil && rawSubtitleName.MatchString(name):
 		s.serveSubtitle(w, r, t, name)
+	case t.raw && t.session == nil && rawPictureName.MatchString(name):
+		s.servePictureSubtitle(w, r, t, name)
 	case t.session == nil:
 		httpapi.Error(w, http.StatusNotFound, "not_found", "no such file")
 	case name == playback.RawProbe && t.raw:
@@ -2102,7 +2221,11 @@ func (s *Service) flushProgress(ctx context.Context, t *ticket) {
 		return
 	}
 	pos := savedPosition(t.position, t.duration, t.runtime)
-	t.dirty, t.written = false, time.Now()
+	// A place that hasn't moved since the last write (a paused player's
+	// reports) leaves when the item was last played as it is; a play's first write and each that
+	// moved mark it played now.
+	pos.Idle = t.wrote && absDuration(t.position-t.writtenAt) < idleMove
+	t.dirty, t.written, t.wrote, t.writtenAt = false, time.Now(), true, t.position
 	t.mu.Unlock()
 	// A request ending doesn't stop the write; a deadline (shutdown's) does.
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -2115,6 +2238,17 @@ func (s *Service) flushProgress(ctx context.Context, t *ticket) {
 	if err := s.writePosition(wctx, t.src, t.userID, t.ref, pos); err != nil {
 		s.log.Warn("playback: recording progress failed", "ticket", t.id, "source", t.src.id, "err", redactText(err.Error()))
 	}
+}
+
+// idleMove is the least a play's place moves between writes for the
+// second to stamp when the item was last played.
+const idleMove = time.Second
+
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
 }
 
 // writePosition records a position where the source's watch state lives:
@@ -2259,12 +2393,21 @@ func (s *Service) recheck(ctx context.Context, full bool) {
 		ok bool
 	}
 	users := map[string]allowed{}
+	if full && s.recheckSignIn != nil {
+		s.recheckProviders(ctx)
+	}
 	for _, t := range s.plays.all() {
 		// A play of a source since rebuilt (its settings changed) or
 		// removed reads with what the source was.
 		if l := s.reg.get(t.src.id); l == nil || l.gen != t.src.gen {
 			s.endTicket(ctx, t, "source changed")
 			continue
+		}
+		if ss := t.streamSrc; ss != nil {
+			if l := s.reg.get(ss.id); l == nil || l.gen != ss.gen {
+				s.endTicket(ctx, t, "source changed")
+				continue
+			}
 		}
 		current, ok := s.signInCurrent(ctx, t)
 		if !ok {
@@ -2284,6 +2427,10 @@ func (s *Service) recheck(ctx context.Context, full bool) {
 			if u.ok {
 				v, visible := u.a.sources[t.src.id]
 				current = visible && v.account == t.src.account
+				if ss := t.streamSrc; current && ss != nil {
+					sv, visible := u.a.sources[ss.id]
+					current = visible && sv.account == ss.account
+				}
 				if current {
 					current = s.recordingStillSeen(ctx, u.a, t.ref)
 				}
@@ -2293,6 +2440,36 @@ func (s *Service) recheck(ctx context.Context, full bool) {
 			s.endTicket(ctx, t, "no longer allowed")
 		}
 	}
+}
+
+// recheckProviders runs the sign-in provider's re-check (when due) for
+// every user with a ticket, off the playback loop: a slow or unreachable
+// provider mustn't hold up sweeps and access changes. One pass at a time;
+// a revocation it finds ends the user's tickets at the next recheck
+// (signInCurrent), within sweepEvery.
+func (s *Service) recheckProviders(ctx context.Context) {
+	if !s.plays.providerCheck.CompareAndSwap(false, true) {
+		return
+	}
+	seen := map[string]bool{}
+	var ids []string
+	for _, t := range s.plays.all() {
+		if !seen[t.userID] {
+			seen[t.userID] = true
+			ids = append(ids, t.userID)
+		}
+	}
+	go func() {
+		defer s.plays.providerCheck.Store(false)
+		for _, uid := range ids {
+			if ctx.Err() != nil {
+				return
+			}
+			if err := s.recheckSignIn(ctx, uid); err != nil && ctx.Err() == nil {
+				s.log.Debug("playback: sign-in re-check", "user_id", uid, "err", err)
+			}
+		}
+	}()
 }
 
 // Recheck asks RunPlayback to check every ticket's access now; admin

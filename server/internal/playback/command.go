@@ -98,6 +98,11 @@ type Job struct {
 	// (a broadcast's GOP is half a second to two, an IPTV channel's up to
 	// four).
 	Joined bool
+	// LongProbe gives a channel's own encoder the joined probe as well: a
+	// channel whose first keyframe came without its parameter sets left
+	// the short probe with no picture size, and FFmpeg exited before its
+	// first segment (ESPN 2 on 2026-11-28).
+	LongProbe bool
 }
 
 // Live runs read the channel through an ingest FFmpeg (IngestArgs) that
@@ -231,7 +236,7 @@ func (e Encoder) Args(j Job) ([]string, error) {
 		// The ingest's copy: the video (hardware decode options above
 		// apply to it) and, split, the audio from a second demuxer.
 		in := livePipeInput(LiveVideoInput, v.Codec == "mpeg2video")
-		if j.Joined {
+		if j.Joined || j.LongProbe {
 			in = joinedPipeInput(LiveVideoInput)
 		}
 		args = append(args, in...)
@@ -760,10 +765,10 @@ func (e Encoder) videoArgs(v VideoStream, p VideoPlan, seg string, live bool) (p
 		// The decoded frames carry the source's HDR10 metadata, and every
 		// filter above passes it on: FFmpeg then wrote mdcv and clli boxes
 		// (a 1000-nit mastering display) into the SDR output's bt709 avc1
-		// sample entry, an HDR stream by its metadata and SDR by its colour
+		// sample entry, an HDR stream by its metadata and SDR by its color
 		// tags, which Apple's players need not take (a 4K HDR10 film tone
 		// mapped for iPhone Safari). The metadata goes, and the
-		// colour tags are set outright rather than left to each encoder.
+		// color tags are set outright rather than left to each encoder.
 		vf += "," + stripHDR
 		upload += "," + stripHDR
 	}
@@ -790,8 +795,8 @@ func (e Encoder) videoArgs(v VideoStream, p VideoPlan, seg string, live bool) (p
 
 // burnGraph is the filter graph that burns the bitmap subtitle stream sub
 // into the video stream video (stream specifiers, "0:3"; v describes it),
-// labelled [v]. Everything before the overlay runs on the CPU:
-// deinterlacing, then tone mapping (so the subtitle keeps its own colours),
+// labeled [v]. Everything before the overlay runs on the CPU:
+// deinterlacing, then tone mapping (so the subtitle keeps its own colors),
 // then the overlay at the source's size (the size bitmap subtitles are
 // drawn for); upload then scales and moves the frames to the encoder.
 // eof_action=pass keeps the picture going after the subtitle stream ends.

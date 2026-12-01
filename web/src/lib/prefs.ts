@@ -22,7 +22,6 @@ export const DEFAULTS: Preferences = {
   subtitles: 'off',
   subtitle_language: '',
   autoplay_next: true,
-  skip_seconds: 10,
   max_height: 0,
   data_saver: false,
   favorites_first: true,
@@ -33,7 +32,6 @@ export const DEFAULTS: Preferences = {
   new_player: true,
 };
 
-export const SKIP_SECONDS = [5, 10, 15, 30];
 export const HEIGHTS = [1080, 720, 480];
 /** What data saver plays at, at most. */
 export const DATA_SAVER_HEIGHT = 480;
@@ -113,7 +111,6 @@ export function readPrefs(v: unknown): Preferences {
     subtitles: oneOf(o.subtitles, ['off', 'on'] as const, DEFAULTS.subtitles),
     subtitle_language: str(o.subtitle_language),
     autoplay_next: bool(o.autoplay_next, DEFAULTS.autoplay_next),
-    skip_seconds: oneOf(o.skip_seconds, SKIP_SECONDS, DEFAULTS.skip_seconds),
     max_height: oneOf(o.max_height, [0, ...HEIGHTS], DEFAULTS.max_height),
     data_saver: bool(o.data_saver, DEFAULTS.data_saver),
     favorites_first: bool(o.favorites_first, DEFAULTS.favorites_first),

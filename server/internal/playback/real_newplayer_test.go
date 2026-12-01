@@ -50,7 +50,7 @@ func TestRealNewPlayerFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	sub := 2
-	if why := NewPlayerUnplayable(m, 1, &sub); why != "" {
+	if why := NewPlayerUnplayable(m, 1, &sub, NewPlayerCaps{}); why != "" {
 		t.Fatalf("unplayable: %s", why)
 	}
 	out, err := p.ProbeFile(ctx, stream, "streams")
@@ -88,5 +88,61 @@ func TestRealNewPlayerFile(t *testing.T) {
 	if !strings.HasPrefix(got, "WEBVTT") || !strings.Contains(got, "00:05.000 --> 00:06.000\nsecond") ||
 		!strings.Contains(got, "00:08.000 --> 00:09.000\nthird") || flushes == 0 {
 		t.Errorf("WebVTT from 4.5 s (%d flushes):\n%s", flushes, got)
+	}
+}
+
+// TestRealNewPlayerHDR10 probes an HDR10 HEVC Main 10 film made by x265
+// (BT.2020, PQ, mastering display and content light level) as a play
+// and as the new player asks: the server hands it to the Reeltinee
+// engine, which tone-maps it in the page, and the player's own probes
+// carry the color description and HDR metadata it presents it by.
+func TestRealNewPlayerHDR10(t *testing.T) {
+	ffmpeg, ffprobe := realTools(t)
+	dir := t.TempDir()
+	if b, err := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=24:duration=2",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+		"-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-x265-params",
+		"log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:hdr10=1:repeat-headers=1:"+
+			"master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400",
+		"-c:a", "eac3", "-b:a", "384k", filepath.Join(dir, "hdr10.mkv")).CombinedOutput(); err != nil {
+		t.Fatalf("making the film: %v\n%s", err, b)
+	}
+	srv := httptest.NewServer(http.FileServer(http.Dir(dir)))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	p := &Prober{FFprobe: ffprobe, Policy: source.URLPolicy{AllowHosts: []string{u.Hostname()}}}
+	stream := source.Stream{URL: srv.URL + "/hdr10.mkv"}
+	ctx := context.Background()
+
+	m, err := p.Probe(ctx, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := m.Video; m.Container != "mkv" || v == nil || v.Codec != "hevc" || v.BitDepth != 10 || v.HDR != HDR10 || v.DolbyVision {
+		t.Fatalf("probed %s %+v", m.Container, m.Video)
+	}
+	if why := NewPlayerUnplayable(m, m.DefaultAudio(), nil, NewPlayerCaps{}); why != "" {
+		t.Fatalf("unplayable: %s", why)
+	}
+	out, err := p.ProbeFile(ctx, stream, "streams")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Streams []map[string]any `json:"streams"`
+	}
+	if err := json.Unmarshal(out, &doc); err != nil || len(doc.Streams) != 2 {
+		t.Fatalf("streams probe %v: %s", err, out)
+	}
+	for k, want := range map[string]string{"codec_name": "hevc", "profile": "Main 10", "pix_fmt": "yuv420p10le",
+		"color_transfer": "smpte2084", "color_primaries": "bt2020", "color_space": "bt2020nc", "color_range": "tv"} {
+		if got := doc.Streams[0][k]; got != want {
+			t.Errorf("streams probe %s = %v, want %s", k, got, want)
+		}
+	}
+	out, err = p.ProbeFile(ctx, stream, "frame")
+	if err != nil || !bytes.Contains(out, []byte("Mastering display metadata")) || !bytes.Contains(out, []byte("Content light level metadata")) {
+		t.Errorf("frame probe %v: %s", err, out)
 	}
 }

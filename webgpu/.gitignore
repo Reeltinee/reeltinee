@@ -1,0 +1,2 @@
+# host.test.ts run with --root host leaves the runner's cache here
+host/node_modules/

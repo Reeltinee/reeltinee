@@ -1,21 +1,30 @@
 // The player: a full-window <video> on a play ticket (lib/player.ts),
 // with its own controls so every seek goes through the controller, and
-// keys for a keyboard or a TV remote. Mute ("m") and a volume slider (↑ ↓;
+// keys for a keyboard or a TV remote. Its chrome follows the shared player
+// spec: at the top back, the title and
+// one detail line (a film's year, genre and length; an episode's series,
+// S·E and title; a channel's number and name, time slot and what's next),
+// with no Reeltinee mark over the picture; at the bottom one coral scrubber
+// with the elapsed and remaining time, then play or pause, back 10 s,
+// forward 30 s (the arrow keys too), volume and the time, and at the right
+// Subtitles, Settings, Cast, picture in picture and full screen. Mute ("m") and a volume slider (↑ ↓;
 // none on iOS, which ignores a page's volume); the volume is kept between
 // plays, mute isn't: a play starts audible, which the browser's automatic
 // picture in picture (on leaving the tab) needs. Picture in picture ("p")
 // and the media session (OS media keys, the pop-out window's controls)
-// where the browser has them. A live channel has no seek bar: it
-// shows LIVE and what's on (GET /channels/{ref}/now), and, opened from the
-// guide, channel up and down move along the guide's channels. A library
+// where the browser has them. A live channel's scrubber spans the live
+// window the stream keeps (the server's, 3 minutes by default), with a
+// LIVE pill, coral at the edge and gray with how far behind ("−1:20") with
+// Jump to live, and what's on (GET /channels/{ref}/now); opened from the
+// guide, channel up and down buttons (and keys) move along its channels. A library
 // item or channel has an audio and subtitle picker (TrackMenu, "c") when
 // there is a choice to make, whose choice is kept for the item for the
 // browser session; an item's picker also lists its versions when it has
 // several, and a channel's offers its audio tracks, its picture-based
 // subtitles (burned in) and its closed captions. Until the viewer chooses
 // for an item, their preferences (lib/prefs.ts) do: the audio and subtitle
-// languages, and the tallest picture to ask for. The skip buttons and the
-// arrow keys move by the preferred step.
+// languages, and the tallest picture to ask for; the menu's Reeltinee
+// Preferred goes back to them.
 // A past program on a channel (catch-up, from the guide) plays like a
 // film: a seek bar over the program, which the header names.
 // In an intro, recap or preview the source knows of (ticket.segments), a
@@ -33,9 +42,13 @@
 // viewer picked it in the menu, where streamed copies come last, or the
 // player fell back on it when the owned file wouldn't play) shows a
 // "Streamed" label under the title.
-// Low data mode (lib/lowData.ts: Off, Auto or On, this device's, in the
-// settings menu) holds each ticket asked for while it is on to 720p and
-// about 4 Mbps, and such a ticket shows a "Low data" label there too.
+// Low data mode (lib/lowData.ts: Off, Auto or On, this device's, shown as
+// Save data under Quality in the settings menu) holds each ticket asked for
+// while it is on to 720p and about 4 Mbps, and such a ticket shows a "Save
+// data" label there too. Quality is Auto, Reeltinee's
+// own pick, or one of the sizes the ticket offers: this device's quality
+// setting (lib/prefs.ts deviceMaxHeight), applied at once with a new
+// ticket at the position.
 // gets a notice above the controls offering the item's other versions,
 // or, with none, saying the server or connection may be busy; it never
 // switches by itself. OK goes into it, the arrows move along it, and
@@ -61,8 +74,8 @@ import type { CatchupRequest, Detail, Item, NextEpisode, NowNext, Segment, Ticke
 import {
   AirPlayIcon,
   CastIcon,
+  BackIcon,
   ChevronIcon,
-  CloseIcon,
   FullscreenIcon,
   PauseIcon,
   PipIcon,
@@ -73,19 +86,19 @@ import {
 } from '../components/Icons';
 import { TrackMenu } from '../components/TrackMenu';
 import { RecordControls, useDVR } from '../components/Record';
-import { Badge, BTN_PRIMARY, BTN_SECONDARY, ICON_BTN, ICON_BTN_PRIMARY, Poster } from '../components/ui';
+import { Badge, BTN_PRIMARY, BTN_SECONDARY, ICON_BTN, ICON_BTN_PRIMARY } from '../components/ui';
 import { Cast, castSupported, castTarget, type CastStatus } from '../lib/cast';
 import { applyChange, type MarkChange, markOf, NO_CHANGES } from '../lib/dvr';
-import { clock } from '../lib/format';
+import { clock, runtime } from '../lib/format';
 import { timeRange } from '../lib/guide';
 import { useGet } from '../lib/hooks';
 import { rememberChannel } from '../lib/home';
 import { lowDataOn, lowDataSetting, type LowDataSetting, onConnectionChange, setLowDataSetting } from '../lib/lowData';
-import { deviceEnv, playMaxHeight, prefs, savePrefs, subtitleLanguageOf, usePrefs } from '../lib/prefs';
+import { deviceEnv, deviceMaxHeight, playMaxHeight, prefs, savePrefs, setDeviceMaxHeight, subtitleLanguageOf, usePrefs } from '../lib/prefs';
 import { PlaybackController, skippable, upNextAt, type ControllerOptions, type NewPlayerOptions, type PlayerState } from '../lib/player';
 import { navigate } from '../lib/router';
-import { loadTrackChoice, saveTrackChoice, type TrackChoice } from '../lib/tracks';
-import { cueText } from '../lib/vtt';
+import { loadTrackChoice, preferredAudio, preferredSubtitle, saveTrackChoice, type TrackChoice } from '../lib/tracks';
+import { PictureSubtitle } from '../components/PictureSubtitle';
 import { samplePicture } from '../lib/pictureCheck';
 import { openDocumentPip, openStreamPip, pipRoute, pipSupport, pipWindowSize, syncStreamVideo, videoPip, engineCanvas, type PipSession } from '../lib/pip';
 import { loadEngine, newPlayerAvailable, newPlayerSound, newPlayerWanted, prepareNewPlayer, primeNewPlayer, setNewPlayerWanted, webgpuPossible, type Engine } from '../lib/webgpu';
@@ -115,6 +128,12 @@ export function PlayerPage({
   // catch-up program has none, and its channel has no details (404).
   const d = useGet<Detail>(catchup || trailer ? null : '/items/' + encodeURIComponent(ref_), undefined, api, { fresh: true });
   const title = trailer ? 'Trailer' : (d.data?.title ?? '');
+  // An episode's line names its series and season: its parent and grandparent.
+  const seasonRef = d.data?.kind === 'episode' ? d.data.parent : undefined;
+  const season = useGet<Detail>(seasonRef ? '/items/' + encodeURIComponent(seasonRef) : null, undefined, api);
+  const seriesRef = season.data?.parent;
+  const series = useGet<Detail>(seriesRef ? '/items/' + encodeURIComponent(seriesRef) : null, undefined, api);
+  const details = trailer ? undefined : detailLine(d.data, { season: season.data?.number, series: series.data?.title });
   useEffect(() => {
     document.title = pageTitle(title || undefined);
   }, [title]);
@@ -131,6 +150,7 @@ export function PlayerPage({
     <Player
       item={ref_}
       title={title}
+      details={details}
       poster={d.data?.image}
       startMs={startMs}
       catchup={catchup}
@@ -161,6 +181,18 @@ const KEY_CH_DOWN = new Set(['ChannelDown', 'PageDown']);
 const KEYCODE_CH_UP = new Set([427, 33]);
 const KEYCODE_CH_DOWN = new Set([428, 34]);
 const HIDE_AFTER_MS = 3000;
+/** The skips, the same on every device: back 10 s, forward 30 s. */
+export const SKIP_BACK_MS = 10_000;
+export const SKIP_FORWARD_MS = 30_000;
+/** Within this of the live window's end, live counts as at the edge (a live stream plays a few segments short of it). */
+const LIVE_EDGE_S = 25;
+
+/** Skips by deltaMs: in a live channel's window, else in the item. */
+function skipBy(c: PlaybackController, deltaMs: number) {
+  const w = c.liveWindow();
+  if (w) c.seekLive(w.at + deltaMs / 1000);
+  else c.seekBy(deltaMs);
+}
 /** How long the next-episode card counts down, playing, before it plays the next. */
 const UP_NEXT_SECONDS = 10;
 /** The other versions the stall notice offers as buttons. */
@@ -241,6 +273,8 @@ function hasFullscreen(box: HTMLElement | null, video: HTMLVideoElement | null):
 export interface PlayerProps {
   item: string;
   title?: string;
+  /** The line under the title: a film's year, genre and length, an episode's series, S·E and title (detailLine). */
+  details?: string;
   /** The item's poster, for the receiver's screen. */
   poster?: string;
   startMs: number;
@@ -267,6 +301,28 @@ export interface PlayerProps {
   episode?: boolean;
   /** Plays the next episode, by ref, in place of this one. */
   onNext?: (ref: string) => void;
+}
+
+/** A live channel's line: "11 CBS · 7:00 – 8:00 PM · next The News". */
+export function liveLine(nn: NowNext | null): string {
+  if (!nn) return '';
+  const c = nn.channel;
+  const name = (c.number !== undefined ? c.number + ' ' : '') + c.title;
+  const slot = nn.now ? timeRange(Date.parse(nn.now.start), Date.parse(nn.now.stop)) : '';
+  return [name, slot, nn.next ? 'next ' + nn.next.title : ''].filter(Boolean).join(' · ');
+}
+
+/**
+ * The line under a title: a film's year, first genre and length; an
+ * episode's series, S·E and its title (series and season from its parents).
+ */
+export function detailLine(d: Detail | undefined, ep?: { series?: string; season?: number }): string {
+  if (!d) return '';
+  if (d.kind === 'episode') {
+    const se = [ep?.season !== undefined ? 'S' + ep.season : '', d.number !== undefined ? 'E' + d.number : ''].filter(Boolean).join('·');
+    return [ep?.series, se, d.title].filter(Boolean).join(' · ');
+  }
+  return [d.year ? String(d.year) : '', d.genres?.[0] ?? '', d.runtime_seconds ? runtime(d.runtime_seconds) : ''].filter(Boolean).join(' · ');
 }
 
 /** "S2 · E6 Title": an episode's place in its series and its title. */
@@ -319,7 +375,7 @@ const NEW_PLAYER = {
   sound: newPlayerSound,
 };
 
-export function Player({ item, title, poster, startMs, catchup, trailer, onClose, client, loadHls, newPlayer = NEW_PLAYER, onChannelStep, episode, onNext }: PlayerProps) {
+export function Player({ item, title, details, poster, startMs, catchup, trailer, onClose, client, loadHls, newPlayer = NEW_PLAYER, onChannelStep, episode, onNext }: PlayerProps) {
   const box = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
   /** Where the new player draws, over the video. */
@@ -343,6 +399,8 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
   const possible = useMemo(() => newPlayer.possible(), []);
   /** The viewer's choice: their preference, which this browser keeps a copy of. */
   const [newOn, setNewOn] = useState(() => possible && newPlayerWanted());
+  /** Quality: this device's pick (0 for Auto), the device's own limit or else the account's. */
+  const [qualityPick, setQualityPick] = useState(() => deviceMaxHeight() ?? prefs().max_height);
   /** Low data mode: this device's setting (lib/lowData.ts), read again for each ticket. */
   const [lowDataSet, setLowDataSet] = useState<LowDataSetting>(lowDataSetting);
   const lowDataSetRef = useRef(lowDataSet);
@@ -355,10 +413,7 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
   const ctl = useRef<PlaybackController | null>(null);
   const firstChoice = useMemo(() => loadTrackChoice(item), []);
   const choice = useRef<TrackChoice>(firstChoice ?? { subtitle: null });
-  const { skip_seconds: skipSeconds, autoplay_next: autoplay } = usePrefs();
-  const seekMs = skipSeconds * 1000;
-  const seekRef = useRef(seekMs);
-  seekRef.current = seekMs;
+  const { autoplay_next: autoplay } = usePrefs();
   const [st, setSt] = useState<PlayerState>({
     phase: 'starting',
     ticket: null,
@@ -370,6 +425,7 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
     noticeDetail: '',
     tapForSound: false,
     subtitleText: '',
+    subtitlePicture: null,
     retryable: true,
   });
   const [menuOpen, setMenuOpen] = useState(false);
@@ -397,6 +453,8 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
   const airplayPossible = useMemo(() => 'WebKitPlaybackTargetAvailabilityEvent' in window, []);
   /** The slider while it is being dragged, in ms. */
   const [drag, setDrag] = useState<number | null>(null);
+  /** A live scrubber being dragged: seconds into the live window. */
+  const [liveDrag, setLiveDrag] = useState<number | null>(null);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** The controls bar, and its height, which the overlays above it keep clear of. */
   const bar = useRef<HTMLDivElement>(null);
@@ -419,7 +477,6 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
   const live = !!st.ticket?.live;
   const programme = (st.ticket ?? lastTicket.current)?.programme;
   const nowNext = useNowNext(item, live, client);
-  const nowArt = live ? nowNext?.now?.image : programme?.image;
   const dvr = useDVR(client, live);
   const [recMarks, setRecMarks] = useState(NO_CHANGES);
   const onMark = useCallback((c: MarkChange) => setRecMarks((m) => applyChange(m, c)), []);
@@ -762,8 +819,8 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
     const handlers: [string, MediaSessionActionHandler][] = [
       ['play', () => ctl.current?.video.paused && ctl.current.togglePlay()],
       ['pause', () => ctl.current && !ctl.current.video.paused && ctl.current.togglePlay()],
-      ['seekbackward', () => ctl.current?.seekBy(-seekRef.current)],
-      ['seekforward', () => ctl.current?.seekBy(seekRef.current)],
+      ['seekbackward', () => ctl.current && skipBy(ctl.current, -SKIP_BACK_MS)],
+      ['seekforward', () => ctl.current && skipBy(ctl.current, SKIP_FORWARD_MS)],
       ['enterpictureinpicture', () => {
         const v = video.current;
         // The new player's windows open from the button only: opened as the
@@ -906,12 +963,11 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
           break;
         case 'ArrowLeft':
         case 'MediaRewind':
-          // A live ticket ignores seeks.
-          c.seekBy(-seekRef.current);
+          skipBy(c, -SKIP_BACK_MS);
           break;
         case 'ArrowRight':
         case 'MediaFastForward':
-          c.seekBy(seekRef.current);
+          skipBy(c, SKIP_FORWARD_MS);
           break;
         case 'ArrowUp':
           changeVolume(0.1);
@@ -1002,6 +1058,19 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
   // the menu has the rest.
   const stalling = st.stalling && st.phase === 'ready';
   const others = versions.filter((v) => !v.selected);
+  // The menu's Reeltinee Preferred: what the account's playback languages pick.
+  const prefAudio = tracks ? preferredAudio(tracks.audio, prefs()) : undefined;
+  const prefSubtitle = tracks ? preferredSubtitle(tracks.subtitles, prefs()) : undefined;
+  // Live: the window the stream keeps behind its edge, and where the picture is in it.
+  const win = live && ready ? c?.liveWindow() ?? null : null;
+  const liveAt = win ? liveDrag ?? win.at - win.start : 0;
+  const behindMs = win ? Math.max(0, (win.end - win.start - liveAt) * 1000) : 0;
+  const atEdge = !win || behindMs <= LIVE_EDGE_S * 1000;
+  // The top: the title, and one line about it.
+  const heading = live ? nowNext?.now?.title || nowNext?.channel.title || title : programme ? programme.title : title;
+  const detailLine = live ? liveLine(nowNext) : programme
+      ? [programme.subtitle, timeRange(Date.parse(programme.start), Date.parse(programme.stop))].filter(Boolean).join(' · ')
+      : details;
   const remember = (next: Partial<TrackChoice>) => {
     choice.current = { ...choice.current, ...next };
     saveTrackChoice(item, choice.current);
@@ -1047,9 +1116,12 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
       {pipControls &&
         createPortal(
           <div class="group fixed inset-0 text-white" onClick={() => c?.togglePlay()}>
+            {webgpu && st.subtitlePicture && (
+              <PictureSubtitle cue={st.subtitlePicture} class="absolute inset-0 w-full h-full pointer-events-none" />
+            )}
             {webgpu && st.subtitleText && (
               <p class="absolute inset-x-2 bottom-12 mx-auto w-fit px-2 py-0.5 rounded bg-black/70 text-base leading-snug text-center whitespace-pre-line pointer-events-none">
-                {cueText(st.subtitleText)}
+                {st.subtitleText}
               </p>
             )}
             <button
@@ -1067,6 +1139,9 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
           pipControls,
         )}
 
+      {webgpu && st.subtitlePicture && !pipControls && (
+        <PictureSubtitle cue={st.subtitlePicture} class="absolute inset-0 w-full h-full pointer-events-none" />
+      )}
       {webgpu && st.subtitleText && !pipControls && (
         <div
           class={'absolute inset-x-0 flex justify-center px-6 pointer-events-none ' + (overlayPlace.class || '')}
@@ -1076,7 +1151,7 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
             data-testid="new-player-subtitle"
             class="mb-4 px-3 py-1 rounded-lg bg-black/70 text-xl sm:text-2xl leading-snug text-white text-center whitespace-pre-line"
           >
-            {cueText(st.subtitleText)}
+            {st.subtitleText}
           </p>
         </div>
       )}
@@ -1154,45 +1229,37 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
 
       <div
         class={
-          'absolute inset-x-0 top-0 z-10 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))] ' + SAFE_X + ' flex items-center gap-3 bg-gradient-to-b from-black/80 to-transparent transition-opacity focus-within:opacity-100 ' +
+          'absolute inset-x-0 top-0 z-10 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))] ' + SAFE_X + ' flex items-start gap-3 bg-gradient-to-b from-black/80 to-transparent transition-opacity focus-within:opacity-100 ' +
           (visible ? 'opacity-100' : 'opacity-0')
         }
       >
-        <button type="button" class={CTRL + ' flex-shrink-0'} onClick={close} aria-label="Close player" title="Close (Esc)">
-          <CloseIcon class={ICON} />
+        <button type="button" class={CTRL + ' flex-shrink-0'} onClick={close} aria-label="Close player" title="Back (Esc)">
+          <BackIcon class={ICON} />
         </button>
-        {/* What's on's own poster, small beside its title; none (or a failed one), nothing. */}
-        {nowArt && (
-          <Poster key={nowArt} src={nowArt} alt="" class="flex-shrink-0 h-14 aspect-[2/3] object-cover rounded-md shadow-lg shadow-black/50" />
-        )}
-        <div class="min-w-0 flex-1">
-          <h1 class="text-lg font-semibold truncate">{title}</h1>
-          {tk?.streamed && (
-            <span
-              data-testid="streamed-badge"
-              class="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-200 text-[11px] font-semibold uppercase tracking-wide"
-              title="A streamed copy, not your library's file"
-            >
-              Streamed
-            </span>
-          )}
-          {st.lowData && (
-            <span
-              data-testid="low-data-badge"
-              class="inline-block mt-0.5 ml-1 first:ml-0 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200 text-[11px] font-semibold uppercase tracking-wide"
-              title="Low data mode: up to 720p and about 4 Mbps"
-            >
-              Low data
-            </span>
-          )}
-          {live && nowNext?.now && (
-            <p class="text-sm text-gray-200 truncate" data-testid="now-playing">
-              <span class="sr-only">Now: </span>
-              {nowNext.now.title}
-              {nowNext.now.subtitle ? ` · ${nowNext.now.subtitle}` : ''}
-              <span class="text-gray-400 ml-2 tabular-nums">
-                {timeRange(Date.parse(nowNext.now.start), Date.parse(nowNext.now.stop))}
-              </span>
+        <div class="min-w-0 flex-1 pt-0.5">
+          <h1 class="text-lg sm:text-[22px] font-semibold leading-tight truncate" data-testid="player-title">{heading}</h1>
+          {(detailLine || programme || tk?.streamed || st.lowData) && (
+            <p class="text-[13px] sm:text-sm text-gray-200 truncate" data-testid="detail-line">
+              {programme && <Badge class="mr-2 text-[10px] font-bold tracking-widest">CATCH-UP</Badge>}
+              {detailLine}
+              {tk?.streamed && (
+                <span
+                  data-testid="streamed-badge"
+                  class="inline-block ml-2 px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-200 text-[11px] font-semibold uppercase tracking-wide align-middle"
+                  title="A streamed copy, not your library's file"
+                >
+                  Streamed
+                </span>
+              )}
+              {st.lowData && (
+                <span
+                  data-testid="low-data-badge"
+                  class="inline-block ml-2 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200 text-[11px] font-semibold uppercase tracking-wide align-middle"
+                  title="Save data: up to 720p and about 4 Mbps"
+                >
+                  Save data
+                </span>
+              )}
             </p>
           )}
           {live && nowNext?.now && (
@@ -1209,65 +1276,57 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
               client={client}
             />
           )}
-          {programme && (
-            <p class="text-sm text-gray-200 truncate" data-testid="catchup-programme">
-              <Badge class="mr-2 text-[10px] font-bold tracking-widest">CATCH-UP</Badge>
-              {programme.title}
-              {programme.subtitle ? ` · ${programme.subtitle}` : ''}
-              <span class="text-gray-400 ml-2 tabular-nums">
-                {timeRange(Date.parse(programme.start), Date.parse(programme.stop))}
-              </span>
-            </p>
-          )}
-          {live && nowNext?.next && (
-            <p class="text-xs text-gray-400 truncate" data-testid="next-up">
-              Next: {nowNext.next.title}{' '}
-              <span class="tabular-nums">{timeRange(Date.parse(nowNext.next.start), Date.parse(nowNext.next.stop))}</span>
-            </p>
-          )}
         </div>
-        {/* Up here, apart from playing: what sends the picture somewhere else. */}
-        {casting.ready && (
-          <button
-            type="button"
-            class={CTRL + (casting.connected ? ' ring-2 ring-white' : '')}
-            onClick={castMedia}
-            aria-label="Cast"
-            aria-pressed={casting.connected}
-            title={casting.connected ? `Playing on ${casting.deviceName || 'Cast device'}` : casting.available ? 'Cast' : 'Cast (no device found yet)'}
-          >
-            <CastIcon class={ICON} />
-          </button>
-        )}
-        {airplayPossible && (
-          <button type="button" class={CTRL} onClick={airplayPicker} aria-label="AirPlay" title={airplay ? 'AirPlay' : 'AirPlay (no device found yet)'}>
-            <AirPlayIcon class={ICON} />
-          </button>
-        )}
-        {pipPossible && (
-          <button type="button" class={CTRL} onClick={pip} aria-label="Picture in picture" title="Picture in picture (p)">
-            <PipIcon class={ICON} />
-          </button>
-        )}
       </div>
 
       <div
         ref={bar}
         class={
-          'absolute inset-x-0 bottom-0 z-10 pt-3 ' + SAFE_X + ' pb-[max(0.75rem,env(safe-area-inset-bottom))] flex flex-col gap-2 bg-gradient-to-t from-black/85 to-transparent transition-opacity focus-within:opacity-100 ' +
+          'absolute inset-x-0 bottom-0 z-10 pt-3 ' + SAFE_X + ' pb-[max(0.75rem,env(safe-area-inset-bottom))] flex flex-col gap-1.5 bg-gradient-to-t from-black/85 to-transparent transition-opacity focus-within:opacity-100 ' +
           (visible ? 'opacity-100' : 'opacity-0')
         }
       >
-        {/* On a phone the times sit at the seek bar's ends; wider, in the row below. */}
-        {!live && (
-          <div class="flex items-center gap-2.5">
-            <span class="sm:hidden text-xs tabular-nums text-gray-200" aria-hidden="true">
-              {clock(pos)}
-            </span>
+        {live ? (
+          <div class="flex flex-col gap-1">
+            <input
+              type="range"
+              aria-label="Live position"
+              class="range w-full"
+              style={`--fill:${win ? Math.min(100, (liveAt / Math.max(1, win.end - win.start)) * 100) : 100}%`}
+              min={0}
+              max={win ? Math.max(1, Math.round(win.end - win.start)) : 1}
+              step={1}
+              value={win ? Math.round(liveAt) : 1}
+              disabled={!win}
+              aria-valuetext={atEdge ? 'Live' : `${clock(behindMs)} behind live`}
+              onInput={(e) => setLiveDrag(Number((e.target as HTMLInputElement).value))}
+              onChange={(e) => {
+                setLiveDrag(null);
+                if (win) c?.seekLive(win.start + Number((e.target as HTMLInputElement).value));
+              }}
+            />
+            <div class="flex items-center justify-between gap-2 text-xs tabular-nums text-gray-200">
+              <span aria-hidden="true">{win ? '−' + clock((win.end - win.start) * 1000) : ''}</span>
+              <span class="flex items-center gap-2">
+                {!atEdge && <span data-testid="live-behind" aria-hidden="true">−{clock(behindMs)}</span>}
+                <span
+                  data-testid="live-pill"
+                  class={
+                    'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-extrabold tracking-[.08em] ' +
+                    (atEdge ? 'bg-live text-live-text' : 'bg-white/20 text-white')
+                  }
+                >
+                  <span aria-hidden="true">●</span> LIVE
+                </span>
+              </span>
+            </div>
+          </div>
+        ) : (
+          <div class="flex flex-col gap-1">
             <input
               type="range"
               aria-label="Position"
-              class="range flex-1 min-w-0"
+              class="range w-full"
               style={`--fill:${dur > 0 ? Math.min(100, (pos / dur) * 100) : 0}%`}
               min={0}
               max={Math.max(1, Math.round(dur / 1000))}
@@ -1281,12 +1340,13 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
                 c?.seekTo(Number((e.target as HTMLInputElement).value) * 1000);
               }}
             />
-            <span class="sm:hidden text-xs tabular-nums text-gray-200" aria-hidden="true">
-              {clock(dur)}
-            </span>
+            <div class="flex items-center justify-between text-xs tabular-nums text-gray-200" aria-hidden="true">
+              <span data-testid="elapsed">{clock(pos)}</span>
+              <span data-testid="remaining">−{clock(Math.max(0, dur - pos))}</span>
+            </div>
           </div>
         )}
-        <div class="flex items-center gap-1 sm:gap-2">
+        <div class="flex flex-wrap items-center gap-1 sm:gap-2">
           <button
             type="button"
             class={ICON_BTN_PRIMARY}
@@ -1297,65 +1357,44 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
           >
             {paused ? <PlayIcon class="w-5 h-5" /> : <PauseIcon class="w-5 h-5" />}
           </button>
-          {live ? (
+          <button
+            type="button"
+            class={CTRL}
+            disabled={live ? !win : !ready}
+            onClick={() => c && skipBy(c, -SKIP_BACK_MS)}
+            aria-label="Back 10 seconds"
+            title="Back 10 seconds (←)"
+          >
+            <SkipBackIcon class="w-6 h-6" seconds={SKIP_BACK_MS / 1000} />
+          </button>
+          <button
+            type="button"
+            class={CTRL}
+            disabled={live ? !win || atEdge : !ready}
+            onClick={() => c && skipBy(c, SKIP_FORWARD_MS)}
+            aria-label="Forward 30 seconds"
+            title="Forward 30 seconds (→)"
+          >
+            <SkipForwardIcon class="w-6 h-6" seconds={SKIP_FORWARD_MS / 1000} />
+          </button>
+          {live && onChannelStep && (
             <>
-              <Badge tone="live" class="mx-1.5 flex-shrink-0">
-                LIVE
-              </Badge>
-              {onChannelStep && (
-                <>
-                  <button
-                    type="button"
-                    class={CTRL}
-                    onClick={() => onChannelStep(-1)}
-                    aria-label="Previous channel"
-                    title="Previous channel (Page Down)"
-                  >
-                    <ChevronIcon class={ICON} />
-                  </button>
-                  <button
-                    type="button"
-                    class={CTRL}
-                    onClick={() => onChannelStep(1)}
-                    aria-label="Next channel"
-                    title="Next channel (Page Up)"
-                  >
-                    <ChevronIcon class={ICON} up />
-                  </button>
-                </>
-              )}
-            </>
-          ) : (
-            <>
-              {/* Named as they were when they were text. */}
-              <button
-                type="button"
-                class={CTRL}
-                disabled={!ready}
-                onClick={() => c?.seekBy(-seekMs)}
-                aria-label={`−${skipSeconds}s`}
-                title={`Back ${skipSeconds} seconds (←)`}
-              >
-                <SkipBackIcon class="w-6 h-6" seconds={skipSeconds} />
+              <button type="button" class={CTRL} onClick={() => onChannelStep(-1)} aria-label="Previous channel" title="Previous channel (Page Down)">
+                <ChevronIcon class={ICON} />
               </button>
-              <button
-                type="button"
-                class={CTRL}
-                disabled={!ready}
-                onClick={() => c?.seekBy(seekMs)}
-                aria-label={`+${skipSeconds}s`}
-                title={`Forward ${skipSeconds} seconds (→)`}
-              >
-                <SkipForwardIcon class="w-6 h-6" seconds={skipSeconds} />
+              <button type="button" class={CTRL} onClick={() => onChannelStep(1)} aria-label="Next channel" title="Next channel (Page Up)">
+                <ChevronIcon class={ICON} up />
               </button>
-              <span class="hidden sm:inline text-sm tabular-nums text-gray-200 ml-2 whitespace-nowrap">
-                {clock(pos)} / {clock(dur)}
-              </span>
             </>
+          )}
+          {live && win && !atEdge && (
+            <button type="button" class={TEXT_BTN + ' !h-9 px-3 text-xs'} onClick={() => c?.seekLive(Infinity)} title="Jump to live">
+              Jump to live
+            </button>
           )}
           <button
             type="button"
-            class={CTRL + ' ml-auto'}
+            class={CTRL}
             onClick={toggleMute}
             aria-label={muted ? 'Unmute' : 'Mute'}
             aria-pressed={muted}
@@ -1369,7 +1408,7 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
               data-volume=""
               aria-label="Volume"
               title="Volume (↑ ↓)"
-              class="range hidden sm:block w-28 flex-shrink-0 mr-1"
+              class="range hidden sm:block w-24 flex-shrink-0 mr-1"
               style={`--fill:${muted ? 0 : Math.round(volume * 100)}%`}
               min={0}
               max={100}
@@ -1386,62 +1425,131 @@ export function Player({ item, title, poster, startMs, catchup, trailer, onClose
               }}
             />
           )}
-          <TrackMenu
-            audio={tracks?.audio ?? []}
-            subtitles={tracks?.subtitles ?? []}
-            audioIndex={tracks?.audio.find((a) => a.selected)?.index ?? choice.current.audio}
-            subtitleIndex={st.subtitle}
-            disabled={!ready}
-            buttonClass={CTRL}
-            toggle={menuToggle}
-            onOpenChange={setMenuOpen}
-            onAudio={(i) => {
-              c?.setAudio(i);
-              remember(c ? c.choice() : { audio: i });
-            }}
-            onSubtitle={(i) => {
-              c?.setSubtitle(i);
-              remember(c ? c.choice() : { subtitle: i });
-            }}
-            versions={versions}
-            lowData={{
-              setting: lowDataSet,
-              on: lowDataNow,
-              onChange: (v) => {
-                setLowDataSetting(v);
-                setLowDataSet(v);
-              },
-            }}
-            onVersion={(id) => {
-              c?.setVersion(id);
-              if (c) remember(c.choice());
-            }}
-            newPlayer={
-              offerNew
+          {!live && (
+            <span class="hidden sm:inline text-sm tabular-nums text-gray-200 ml-1 whitespace-nowrap" data-testid="time">
+              {clock(pos)} / {clock(dur)}
+            </span>
+          )}
+          <span class="ml-auto flex items-center gap-1 sm:gap-2">
+            <TrackMenu
+              audio={tracks?.audio ?? []}
+              subtitles={tracks?.subtitles ?? []}
+              audioIndex={tracks?.audio.find((a) => a.selected)?.index ?? choice.current.audio}
+              subtitleIndex={st.subtitle}
+              disabled={!ready}
+              buttonClass={CTRL}
+              toggle={menuToggle}
+              onOpenChange={setMenuOpen}
+              onAudio={(i) => {
+                c?.setAudio(i);
+                remember({ ...(c ? c.choice() : { audio: i }), audioPicked: true });
+              }}
+              onSubtitle={(i) => {
+                c?.setSubtitle(i);
+                remember({ ...(c ? c.choice() : { subtitle: i }), subtitlePicked: true });
+              }}
+              preferred={
+                tracks
+                  ? {
+                      audio: prefAudio,
+                      subtitle: prefSubtitle,
+                      audioOn: !choice.current.audioPicked,
+                      subtitleOn: !choice.current.subtitlePicked,
+                      onAudio: () => {
+                        if (prefAudio) c?.setAudio(prefAudio.index);
+                        remember({ ...(c ? c.choice() : {}), audioPicked: false });
+                      },
+                      onSubtitle: () => {
+                        c?.setSubtitle(prefSubtitle ? prefSubtitle.index : null);
+                        remember({ ...(c ? c.choice() : {}), subtitlePicked: false });
+                      },
+                    }
+                  : undefined
+              }
+              versions={versions}
+              {...((st.ticket ?? lastTicket.current)?.qualities?.length
                 ? {
-                    on: newOn,
-                    onChange: (on: boolean) => {
-                      // Kept in this browser at once (the next start reads it
-                      // there), and as the viewer's preference.
-                      setNewPlayerWanted(on);
-                      void savePrefs({ new_player: on });
-                      // In this tap: the module is loaded, so its audio starts now.
-                      if (on) {
-                        prepareNewPlayer();
-                        newPlayer.prime?.();
-                      }
-                      setNewOn(on);
-                      c?.setNewPlayer(on);
+                    quality: {
+                      height: qualityPick,
+                      options: (st.ticket ?? lastTicket.current)!.qualities!,
+                      onChange: (h: number) => {
+                        // Kept as this device's limit; the account's own needs no copy.
+                        setDeviceMaxHeight(h === prefs().max_height ? null : h);
+                        setQualityPick(h);
+                        c?.setMaxHeight(playMaxHeight());
+                      },
                     },
                   }
-                : undefined
-            }
-          />
-          {fullscreenPossible && (
-            <button type="button" class={CTRL} onClick={fullscreen} aria-label="Full screen" title="Full screen (f)">
-              <FullscreenIcon class={ICON} />
-            </button>
-          )}
+                : {})}
+              lowData={{
+                setting: lowDataSet,
+                on: lowDataNow,
+                onChange: (v) => {
+                  setLowDataSetting(v);
+                  setLowDataSet(v);
+                },
+              }}
+              playOn={
+                casting.ready || airplayPossible
+                  ? {
+                      ...(casting.ready ? { cast: { connected: casting.connected, device: casting.deviceName, onPick: castMedia } } : {}),
+                      ...(airplayPossible ? { airplay: { onPick: airplayPicker } } : {}),
+                    }
+                  : undefined
+              }
+              onVersion={(id) => {
+                c?.setVersion(id);
+                if (c) remember(c.choice());
+              }}
+              newPlayer={
+                offerNew
+                  ? {
+                      on: newOn,
+                      onChange: (on: boolean) => {
+                        // Kept in this browser at once (the next start reads it
+                        // there), and as the viewer's preference.
+                        setNewPlayerWanted(on);
+                        void savePrefs({ new_player: on });
+                        // In this tap: the module is loaded, so its audio starts now.
+                        if (on) {
+                          prepareNewPlayer();
+                          newPlayer.prime?.();
+                        }
+                        setNewOn(on);
+                        c?.setNewPlayer(on);
+                      },
+                    }
+                  : undefined
+              }
+            />
+            {casting.ready && (
+              <button
+                type="button"
+                class={CTRL + (casting.connected ? ' ring-2 ring-white' : '')}
+                onClick={castMedia}
+                aria-label="Cast"
+                aria-pressed={casting.connected}
+                title={casting.connected ? `Playing on ${casting.deviceName || 'Cast device'}` : casting.available ? 'Cast' : 'Cast (no device found yet)'}
+              >
+                <CastIcon class={ICON} />
+              </button>
+            )}
+            {airplayPossible && (
+              <button type="button" class={CTRL} onClick={airplayPicker} aria-label="AirPlay" title={airplay ? 'AirPlay' : 'AirPlay (no device found yet)'}>
+                <AirPlayIcon class={ICON} />
+              </button>
+            )}
+            {pipPossible && (
+              <button type="button" class={CTRL} onClick={pip} aria-label="Picture in picture" title="Picture in picture (p)">
+                <PipIcon class={ICON} />
+              </button>
+            )}
+            {fullscreenPossible && (
+              <button type="button" class={CTRL} onClick={fullscreen} aria-label="Full screen" title="Full screen (f)">
+                <FullscreenIcon class={ICON} />
+              </button>
+            )}
+          </span>
         </div>
         {st.phase !== 'error' && st.error && (
           <p role="alert" class="text-sm text-red-300">

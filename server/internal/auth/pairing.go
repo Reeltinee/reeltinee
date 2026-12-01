@@ -143,7 +143,7 @@ func (s *Service) pairLookup(w http.ResponseWriter, r *http.Request) {
 		WHERE code_hash = ? AND status = 'pending' AND expires_at > ?`, hash, s.now().Unix()).
 		Scan(&d.DeviceName, &d.DeviceKind, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
-		httpapi.Error(w, http.StatusNotFound, "pairing_not_found", "no TV is waiting with that code")
+		s.pairMiss(w, r, hash)
 		return
 	}
 	if err != nil {
@@ -153,6 +153,24 @@ func (s *Service) pairLookup(w http.ResponseWriter, r *http.Request) {
 	undo()
 	d.ExpiresIn = int(expires - s.now().Unix())
 	httpapi.JSON(w, http.StatusOK, d)
+}
+
+// pairExpiredMessage is what a person entering an expired code is told:
+// that it expired, and how to get a new one (owner).
+const pairExpiredMessage = "That code has expired. On the TV, go back and open sign-in again for a new code, then enter the new one here."
+
+// pairMiss answers a code no TV is waiting with: 410 "pairing_expired"
+// when it was a real code that ran out or was canceled (the TV left its
+// sign-in screen), else 404 "pairing_not_found".
+func (s *Service) pairMiss(w http.ResponseWriter, r *http.Request, hash []byte) {
+	var expired bool
+	err := s.st.R.QueryRowContext(r.Context(), `SELECT 1 FROM pairings WHERE code_hash = ? AND status = 'pending' AND expires_at <= ?`,
+		hash, s.now().Unix()).Scan(&expired)
+	if err == nil && expired {
+		httpapi.Error(w, http.StatusGone, "pairing_expired", pairExpiredMessage)
+		return
+	}
+	httpapi.Error(w, http.StatusNotFound, "pairing_not_found", "no TV is waiting with that code")
 }
 
 func (s *Service) pairApprove(w http.ResponseWriter, r *http.Request) {
@@ -165,13 +183,18 @@ func (s *Service) pairApprove(w http.ResponseWriter, r *http.Request) {
 	var expires int64
 	// The TV inherits the approving session's sign-in time, so pairing
 	// can't make a session fresher (for admin actions) than its approver.
-	approverAuth := SessionFrom(r.Context()).LastAuthAt.Unix()
+	sess := SessionFrom(r.Context())
+	approverAuth := sess.LastAuthAt.Unix()
+	// The approving session must still exist as the row changes: one ended
+	// meanwhile (a password change, a sign-out everywhere) approves nothing,
+	// so a pairing can't outlive the revocation that raced it.
 	err := s.st.W.QueryRowContext(r.Context(), `UPDATE pairings SET status = 'approved', user_id = ?, approved_at = ?, approver_auth_at = ?
 		WHERE code_hash = ? AND status = 'pending' AND expires_at > ?
-		RETURNING device_name, device_kind, expires_at`, u.ID, s.now().Unix(), approverAuth, hash, s.now().Unix()).
+		AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND user_id = ?)
+		RETURNING device_name, device_kind, expires_at`, u.ID, s.now().Unix(), approverAuth, hash, s.now().Unix(), sess.ID, u.ID).
 		Scan(&d.DeviceName, &d.DeviceKind, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
-		httpapi.Error(w, http.StatusNotFound, "pairing_not_found", "no TV is waiting with that code")
+		s.pairMiss(w, r, hash)
 		return
 	}
 	if err != nil {
@@ -204,6 +227,20 @@ func (s *Service) pairPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	now := s.now()
+	// Unknown and still-pending secrets are answered from the read pool:
+	// this route takes no sign-in, so a flood of polls mustn't queue on
+	// the single write connection.
+	var preStatus string
+	var preExpires int64
+	switch err := s.st.R.QueryRowContext(ctx, `SELECT status, expires_at FROM pairings WHERE secret_hash = ?`,
+		hashToken(req.DeviceSecret)).Scan(&preStatus, &preExpires); {
+	case errors.Is(err, sql.ErrNoRows):
+		httpapi.Error(w, http.StatusNotFound, "pairing_not_found", "unknown device secret; start again")
+		return
+	case err == nil && preStatus == "pending" && preExpires > now.Unix():
+		httpapi.JSON(w, http.StatusOK, PairPending{Status: "pending", Interval: int(PairingInterval / time.Second)})
+		return
+	}
 	var (
 		t      Tokens
 		u      *User
@@ -271,8 +308,30 @@ func (s *Service) pairPoll(w http.ResponseWriter, r *http.Request) {
 		httpapi.JSON(w, http.StatusOK, PairPending{Status: "pending", Interval: int(PairingInterval / time.Second)})
 	default:
 		s.log.Info("signed in", "user_id", u.ID, "session_id", t.SessionID, "method", MethodPairing)
-		s.writeTokens(w, t, false, u, "approved")
+		// A paired TV is never an admin (see Session.Paired).
+		tv := *u
+		tv.IsAdmin = false
+		s.writeTokens(w, t, false, &tv, "approved")
 	}
 }
 
 var errPairingExpired = errors.New("auth: pairing expired")
+
+// pairCancel is POST /api/v1/auth/pair/cancel, from the TV as it leaves
+// its sign-in screen: the code lasts only while it is on screen (owner). A canceled code can't be approved, and
+// entering it says it expired. Answers 204 whether or not there was one.
+func (s *Service) pairCancel(w http.ResponseWriter, r *http.Request) {
+	var req PairPollRequest
+	if !httpapi.DecodeJSON(w, r, &req) {
+		return
+	}
+	if req.DeviceSecret != "" {
+		if _, err := s.st.W.ExecContext(r.Context(), `UPDATE pairings SET expires_at = ?
+			WHERE secret_hash = ? AND status = 'pending' AND expires_at > ?`,
+			s.now().Unix(), hashToken(req.DeviceSecret), s.now().Unix()); err != nil {
+			s.authError(w, err)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

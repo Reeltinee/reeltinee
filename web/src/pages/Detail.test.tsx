@@ -76,7 +76,7 @@ describe('MovieDetail', () => {
     expect(screen.getByText('Rating')).toBeTruthy();
   });
 
-  it('starts the favourite toggle from the response', async () => {
+  it('starts the favorite toggle from the response', async () => {
     answer({ '/items/src%3Am1': { ref: 'src:m1', kind: 'movie', title: 'A Film', source, favorite: true } });
     render(<MovieDetail ref_="src:m1" />);
 

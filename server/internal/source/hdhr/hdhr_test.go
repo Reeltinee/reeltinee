@@ -293,7 +293,7 @@ func TestGuideNumberMatch(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	// Number matches win over names; normalised names match "nbc-4" to "NBC 4".
+	// Number matches win over names; normalized names match "nbc-4" to "NBC 4".
 	s := newTestSource(t, func(base string) string {
 		return `{"url":"` + base + `","guide_url":"` + base + `/guide.xml","name_match":true}`
 	}, handler, allowTestHost())
@@ -317,7 +317,7 @@ func TestGuideNumberMatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(progs) != 3 {
-		t.Fatalf("got %d programmes", len(progs))
+		t.Fatalf("got %d programs", len(progs))
 	}
 
 	// With name matching off, only the number matches remain.

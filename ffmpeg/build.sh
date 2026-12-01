@@ -432,7 +432,7 @@ if [ "$BUILD_LIBPLACEBO" = "1" ]; then
     PLACEBO_FLAG="--enable-libplacebo --enable-vulkan"
 fi
 
-# Portable optimisation: -O3 but NO -march=native, so the binary runs on any
+# Portable optimization: -O3 but NO -march=native, so the binary runs on any
 # CPU of the same architecture (important for redistributing a public image).
 EXTRA_CFLAGS="-O3 -I$DEPS/include"
 EXTRA_LDFLAGS="-L$DEPS/lib"

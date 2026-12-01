@@ -400,7 +400,7 @@ func TestLowDataCaps(t *testing.T) {
 func TestNewPlayerVODLowDataCap(t *testing.T) {
 	m := playback.MediaInfo{Container: "mp4", Bitrate: 8_000_000,
 		Video: &playback.VideoStream{Codec: "h264", Width: 1920, Height: 1080, PixFmt: "yuv420p"}}
-	if why := newPlayerVOD(visible{loaded: &loaded{kind: "jellyfin"}}, source.Stream{}, m, playback.Decision{}, lowDataRawLimit(nil), PlaybackLimits{}); !strings.Contains(why, "cap") {
+	if why := newPlayerVOD(visible{loaded: &loaded{kind: "jellyfin"}}, source.Stream{}, m, playback.Decision{}, lowDataRawLimit(nil), playback.NewPlayerCaps{}, PlaybackLimits{}); !strings.Contains(why, "cap") {
 		t.Errorf("why %q", why)
 	}
 }

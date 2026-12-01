@@ -359,6 +359,13 @@ func (s *Service) oidcCallback(w http.ResponseWriter, r *http.Request) {
 		to = "/"
 	}
 	s.log.Info("signed in", "user_id", u.ID, "session_id", t.SessionID, "method", MethodOIDC)
+	if s.onSignedIn != nil {
+		// Bounded, so a slow source can't hold the sign-in; what doesn't
+		// finish waits for the next one.
+		bctx, cancel := context.WithTimeout(ctx, signInHookTimeout)
+		s.onSignedIn(bctx, u.ID, idt.Issuer, idt.Subject)
+		cancel()
+	}
 	if len(applied) > 0 {
 		s.log.Info("pending source accounts mapped", "user_id", u.ID, "sources", applied)
 		if s.onAccounts != nil {
@@ -489,6 +496,16 @@ func (s *Service) signInOIDC(ctx context.Context, issuer, subject string, cl cla
 // mapped a pending source account on, so their new views can be indexed.
 // Set it before serving.
 func (s *Service) OnAccountsApplied(f func(sourceIDs []string)) { s.onAccounts = f }
+
+// OnOIDCSignIn sets f to be told of each OIDC sign-in (the user, and the
+// provider's issuer and subject), before the browser is sent on, with a
+// context bounded by signInHookTimeout. Set it before serving.
+func (s *Service) OnOIDCSignIn(f func(ctx context.Context, userID, issuer, subject string)) {
+	s.onSignedIn = f
+}
+
+// signInHookTimeout bounds OnOIDCSignIn's hook.
+const signInHookTimeout = 5 * time.Second
 
 // applyPendingAccounts maps to userID the source accounts an admin set
 // aside for the provider's email (pending_source_accounts), on sources
@@ -637,6 +654,14 @@ func uniqueUsername(ctx context.Context, tx *sql.Tx, cl claims) (string, error) 
 		}
 	}
 	return base + "-" + id.Token(4), nil
+}
+
+// RecheckUser runs the OIDC re-check for userID if they are linked to the
+// provider and it is due, for callers outside a request (the playback
+// recheck, whose signed media URLs skip RequireUser). A user the provider
+// no longer lets in is revoked as at sign-in.
+func (s *Service) RecheckUser(ctx context.Context, userID string) error {
+	return s.recheckUser(ctx, userID)
 }
 
 // recheckUser runs the OIDC re-check for userID if they are linked to the

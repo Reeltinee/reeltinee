@@ -611,7 +611,7 @@ func TestErrorsAndTokenNeverLeaks(t *testing.T) {
 	}
 	srv.Close()
 
-	// XML (Accept not honoured) is a failure, not an empty library.
+	// XML (Accept not honored) is a failure, not an empty library.
 	xs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/xml")
 		w.Write([]byte(`<MediaContainer size="0"></MediaContainer>`))

@@ -193,7 +193,7 @@ jobs:
             echo "Built on the FFmpeg image \`$FFMPEG\`. Its corresponding source (GPL) is the image"
             echo "\`$FFMPEG_SOURCE\` (ffmpeg/README.md, \"Getting the source\")."
             echo "The Reeltinee engine's files come from \`$PLAYER\`, which also holds the source of"
-            echo "its LGPL decoders (licences in /webgpu/licenses/NOTICE; webgpu/README.md)."
+            echo "its LGPL decoders (licenses in /webgpu/licenses/NOTICE; webgpu/README.md)."
             echo
             echo "See CHANGELOG.md for what changed and anything to do when upgrading."
           } > "$RUNNER_TEMP/notes.md"

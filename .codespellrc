@@ -1,0 +1,9 @@
+# codespell, run in CI over the Markdown: the default dictionaries (clear,
+# rare) plus British-to-American, because Reeltinee writes American English.
+# Code isn't checked: its identifiers and API fields (`programme`, a
+# `cancelled` status) keep their spelling.
+[codespell]
+builtin = clear,rare,en-GB_to_en-US
+# Backtick spans and URLs hold identifiers, file names and quoted values;
+# ACKNOWLEDGEMENTS.md keeps its file name.
+ignore-regex = `[^`\n]*`|https?://\S+|ACKNOWLEDGEMENTS\.md

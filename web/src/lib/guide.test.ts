@@ -161,7 +161,7 @@ describe('channel order', () => {
 });
 
 describe('catch-up', () => {
-  it('plays only ended programmes the guide marks', () => {
+  it('plays only ended programs the guide marks', () => {
     const now = T0 + 60 * MINUTE;
     const past = { ...prog(0, 30), catchup: true };
     expect(isCatchup(past, { stop: T0 + 30 * MINUTE }, now)).toBe(true);
@@ -171,7 +171,7 @@ describe('catch-up', () => {
     expect(isCatchup({ ...prog(30, 90), catchup: true }, { stop: T0 + 90 * MINUTE }, now)).toBe(false);
   });
 
-  it('opens the player on the programme, from its start, not as from the guide', () => {
+  it('opens the player on the program, from its start, not as from the guide', () => {
     expect(catchupPlayHref('src:c 1', prog(0, 30))).toBe(
       '/play/src%3Ac%201?start=0&catchup=2026-11-06T09%3A00%3A00.000Z&stop=2026-11-06T09%3A30%3A00.000Z',
     );

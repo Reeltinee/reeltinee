@@ -19,3 +19,5 @@
 /web/public/webgpu/
 /server/internal/webui/dist/*
 !/server/internal/webui/dist/index.html
+# TypeScript build info (tsc -b), never committed
+*.tsbuildinfo

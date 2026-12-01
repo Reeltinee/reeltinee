@@ -129,7 +129,10 @@ func ResetAdmin(ctx context.Context, st *store.Store, username, password string,
 			ON CONFLICT (user_id) DO UPDATE SET hash = excluded.hash, updated_at = excluded.updated_at`, uid, hash, now.Unix()); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, uid)
+		if _, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, uid); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM pairings WHERE user_id = ? AND status = 'approved'`, uid)
 		return err
 	})
 	return created, err

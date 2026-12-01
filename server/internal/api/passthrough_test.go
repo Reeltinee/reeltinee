@@ -25,7 +25,8 @@ func TestLivePassthrough(t *testing.T) {
 	ref := source.Ref{Source: f.playSource(admin, "fakeplay", "tv"), Item: "livehls-1"}
 
 	a := f.play(ann, ref, remuxProfile)
-	if !a.Passthrough || a.Method != "remux" || a.RawURL != "" || !a.Live || !slices.Contains(a.Reasons, playback.PassReason) {
+	if !a.Passthrough || a.Method != "remux" || a.RawURL != "" || !a.Live || !slices.Contains(a.Reasons, playback.PassReason) ||
+		a.LiveWindowSeconds != 0 {
 		t.Fatalf("ann's ticket %+v", a)
 	}
 	if n := runs(t, f.ffmpegDir); n != 0 { // nor an ingest: its file would exist

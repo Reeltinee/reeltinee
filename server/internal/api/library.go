@@ -44,7 +44,13 @@ type Item struct {
 	Released    string            `json:"released,omitempty"`
 	ProviderIDs map[string]string `json:"provider_ids,omitempty"`
 	Parent      string            `json:"parent,omitempty"`
-	Source      SourceBrief       `json:"source"`
+	// Series, SeriesTitle and Season name an episode's series and season
+	// where the source says (Home's continue_watching and up_next among
+	// them), so an episode can be shown as its show's.
+	Series      string      `json:"series,omitempty"`
+	SeriesTitle string      `json:"series_title,omitempty"`
+	Season      float64     `json:"season,omitempty"`
+	Source      SourceBrief `json:"source"`
 	// AlsoIn are the other copies of this film or series the caller may
 	// see, in preference order.
 	AlsoIn []Copy `json:"also_in,omitempty"`
@@ -99,6 +105,10 @@ type Page struct {
 // Items is a search result or a season or episode list.
 type Items struct {
 	Items []Item `json:"items"`
+	// Incomplete is set on a search when a source hadn't answered in
+	// time: its search goes on, and the same search asked again in a few
+	// seconds includes what it found (sourcesearch.go).
+	Incomplete bool `json:"incomplete,omitempty"`
 }
 
 // CategoryJSON is a category; ID is an opaque ref to pass as ?category=.
@@ -162,6 +172,12 @@ func (s *Service) itemJSON(v visible, it source.Item) Item {
 	}
 	if it.ParentID != "" {
 		out.Parent = source.Ref{Source: v.id, Item: it.ParentID}.String()
+	}
+	if it.Kind == source.KindEpisode {
+		out.SeriesTitle, out.Season = it.SeriesTitle, it.Season
+		if it.SeriesID != "" {
+			out.Series = source.Ref{Source: v.id, Item: it.SeriesID}.String()
+		}
 	}
 	if days := catchupDays(v, it); days > 0 {
 		out.Catchup = &Catchup{Days: days}
@@ -350,7 +366,7 @@ func (s *Service) search(w http.ResponseWriter, r *http.Request) {
 		out := s.mergeSourceSearch(r.Context(), a, live, s.entriesJSON(a, es), limit)
 		markOwned(a, out)
 		s.rateList(r.Context(), out)
-		httpapi.JSON(w, http.StatusOK, Items{Items: out})
+		httpapi.JSON(w, http.StatusOK, Items{Items: out, Incomplete: live.late})
 		return
 	}
 	// Live channels: also those numbered q and those whose program on
@@ -387,7 +403,7 @@ func (s *Service) search(w http.ResponseWriter, r *http.Request) {
 	out = s.mergeSourceSearch(r.Context(), a, live, out, limit)
 	markOwned(a, out)
 	s.rateList(r.Context(), out)
-	httpapi.JSON(w, http.StatusOK, Items{Items: out})
+	httpapi.JSON(w, http.StatusOK, Items{Items: out, Incomplete: live.late})
 }
 
 // searchAiringMax bounds the EPG IDs one source contributes to a search

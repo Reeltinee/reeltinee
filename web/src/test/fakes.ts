@@ -224,4 +224,8 @@ export class FakeEngine implements Engine {
   status(s: 'ended' | 'failed' | 'loading' | 'paused' | 'playing', detail: string | null = null) {
     this.starts[this.starts.length - 1]!.onStatus?.(s, detail);
   }
+  /** Says which closed captions show, as the player does when they change. */
+  captions(text: string) {
+    this.starts[this.starts.length - 1]!.onCaptions?.(text);
+  }
 }

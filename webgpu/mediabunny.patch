@@ -1,3 +1,69 @@
+diff --git a/src/adts/adts-demuxer.ts b/src/adts/adts-demuxer.ts
+index 8b41b83..2511af8 100644
+--- a/src/adts/adts-demuxer.ts
++++ b/src/adts/adts-demuxer.ts
+@@ -7,7 +7,7 @@
+  */
+ 
+ import { aacChannelMap, aacFrequencyTable } from '../../shared/aac-misc';
+-import { AudioCodec } from '../codec';
++import { adtsCodecObjectType, AudioCodec } from '../codec';
+ import { Demuxer } from '../demuxer';
+ import {
+ 	ID3_V2_HEADER_SIZE,
+@@ -287,7 +287,7 @@ class AdtsAudioTrackBacking implements InputAudioTrackBacking {
+ 		assert(this.demuxer.firstFrameHeader);
+ 
+ 		return {
+-			codec: `mp4a.40.${this.demuxer.firstFrameHeader.objectType}`,
++			codec: `mp4a.40.${adtsCodecObjectType(this.demuxer.firstFrameHeader.objectType)}`,
+ 			numberOfChannels: this.getNumberOfChannels(),
+ 			sampleRate: this.getSampleRate(),
+ 		};
+diff --git a/src/codec.ts b/src/codec.ts
+index 45820a2..a22c75d 100644
+--- a/src/codec.ts
++++ b/src/codec.ts
+@@ -826,6 +826,15 @@ export type AacCodecInfo = {
+ 	objectType: number | null;
+ };
+ 
++/**
++ * The object type for the codec string of AAC read from ADTS headers, which configure the decoder themselves: such a
++ * decoder configuration has no description. ADTS headers that say AAC Main are given as AAC-LC (mp4a.40.2), since
++ * WebCodecs' AAC registration (https://www.w3.org/TR/webcodecs-aac-codec-registration/) has no string for Main, and a
++ * decoder given ADTS reads the object type from each header. Live channels' HE-AAC often has headers that say Main
++ * over an SBR core coded with LC's tools.
++ */
++export const adtsCodecObjectType = (objectType: number) => objectType === 1 ? 2 : objectType;
++
+ export const extractAudioCodecString = (trackInfo: {
+ 	codec: AudioCodec | null;
+ 	codecDescription: Uint8Array | null;
+@@ -844,7 +853,7 @@ export const extractAudioCodecString = (trackInfo: {
+ 		} else {
+ 			let objectType: number;
+ 			if (aacCodecInfo.objectType !== null) {
+-				objectType = aacCodecInfo.objectType;
++				objectType = adtsCodecObjectType(aacCodecInfo.objectType);
+ 			} else {
+ 				const audioSpecificConfig = parseAacAudioSpecificConfig(codecDescription);
+ 				objectType = audioSpecificConfig.objectType;
+diff --git a/src/isobmff/isobmff-demuxer.ts b/src/isobmff/isobmff-demuxer.ts
+index 659bad1..030e9e7 100644
+--- a/src/isobmff/isobmff-demuxer.ts
++++ b/src/isobmff/isobmff-demuxer.ts
+@@ -1605,6 +1605,10 @@ export class IsobmffDemuxer extends Demuxer {
+ 							track.info.sampleRate = OPUS_SAMPLE_RATE; // Always the same
+ 						} else if (codecName === 'flac') {
+ 							track.info.codec = 'flac';
++						} else if (codecName === '.mp3' || codecName === 'ms\u0000u') {
++							// Reeltinee: MP3 in QuickTime under its own sample entry, as FFmpeg's mov muxer writes it
++							// (an MP4 says mp4a with an MPEG-1 audio esds, above), or as the WAVE format tag 0x0055
++							track.info.codec = 'mp3';
+ 						} else if (codecName === 'ulaw') {
+ 							track.info.codec = 'ulaw';
+ 						} else if (codecName === 'alaw') {
 diff --git a/src/mpeg-ts/mpeg-ts-demuxer.ts b/src/mpeg-ts/mpeg-ts-demuxer.ts
 index bf9bde9..15e3503 100644
 --- a/src/mpeg-ts/mpeg-ts-demuxer.ts
@@ -175,7 +241,7 @@ index b5873b8..fce3a9d 100644
 +	expect(await reader.getKeyAt(firstAudio.timestamp - 1)).toBeNull();
 +});
 diff --git a/test/node/mpeg-ts-demuxing.test.ts b/test/node/mpeg-ts-demuxing.test.ts
-index 8c2838c..8d439fe 100644
+index 8c2838c..25bec95 100644
 --- a/test/node/mpeg-ts-demuxing.test.ts
 +++ b/test/node/mpeg-ts-demuxing.test.ts
 @@ -12,7 +12,7 @@ import { PacketReader } from '../../src/packet.js';
@@ -187,7 +253,7 @@ index 8c2838c..8d439fe 100644
  import { MpegTsStreamType } from '../../src/mpeg-ts/mpeg-ts-misc.js';
  
  const __dirname = fileURLToPath(new URL('.', import.meta.url));
-@@ -1188,3 +1188,67 @@ test('MPEG-TS with VC-1 video and no VC-1 registration descriptor, as FFmpeg rea
+@@ -1188,3 +1188,121 @@ test('MPEG-TS with VC-1 video and no VC-1 registration descriptor, as FFmpeg rea
  	expect(unregisteredTrack.packets).toHaveLength(12);
  	expect(unregisteredTrack).toEqual(registeredTrack);
  });
@@ -254,4 +320,58 @@ index 8c2838c..8d439fe 100644
 +	const hevcIdr = [0, 0, 1, 0x26, 0x01, 0xaf];
 +	expect([...moveAccessUnitDelimiterFirst('hevc', new Uint8Array([...vps, ...hevcAud, ...hevcIdr]))])
 +		.toEqual([...hevcAud, ...vps, ...hevcIdr]);
++});
++
++test('MPEG-TS with ADTS headers that say AAC Main', async () => {
++	// Live channels' HE-AAC often has ADTS headers that say AAC Main. Rewrite 0.ts's audio headers' profile bits to Main
++	const bytes = Uint8Array.from(fs.readFileSync(path.join(__dirname, '../public/0.ts')));
++	let rewritten = 0;
++	for (let packet = 0; packet + 188 <= bytes.length; packet += 188) {
++		if ((((bytes[packet + 1]! & 0x1f) << 8) | bytes[packet + 2]!) !== 0x101) {
++			continue;
++		}
++		for (let i = packet + 4; i + 3 < packet + 188; i++) {
++			if (bytes[i] === 0xff && (bytes[i + 1]! & 0xf6) === 0xf0 && (bytes[i + 2]! >> 6) === 1) {
++				bytes[i + 2] = bytes[i + 2]! & 0x3f;
++				rewritten++;
++			}
++		}
++	}
++	expect(rewritten).toBeGreaterThan(0);
++
++	using input = new Input({
++		source: new BufferSource(bytes),
++		formats: ALL_FORMATS,
++	});
++	const audioTrack = await input.getPrimaryAudioTrack();
++	assert(audioTrack);
++
++	// WebCodecs has no codec string for Main; a decoder given ADTS reads each header's object type itself
++	expect(await audioTrack.getDecoderConfig()).toEqual({
++		codec: 'mp4a.40.2',
++		numberOfChannels: 2,
++		sampleRate: 48000,
++	});
++	const first = await new PacketReader(audioTrack).getFirst();
++	assert(first);
++	// The packet keeps its header, which still says Main
++	expect(first.data[0]).toBe(0xff);
++	expect(first.data[2]! >> 6).toBe(0);
++});
++
++test('ADTS with headers that say AAC Main', async () => {
++	const bytes = Uint8Array.from(fs.readFileSync(path.join(__dirname, '../public/sample3.aac')));
++	for (let i = 0; i + 7 <= bytes.length;) {
++		expect(bytes[i]).toBe(0xff);
++		bytes[i + 2] = bytes[i + 2]! & 0x3f;
++		i += ((bytes[i + 3]! & 3) << 11) | (bytes[i + 4]! << 3) | (bytes[i + 5]! >> 5);
++	}
++
++	using input = new Input({
++		source: new BufferSource(bytes),
++		formats: ALL_FORMATS,
++	});
++	const audioTrack = await input.getPrimaryAudioTrack();
++	assert(audioTrack);
++	expect((await audioTrack.getDecoderConfig()).codec).toBe('mp4a.40.2');
 +});

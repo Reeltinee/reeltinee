@@ -15,9 +15,11 @@ const mb = await import(pathToFileURL(path.join(mediabunnyDir, 'dist/modules/src
 const expected = {
     // SPS, PPS, AUD, SEI, IDR: the parameter sets ahead of the delimiter
     'h264-ps-before-aud.ts': { video: 'avc1.640028', audio: 'mp4a.40.2' },
-    // ADTS headers that say AAC Main at 24 kHz, as live channels' HE-AAC does: no browser decodes it, so the server
-    // keeps the channel off the engine (playback.NewPlayerUnplayable); the video still reads
-    'aac-main-24k.ts': { video: 'avc1.64002a', audio: 'mp4a.40.1' }
+    // ADTS headers that say AAC Main at 24 kHz, as live channels' HE-AAC does: given as AAC-LC, since WebCodecs has no
+    // string for Main and its decoder reads each ADTS header itself (webgpu/mediabunny.patch)
+    'aac-main-24k.ts': { video: 'avc1.64002a', audio: 'mp4a.40.2' },
+    // MP3 in QuickTime under the ".mp3" sample entry, as FFmpeg's mov muxer writes it (webgpu/mediabunny.patch)
+    'mp3-in-mov.mov': { video: 'avc1.64000a', audio: 'mp3' }
 };
 
 let failed = false;

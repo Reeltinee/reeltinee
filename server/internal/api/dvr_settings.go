@@ -69,7 +69,7 @@ type DVRSettings struct {
 	// Series allows series rules; off, only single airings are recorded.
 	Series bool `json:"series"`
 	// PaddingBeforeMin and PaddingAfterMin are the minutes recorded
-	// before a programme starts and after it ends, unless a recording
+	// before a program starts and after it ends, unless a recording
 	// asks for its own.
 	PaddingBeforeMin int `json:"padding_before_min"`
 	PaddingAfterMin  int `json:"padding_after_min"`

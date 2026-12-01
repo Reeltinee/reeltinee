@@ -200,7 +200,7 @@ func TestServeWaitIsBounded(t *testing.T) {
 	start = time.Now()
 	tm.ServeSegment(rec, r, s.ID(), "r1_seg000003.m4s")
 	if d := time.Since(start); d > 2*time.Second {
-		t.Errorf("cancelled request waited %v", d)
+		t.Errorf("canceled request waited %v", d)
 	}
 }
 

@@ -38,6 +38,12 @@ interface CommonOptions {
   probeURL: string;
   /** 'failed' is final: the player gave up (it couldn't start, or rejoined too often). */
   onStatus?: (status: EngineStatus, detail: string | null) => void;
+  /**
+   * The closed captions showing, whenever they change: CEA-608 CC1 the
+   * player reads from the video ('' for none; rows on their own lines).
+   * Absent from builds before 1.1.0, which call nothing.
+   */
+  onCaptions?: (text: string) => void;
 }
 
 export interface LiveEngineOptions extends CommonOptions {
@@ -76,6 +82,8 @@ export interface Engine {
   primeAudio?(): void;
   /** A short note on its state, for a start that ran out of time. */
   diagnostics?(): string;
+  /** Audio past the server's table it decodes in this browser, sent as raw_audio (absent from older builds). */
+  rawAudio?(): Promise<string[]>;
 }
 
 /** Whether the new player is on in this browser: it is unless the viewer switched it off. */

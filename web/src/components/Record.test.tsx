@@ -59,7 +59,7 @@ describe('RecordControls', () => {
     expect(screen.queryByRole('button')).toBeNull();
   });
 
-  it('records a programme and reports the new mark', async () => {
+  it('records a program and reports the new mark', async () => {
     const { f, changes } = setup();
     fireEvent.click(screen.getByRole('button', { name: 'Record' }));
     await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Will record.'));

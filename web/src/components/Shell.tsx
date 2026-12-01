@@ -1,9 +1,10 @@
-// The app shell: on a computer or TV a top bar (the wordmark, Home, Live
-// TV and Library, search and settings); on a phone a bottom tab bar (Home,
-// Live TV, Library, Settings), with search a button at the top of Home
-// and Library (PhoneHeader). The main area scrolls between them. Home,
-// Library and title pages run full bleed under a see-through top bar,
-// which turns solid once they scroll.
+// The app shell, one header rule on every root screen:
+// on a computer or TV a top bar (the wordmark, Home, Live TV and Library,
+// search, and the avatar for Settings); on a phone the same wordmark, search
+// and avatar at the top (PhoneHeader) and a bottom tab bar of Home, Live TV
+// and Library. The main area scrolls between them. Home, Library and title
+// pages run full bleed under a see-through top bar, which turns solid once
+// they scroll; Home and Library draw PhoneHeader themselves.
 //
 // Installed to a home screen the page also covers the status bar and the
 // notch (viewport-fit=cover), so the shell keeps clear of them with the
@@ -12,7 +13,7 @@
 
 import type { ComponentChildren, JSX } from 'preact';
 import { useState } from 'preact/hooks';
-import { Link, match, rememberScroll } from '../lib/router';
+import { Link, match, rememberScroll, useLocation } from '../lib/router';
 import { useSession } from '../lib/session';
 import { APP_NAME, themeOf, useTheme } from '../brand/theme';
 import { HomeIcon, LiveTVIcon, SearchIcon, SettingsIcon, WatchIcon } from './Icons';
@@ -27,14 +28,47 @@ interface NavItem {
 
 const inLibrary = (p: string) => p === '/library' || p.startsWith('/movies') || p.startsWith('/series') || p.startsWith('/collections/');
 
+/** The tabs: the top bar's links, and a phone's bottom tab bar. Settings is the avatar. */
 const NAV: NavItem[] = [
   { href: '/', title: 'Home', icon: HomeIcon, active: (p) => p === '/' },
   { href: '/channels', title: 'Live TV', icon: LiveTVIcon, active: (p) => p === '/channels' || p === '/recordings' },
   { href: '/library', title: 'Library', icon: WatchIcon, active: inLibrary },
-  { href: '/settings', title: 'Settings', icon: SettingsIcon, active: (p) => p.startsWith('/settings') || p === '/pair' },
 ];
 
+const SETTINGS = '/settings';
+const inSettings = (p: string) => p.startsWith(SETTINGS) || p === '/pair';
 const SEARCH = '/search';
+
+/** The root screens with no full-bleed picture, which get a phone's header from the shell. */
+const phoneHeader = (p: string) => p === '/channels' || p === '/recordings' || p === SEARCH || inSettings(p);
+
+/** The avatar (the user's initial on their tint, else a gear), which opens Settings on every screen size. */
+function AccountLink({ path, small = false }: { path: string; small?: boolean }) {
+  const { me } = useSession();
+  const name = me?.display_name || me?.username || '';
+  const on = inSettings(path);
+  return (
+    <Link
+      href={SETTINGS}
+      aria-label="Settings"
+      aria-current={on ? 'page' : undefined}
+      title={name ? `Settings (${name})` : 'Settings'}
+      class={'flex items-center justify-center rounded-full ' + (small ? 'w-10 h-10 ' : 'w-11 h-11 ') + (on ? 'ring-2 ring-accent' : '')}
+    >
+      {name ? (
+        <span
+          class={'flex items-center justify-center rounded-full font-bold text-white ' + (small ? 'w-8 h-8 text-[13px]' : 'w-[34px] h-[34px] text-sm')}
+          style={{ backgroundColor: tint(name, 38) }}
+          aria-hidden="true"
+        >
+          {name.slice(0, 1).toUpperCase()}
+        </span>
+      ) : (
+        <SettingsIcon class="w-[22px] h-[22px]" />
+      )}
+    </Link>
+  );
+}
 
 /** Pages drawn edge to edge, under the top bar: Home, Library and title pages. */
 export function fullBleed(path: string): boolean {
@@ -44,25 +78,32 @@ export function fullBleed(path: string): boolean {
 /**
  * The brand's wordmark, the theme's artwork (the marquee R and "eeltinee";
  * never live text). Its height comes from the class; the motif's minimum
- * is 28px.
+ * is 28px. Bar sizes use the small-size R (fewer, larger bulbs); `large`
+ * (sign-in) uses the full one, as reeltinee-ios Branding/UI-MOTIF.md says.
  */
-export function Wordmark({ class: cls = 'h-8' }: { class?: string }) {
+export function Wordmark({ class: cls = 'h-8', large = false }: { class?: string; large?: boolean }) {
   const theme = useTheme();
-  return <img src={themeOf(theme).wordmark} alt={APP_NAME} width={754} height={245} class={'block w-auto ' + cls} />;
+  const t = themeOf(theme);
+  return <img src={large ? t.wordmark : t.wordmarkSmall} alt={APP_NAME} width={754} height={245} class={'block w-auto ' + cls} />;
 }
 
-/** On a phone, the top of Home and Library: the wordmark, and search (which has no tab). */
+/** On a phone, the top of every root screen: the wordmark, then search and the avatar (Settings), which have no tab. */
 export function PhoneHeader({ class: cls = '' }: { class?: string }) {
+  const { path } = useLocation();
   return (
-    <div class={'flex items-center justify-between gap-4 ' + cls}>
-      <Wordmark class="h-7" />
+    <div class={'flex items-center gap-2 ' + cls}>
+      <Link href="/" class="rounded-lg mr-auto" aria-label={`${APP_NAME}, Home`}>
+        <Wordmark class="h-7" />
+      </Link>
       <Link
         href={SEARCH}
         aria-label="Search"
+        aria-current={path === SEARCH ? 'page' : undefined}
         class="flex items-center justify-center w-10 h-10 rounded-full bg-white/16 text-white backdrop-blur-sm"
       >
         <SearchIcon class="w-[18px] h-[18px]" />
       </Link>
+      <AccountLink path={path} small />
     </div>
   );
 }
@@ -72,9 +113,6 @@ const SAFE_TOP_BAR =
   'h-[calc(4rem+env(safe-area-inset-top))] pt-[env(safe-area-inset-top)] -mb-[calc(4rem+env(safe-area-inset-top))]';
 
 function TopBar({ path, overlay, solid }: { path: string; overlay: boolean; solid: boolean }) {
-  const { me } = useSession();
-  const name = me?.display_name || me?.username || '';
-  const [home, live, library, settings] = NAV as [NavItem, NavItem, NavItem, NavItem];
   const searching = path === SEARCH;
   return (
     <header
@@ -88,7 +126,7 @@ function TopBar({ path, overlay, solid }: { path: string; overlay: boolean; soli
         <Wordmark class="h-9" />
       </Link>
       <nav aria-label="Main" class="flex flex-1 items-center gap-9">
-        {[home, live, library].map((n) => {
+        {NAV.map((n) => {
           const on = n.active(path);
           return (
             <Link
@@ -110,25 +148,7 @@ function TopBar({ path, overlay, solid }: { path: string; overlay: boolean; soli
           >
             <SearchIcon class="w-[22px] h-[22px]" />
           </Link>
-          <Link
-            href={settings.href}
-            aria-label={settings.title}
-            aria-current={settings.active(path) ? 'page' : undefined}
-            title={name ? `Settings (${name})` : 'Settings'}
-            class={'flex items-center justify-center w-11 h-11 rounded-full ' + (settings.active(path) ? 'ring-2 ring-accent' : '')}
-          >
-            {name ? (
-              <span
-                class="flex items-center justify-center w-[34px] h-[34px] rounded-full text-sm font-bold text-white"
-                style={{ backgroundColor: tint(name, 38) }}
-                aria-hidden="true"
-              >
-                {name.slice(0, 1).toUpperCase()}
-              </span>
-            ) : (
-              <SettingsIcon class="w-[22px] h-[22px]" />
-            )}
-          </Link>
+          <AccountLink path={path} />
         </span>
       </nav>
     </header>
@@ -177,6 +197,11 @@ export function Shell({ path, children }: { path: string; children: ComponentChi
         Skip to content
       </a>
       {!bleed && <TopBar path={path} overlay={false} solid />}
+      {!bleed && phoneHeader(path) && (
+        <header class={'sm:hidden flex-shrink-0 pt-3 ' + GUTTER}>
+          <PhoneHeader />
+        </header>
+      )}
       <main
         id="main"
         tabIndex={-1}

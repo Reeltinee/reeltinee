@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { cueText, parseVtt } from './vtt';
+import { describe, expect, it, vi } from 'vitest';
+import { cueText, parseVtt, parseVttFrom, pictureCue } from './vtt';
 
 describe('parseVtt', () => {
   it('reads cues, skipping notes, styles and settings', () => {
@@ -30,5 +30,77 @@ describe('cueText', () => {
   it('drops tags and reads escapes', () => {
     expect(cueText('<v Ann><i>Hi</i> &lt;there&gt; &amp; <c.yellow>you</c></v>')).toBe('Hi <there> & you');
     expect(cueText('plain\nline')).toBe('plain\nline');
+  });
+});
+
+describe('parseVttFrom', () => {
+  it('reads a growing file a part at a time, each cue once', () => {
+    const file = 'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nOne\n\n00:00:03.000 --> 00:00:04.000\nTwo\n\n00:00:05.000 --> 00:00:06.000\nThree\n\n';
+    const seen: string[] = [];
+    let next = 0;
+    // As it arrives, a few bytes at a time.
+    for (let n = 1; n <= file.length; n += 7) {
+      const r = parseVttFrom(file.slice(0, n), next);
+      next = r.next;
+      seen.push(...r.cues.map((c) => c.text));
+    }
+    const r = parseVttFrom(file, next);
+    seen.push(...r.cues.map((c) => c.text));
+    expect(seen).toEqual(['One', 'Two', 'Three']);
+    expect(r.next).toBe(file.length);
+    expect(parseVttFrom(file, file.length)).toEqual({ cues: [], next: file.length });
+  });
+
+  it('looks for the end of a block only in what is new, a blank line across the old end included', () => {
+    // A megabyte of picture cue already read: the next read must not search it again.
+    const big = 'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n' + 'x'.repeat(1 << 20) + '\n\n';
+    const first = parseVttFrom(big);
+    expect(first.next).toBe(big.length);
+    const spy = vi.spyOn(String.prototype, 'indexOf');
+    const last = vi.spyOn(String.prototype, 'lastIndexOf');
+    try {
+      const grown = big + '00:00:03.000 --> 00:00:04.000\r\nTwo\r\n\r\n';
+      expect(parseVttFrom(grown, first.next).cues).toEqual([{ start: 3, end: 4, text: 'Two' }]);
+      const starts = spy.mock.calls.filter((c) => c[0] === '\n\n' || c[0] === '\r\n\r\n').map((c) => c[1] as number);
+      expect(starts.length).toBeGreaterThan(0);
+      expect(Math.min(...starts)).toBeGreaterThanOrEqual(first.next - 3);
+      expect(last).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      last.mockRestore();
+    }
+    // A blank line whose first newline was in the last read still ends the block.
+    const part = 'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nOne\n';
+    expect(parseVttFrom(part, 0)).toEqual({ cues: [], next: 8 });
+    expect(parseVttFrom(part + '\n', 8).cues).toEqual([{ start: 1, end: 2, text: 'One' }]);
+  });
+
+  it('reads CRLF, and nothing from what is not WebVTT', () => {
+    expect(parseVttFrom('WEBVTT\r\n\r\n00:00:01.000 --> 00:00:02.000\r\nCRLF\r\n\r\n').cues).toEqual([{ start: 1, end: 2, text: 'CRLF' }]);
+    expect(parseVttFrom('1\n00:00:01,000 --> 00:00:02,000\nSRT\n\n')).toEqual({ cues: [], next: 0 });
+    expect(parseVttFrom('WEBVTT')).toEqual({ cues: [], next: 0 });
+  });
+});
+
+describe('pictureCue', () => {
+  const cue = { x: 1, y: 2, width: 3, height: 4, canvas_width: 720, canvas_height: 480, aspect: 16 / 9, src: 'data:image/png;base64,AA==' };
+
+  it('reads a picture cue', () => {
+    expect(pictureCue(JSON.stringify(cue))).toEqual(cue);
+  });
+
+  it('refuses anything else', () => {
+    for (const bad of [
+      'Hello',
+      '"text"',
+      'null',
+      JSON.stringify({ ...cue, src: 'javascript:alert(1)' }),
+      JSON.stringify({ ...cue, src: 'https://example.com/a.png' }),
+      JSON.stringify({ ...cue, x: '1' }),
+      JSON.stringify({ ...cue, canvas_width: 0 }),
+      JSON.stringify({ ...cue, aspect: -1 }),
+    ]) {
+      expect(pictureCue(bad)).toBeNull();
+    }
   });
 });

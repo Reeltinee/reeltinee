@@ -1,25 +1,31 @@
-// The player's settings menu: the gear in the controls bar, which opens a
-// small menu above the bar, at its right, so the seek bar and its times
-// stay in view. Its first page lists what can be set, each with what it is
-// now: the source video (for an item with several versions; streamed
-// copies of an owned item listed last, under "Streamed copies"), the audio,
-// the subtitles, low data mode (Off, Auto, On: this device's, for the
-// next video) and the new player's switch; a row opens its choices on a
-// page of their own, with a way back. With one thing to set (besides low
-// data mode), the menu opens on its choices. Keyboard and TV-remote friendly: the menu takes
-// focus on its checked item, the arrow keys move between items (right
-// opens a row, left goes back), Enter or OK picks one, and Escape or Back
-// goes back a page, then closes the menu, back on the button.
+// The player's menu (the shared player spec): two buttons
+// at the right of the controls bar, Subtitles and Settings, open one small
+// menu above the bar, so the scrubber and its times stay in view. Its first
+// page is Audio and Subtitles, each with what plays now, then More: Quality,
+// Save data (low data mode's Off, Auto and On), Play on
+// (this device, Cast, AirPlay), the source video (for an item with several
+// versions; streamed copies of an owned item listed last, under "Streamed
+// copies") and the playback engine's switch. A row opens its choices on a
+// page of their own, with a way back; Subtitles (and the c key) opens on the
+// subtitles. Audio and Subtitles start with Reeltinee Preferred, the tracks
+// the account's playback languages pick (lib/tracks.ts), then the tracks.
+// Keyboard and TV-remote friendly: the menu takes focus on its checked
+// item, the arrow keys move between items (right opens a row, left goes
+// back), Enter or OK picks one, and Escape or Back goes back a page, then
+// closes the menu, back on the button that opened it.
 
 import { Fragment } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { AudioTrack, MediaVersion, SubtitleTrack } from '../api/types';
+import type { AudioTrack, MediaVersion, Quality, SubtitleTrack } from '../api/types';
 import { LOW_DATA_SETTINGS, type LowDataSetting } from '../lib/lowData';
 import { audioDetail, subtitleDetail } from '../lib/tracks';
-import { SettingsIcon } from './Icons';
+import { CaptionsIcon, SettingsIcon } from './Icons';
 
 const BACK_KEYS = new Set(['Escape', 'Backspace', 'BrowserBack', 'GoBack', 'XF86Back']);
 const BACK_KEYCODES = new Set([461, 10009]);
+
+/** The name of the choice that follows the account's playback languages. */
+export const PREFERRED = 'Reeltinee Preferred';
 
 export interface TrackMenuProps {
   audio: AudioTrack[];
@@ -31,28 +37,57 @@ export interface TrackMenuProps {
   disabled?: boolean;
   onAudio: (index: number) => void;
   onSubtitle: (index: number | null) => void;
+  /**
+   * Reeltinee Preferred: the tracks the account's languages pick, whether
+   * each follows them now (the viewer picked no track of their own), and
+   * going back to them.
+   */
+  preferred?: {
+    audio?: AudioTrack;
+    subtitle?: SubtitleTrack;
+    audioOn: boolean;
+    subtitleOn: boolean;
+    onAudio: () => void;
+    onSubtitle: () => void;
+  };
   /** The item's versions; a Source video row when there are several. */
   versions?: MediaVersion[];
   onVersion?: (id: string) => void;
-  /** The button's class, the controls bar's. */
+  /** The buttons' class, the controls bar's. */
   buttonClass: string;
   /** Opens or closes the menu from outside (a key), on the subtitles if there are any; bumped to toggle. */
   toggle?: number;
   onOpenChange?: (open: boolean) => void;
-  /** The new player's switch, where it can run. */
+  /** The playback engine's switch, where the new player can run. */
   newPlayer?: { on: boolean; onChange: (on: boolean) => void };
   /** Low data mode (lib/lowData.ts): this device's setting, whether it is on now, and a change to it. */
   lowData?: { setting: LowDataSetting; on: boolean; onChange: (s: LowDataSetting) => void };
+  /**
+   * The quality: this device's pick (0 for Auto), the sizes the ticket offers
+   * below the source's (Ticket.qualities), and a change to it.
+   */
+  quality?: { height: number; options: Quality[]; onChange: (height: number) => void };
+  /** Play on: Cast and AirPlay where the browser offers them (the bar's own buttons do the same). */
+  playOn?: {
+    cast?: { connected: boolean; device: string; onPick: () => void };
+    airplay?: { onPick: () => void };
+  };
 }
+
+/** What Auto does, for its hint and tooltip (and the docs, docs/quality.md). */
+export const AUTO_HINT = "Reeltinee picks the best version this device plays without converting, and converts only what it can't play";
 
 const ITEMS = '[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox]';
 
-type Page = 'root' | 'version' | 'audio' | 'subtitles' | 'lowdata';
-const PAGE_TITLE: Record<Exclude<Page, 'root'>, string> = {
-  version: 'Source video',
+type Page = 'root' | 'audio' | 'subtitles' | 'quality' | 'savedata' | 'playon' | 'version';
+type Sub = Exclude<Page, 'root'>;
+const PAGE_TITLE: Record<Sub, string> = {
   audio: 'Audio',
   subtitles: 'Subtitles',
-  lowdata: 'Low data',
+  quality: 'Quality',
+  savedata: 'Save data',
+  playon: 'Play on',
+  version: 'Source video',
 };
 const LOW_DATA_WORDS: Record<LowDataSetting, string> = { off: 'Off', auto: 'Auto', on: 'On' };
 const LOW_DATA_HINTS: Record<LowDataSetting, string> = {
@@ -67,17 +102,37 @@ const ITEM =
 export function TrackMenu(p: TrackMenuProps) {
   const [open, setOpen] = useState(false);
   const [page, setPage] = useState<Page>('root');
-  const button = useRef<HTMLButtonElement>(null);
+  const settingsButton = useRef<HTMLButtonElement>(null);
+  const subtitlesButton = useRef<HTMLButtonElement>(null);
+  /** The button the menu was opened from, for focus on closing. */
+  const opener = useRef<HTMLButtonElement | null>(null);
   const menu = useRef<HTMLDivElement>(null);
   const openChange = useRef(p.onOpenChange);
   openChange.current = p.onOpenChange;
 
+  // The library's own versions first, then the streamed copies.
+  const versions = p.versions && p.versions.length > 1 ? [...p.versions.filter((v) => !v.streamed), ...p.versions.filter((v) => v.streamed)] : [];
+  const main: Sub[] = [];
+  if (p.audio.length > 1) main.push('audio');
+  if (p.subtitles.length > 0) main.push('subtitles');
+  const more: Sub[] = [];
+  if (p.quality) more.push('quality');
+  if (p.lowData) more.push('savedata');
+  if (p.playOn?.cast || p.playOn?.airplay) more.push('playon');
+  if (versions.length > 0) more.push('version');
+  const hasSubtitles = main.includes('subtitles');
+
   const close = (refocus: boolean) => {
     setOpen(false);
-    if (refocus) button.current?.focus();
+    if (refocus) (opener.current ?? settingsButton.current)?.focus();
+  };
+  const openOn = (to: Page, from: HTMLButtonElement | null) => {
+    opener.current = from;
+    setPage(to);
+    setOpen(true);
   };
 
-  // A key in the player toggles the menu.
+  // A key in the player toggles the menu, on the subtitles if there are any.
   const first = useRef(true);
   useEffect(() => {
     if (first.current) {
@@ -85,8 +140,8 @@ export function TrackMenu(p: TrackMenuProps) {
       return;
     }
     if (p.disabled) return;
-    if (!open) setPage(pages.includes('subtitles') ? 'subtitles' : home);
-    setOpen((o) => !o);
+    if (open) setOpen(false);
+    else openOn(hasSubtitles ? 'subtitles' : 'root', hasSubtitles ? subtitlesButton.current : settingsButton.current);
   }, [p.toggle]);
 
   useEffect(() => {
@@ -94,7 +149,7 @@ export function TrackMenu(p: TrackMenuProps) {
     if (!open) return;
     const outside = (e: Event) => {
       const t = e.target as Node;
-      if (!menu.current?.contains(t) && !button.current?.contains(t)) setOpen(false);
+      if (!menu.current?.contains(t) && !settingsButton.current?.contains(t) && !subtitlesButton.current?.contains(t)) setOpen(false);
     };
     document.addEventListener('pointerdown', outside);
     return () => document.removeEventListener('pointerdown', outside);
@@ -133,7 +188,7 @@ export function TrackMenu(p: TrackMenuProps) {
         break;
       case 'ArrowLeft':
         // Not a seek while the menu is open.
-        if (page !== home) setPage('root');
+        if (page !== 'root') setPage('root');
         break;
       case 'ArrowRight': {
         const to = (document.activeElement as HTMLElement | null)?.dataset.page as Page | undefined;
@@ -150,7 +205,7 @@ export function TrackMenu(p: TrackMenuProps) {
         return;
       default:
         if (BACK_KEYS.has(e.key) || BACK_KEYCODES.has(e.keyCode)) {
-          if (page !== home) setPage('root');
+          if (page !== 'root') setPage('root');
           else close(true);
           break;
         }
@@ -161,47 +216,74 @@ export function TrackMenu(p: TrackMenuProps) {
     if (next >= 0) items[next]?.focus();
   };
 
-  // The library's own versions first, then the streamed copies.
-  const versions = p.versions && p.versions.length > 1 ? [...p.versions.filter((v) => !v.streamed), ...p.versions.filter((v) => v.streamed)] : [];
-  const pages: Page[] = [];
-  if (versions.length > 0) pages.push('version');
-  if (p.audio.length > 1) pages.push('audio');
-  if (p.subtitles.length > 0) pages.push('subtitles');
-  if (p.lowData) pages.push('lowdata');
-  // With one thing to set, its choices are the menu (low data mode alone
-  // keeps its row, the new player's switch may join it).
-  const home: Page = pages.length === 1 && !p.newPlayer && pages[0] !== 'lowdata' ? pages[0]! : 'root';
-  const label = 'Settings';
-
   const pick = (fn: () => void) => {
     close(true);
     fn();
   };
 
+  // A size the ticket doesn't offer (the source is no taller) is Auto here.
+  const qualityPicked = p.quality?.options.find((q) => q.height === p.quality!.height);
+  const pref = p.preferred;
   const audioNow = p.audio.find((a) => a.index === p.audioIndex);
   const subtitleNow = p.subtitles.find((x) => x.index === p.subtitleIndex);
-  const now: Record<Exclude<Page, 'root'>, string> = {
+  const casting = !!p.playOn?.cast?.connected;
+  const now: Record<Sub, string> = {
+    audio: pref?.audioOn ? PREFERRED : audioNow?.label ?? '',
+    subtitles: pref?.subtitleOn ? PREFERRED : subtitleNow?.label ?? 'Off',
+    quality: qualityPicked?.label ?? 'Auto',
+    savedata: p.lowData ? LOW_DATA_WORDS[p.lowData.setting] + (p.lowData.setting === 'auto' && p.lowData.on ? ' · on now' : '') : '',
+    playon: casting ? p.playOn!.cast!.device || 'Cast device' : 'This device',
     version: versions.find((v) => v.selected)?.label ?? '',
-    audio: audioNow?.label ?? '',
-    subtitles: subtitleNow?.label ?? 'Off',
-    lowdata: p.lowData ? LOW_DATA_WORDS[p.lowData.setting] + (p.lowData.setting === 'auto' ? (p.lowData.on ? ' (on)' : ' (off)') : '') : '',
   };
+
+  const row = (to: Sub) => (
+    <button key={to} type="button" role="menuitem" aria-haspopup="menu" data-page={to} class={ITEM} onClick={() => setPage(to)}>
+      <span class="shrink-0">{PAGE_TITLE[to]}</span>
+      <span class="ml-auto min-w-0 truncate text-xs text-gray-400">{now[to]}</span>
+      <span class="shrink-0 text-gray-400" aria-hidden="true">
+        ›
+      </span>
+    </button>
+  );
+  const heading = (text: string, extra = '') => (
+    <p class={'px-3 pt-2 pb-1 text-xs uppercase tracking-wide text-gray-400 ' + extra} aria-hidden="true">
+      {text}
+    </p>
+  );
 
   return (
     // Not positioned: the menu places itself against the controls bar.
-    <div class="flex flex-shrink min-w-8">
+    <div class="flex flex-shrink min-w-8 gap-1 sm:gap-2">
+      {hasSubtitles && (
+        <button
+          ref={subtitlesButton}
+          type="button"
+          class={p.buttonClass}
+          disabled={p.disabled}
+          aria-haspopup="menu"
+          aria-expanded={open && opener.current === subtitlesButton.current}
+          aria-label="Subtitles"
+          title="Subtitles (c)"
+          onClick={(e) => {
+            if (open && opener.current === e.currentTarget) setOpen(false);
+            else openOn('subtitles', e.currentTarget);
+          }}
+        >
+          <CaptionsIcon class="w-[22px] h-[22px]" />
+        </button>
+      )}
       <button
-        ref={button}
+        ref={settingsButton}
         type="button"
         class={p.buttonClass}
         disabled={p.disabled}
         aria-haspopup="menu"
-        aria-expanded={open}
-        aria-label={label}
-        title={pages.includes('subtitles') ? 'Settings (c for subtitles)' : label}
-        onClick={() => {
-          setPage(home);
-          setOpen((o) => !o);
+        aria-expanded={open && opener.current === settingsButton.current}
+        aria-label="Settings"
+        title="Settings"
+        onClick={(e) => {
+          if (open && opener.current === e.currentTarget) setOpen(false);
+          else openOn('root', e.currentTarget);
         }}
       >
         <SettingsIcon class="w-[22px] h-[22px]" />
@@ -210,44 +292,186 @@ export function TrackMenu(p: TrackMenuProps) {
         <div
           ref={menu}
           role="menu"
-          aria-label={page === 'root' ? label : PAGE_TITLE[page]}
-          class="popover absolute bottom-full right-3 w-72 max-w-[calc(100%-1.5rem)] max-h-[60vh] overflow-y-auto p-2 text-sm flex flex-col gap-1"
+          aria-label={page === 'root' ? 'Settings' : PAGE_TITLE[page]}
+          class="popover absolute bottom-full right-3 w-80 max-w-[calc(100%-1.5rem)] max-h-[60vh] overflow-y-auto p-2 text-sm flex flex-col gap-1"
           onKeyDown={onKey}
         >
-          {page === 'root' &&
-            pages.map((to) => (
-              <button
-                key={to}
-                type="button"
-                role="menuitem"
-                aria-haspopup="menu"
-                data-page={to}
-                class={ITEM}
-                onClick={() => setPage(to as Page)}
-              >
-                <span class="shrink-0">{PAGE_TITLE[to as Exclude<Page, 'root'>]}</span>
-                <span class="ml-auto min-w-0 truncate text-xs text-gray-400">{now[to as Exclude<Page, 'root'>]}</span>
-                <span class="shrink-0 text-gray-400" aria-hidden="true">
-                  ›
-                </span>
-              </button>
-            ))}
-          {page !== 'root' && (
-            <div class="flex items-center gap-1 px-1 pb-1 border-b border-white/10">
-              {home === 'root' && (
+          {page === 'root' && (
+            <>
+              {main.map(row)}
+              {(more.length > 0 || p.newPlayer) && heading('More', main.length ? 'mt-1 border-t border-white/10' : '')}
+              {more.map(row)}
+              {p.newPlayer && (
                 <button
                   type="button"
-                  role="menuitem"
-                  aria-label="Back to settings"
-                  class="w-8 h-8 shrink-0 rounded-lg text-lg leading-none hover:bg-white/10 focus:bg-white/15 focus-visible:-outline-offset-2"
-                  onClick={() => setPage('root')}
+                  role="menuitemcheckbox"
+                  aria-checked={p.newPlayer.on}
+                  aria-label={`Playback: ${p.newPlayer.on ? 'Reeltinee engine' : "browser's player"}`}
+                  class={ITEM}
+                  title="Reeltinee decodes in this page with WebGPU; Browser uses the browser's built-in player"
+                  onClick={() => {
+                    const np = p.newPlayer!;
+                    pick(() => np.onChange(!np.on));
+                  }}
                 >
-                  ‹
+                  <span>Playback</span>
+                  <span class="ml-auto shrink-0 text-xs text-gray-400" aria-hidden="true">
+                    {p.newPlayer.on ? 'Reeltinee' : 'Browser'}
+                  </span>
                 </button>
               )}
+            </>
+          )}
+          {page !== 'root' && (
+            <div class="flex items-center gap-1 px-1 pb-1 border-b border-white/10">
+              <button
+                type="button"
+                role="menuitem"
+                aria-label="Back to settings"
+                class="w-8 h-8 shrink-0 rounded-lg text-lg leading-none hover:bg-white/10 focus:bg-white/15 focus-visible:-outline-offset-2"
+                onClick={() => setPage('root')}
+              >
+                ‹
+              </button>
               <p class="px-2 py-1 text-xs uppercase tracking-wide text-gray-400" aria-hidden="true">
                 {PAGE_TITLE[page]}
               </p>
+            </div>
+          )}
+          {page === 'audio' && (
+            <div role="group" aria-label="Audio">
+              {pref && (
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={pref.audioOn}
+                  class={ITEM}
+                  title="Follows your languages in Settings, Playback"
+                  onClick={() => pick(pref.onAudio)}
+                >
+                  <Check on={pref.audioOn} />
+                  <span class="shrink-0">{PREFERRED}</span>
+                  <span class="ml-auto min-w-0 truncate text-xs text-gray-400">{pref.audio ? pref.audio.label : ''}</span>
+                </button>
+              )}
+              {p.audio.map((a) => {
+                const on = !pref?.audioOn && a.index === p.audioIndex;
+                return (
+                  <button key={'a' + a.index} type="button" role="menuitemradio" aria-checked={on} class={ITEM} onClick={() => pick(() => p.onAudio(a.index))}>
+                    <Check on={on} />
+                    <span class="truncate">{a.label}</span>
+                    <span class="ml-auto shrink-0 text-xs text-gray-400">{audioDetail(a)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {page === 'subtitles' && (
+            <div role="group" aria-label="Subtitles">
+              {pref && (
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={pref.subtitleOn}
+                  class={ITEM}
+                  title="Follows your languages in Settings, Playback"
+                  onClick={() => pick(pref.onSubtitle)}
+                >
+                  <Check on={pref.subtitleOn} />
+                  <span class="shrink-0">{PREFERRED}</span>
+                  <span class="ml-auto min-w-0 truncate text-xs text-gray-400">{pref.subtitle ? pref.subtitle.label : 'Off'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={!pref?.subtitleOn && p.subtitleIndex === null}
+                class={ITEM}
+                onClick={() => pick(() => p.onSubtitle(null))}
+              >
+                <Check on={!pref?.subtitleOn && p.subtitleIndex === null} />
+                <span>Off</span>
+              </button>
+              {p.subtitles.map((x) => {
+                const on = !pref?.subtitleOn && x.index === p.subtitleIndex;
+                return (
+                  <button key={'s' + x.index} type="button" role="menuitemradio" aria-checked={on} class={ITEM} onClick={() => pick(() => p.onSubtitle(x.index))}>
+                    <Check on={on} />
+                    <span class="truncate">{x.label}</span>
+                    <span class="ml-auto shrink-0 text-xs text-gray-400">{subtitleDetail(x)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {page === 'quality' && p.quality && (
+            <div role="group" aria-label="Quality">
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={!qualityPicked}
+                title={AUTO_HINT}
+                class={ITEM}
+                onClick={() => pick(() => p.quality!.onChange(0))}
+              >
+                <Check on={!qualityPicked} />
+                <span class="shrink-0">Auto</span>
+                <span class="ml-auto min-w-0 text-right text-xs leading-snug text-gray-400">Best for this device</span>
+              </button>
+              {p.quality.options.map((q) => (
+                <button
+                  key={'q' + q.height}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={qualityPicked === q}
+                  class={ITEM}
+                  onClick={() => pick(() => p.quality!.onChange(q.height))}
+                >
+                  <Check on={qualityPicked === q} />
+                  <span class="shrink-0">Up to {q.label}</span>
+                  <span class="ml-auto min-w-0 text-right text-xs leading-snug text-gray-400">Converted on the server if needed</span>
+                </button>
+              ))}
+            </div>
+          )}
+          {page === 'savedata' && p.lowData && (
+            <div role="group" aria-label="Save data">
+              {LOW_DATA_SETTINGS.map((v) => (
+                <button
+                  key={'l' + v}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={p.lowData!.setting === v}
+                  aria-label={`Save data: ${LOW_DATA_WORDS[v]}`}
+                  class={ITEM}
+                  onClick={() => pick(() => p.lowData!.onChange(v))}
+                >
+                  <Check on={p.lowData!.setting === v} />
+                  <span class="shrink-0">{LOW_DATA_WORDS[v]}</span>
+                  <span class="ml-auto min-w-0 text-right text-xs leading-snug text-gray-400">{LOW_DATA_HINTS[v]}</span>
+                </button>
+              ))}
+              <p class="px-3 pt-1 text-xs leading-snug text-gray-400">Save data applies the next time a video starts or changes.</p>
+            </div>
+          )}
+          {page === 'playon' && p.playOn && (
+            <div role="group" aria-label="Play on">
+              <button type="button" role="menuitemradio" aria-checked={!casting} class={ITEM} onClick={() => close(true)}>
+                <Check on={!casting} />
+                <span>This device</span>
+              </button>
+              {p.playOn.cast && (
+                <button type="button" role="menuitemradio" aria-checked={casting} class={ITEM} onClick={() => pick(p.playOn!.cast!.onPick)}>
+                  <Check on={casting} />
+                  <span>{casting ? p.playOn.cast.device || 'Cast device' : 'Cast…'}</span>
+                </button>
+              )}
+              {p.playOn.airplay && (
+                <button type="button" role="menuitemradio" aria-checked={false} class={ITEM} onClick={() => pick(p.playOn!.airplay!.onPick)}>
+                  <Check on={false} />
+                  <span>AirPlay…</span>
+                </button>
+              )}
             </div>
           )}
           {page === 'version' && (
@@ -273,90 +497,6 @@ export function TrackMenu(p: TrackMenuProps) {
                 </Fragment>
               ))}
             </div>
-          )}
-          {page === 'audio' && (
-            <div role="group" aria-label="Audio">
-              {p.audio.map((a) => (
-                <button
-                  key={'a' + a.index}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={a.index === p.audioIndex}
-                  class={ITEM}
-                  onClick={() => pick(() => p.onAudio(a.index))}
-                >
-                  <Check on={a.index === p.audioIndex} />
-                  <span class="truncate">{a.label}</span>
-                  <span class="ml-auto shrink-0 text-xs text-gray-400">{audioDetail(a)}</span>
-                </button>
-              ))}
-            </div>
-          )}
-          {page === 'subtitles' && (
-            <div role="group" aria-label="Subtitles">
-              <button
-                type="button"
-                role="menuitemradio"
-                aria-checked={p.subtitleIndex === null}
-                class={ITEM}
-                onClick={() => pick(() => p.onSubtitle(null))}
-              >
-                <Check on={p.subtitleIndex === null} />
-                <span>Off</span>
-              </button>
-              {p.subtitles.map((x) => (
-                <button
-                  key={'s' + x.index}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={x.index === p.subtitleIndex}
-                  class={ITEM}
-                  onClick={() => pick(() => p.onSubtitle(x.index))}
-                >
-                  <Check on={x.index === p.subtitleIndex} />
-                  <span class="truncate">{x.label}</span>
-                  <span class="ml-auto shrink-0 text-xs text-gray-400">{subtitleDetail(x)}</span>
-                </button>
-              ))}
-            </div>
-          )}
-          {page === 'lowdata' && p.lowData && (
-            <div role="group" aria-label="Low data">
-              {LOW_DATA_SETTINGS.map((v) => (
-                <button
-                  key={'l' + v}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={p.lowData!.setting === v}
-                  class={ITEM}
-                  onClick={() => pick(() => p.lowData!.onChange(v))}
-                >
-                  <Check on={p.lowData!.setting === v} />
-                  <span class="shrink-0">{LOW_DATA_WORDS[v]}</span>
-                  <span class="ml-auto min-w-0 text-right text-xs leading-snug text-gray-400">{LOW_DATA_HINTS[v]}</span>
-                </button>
-              ))}
-              <p class="px-3 pt-1 text-xs leading-snug text-gray-400">Applies the next time a video starts or changes.</p>
-            </div>
-          )}
-          {page === 'root' && p.newPlayer && (
-            <button
-              type="button"
-              role="menuitemcheckbox"
-              aria-checked={p.newPlayer.on}
-              aria-label={`Playback: ${p.newPlayer.on ? 'Reeltinee engine' : "browser's player"}`}
-              class={ITEM}
-              title="Reeltinee decodes in this page with WebGPU; Browser uses the browser's built-in player"
-              onClick={() => {
-                const np = p.newPlayer!;
-                pick(() => np.onChange(!np.on));
-              }}
-            >
-              <span>Playback</span>
-              <span class="ml-auto shrink-0 text-xs text-gray-400" aria-hidden="true">
-                {p.newPlayer.on ? 'Reeltinee' : 'Browser'}
-              </span>
-            </button>
           )}
         </div>
       )}

@@ -74,10 +74,11 @@ const CSP = "default-src 'self'; script-src 'self' https://www.gstatic.com; styl
 
 // CSPWithPlayer is CSP for a build with the new player: WebAssembly
 // compilation ('wasm-unsafe-eval', which allows no JavaScript eval) and
-// blob: scripts and workers, which the player makes from its own code.
-// https://www.gstatic.com is the Cast SDK's, and the frame YouTube's, as
-// in CSP.
-const CSPWithPlayer = "default-src 'self'; script-src 'self' https://www.gstatic.com 'wasm-unsafe-eval' blob:; style-src 'self'; img-src 'self'; " +
+// blob: scripts and workers, which the player makes from its own code,
+// and data: images, a picture subtitle's cues, which the page draws over
+// its picture. https://www.gstatic.com is the Cast SDK's, and the frame
+// YouTube's, as in CSP.
+const CSPWithPlayer = "default-src 'self'; script-src 'self' https://www.gstatic.com 'wasm-unsafe-eval' blob:; style-src 'self'; img-src 'self' data:; " +
 	"font-src 'self'; connect-src 'self'; media-src 'self' blob:; worker-src 'self' blob:; frame-src https://www.youtube-nocookie.com; " +
 	"manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 

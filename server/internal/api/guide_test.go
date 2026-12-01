@@ -106,7 +106,7 @@ func TestGuide(t *testing.T) {
 		t.Errorf("one: %v", got)
 	}
 	if p := g.Channels[0].Programmes[0]; p.Description != "What's on." || len(p.Categories) != 1 || !p.Start.Equal(now) {
-		t.Errorf("programme %+v", p)
+		t.Errorf("program %+v", p)
 	}
 	if got := progTitles(g.Channels[1].Programmes); !slices.Equal(got, []string{"Film"}) {
 		t.Errorf("two: %v", got)

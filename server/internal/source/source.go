@@ -103,6 +103,12 @@ type Item struct {
 	ProviderIDs ProviderIDs
 	// ParentID is a season's series, or an episode's season.
 	ParentID string
+	// SeriesID, SeriesTitle and Season are an episode's series and season
+	// number, when the source says (Jellyfin, Emby and AIOStreams do): so a row that
+	// mixes films and episodes can name the show.
+	SeriesID    string
+	SeriesTitle string
+	Season      float64
 	// EPGID links a channel to guide programs.
 	EPGID string
 	// CatchupDays is how many days back a channel's archive reaches, for
@@ -255,14 +261,14 @@ type Programme struct {
 	Subtitle    string
 	Description string
 	Categories  []string
-	// Icon is the programme's artwork from the guide (XMLTV <icon src>),
+	// Icon is the program's artwork from the guide (XMLTV <icon src>),
 	// an absolute http(s) URL, or "" for none. It is a source's image URL
 	// like Item.Image: the API hands it to clients only through its image
 	// proxy.
 	Icon string
 	// Year is the year the guide gives (XMLTV <date>), 0 if none.
 	Year int
-	// Episode is true when the guide marks the programme as an episode of
+	// Episode is true when the guide marks the program as an episode of
 	// a series (an XMLTV <episode-num> or <sub-title>).
 	Episode bool
 }
@@ -586,6 +592,13 @@ type Position struct {
 	At       time.Duration
 	Duration time.Duration
 	Played   bool
+	// Idle, in a position reported (ProgressTracker.ReportProgress), is
+	// a play whose place hasn't moved since its last write: a paused
+	// player still reporting. A source that orders the viewer's resume
+	// list by when each item was last played leaves the item's time as
+	// it is, so a paused tab doesn't keep moving its item ahead of one
+	// watched since.
+	Idle bool
 }
 
 // ProgressTracker reads and records watch state at the source.
@@ -730,6 +743,15 @@ type ImageAuthorizer interface {
 	ImageHeader(raw string) http.Header
 }
 
+// SubjectLinker is implemented by a PerUser source that can say which of
+// its accounts an OIDC identity (issuer and subject) is linked to, such as
+// Jellyfin through its SSO plugin. A sign-in with no account on the source
+// is given that one. ErrNotFound means none: no link,
+// not set up for that issuer, or a server that can't say.
+type SubjectLinker interface {
+	LinkedAccount(ctx context.Context, issuer, subject string) (string, error)
+}
+
 // Errors adapters return; wrap them with detail (fmt.Errorf("...: %w", ErrNotFound)).
 var (
 	// ErrNotFound: no such item, or the viewer may not see it. The API
@@ -739,6 +761,10 @@ var (
 	ErrUnavailable = errors.New("source unavailable")
 	// ErrNoAccount: a PerUser source has no account for this viewer.
 	ErrNoAccount = errors.New("no account on this source")
+	// ErrPartial comes with results: they are good, but some are missing
+	// (one of the source's catalogs failed), so they aren't kept as the
+	// whole answer and the response says it is incomplete.
+	ErrPartial = errors.New("some of the source's results are missing")
 )
 
 // Config is what a factory gets to build a source.

@@ -108,7 +108,7 @@ func (x *dvrFixture) guideNewsFrom(tok string, from time.Time) GuideChannel {
 	return GuideChannel{}
 }
 
-// Recording a guide programme: scheduled in Dispatcharr with the padding,
+// Recording a guide program: scheduled in Dispatcharr with the padding,
 // marked in the guide, shared with the household, deleted only by its
 // owner or an admin; once finished it plays, is in Home, and expires.
 func TestDVRRecordAndPlay(t *testing.T) {

@@ -71,6 +71,9 @@ func TestLivePlayback(t *testing.T) {
 		!strings.HasPrefix(a.URL, "/api/v1/playback/"+a.ID+"/master.m3u8?exp=") {
 		t.Fatalf("ticket %+v", a)
 	}
+	if a.LiveWindowSeconds != 180 {
+		t.Errorf("live window %d s, want the default 180", a.LiveWindowSeconds)
+	}
 	// The ingest alone reads the relay; the encoder reads the ingest.
 	ingest := fakeArgsIn(t, f.ffmpegDir, "ingest_args")[0]
 	if in := playbacktest.ArgAfter(ingest, "-i"); !strings.HasPrefix(in, f.relay.base+"/relay/") ||

@@ -30,11 +30,21 @@ import (
 //     (playback.Manager.StreamSubtitle), its cue times the new player's
 //     (an MPEG-TS file's count from its first timestamp). One runs per
 //     ticket: a new one ends the one before.
+//   - picture<index>.vtt?from=<ms>: a picture-based subtitle stream (PGS,
+//     DVD, DVB) read from the file the same way, as WebVTT cues whose text
+//     is an image and where it goes (playback.PictureCue,
+//     Manager.StreamPictureSubtitle). It shares the text read's one at a
+//     time.
 
-// rawSubtitleName is a raw direct ticket's subtitle file.
-var rawSubtitleName = regexp.MustCompile(`^text([0-9]{1,4})\.vtt$`)
+// rawSubtitleName is a raw direct ticket's text subtitle file, and
+// rawPictureName its picture subtitle file.
+var (
+	rawSubtitleName = regexp.MustCompile(`^text([0-9]{1,4})\.vtt$`)
+	rawPictureName  = regexp.MustCompile(`^picture([0-9]{1,4})\.vtt$`)
+)
 
 func rawSubtitleFile(index int) string { return "text" + strconv.Itoa(index) + ".vtt" }
+func rawPictureFile(index int) string  { return "picture" + strconv.Itoa(index) + ".vtt" }
 
 // fileProbeTimeout bounds one probe of a raw direct ticket's file.
 const fileProbeTimeout = 30 * time.Second
@@ -84,6 +94,30 @@ func (s *Service) serveSubtitle(w http.ResponseWriter, r *http.Request, t *ticke
 		httpapi.Error(w, http.StatusNotFound, "not_found", "no such file")
 		return
 	}
+	s.streamRawSubtitle(w, r, t, func(ctx context.Context, lw *lazyVTT, flush func(), from time.Duration) error {
+		return s.pb.Manager.StreamSubtitle(ctx, lw, flush, t.relayed, index, from, t.subOrigin, t.token)
+	})
+}
+
+// servePictureSubtitle streams a raw direct ticket's picture subtitle
+// stream as WebVTT cues of images, from the position the query's from
+// names, as serveSubtitle does a text one.
+func (s *Service) servePictureSubtitle(w http.ResponseWriter, r *http.Request, t *ticket, name string) {
+	index, _ := strconv.Atoi(rawPictureName.FindStringSubmatch(name)[1])
+	if !slices.Contains(t.pictureSubs, index) {
+		httpapi.Error(w, http.StatusNotFound, "not_found", "no such file")
+		return
+	}
+	s.streamRawSubtitle(w, r, t, func(ctx context.Context, lw *lazyVTT, flush func(), from time.Duration) error {
+		return s.pb.Manager.StreamPictureSubtitle(ctx, lw, flush, t.relayed, index, from, t.subOrigin, t.picAspect, t.token)
+	})
+}
+
+// streamRawSubtitle runs read, one subtitle read of ticket t's (a new
+// one ends the one before), from the query's from, and answers its
+// WebVTT or why it failed.
+func (s *Service) streamRawSubtitle(w http.ResponseWriter, r *http.Request, t *ticket,
+	read func(ctx context.Context, lw *lazyVTT, flush func(), from time.Duration) error) {
 	var from time.Duration
 	if f := r.URL.Query().Get("from"); f != "" {
 		ms, err := strconv.ParseInt(f, 10, 64)
@@ -104,7 +138,7 @@ func (s *Service) serveSubtitle(w http.ResponseWriter, r *http.Request, t *ticke
 	t.mu.Unlock()
 	lw := &lazyVTT{w: w}
 	rc := http.NewResponseController(w)
-	err := s.pb.Manager.StreamSubtitle(ctx, lw, func() { rc.Flush() }, t.relayed, index, from, t.subOrigin, t.token)
+	err := read(ctx, lw, func() { rc.Flush() }, from)
 	switch {
 	case lw.started:
 	case err != nil && ctx.Err() == nil:

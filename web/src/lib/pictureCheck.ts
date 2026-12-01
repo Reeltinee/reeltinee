@@ -1,6 +1,6 @@
 // The new player's picture check. A start whose clock moves can still
 // show nothing: on some GPUs (the Dia browser, a 1080i MPEG-2 channel) the
-// decode comes out empty and the picture is solid green, the colour of
+// decode comes out empty and the picture is solid green, the color of
 // zero YUV (Y = U = V = 0, about rgb(0, 135, 0)), while the sound plays.
 // So for the first seconds after it starts the page reads back a tiny
 // downscaled copy of the picture a few times (PICTURE_CHECK_SAMPLES, one
@@ -18,7 +18,7 @@ export const PICTURE_CHECK_INTERVAL_MS = 800;
 /** How far the player's clock must move over the samples for a solid picture to count: frames kept arriving. */
 export const PICTURE_CHECK_MIN_ADVANCE_S = 1.5;
 
-/** The largest spread of a colour channel across a sample that still counts as one colour (compression noise, dither). */
+/** The largest spread of a color channel across a sample that still counts as one color (compression noise, dither). */
 const UNIFORM_SPREAD = 12;
 /** A pixel this transparent was not read: an empty readback. */
 const UNREAD_ALPHA = 8;
@@ -52,7 +52,7 @@ export function classifyPixels(px: ArrayLike<number>): PictureSample {
   return { kind: 'uniform', rgb: [Math.round(sum[0]! / read), Math.round(sum[1]! / read), Math.round(sum[2]! / read)] };
 }
 
-/** Whether a colour is the green of zero YUV, as BT.601 or BT.709 turns it into RGB. */
+/** Whether a color is the green of zero YUV, as BT.601 or BT.709 turns it into RGB. */
 export function isZeroYuvGreen([r, g, b]: [number, number, number]): boolean {
   return r <= 30 && b <= 30 && g >= 100 && g <= 175;
 }
@@ -66,7 +66,7 @@ export type PictureVerdict = { verdict: 'pending' } | { verdict: 'ok' } | { verd
  *   check can't tell, and doesn't guess);
  * - 'failed' when PICTURE_CHECK_SAMPLES samples all showed the solid
  *   green of zero YUV while the clock moved at least
- *   PICTURE_CHECK_MIN_ADVANCE_S (another solid colour, such as black, is
+ *   PICTURE_CHECK_MIN_ADVANCE_S (another solid color, such as black, is
  *   'ok');
  * - 'ok' when they did but the clock didn't move (a stall, which the
  *   player's own stall watch handles);
@@ -78,7 +78,7 @@ export function judgePicture(samples: readonly PictureSample[], clockAdvanceS: n
   if (!(clockAdvanceS >= PICTURE_CHECK_MIN_ADVANCE_S)) return { verdict: 'ok' };
   const rgbs = samples.map((s) => (s as { rgb: [number, number, number] }).rgb);
   if (rgbs.every(isZeroYuvGreen)) return { verdict: 'failed', reason: 'the picture stayed solid green (an empty decode)' };
-  // Any other solid colour is taken as the channel's own: a broadcast often
+  // Any other solid color is taken as the channel's own: a broadcast often
   // opens on black or a slate for seconds, and falling back on it would
   // send good starts to the usual player.
   return { verdict: 'ok' };

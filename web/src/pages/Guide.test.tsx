@@ -60,7 +60,7 @@ afterEach(() => {
 });
 
 describe('Guide', () => {
-  it('shows channels as rows and programmes as blocks, with a now line', async () => {
+  it('shows channels as rows and programs as blocks, with a now line', async () => {
     const { container } = setup([{ channels: [chan(1), chan(2)] }]);
     await screen.findByText('Channel 1');
     expect(screen.getByText('Channel 2')).toBeTruthy();
@@ -76,7 +76,7 @@ describe('Guide', () => {
     await screen.findByRole('button', { name: 'News' });
   });
 
-  it('moves with the arrow keys and shows the focused programme', async () => {
+  it('moves with the arrow keys and shows the focused program', async () => {
     const { container } = setup([{ channels: [chan(1), chan(2), chan(3)] }]);
     await screen.findByText('Channel 1');
 
@@ -111,7 +111,7 @@ describe('Guide', () => {
     expect(container.querySelectorAll('[role="grid"] [tabindex="0"]')).toHaveLength(1);
   });
 
-  it("shows the focused programme's art in the details, and none without", async () => {
+  it("shows the focused program's art in the details, and none without", async () => {
     const c = chan(1);
     c.programmes[0]!.image = '/api/v1/image?u=poster';
     c.programmes[1]!.backdrop = '/api/v1/image?u=wide';
@@ -133,7 +133,7 @@ describe('Guide', () => {
     expect(art()).toBeUndefined();
   });
 
-  it('plays a channel, or the programme on now, keeping the order for channel up and down', async () => {
+  it('plays a channel, or the program on now, keeping the order for channel up and down', async () => {
     const { container } = setup([{ channels: [chan(1), chan(2)] }]);
     await screen.findByText('Channel 1');
 
@@ -151,7 +151,7 @@ describe('Guide', () => {
     expect(window.location.pathname).toBe('/play/src%3Ac1');
   });
 
-  it('plays a past programme in the archive from its start, marked catch-up; others stay unplayable', async () => {
+  it('plays a past program in the archive from its start, marked catch-up; others stay unplayable', async () => {
     const now = Date.now();
     const gc = chan(1, now);
     // The grid starts half an hour before the current half hour, 30-60
@@ -227,7 +227,7 @@ describe('Guide', () => {
     // Nothing is focused yet: the first channel stays the one in the tab order.
     expect(cell(container, 0, -1)!.tabIndex).toBe(0);
 
-    // A later programme chosen: the hero shows it, not live.
+    // A later program chosen: the hero shows it, not live.
     fireEvent.click(cell(container, 1, 2)!);
     await waitFor(() => expect(within(hero).getByRole('heading', { level: 2 }).textContent).toBe('Show 2c'));
     expect(details()).not.toContain('LIVE');
@@ -235,7 +235,7 @@ describe('Guide', () => {
     expect(cell(container, 1, 2)!.hasAttribute('data-selected')).toBe(true);
     expect(cell(container, 0, 0)!.hasAttribute('data-selected')).toBe(false);
 
-    // Watch live plays the selected programme's channel.
+    // Watch live plays the selected program's channel.
     fireEvent.click(within(hero).getByRole('button', { name: 'Watch live: Channel 2' }));
     expect(window.location.pathname).toBe('/play/src%3Ac2');
   });
@@ -514,7 +514,7 @@ describe('Guide, DVR', () => {
     scheduled: 0,
   };
 
-  it('marks what will record, and records the focused programme from the details panel or with R', async () => {
+  it('marks what will record, and records the focused program from the details panel or with R', async () => {
     const c1 = { ...chan(1), recordable: true };
     c1.programmes[2] = { ...c1.programmes[2]!, recording: { id: 'r0', state: 'scheduled' } };
     const posts: unknown[] = [];
@@ -549,5 +549,120 @@ describe('Guide, DVR', () => {
     fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
     await waitFor(() => expect(details()).toContain('Show 2b'));
     expect(screen.queryByRole('button', { name: 'Record' })).toBeNull();
+  });
+});
+
+describe('Guide, the Guide | Recordings segment', () => {
+  const dvr = (enabled: boolean) => ({
+    enabled,
+    can_record: enabled,
+    series: true,
+    visibility: 'shared',
+    choose_visibility: false,
+    padding_before_min: 0,
+    padding_after_min: 0,
+    retention_days: 14,
+    quota_recordings: 0,
+    scheduled: 0,
+  });
+  const page = (enabled: boolean) =>
+    routedFetch({
+      'GET /api/v1/categories': () => json(200, { categories: [] }),
+      'GET /api/v1/dvr': () => json(200, dvr(enabled)),
+      'GET /api/v1/guide': () => json(200, { from: iso(Date.now()), to: iso(Date.now()), channels: [chan(1)] }),
+    });
+
+  it('puts Recordings in a Guide | Recordings segment beside the Live TV title, Guide selected', async () => {
+    const f = page(true);
+    render(<Guide query={new URLSearchParams()} client={f.client} />);
+    await screen.findByText('Channel 1');
+    const segment = await screen.findByRole('navigation', { name: 'Live TV' });
+    const parts = within(segment).getAllByRole('link');
+    expect(parts.map((a) => [a.textContent, a.getAttribute('href'), a.getAttribute('aria-current')])).toEqual([
+      ['Guide', '/channels', 'page'],
+      ['Recordings', '/recordings', null],
+    ]);
+    // The segment sits in the title's line, not in the app's navigation.
+    expect(segment.parentElement!.contains(screen.getByRole('heading', { level: 1 }))).toBe(true);
+    // Recordings is only here: no other link to it on the page.
+    expect(screen.getAllByRole('link', { name: 'Recordings' })).toEqual([parts[1]]);
+  });
+
+  it('leaves the segment out while the DVR is off', async () => {
+    const f = page(false);
+    render(<Guide query={new URLSearchParams()} client={f.client} />);
+    await screen.findByText('Channel 1');
+    await waitFor(() => expect(f.calls.some((c) => c.url.includes('/dvr'))).toBe(true));
+    // Let the DVR's answer land: the segment is also absent before it does.
+    await act(() => new Promise((r) => setTimeout(r, 50)));
+    expect(screen.queryByRole('navigation', { name: 'Live TV' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Recordings' })).toBeNull();
+  });
+});
+
+describe('Guide, on a phone', () => {
+  const width = window.innerWidth;
+  beforeEach(() => Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true }));
+  afterEach(() => Object.defineProperty(window, 'innerWidth', { value: width, configurable: true }));
+
+  it('lists each channel with what is on, when it ends and what is next, with no hero, grid or time buttons', async () => {
+    setup([{ channels: [chan(1), chan(2)] }]);
+    const rows = await screen.findAllByTestId('channel-row');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.textContent).toContain('1 Channel 1');
+    expect(rows[0]!.textContent).toContain('Show 1a');
+    expect(rows[0]!.textContent).toMatch(/ends \S+/);
+    expect(rows[0]!.textContent).toMatch(/Next \S+.* · Show 1b/);
+    // 20 of its 60 minutes gone.
+    expect((rows[0]!.querySelector('[data-testid=airtime]') as HTMLElement).style.width).toMatch(/^33\.3/);
+    expect(screen.queryByRole('grid')).toBeNull();
+    expect(screen.queryByTestId('guide-details')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Earlier/ })).toBeNull();
+    expect(screen.queryByRole('toolbar', { name: 'Guide time' })).toBeNull();
+    // One chip row: All, Favorites and the categories.
+    const chips = () => within(screen.getByRole('group', { name: 'Filter channels' })).getAllByRole('button').map((b) => b.textContent);
+    await waitFor(() => expect(chips()).toEqual(['All', 'Favorites', 'News']));
+  });
+
+  it("plays a channel from its row, and opens the day's grid at it from its chevron", async () => {
+    setup([{ channels: [chan(1), chan(2)] }]);
+    const rows = await screen.findAllByTestId('channel-row');
+    expect(rows[1]!.getAttribute('href')).toBe('/play/src%3Ac2?start=0&from=guide');
+    fireEvent.click(rows[1]!);
+    expect(channelOrder()).toEqual(['src:c1', 'src:c2']);
+    const day = screen.getByRole('link', { name: "2 Channel 2: today's guide" });
+    expect(day.getAttribute('href')).toBe('/channels?grid=1&channel=src%3Ac2');
+  });
+
+  it("opens the day's grid on a long press, without playing", async () => {
+    setup([{ channels: [chan(1), chan(2)] }]);
+    const rows = await screen.findAllByTestId('channel-row');
+    fireEvent.pointerDown(rows[1]!);
+    await new Promise((r) => setTimeout(r, 600));
+    expect(window.location.pathname + window.location.search).toBe('/channels?grid=1&channel=src%3Ac2');
+    fireEvent.pointerUp(rows[1]!);
+    fireEvent.click(rows[1]!);
+    expect(window.location.pathname).toBe('/channels');
+  });
+
+  it("shows the day's grid at the channel asked for, still with no hero", async () => {
+    const { container } = setup([{ channels: [chan(1), chan(2), chan(3)] }], 'grid=1&channel=src:c3');
+    await screen.findByRole('grid');
+    await waitFor(() => expect(document.activeElement).toBe(cell(container, 2, 0)));
+    expect(screen.queryByTestId('guide-details')).toBeNull();
+    expect(screen.queryByTestId('phone-list')).toBeNull();
+  });
+
+  it('moves on to the next program when one ends, not on the next tick', async () => {
+    // Channel 1's program ends a second from now.
+    const c = chan(1);
+    c.programmes[0]!.stop = iso(T0 + 1000);
+    c.programmes[1]!.start = iso(T0 + 1000);
+    setup([{ channels: [c] }]);
+    const row = await screen.findByTestId('channel-row');
+    expect(row.textContent).toContain('Show 1a');
+    vi.setSystemTime(T0 + 1100);
+    await waitFor(() => expect(screen.getByTestId('channel-row').textContent).toContain('Show 1b'), { timeout: 3000 });
+    expect(screen.getByTestId('channel-row').textContent).toContain('Next');
   });
 });

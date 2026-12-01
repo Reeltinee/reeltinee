@@ -129,6 +129,13 @@ func TestDecide(t *testing.T) {
 		{name: "surround aac lc copied", profile: "chrome",
 			edit: func(m *MediaInfo) { m.Audio[0].Channels = 6 },
 			want: want{method: Remux, video: Copy, vcodec: "h264", audio: Copy}},
+		// A PCE describes its channels; Chromium's MSE refuses it.
+		{name: "surround aac with no layout encoded as 5.1", profile: "chrome",
+			edit: func(m *MediaInfo) { m.Audio[0].Channels, m.Audio[0].NoLayout = 6, true },
+			want: want{method: Transcode, video: Copy, vcodec: "h264", audio: Encode, channels: 6}},
+		{name: "stereo aac with no layout copied", profile: "chrome",
+			edit: func(m *MediaInfo) { m.Audio[0].NoLayout = true },
+			want: want{method: Remux, video: Copy, vcodec: "h264", audio: Copy}},
 		{name: "eac3 passed to safari", profile: "safari",
 			edit: func(m *MediaInfo) {
 				m.Audio[0] = AudioTrack{Index: 1, Codec: "eac3", Channels: 6, SampleRate: 48000, Default: true}

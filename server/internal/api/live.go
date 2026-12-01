@@ -237,7 +237,7 @@ func (s *Service) playLive(w http.ResponseWriter, r *http.Request, a *access, re
 	if !ok {
 		return
 	}
-	sess, res, joined, err := s.claimLive(r, a, ref, v, key, stream, profile, opts, req.Raw, lim)
+	sess, res, joined, err := s.claimLive(r, a, ref, v, key, stream, profile, opts, req.Raw, req.liveRaw(), lim)
 	unlock()
 	if err != nil {
 		var ce *channelError
@@ -273,7 +273,7 @@ func (s *Service) playLive(w http.ResponseWriter, r *http.Request, a *access, re
 	// it in the browser's player at once instead of waiting for the engine
 	// to fail; a session started raw-only gets its encoder now.
 	if req.Raw {
-		if why := liveRawUnplayable(media, req.Audio); why != "" {
+		if why := liveRawUnplayable(media, req.Audio, req.liveRaw()); why != "" {
 			s.log.Info("playback: live not raw", "session", sess.ID(), "why", why)
 			go sess.EnableHLS(context.Background()) //nolint:errcheck // the playlist's request reports a failure
 		} else if err := sess.EnableRaw(); err != nil {
@@ -307,7 +307,8 @@ func (s *Service) playLive(w http.ResponseWriter, r *http.Request, a *access, re
 // (playback's ladder.go). A session started for the new player (raw)
 // runs no encoder until someone asks for its HLS.
 func (s *Service) claimLive(r *http.Request, a *access, ref source.Ref, v visible, key string, stream source.Stream,
-	profile playback.DeviceProfile, opts playback.DecideOptions, raw bool, lim PlaybackLimits) (sess *playback.Session, res *reservation, joined bool, err error) {
+	profile playback.DeviceProfile, opts playback.DecideOptions, raw bool, ro liveRawOpts, lim PlaybackLimits,
+) (sess *playback.Session, res *reservation, joined bool, err error) {
 	if sess, res, err = s.joinLive(a, key, profile, opts, false, raw, lim); sess != nil || err != nil {
 		return sess, res, err == nil, err
 	}
@@ -320,7 +321,7 @@ func (s *Service) claimLive(r *http.Request, a *access, ref source.Ref, v visibl
 	if res, err = s.reserveYielding(r.Context(), a.userID, true, lim); err != nil {
 		return nil, nil, false, err
 	}
-	sess, err = s.startLive(r, a, ref, v, key, stream, profile, opts, raw, lim.Passthrough)
+	sess, err = s.startLive(r, a, ref, v, key, stream, profile, opts, raw, ro, lim.Passthrough)
 	if err != nil {
 		res.release()
 		if ce := (*channelError)(nil); errors.As(err, &ce) && ce.channel && r.Context().Err() == nil {
@@ -410,7 +411,8 @@ func (s *Service) addRung(r *http.Request, a *access, key string, profile playba
 // viewer's ticket. pass is the server's passthrough setting: off, the
 // channel is read by FFmpeg even where passable.
 func (s *Service) startLive(r *http.Request, a *access, ref source.Ref, v visible, key string,
-	stream source.Stream, profile playback.DeviceProfile, opts playback.DecideOptions, raw, pass bool) (*playback.Session, error) {
+	stream source.Stream, profile playback.DeviceProfile, opts playback.DecideOptions, raw bool, ro liveRawOpts,
+	pass bool) (*playback.Session, error) {
 	pb := s.pb
 	limit := 0
 	if l, ok := v.src.(source.StreamLimiter); ok {
@@ -474,7 +476,7 @@ func (s *Service) startLive(r *http.Request, a *access, ref source.Ref, v visibl
 	}
 	// A channel the engine can't play gets no raw ingest (playLive): it
 	// starts as for the browser's player, with its encoder.
-	if raw && liveRawUnplayable(media, opts.Audio) != "" {
+	if raw && liveRawUnplayable(media, opts.Audio, ro) != "" {
 		raw = false
 	}
 	lo := playback.LiveOptions{Key: key, Group: v.id, MaxInGroup: limit, OnStop: revoke, RawOnly: raw}
@@ -533,10 +535,29 @@ func (s *Service) startLive(r *http.Request, a *access, ref source.Ref, v visibl
 	return sess, nil
 }
 
+// liveRawOpts is what a channel's play asks of the Reeltinee engine: what
+// the browser's page says it decodes, and the viewer's quality pick (0
+// for Auto).
+type liveRawOpts struct {
+	caps      playback.NewPlayerCaps
+	maxHeight int
+}
+
+// liveRaw is req's liveRawOpts.
+func (req PlayRequest) liveRaw() liveRawOpts {
+	return liveRawOpts{caps: req.newPlayerCaps(), maxHeight: req.MaxHeight}
+}
+
 // liveRawUnplayable says why the Reeltinee engine can't play a channel
 // probed as m from its raw ingest (MPEG-TS) with audio track audio (nil:
-// the default), or "".
-func liveRawUnplayable(m playback.MediaInfo, audio *int) string {
+// the default), in a browser whose page says it decodes o.caps, or "". A
+// picture taller than the viewer's quality pick isn't played raw: the
+// raw ingest is the channel as it is, so it is converted down to the pick
+// instead.
+func liveRawUnplayable(m playback.MediaInfo, audio *int, o liveRawOpts) string {
+	if why := rawOverCap(m, &RawLimit{MaxHeight: o.maxHeight}); why != "" {
+		return why
+	}
 	track := m.DefaultAudio()
 	if audio != nil {
 		if _, ok := m.AudioByIndex(*audio); ok {
@@ -545,5 +566,5 @@ func liveRawUnplayable(m playback.MediaInfo, audio *int) string {
 	}
 	out := m
 	out.Container = "ts"
-	return playback.NewPlayerUnplayable(out, track, nil)
+	return playback.NewPlayerUnplayable(out, track, nil, o.caps)
 }

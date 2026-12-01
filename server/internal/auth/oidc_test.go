@@ -914,7 +914,7 @@ func TestOIDCRecheckOutlivesTheRequest(t *testing.T) {
 	e.do(req{method: "GET", path: "/api/v1/me", cookies: jar, ctx: ctx})
 	idp.set(func(p *fakeIdP) { p.onRefresh = nil })
 	if ctx.Err() == nil {
-		t.Fatal("request not cancelled")
+		t.Fatal("request not canceled")
 	}
 	for _, s := range []string{"provider unreachable", "level=ERROR"} {
 		if strings.Contains(e.logs.String(), s) {
@@ -923,7 +923,7 @@ func TestOIDCRecheckOutlivesTheRequest(t *testing.T) {
 	}
 	// The check finished: it isn't due again, and the stored token works.
 	if code, _ := e.me(jar); code != 200 || idp.refreshCalls != 1 {
-		t.Fatalf("%d after the cancelled request, %d refreshes", code, idp.refreshCalls)
+		t.Fatalf("%d after the canceled request, %d refreshes", code, idp.refreshCalls)
 	}
 	e.clock.Advance(OIDCRecheck + time.Minute)
 	jar = e.dueForRecheck(jar)

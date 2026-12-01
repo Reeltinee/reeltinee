@@ -15,7 +15,7 @@ describe('markOf', () => {
     expect(markOf(NO_CHANGES, 'ch', p({ recording: { id: 'r1', state: 'scheduled' } }))).toEqual({ id: 'r1', state: 'scheduled' });
   });
 
-  it('follows a recording scheduled or cancelled here, by channel and start', () => {
+  it('follows a recording scheduled or canceled here, by channel and start', () => {
     let c = applyChange(NO_CHANGES, { kind: 'airing', channel: 'ch', start: '2026-11-17T20:00:00.000Z', mark: { id: 'r2', state: 'scheduled' } });
     expect(markOf(c, 'ch', p())).toEqual({ id: 'r2', state: 'scheduled' });
     expect(markOf(c, 'other', p())).toBeUndefined();

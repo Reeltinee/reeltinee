@@ -730,6 +730,31 @@ func TestProgressRouting(t *testing.T) {
 		t.Errorf("per-user progress in Reeltinee: %+v", p)
 	}
 
+	// A play whose place hasn't moved since its last write (a paused
+	// player still reporting) writes it idle, so the source leaves when
+	// the item was last played as it is; its first write and one that
+	// moved don't.
+	tk = f.play(ann, source.Ref{Source: perUser, Item: "m2"}, "chrome")
+	due := func() {
+		t.Helper()
+		pt := f.svc.plays.get(tk.ID)
+		pt.mu.Lock()
+		pt.written = time.Time{}
+		pt.mu.Unlock()
+	}
+	progress(tk.ID, 20000)
+	due()
+	progress(tk.ID, 20000)
+	due()
+	progress(tk.ID, 20400)
+	due()
+	progress(tk.ID, 30000)
+	got = reports("library")[2:]
+	if len(got) != 4 || got[0].Idle || !got[1].Idle || !got[2].Idle || got[3].Idle || got[3].At != 30*time.Second {
+		t.Errorf("paused reports %+v", got)
+	}
+	expect(t, f.do("DELETE", "/api/v1/playback/"+tk.ID, ann, nil), http.StatusNoContent, "")
+
 	// A session that ends by itself writes its last report.
 	tk = f.play(ann, source.Ref{Source: shared, Item: "m4"}, remuxProfile)
 	progress(tk.ID, 10000)
@@ -886,10 +911,11 @@ func TestHome(t *testing.T) {
 	fakeMu.Unlock()
 
 	home := decode[Home](t, f.do("GET", "/api/v1/home", ann, nil))
-	if len(home.Rows) != 8 || home.Rows[0].ID != "continue_watching" || home.Rows[1].ID != "up_next" ||
+	if len(home.Rows) != 11 || home.Rows[0].ID != "continue_watching" || home.Rows[1].ID != "up_next" ||
 		home.Rows[2].ID != "recordings" || len(home.Rows[2].Items) != 0 || home.Rows[3].ID != "favorites" ||
 		home.Rows[4].ID != "recently_added" || home.Rows[5].ID != "top_rated" ||
-		home.Rows[6].ID != "on_now" || home.Rows[7].ID != "recent_channels" {
+		home.Rows[6].ID != "on_now" || home.Rows[7].ID != "recent_channels" || home.Rows[8].ID != "start_series" ||
+		home.Rows[9].ID != "new_films" || home.Rows[10].ID != "new_series" {
 		t.Fatalf("rows %+v", home.Rows)
 	}
 	cw := home.Rows[0].Items
@@ -1135,5 +1161,26 @@ func TestSavedPosition(t *testing.T) {
 	// Carried back to the streamed copy, where it came from.
 	if at := carriedStart(savedPosition(7374695*ms, streamed, owned).At, owned, streamed); at < 7374694*ms || at > 7374696*ms {
 		t.Errorf("there and back: %s", at)
+	}
+}
+
+// Continue watching shows at most continueRowCap items, newest first.
+func TestContinueWatchingCap(t *testing.T) {
+	f := newFixture(t, 0)
+	_, admin := f.user("root", true)
+	annID, ann := f.user("ann", false)
+	setCatalog("capa", "", movies(15, "c"))
+	src := f.playSource(admin, "fakeplay", "capa")
+	f.index()
+	ctx := context.Background()
+	for i := range 15 {
+		if err := f.svc.watch.Put(ctx, annID, source.Ref{Source: src, Item: fmt.Sprintf("c-m%03d", i)},
+			source.Position{At: time.Minute, Duration: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	home := decode[Home](t, f.do("GET", "/api/v1/home", ann, nil))
+	if home.Rows[0].ID != "continue_watching" || len(home.Rows[0].Items) != continueRowCap {
+		t.Fatalf("continue watching has %d items, want %d", len(home.Rows[0].Items), continueRowCap)
 	}
 }

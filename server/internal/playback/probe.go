@@ -195,7 +195,7 @@ func (p *Prober) runOnce(ctx context.Context, s source.Stream, r *Redactor, hls,
 
 // frameTransfer reads the transfer characteristics of v's first decoded
 // picture, for a video whose stream gives none, and sets v.HDR from them.
-// FFmpeg 8.0 and later take colour from the container as a whole once it
+// FFmpeg 8.0 and later take color from the container as a whole once it
 // signals any of it: an MKV whose Colour gives the matrix alone (as
 // FFmpeg muxes an x265 HDR10 encode) probes with no transfer, where the
 // HEVC VUI says PQ. Only a video of ten bits or more, not live, costs
@@ -213,17 +213,17 @@ func (p *Prober) frameTransfer(ctx context.Context, s source.Stream, r *Redactor
 	args = append(args, inputArgs(s, hls)...)
 	path := orDefault(p.FFprobe, "ffprobe")
 	log := p.logger()
-	log.Debug("probing a frame's colour", "cmd", strings.Join(r.Args(append([]string{path}, args...)), " "))
+	log.Debug("probing a frame's color", "cmd", strings.Join(r.Args(append([]string{path}, args...)), " "))
 	stdout := &limitWriter{max: 1 << 20}
 	stderr := newRing(4 << 10)
 	cmd := command(ctx, path, args, p.Env, "", 2*time.Second)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Start(); err != nil {
-		log.Warn("frame colour probe failed", "err", err)
+		log.Warn("frame color probe failed", "err", err)
 		return
 	}
 	if err := wait(cmd); err != nil {
-		log.Warn("frame colour probe failed", "err", err, "stderr", r.Text(tail(stderr.String(), 5)))
+		log.Warn("frame color probe failed", "err", err, "stderr", r.Text(tail(stderr.String(), 5)))
 		return
 	}
 	var out struct {

@@ -1,11 +1,11 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FakeEngine, FakeHls, json, noContent, routedFetch, ticket } from '../test/fakes';
 import { NEW_PLAYER_FALLBACK } from '../lib/player';
 import { forgetPrefs } from '../lib/prefs';
 import { givePrefs } from '../test/prefs';
 import type { FileEngineOptions, LiveEngineOptions } from '../lib/webgpu';
-import { Player } from './Player';
+import { detailLine, liveLine, Player } from './Player';
 
 // jsdom has no media playback: give <video> enough to run.
 beforeEach(() => {
@@ -249,14 +249,18 @@ describe('Player, live', () => {
     return { f, onClose, ...r };
   }
 
-  it('shows LIVE and what is on, with no seek bar or ±10s', async () => {
+  it('shows LIVE and what is on, and no film seek bar', async () => {
     const { f, unmount } = setupLive();
-    await screen.findByText('LIVE');
-    expect((await screen.findByTestId('now-playing')).textContent).toContain('The News');
-    expect(screen.getByTestId('next-up').textContent).toContain('Film');
+    await screen.findByTestId('live-pill');
+    await waitFor(() => expect(screen.getByTestId('player-title').textContent).toContain('The News'));
+    expect(screen.getByTestId('detail-line').textContent).toContain('next Film');
     expect(screen.queryByRole('slider', { name: 'Position' })).toBeNull();
-    expect(screen.queryByText('−10s')).toBeNull();
-    expect(screen.queryByText('+10s')).toBeNull();
+    // No window to move in (the fake stream keeps none): the live scrubber is full and still.
+    const live = screen.getByRole('slider', { name: 'Live position' }) as HTMLInputElement;
+    expect(live.disabled).toBe(true);
+    expect(live.getAttribute('aria-valuetext')).toBe('Live');
+    expect((screen.getByRole('button', { name: 'Back 10 seconds' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Jump to live' })).toBeNull();
 
     fireEvent.keyDown(window, { key: 'ArrowLeft' });
     fireEvent.keyDown(window, { key: 'ArrowRight' });
@@ -268,32 +272,59 @@ describe('Player, live', () => {
     expect(deletes(f)[0]!.body).toBeUndefined();
   });
 
-  it("shows what's on's poster beside its title, and none without one", async () => {
-    const { container, unmount } = setupLive(undefined, undefined, false, '/api/v1/image?u=news');
-    await screen.findByTestId('now-playing');
-    await waitFor(() => expect(container.querySelector('img[src="/api/v1/image?u=news"]')).toBeTruthy());
-    act(() => unmount());
-
-    const r = setupLive();
-    await screen.findByTestId('now-playing');
-    expect(r.container.querySelector('img')).toBeNull();
+  it("shows no poster or mark over the picture, even when what's on has one", async () => {
+    const { container } = setupLive(undefined, undefined, false, '/api/v1/image?u=news');
+    await waitFor(() => expect(screen.getByTestId('player-title').textContent).toContain('The News'));
+    expect(container.querySelector('img')).toBeNull();
   });
 
-  it('records the programme on now from the now/next', async () => {
+  it('records the program on now from the now/next', async () => {
     const { f } = setupLive(undefined, undefined, true);
-    expect((await screen.findByTestId('now-playing')).textContent).toContain('The News');
+    await waitFor(() => expect(screen.getByTestId('player-title').textContent).toContain('The News'));
     fireEvent.click(await screen.findByRole('button', { name: 'Record' }));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Stop recording' })).toBeTruthy());
     expect(f.calls.find((c) => c.method === 'POST' && c.url.endsWith('/recordings'))!.body).toMatchObject({ channel: 'src:c1' });
     expect(screen.queryByRole('button', { name: 'Record series' })).toBeNull();
   });
 
-  it('refreshes what is on when the programme ends', async () => {
+  it('refreshes what is on when the program ends', async () => {
     setupLive(undefined, 2000);
-    expect((await screen.findByTestId('now-playing')).textContent).toContain('The News');
+    await waitFor(() => expect(screen.getByTestId('player-title').textContent).toContain('The News'));
     // The refresh waits at least 5 s.
-    await waitFor(() => expect(screen.getByTestId('now-playing').textContent).toContain('Weather'), { timeout: 8000 });
+    await waitFor(() => expect(screen.getByTestId('player-title').textContent).toContain('Weather'), { timeout: 8000 });
   }, 10_000);
+
+  it('scrubs the window the stream keeps, says how far behind, and jumps back to live', async () => {
+    const { container } = setupLive(vi.fn());
+    const video = container.querySelector('video')!;
+    // A 3-minute window: what the server keeps by default.
+    Object.defineProperty(video, 'seekable', { configurable: true, value: { length: 1, start: () => 1000, end: () => 1180 } });
+    video.currentTime = 1178;
+    const slider = await waitFor(() => {
+      fireEvent(video, new Event('timeupdate'));
+      const el = screen.getByRole('slider', { name: 'Live position' }) as HTMLInputElement;
+      expect(el.disabled).toBe(false);
+      return el;
+    });
+    expect(slider.getAttribute('max')).toBe('180');
+    expect(screen.getByTestId('live-pill').className).toContain('bg-live');
+    expect(screen.queryByRole('button', { name: 'Jump to live' })).toBeNull();
+    // Channel buttons beside the transport.
+    expect(screen.getByRole('button', { name: 'Previous channel' })).toBeTruthy();
+
+    // Left: 10 s back, kept clear of the edge; then a drag to a minute in.
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    expect(video.currentTime).toBe(1168);
+    fireEvent.change(slider, { target: { value: '60' } });
+    expect(video.currentTime).toBe(1060);
+    fireEvent(video, new Event('timeupdate'));
+    await waitFor(() => expect(screen.getByTestId('live-behind').textContent).toBe('−2:00'));
+    expect(screen.getByTestId('live-pill').className).not.toContain('bg-live');
+    expect(slider.getAttribute('aria-valuetext')).toBe('2:00 behind live');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Jump to live' }));
+    expect(video.currentTime).toBe(1177);
+  });
 
   it('switches channel with channel up and down, opened from the guide', async () => {
     const step = vi.fn();
@@ -326,7 +357,7 @@ describe('Player, catch-up', () => {
   };
   const t = ticket({ method: 'remux', url: '/api/v1/playback/t1/master.m3u8?exp=1&sig=s', duration_ms: 3_600_000, programme });
 
-  it('asks for the programme and plays it like a film, with a seek bar and no LIVE', async () => {
+  it('asks for the program and plays it like a film, with a seek bar and no LIVE', async () => {
     const f = routedFetch({
       'POST /api/v1/playback': () => json(201, t),
       'POST /api/v1/playback/t1/progress': () => noContent(),
@@ -344,7 +375,9 @@ describe('Player, catch-up', () => {
         loadHls={async () => FakeHls.asClass()}
       />,
     );
-    expect((await screen.findByTestId('catchup-programme')).textContent).toContain('The Quiz · Final');
+    await waitFor(() => expect(screen.getByTestId('player-title').textContent).toBe('The Quiz'));
+    expect(screen.getByTestId('detail-line').textContent).toContain('CATCH-UP');
+    expect(screen.getByTestId('detail-line').textContent).toContain('Final');
     expect(f.calls[0]).toMatchObject({
       method: 'POST',
       url: '/api/v1/playback',
@@ -376,28 +409,30 @@ describe('Player track picker', () => {
     // The key opens the menu on the subtitles, focus on the one shown.
     const menu = await screen.findByRole('menu', { name: 'Subtitles' });
     let items = screen.getAllByRole('menuitemradio');
-    expect(items.map((i) => i.textContent)).toEqual(['✓Off', 'English']);
+    // Reeltinee Preferred first: subtitles are off in the account's preferences.
+    expect(items.map((i) => i.textContent)).toEqual(['✓Reeltinee PreferredOff', 'Off', 'English']);
     expect(document.activeElement).toBe(items[0]);
     fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
     expect(document.activeElement).toBe(items[1]);
     // Left (or Back) goes to the settings, on the row it came from.
     fireEvent.keyDown(document.activeElement!, { key: 'ArrowLeft' });
     const rows = await screen.findAllByRole('menuitem');
-    expect(rows.map((i) => i.textContent)).toEqual(['AudioEnglish›', 'SubtitlesOff›', 'Low dataAuto (off)›']);
+    expect(rows.map((i) => i.textContent)).toEqual(['AudioReeltinee Preferred›', 'SubtitlesReeltinee Preferred›', 'Save dataAuto›']);
     await waitFor(() => expect(document.activeElement).toBe(rows[1]));
     fireEvent.keyDown(document.activeElement!, { key: 'ArrowUp' });
     expect(document.activeElement).toBe(rows[0]);
     fireEvent.keyDown(document.activeElement!, { key: 'ArrowRight' });
     await screen.findByRole('menu', { name: 'Audio' });
     items = screen.getAllByRole('menuitemradio');
-    expect(items.map((i) => i.textContent)).toEqual(['✓EnglishAAC Stereo', 'FrenchDolby Digital 5.1']);
+    expect(items.map((i) => i.textContent)).toEqual(['✓Reeltinee PreferredEnglish', 'EnglishAAC Stereo', 'FrenchDolby Digital 5.1']);
     await waitFor(() => expect(document.activeElement).toBe(items[0]));
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
     await waitFor(() => expect(document.activeElement).toBe(screen.getAllByRole('menuitem')[0]));
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
     expect(screen.queryByRole('menu')).toBeNull();
     expect(menu.isConnected).toBe(false);
-    expect(document.activeElement).toBe(button);
+    // The key opened the subtitles: focus lands on the Subtitles button.
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Subtitles' }));
     expect(onClose).not.toHaveBeenCalled();
   });
 
@@ -410,7 +445,7 @@ describe('Player track picker', () => {
     fireEvent.click(await screen.findByRole('menuitemradio', { name: /French/ }));
     await waitFor(() => expect(f.calls.filter((c) => c.method === 'POST' && c.url === '/api/v1/playback')).toHaveLength(2));
     expect(f.calls.filter((c) => c.url === '/api/v1/playback').at(-1)!.body).toMatchObject({ audio: 2 });
-    expect(JSON.parse(sessionStorage.getItem('reeltinee.tracks.src:m1')!)).toEqual({ audio: 2, subtitle: null });
+    expect(JSON.parse(sessionStorage.getItem('reeltinee.tracks.src:m1')!)).toEqual({ audio: 2, subtitle: null, audioPicked: true });
   });
 
   it('starts with the remembered choice', async () => {
@@ -478,7 +513,7 @@ describe('Player track picker', () => {
     const button = await screen.findByRole('button', { name: 'Settings' });
     await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(button);
-    expect(screen.getAllByRole('menuitem').map((i) => i.textContent)).toEqual(['AudioEnglish›', 'SubtitlesOff›', 'Low dataAuto (off)›']);
+    expect(screen.getAllByRole('menuitem').map((i) => i.textContent)).toEqual(['AudioReeltinee Preferred›', 'SubtitlesReeltinee Preferred›', 'Save dataAuto›']);
   });
 
   it("offers a channel's audio, burned-in subtitle and captions", async () => {
@@ -503,21 +538,59 @@ describe('Player track picker', () => {
     fireEvent.click(button);
     fireEvent.click(screen.getByRole('menuitem', { name: /Subtitles/ }));
     expect((await screen.findAllByRole('menuitemradio')).map((i) => i.textContent)).toEqual([
-      '✓Off',
+      '✓Reeltinee PreferredOff',
+      'Off',
       'GermanBurned in',
       'Captions (CC1)',
     ]);
     // Captions are shown in place: no new ticket.
     fireEvent.click(screen.getByRole('menuitemradio', { name: /Captions/ }));
     expect(f.calls.filter((c) => c.method === 'POST' && c.url === '/api/v1/playback')).toHaveLength(1);
-    expect(JSON.parse(sessionStorage.getItem('reeltinee.tracks.src:m1')!)).toEqual({ subtitle: 0 });
+    expect(JSON.parse(sessionStorage.getItem('reeltinee.tracks.src:m1')!)).toEqual({ subtitle: 0, subtitlePicked: true });
   });
 
-  it('offers only low data mode for an item with one audio track and no subtitles', async () => {
+  it('offers only Save data for an item with one audio track, no subtitles and no smaller size', async () => {
     setup(ticket({ tracks: { audio: [tracks.audio[0]!], subtitles: [] } }));
     await screen.findByRole('button', { name: 'Pause' });
+    expect(screen.queryByRole('button', { name: 'Subtitles' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-    expect(screen.getAllByRole('menuitem').map((i) => i.textContent)).toEqual(['Low dataAuto (off)›']);
+    expect(screen.getAllByRole('menuitem').map((i) => i.textContent)).toEqual(['Save dataAuto›']);
+  });
+});
+
+describe('Player, quality', () => {
+  afterEach(() => localStorage.clear());
+
+  it('offers Auto and the sizes the ticket offers, and a size takes a new ticket asking for it, kept for this device', async () => {
+    const { f } = setup(ticket({ qualities: [{ height: 720, label: '720p' }, { height: 480, label: '480p' }] }));
+    const button = await screen.findByRole('button', { name: 'Settings' });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(button);
+    expect(screen.getByRole('menuitem', { name: /Quality/ }).textContent).toBe('QualityAuto›');
+    fireEvent.click(screen.getByRole('menuitem', { name: /Quality/ }));
+    const quality = within(await screen.findByRole('group', { name: 'Quality' }));
+    const items = quality.getAllByRole('menuitemradio');
+    expect(items.map((i) => i.firstChild?.nextSibling?.textContent)).toEqual(['Auto', 'Up to 720p', 'Up to 480p']);
+    // A size is a maximum: the server plays a version within it, converting only when none fits.
+    expect(items[1]!.lastChild?.textContent).toBe('Converted on the server if needed');
+    expect(items[0]!.getAttribute('aria-checked')).toBe('true');
+    expect(items[0]!.getAttribute('title')).toMatch(/Reeltinee picks/);
+    fireEvent.click(items[1]!);
+    await waitFor(() => expect(f.calls.filter((c) => c.method === 'POST' && c.url === '/api/v1/playback')).toHaveLength(2));
+    const posts = f.calls.filter((c) => c.method === 'POST' && c.url === '/api/v1/playback');
+    expect(posts[0]!.body).not.toHaveProperty('max_height');
+    expect(posts[1]!.body).toMatchObject({ max_height: 720 });
+    expect(localStorage.getItem('reeltinee.maxHeight')).toBe('720');
+  });
+
+  it('shows only Save data when the ticket offers no smaller size', async () => {
+    setup();
+    const button = await screen.findByRole('button', { name: 'Settings' });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(button);
+    expect(screen.queryByRole('menuitem', { name: /Quality/ })).toBeNull();
+    fireEvent.click(screen.getByRole('menuitem', { name: /Save data/ }));
+    expect(screen.getByRole('group', { name: 'Save data' })).toBeTruthy();
   });
 });
 
@@ -527,10 +600,10 @@ describe('Player, low data mode', () => {
     Object.defineProperty(navigator, 'connection', { value: undefined, configurable: true });
   });
 
-  it('asks on mobile data for at most 720p, and labels the play "Low data"', async () => {
+  it('asks on mobile data for at most 720p, and labels the play "Save data"', async () => {
     Object.defineProperty(navigator, 'connection', { value: Object.assign(new EventTarget(), { type: 'cellular' }), configurable: true });
     const { f } = setup();
-    expect((await screen.findByTestId('low-data-badge')).textContent).toBe('Low data');
+    expect((await screen.findByTestId('low-data-badge')).textContent).toBe('Save data');
     expect(f.calls[0]!.body).toMatchObject({ low_data: true, max_height: 720 });
   });
 
@@ -546,7 +619,7 @@ describe('Player, low data mode', () => {
     const button = await screen.findByRole('button', { name: 'Settings' });
     await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(button);
-    fireEvent.click(screen.getByRole('menuitem', { name: /Low data/ }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Save data/ }));
     const items = await screen.findAllByRole('menuitemradio');
     expect(items.map((i) => i.firstChild?.nextSibling?.textContent)).toEqual(['Off', 'Auto', 'On']);
     expect(items[1]!.getAttribute('aria-checked')).toBe('true');
@@ -555,7 +628,7 @@ describe('Player, low data mode', () => {
     // The ticket playing isn't changed; the next one is held to the cap.
     expect(screen.queryByTestId('low-data-badge')).toBeNull();
     fireEvent.click(button);
-    expect(screen.getByRole('menuitem', { name: /Low data/ }).textContent).toContain('On');
+    expect(screen.getByRole('menuitem', { name: /Save data/ }).textContent).toContain('On');
   });
 
   it('starts on with On kept on this device, whatever the connection', async () => {
@@ -781,7 +854,7 @@ describe('Player, new player', () => {
   const FILM = { raw_url: '/api/v1/playback/t1/file?exp=1&sig=f', probe_url: '/api/v1/playback/t1/probe?exp=1&sig=p' };
   afterEach(() => localStorage.clear());
 
-  function setupNew(o: { live?: boolean; possible?: boolean; engine?: FakeEngine | null } = {}) {
+  function setupNew(o: { live?: boolean; possible?: boolean; engine?: FakeEngine | null; captions?: boolean } = {}) {
     const live = o.live ?? true;
     const f = routedFetch({
       'POST /api/v1/playback': (c) => {
@@ -805,6 +878,7 @@ describe('Player, new player', () => {
             duration_ms: live ? 0 : 600_000,
             live,
             ...(live && raw ? RAW : {}),
+            ...(o.captions ? { tracks: { audio: [], subtitles: [{ index: 0, label: 'Captions (CC1)', delivery: 'captions' as const }] } } : {}),
           }),
         );
       },
@@ -840,7 +914,7 @@ describe('Player, new player', () => {
     const item = await screen.findByRole('menuitemcheckbox', { name: /^Playback:/ });
     expect(item.getAttribute('aria-checked')).toBe('false');
     // A channel with no tracks to choose has only the player and low data mode in its menu.
-    expect(screen.getAllByRole('menuitem').map((i) => i.textContent)).toEqual(['Low dataAuto (off)›']);
+    expect(screen.getAllByRole('menuitem').map((i) => i.textContent)).toEqual(['Save dataAuto›']);
     expect(f.calls[0]!.body).not.toHaveProperty('raw');
     fireEvent.click(item);
     expect(localStorage.getItem('reeltinee.newPlayer')).toBe('on');
@@ -936,6 +1010,18 @@ describe('Player, new player', () => {
     fireEvent.click(await screen.findByRole('menuitemradio', { name: 'English' }));
     engine.time(2);
     expect((await screen.findByTestId('new-player-subtitle', {}, { timeout: 3000 })).textContent).toBe('Hello & welcome');
+  });
+
+  it("draws a channel's closed captions as the decoder gave them, brackets and all", async () => {
+    localStorage.setItem('reeltinee.newPlayer', 'on');
+    const { engine } = setupNew({ captions: true });
+    await waitFor(() => expect(engine.starts).toHaveLength(1));
+    act(() => engine.status('playing'));
+    await openMenu();
+    fireEvent.click(screen.getByRole('menuitem', { name: /Subtitles/ }));
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Captions (CC1)' }));
+    act(() => engine.captions('<APPLAUSE> &amp; more'));
+    expect((await screen.findByTestId('new-player-subtitle')).textContent).toBe('<APPLAUSE> &amp; more');
   });
 
   it("isn't offered without WebGPU or when its files don't load", async () => {
@@ -1166,26 +1252,29 @@ describe('Player, preferences', () => {
     sessionStorage.clear();
   });
 
-  it('skips by the seconds preferred, and says so on its buttons', async () => {
-    await givePrefs({ skip_seconds: 30 });
+  it('skips back 10 and forward 30 seconds, on its buttons and the arrow keys, whatever the old skip preference', async () => {
+    // An old client's skip_seconds on the account changes nothing.
+    await givePrefs({ skip_seconds: 15 } as never);
     const { container } = setup();
-    const forward = await screen.findByRole('button', { name: '+30s' });
-    expect(screen.getByRole('button', { name: '−30s' })).toBeTruthy();
+    const forward = await screen.findByRole('button', { name: 'Forward 30 seconds' });
+    expect(screen.getByRole('button', { name: 'Back 10 seconds' }).textContent).toContain('10');
     expect(forward.textContent).toContain('30');
-    expect(screen.queryByRole('button', { name: '+10s' })).toBeNull();
     const video = container.querySelector('video')!;
     await waitFor(() => expect(video.getAttribute('src')).toContain('/playback/t1/file'));
     video.currentTime = 100;
     fireEvent.click(forward);
     await waitFor(() => expect(video.currentTime).toBe(130));
     fireEvent.keyDown(window, { key: 'ArrowLeft' });
-    await waitFor(() => expect(video.currentTime).toBe(100));
+    await waitFor(() => expect(video.currentTime).toBe(120));
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    await waitFor(() => expect(video.currentTime).toBe(150));
   });
 
-  it('skips by 10 seconds unless told otherwise', async () => {
+  it('shows elapsed and remaining time under the scrubber', async () => {
     setup();
-    expect(await screen.findByRole('button', { name: '+10s' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: '−10s' })).toBeTruthy();
+    await screen.findByRole('button', { name: 'Pause' });
+    expect(screen.getByTestId('elapsed').textContent).toMatch(/^\d/);
+    expect(screen.getByTestId('remaining').textContent).toMatch(/^−/);
   });
 
   it('asks for the preferred languages and quality', async () => {
@@ -1248,5 +1337,28 @@ describe('Player, preferences', () => {
     // Still theirs to start.
     fireEvent.click(screen.getByRole('button', { name: '▶ Play' }));
     expect(onNext).toHaveBeenCalledWith('src:e6');
+  });
+});
+
+describe('Player, the line under the title', () => {
+  const source = { id: 'src', name: 'Tuner', kind: 'hdhr' };
+  it("gives a film's year, first genre and length", () => {
+    expect(detailLine({ ref: 'src:m1', kind: 'movie', title: 'Film', year: 2024, genres: ['Drama', 'War'], runtime_seconds: 7_920, source })).toBe('2024 · Drama · 2h 12m');
+    expect(detailLine({ ref: 'src:m1', kind: 'movie', title: 'Film', source })).toBe('');
+  });
+
+  it("gives an episode's series, season and episode, and title", () => {
+    expect(detailLine({ ref: 'src:e6', kind: 'episode', title: 'The Long Night', number: 6, source }, { series: 'Harbor Lights', season: 2 })).toBe('Harbor Lights · S2·E6 · The Long Night');
+    expect(detailLine({ ref: 'src:e6', kind: 'episode', title: 'The Long Night', number: 6, source })).toBe('E6 · The Long Night');
+  });
+
+  it("gives a live channel's number and name, the slot and what's next", () => {
+    const nn = {
+      channel: { ref: 'src:c1', kind: 'channel' as const, title: 'News One', number: 11, source },
+      now: { start: '2026-11-06T19:00:00Z', stop: '2026-11-06T20:00:00Z', title: 'Evening News' },
+      next: { start: '2026-11-06T20:00:00Z', stop: '2026-11-06T21:00:00Z', title: 'Weather' },
+    };
+    expect(liveLine(nn as never)).toMatch(/^11 News One · .+ · next Weather$/);
+    expect(liveLine(null)).toBe('');
   });
 });

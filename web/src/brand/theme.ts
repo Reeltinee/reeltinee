@@ -18,9 +18,9 @@ export function pageTitle(page?: string): string {
 
 export type Theme = keyof typeof tokens.themes;
 
-export const THEMES: { id: Theme; label: string; wordmark: string; scenery: string }[] = [
-  { id: 'midCenturyModern', label: 'Mid-Century Modern', wordmark: '/brand/wordmark-dark.svg', scenery: '/brand/drive-in-mid-century.svg' },
-  { id: 'sunsetMatinee', label: 'Sunset Matinee', wordmark: '/brand/wordmark-sunset.svg', scenery: '/brand/drive-in-sunset.svg' },
+export const THEMES: { id: Theme; label: string; wordmark: string; wordmarkSmall: string; scenery: string }[] = [
+  { id: 'midCenturyModern', label: 'Mid-Century Modern', wordmark: '/brand/wordmark-dark.svg', wordmarkSmall: '/brand/wordmark-dark-small.svg', scenery: '/brand/drive-in-mid-century.svg' },
+  { id: 'sunsetMatinee', label: 'Sunset Matinee', wordmark: '/brand/wordmark-sunset.svg', wordmarkSmall: '/brand/wordmark-sunset-small.svg', scenery: '/brand/drive-in-sunset.svg' },
 ];
 
 export const DEFAULT_THEME: Theme = 'midCenturyModern';
@@ -28,7 +28,7 @@ export const THEME_KEY = 'reeltinee.theme';
 
 const isTheme = (v: unknown): v is Theme => typeof v === 'string' && Object.hasOwn(tokens.themes, v);
 
-/** A theme's colour tokens. */
+/** A theme's color tokens. */
 export function themeTokens(t: Theme) {
   return tokens.themes[t];
 }
@@ -43,7 +43,7 @@ export function storedTheme(): Theme {
   }
 }
 
-/** Puts a theme on the page: <html data-theme> and the browser's theme colour. */
+/** Puts a theme on the page: <html data-theme> and the browser's theme color. */
 export function applyTheme(t: Theme, doc: Document = document) {
   doc.documentElement.dataset.theme = t;
   doc.querySelector('meta[name="theme-color"]')?.setAttribute('content', tokens.themes[t].background);

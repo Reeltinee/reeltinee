@@ -161,3 +161,69 @@ func TestRawPlaybackDeclined(t *testing.T) {
 	// Its HLS plays.
 	expect(t, f.get(a.URL, ann, nil), http.StatusOK, "")
 }
+
+// A page that says its browser decodes HE-AAC (raw_audio "he-aac", the
+// engine's host decoded such a frame) gets the HE-AAC channel's raw ingest;
+// another viewer's page, which doesn't say so, joins the same session
+// without it and plays its HLS.
+func TestRawPlaybackHEAAC(t *testing.T) {
+	f := newFixtureFFmpeg(t, 0, heAACProbe, "FAKE_MODE=forever")
+	_, admin := f.user("root", true)
+	_, ann := f.user("ann", false)
+	_, bob := f.user("bob", false)
+	ref := source.Ref{Source: f.playSource(admin, "fakeplay", "tv"), Item: "live-1"}
+
+	w := f.do("POST", "/api/v1/playback", ann, map[string]any{"item": ref.String(), "profile": remuxProfile, "raw": true,
+		"raw_audio": []string{"he-aac"}})
+	expect(t, w, http.StatusCreated, "")
+	a := decode[Ticket](t, w)
+	if !strings.Contains(a.RawURL, "/raw.m3u8?exp=") || a.ProbeURL == "" {
+		t.Fatalf("HE-AAC channel's ticket without raw where the page decodes it: %+v", a)
+	}
+	if strings.Contains(f.logs.String(), "playback: live not raw") {
+		t.Errorf("live-not-raw line:\n%s", f.logs.String())
+	}
+	expect(t, f.get(a.RawURL, "", nil), http.StatusOK, "")
+
+	w = f.do("POST", "/api/v1/playback", bob, map[string]any{"item": ref.String(), "profile": remuxProfile, "raw": true})
+	expect(t, w, http.StatusCreated, "")
+	b := decode[Ticket](t, w)
+	if b.RawURL != "" || b.ProbeURL != "" {
+		t.Fatalf("raw for a page that doesn't decode HE-AAC: %+v", b)
+	}
+	if f.session(a.ID) != f.session(b.ID) {
+		t.Fatal("bob didn't join ann's session")
+	}
+	expect(t, f.get(b.URL, bob, nil), http.StatusOK, "")
+}
+
+// A viewer's quality pick (max_height) below the channel's picture takes
+// the engine off the raw ingest, which is the channel as it is: the play
+// is converted down to the pick instead. A pick the picture already fits
+// keeps the raw ingest.
+func TestRawPlaybackQualityPick(t *testing.T) {
+	f := newFixtureFFmpeg(t, 0, heAACProbe, "FAKE_MODE=forever")
+	_, admin := f.user("root", true)
+	_, ann := f.user("ann", false)
+	ref := source.Ref{Source: f.playSource(admin, "fakeplay", "tv"), Item: "live-1"}
+	play := func(maxHeight int) Ticket {
+		t.Helper()
+		w := f.do("POST", "/api/v1/playback", ann, map[string]any{"item": ref.String(), "profile": remuxProfile, "raw": true,
+			"raw_audio": []string{"he-aac"}, "max_height": maxHeight})
+		expect(t, w, http.StatusCreated, "")
+		return decode[Ticket](t, w)
+	}
+
+	a := play(480)
+	if a.RawURL != "" || a.ProbeURL != "" || a.Method != "transcode" {
+		t.Fatalf("1080p channel picked at 480p, raw: %+v", a)
+	}
+	if !strings.Contains(f.logs.String(), `why="1080p is over the 480p cap"`) {
+		t.Errorf("no live-not-raw line:\n%s", f.logs.String())
+	}
+	expect(t, f.do("DELETE", "/api/v1/playback/"+a.ID, ann, nil), http.StatusNoContent, "")
+
+	if b := play(1080); !strings.Contains(b.RawURL, "/raw.m3u8?exp=") {
+		t.Fatalf("1080p channel picked at 1080p, not raw: %+v", b)
+	}
+}
