@@ -7,6 +7,18 @@ under **Upgrading**.
 
 ## Unreleased
 
+## 1.7.0 (2026-12-04)
+
+- **Search, no "Limit" picker:** a search always asks for 50 results. When 50
+  came back, each kind shown (Live TV, Movies, Series) ends with **Show more**,
+  which asks again for that kind alone, up to 100, and shows those in its
+  place; the others keep theirs. A kind with fewer than asked has no "+" and no
+  button. An old link's `limit=` is ignored.
+  - Members: Search no longer asks how many results to show; press Show more
+    under Movies, Series or Live TV to see more of that kind.
+- **Dependencies:** golang.org/x/oauth2 0.38.0, x/crypto 0.59.0, modernc sqlite
+  1.63.0; web eslint, jsdom, typescript-eslint, vite and vitest.
+
 ## 1.6.0 (2026-12-02)
 
 - **DVR, Reeltinee records itself:** with

@@ -149,6 +149,51 @@ describe('Search', () => {
     expect(card.textContent).not.toContain('Over');
   });
 
+  describe('Show more', () => {
+    const film = (i: number): Item => ({ ref: `src:m${i}`, kind: 'movie', title: `Film ${i}`, source });
+    const show = (i: number): Item => ({ ref: `src:s${i}`, kind: 'series', title: `Show ${i}`, source });
+
+    it('has no Limit picker and always asks for 50', async () => {
+      const fetch = stubSearch([film(1)]);
+      render(<Search query={new URLSearchParams('q=film&limit=100')} />);
+      await screen.findByText('Film 1');
+      expect(screen.queryByText('Limit:')).toBeNull();
+      expect(screen.queryByRole('combobox')).toBeNull();
+      const url = new URL(String(fetch.mock.calls[0]![0]), 'http://x');
+      expect(url.searchParams.get('limit')).toBe('50');
+      // Fewer than 50 came back: nothing more to show.
+      expect(screen.queryByRole('button', { name: /Show more/ })).toBeNull();
+      expect(screen.getByRole('heading', { name: 'Movies (1)' })).toBeTruthy();
+    });
+
+    it('asks for one kind alone, up to 100, and shows those in its place', async () => {
+      const first = [...Array.from({ length: 30 }, (_, i) => film(i)), ...Array.from({ length: 20 }, (_, i) => show(i))];
+      const films = Array.from({ length: 70 }, (_, i) => film(i));
+      const fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), 'http://x');
+        return json(200, { items: url.searchParams.get('kinds') === 'movie' ? films : first });
+      });
+      vi.stubGlobal('fetch', fetch);
+      render(<Search query={new URLSearchParams('q=film')} />);
+      await screen.findByText('Film 29');
+      expect(screen.getByRole('heading', { name: 'Movies (30+)' })).toBeTruthy();
+      expect(screen.getByRole('heading', { name: 'Series (20+)' })).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Show more Movies' }));
+      await screen.findByText('Film 69');
+      const url = new URL(String(fetch.mock.calls[1]![0]), 'http://x');
+      expect(url.searchParams.get('kinds')).toBe('movie');
+      expect(url.searchParams.get('limit')).toBe('100');
+      // All of them now, and fewer than 100: no "+" and no button for Movies.
+      expect(screen.getByRole('heading', { name: 'Movies (70)' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Show more Movies' })).toBeNull();
+      // Series keep their first results and their own button.
+      expect(screen.getByText('Show 19')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Show more Series' })).toBeTruthy();
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+  });
+
   describe('following the clock', () => {
     const T0 = Date.UTC(2026, 10, 6, 10, 0);
     let visibility: DocumentVisibilityState = 'visible';
