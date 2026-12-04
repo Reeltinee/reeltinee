@@ -6,7 +6,7 @@
 
 services:
   reeltinee:
-    image: ghcr.io/reeltinee/reeltinee:1.0.0
+    image: ghcr.io/reeltinee/reeltinee:1.6.0
     restart: unless-stopped
     read_only: true
     ports:
@@ -35,6 +35,17 @@ services:
       # REELTINEE_OIDC_CLIENT_SECRET: "<the client's secret>"
       # REELTINEE_OIDC_NAME: "Pocket ID"
       # REELTINEE_PASSWORD_LOGIN: "false"   # only once the provider works
+
+      # The DVR recording itself (server/README.md, DVR), to a directory (add
+      # a volume for it) or an S3 bucket:
+      # REELTINEE_DVR_STORAGE: "filesystem"
+      # REELTINEE_DVR_PATH: "/recordings"
+      # REELTINEE_DVR_STORAGE: "s3"
+      # REELTINEE_DVR_S3_ENDPOINT: "https://s3.us-east-va.io.cloud.ovh.us"
+      # REELTINEE_DVR_S3_REGION: "us-east-va"
+      # REELTINEE_DVR_S3_BUCKET: "my-recordings"
+      # REELTINEE_DVR_S3_ACCESS_KEY_ID: "<the key's ID>"
+      # REELTINEE_DVR_S3_SECRET_ACCESS_KEY: "<the key's secret>"
 
       # A GPU (the blocks below too; Settings, Server shows what was found):
       # REELTINEE_HWACCEL: "nvenc"      # NVIDIA

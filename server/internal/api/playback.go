@@ -27,6 +27,7 @@ import (
 	"github.com/reeltinee/reeltinee/internal/httpapi"
 	"github.com/reeltinee/reeltinee/internal/id"
 	"github.com/reeltinee/reeltinee/internal/playback"
+	"github.com/reeltinee/reeltinee/internal/recorder"
 	"github.com/reeltinee/reeltinee/internal/source"
 )
 
@@ -301,6 +302,10 @@ type ticket struct {
 	// segments are the item's intro, recap, preview and credits, as its
 	// source knows them.
 	segments []Segment
+
+	// native is a native recording played straight from its storage
+	// (dvr_native.go): no session, and its playlist is served here.
+	native *nativeTicket
 
 	session *playback.Session // remux, transcode
 	direct  source.Stream     // direct
@@ -835,6 +840,17 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// One of Reeltinee's own recordings plays straight from its storage
+	// where the device plays it as it is (dvr_native.go).
+	if upID, _ := source.RecordingID(ref.Item); isRec && recorder.IsNative(upID) {
+		if req.Version != "" {
+			badRequest(w, "this item has no versions to choose from")
+			return
+		}
+		if s.playNative(w, r, a, ref, v, upID, recStream, profile, req, lim) {
+			return
+		}
+	}
 	player, ok := v.src.(source.Player)
 	if !isRec && (!ok || !(source.Has(v.src, source.Play) || source.Has(v.src, source.Live))) {
 		httpapi.Error(w, http.StatusUnsupportedMediaType, "unplayable", "this source can't play items")
@@ -1070,6 +1086,9 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 			stream.Container = media.Container
 		}
 		t.id, t.direct, t.client = id.New(), stream, streamSrc.net.streams()
+		if stream.Client != nil {
+			t.client = stream.Client
+		}
 		if raw {
 			// Its probes and subtitle reads go through the relay, for as
 			// long as the ticket lasts.
@@ -1399,7 +1418,11 @@ func (s *Service) probeStream(r *http.Request, v visible, ref source.Ref, stream
 			return probed{}, f
 		}
 	}
-	relayed, token, revoke, err := s.pb.Relay.add(v.id, v.net.streams(), stream)
+	client := v.net.streams()
+	if stream.Client != nil {
+		client = stream.Client
+	}
+	relayed, token, revoke, err := s.pb.Relay.add(v.id, client, stream)
 	if err != nil {
 		s.log.Warn("playback: stream URL refused", "source", v.id, "err", redactText(err.Error()))
 		return probed{}, &playFail{http.StatusBadGateway, "source_unavailable", "the source gave no usable stream"}
@@ -1793,9 +1816,11 @@ func (t *ticket) urlExp() time.Time {
 }
 
 func (t *ticket) urlTTL() time.Duration {
-	if t.live {
+	if t.live || (t.native != nil && t.native.recording) {
 		// A channel plays for as long as it is watched; the player
-		// fetches the master playlist once.
+		// fetches the master playlist once. A recording still being
+		// written is reloaded under the same URL until it ends, however
+		// long it is.
 		return 12 * time.Hour
 	}
 	t.mu.Lock()
@@ -2020,6 +2045,8 @@ func (s *Service) serveMedia(w http.ResponseWriter, r *http.Request, t *ticket) 
 		s.serveSubtitle(w, r, t, name)
 	case t.raw && t.session == nil && rawPictureName.MatchString(name):
 		s.servePictureSubtitle(w, r, t, name)
+	case t.native != nil:
+		s.serveNative(w, r, t, name)
 	case t.session == nil:
 		httpapi.Error(w, http.StatusNotFound, "not_found", "no such file")
 	case name == playback.RawProbe && t.raw:
@@ -2335,7 +2362,7 @@ const (
 func (s *Service) quietEnd(t *ticket, why string) {
 	after := time.Since(t.started)
 	n := t.delivered.Load()
-	if after >= quickEnd || (t.session != nil && n > 0) || (t.session == nil && n >= directMediaBytes) {
+	if after >= quickEnd || ((t.session != nil || t.native != nil) && n > 0) || (t.session == nil && n >= directMediaBytes) {
 		return
 	}
 	attrs := []any{"ticket", t.id, "source", t.src.id, "item", t.ref.String(), "method", t.method,

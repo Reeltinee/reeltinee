@@ -216,7 +216,7 @@ func TestDVRSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := DVR{Enabled: true, Record: "everyone", Visibility: "shared", RetentionDays: 14, Series: true,
-		PaddingBefore: 1, PaddingAfter: 2, CommercialSkip: "off"}
+		PaddingBefore: 1, PaddingAfter: 2, CommercialSkip: "off", Storage: "dispatcharr"}
 	if c.DVR != want {
 		t.Errorf("DVR defaults %+v", c.DVR)
 	}
@@ -231,10 +231,34 @@ func TestDVRSettings(t *testing.T) {
 		t.Errorf("DVR %+v", c.DVR)
 	}
 	for k, v := range map[string]string{"REELTINEE_DVR_RECORD": "some", "REELTINEE_DVR_VISIBILITY": "public",
-		"REELTINEE_DVR_COMMERCIAL_SKIP": "cut", "REELTINEE_DVR_RETENTION_DAYS": "-1"} {
+		"REELTINEE_DVR_COMMERCIAL_SKIP": "cut", "REELTINEE_DVR_RETENTION_DAYS": "-1", "REELTINEE_DVR_STORAGE": "tape"} {
 		if _, err := Load(env(map[string]string{k: v})); err == nil {
 			t.Errorf("%s=%s loads", k, v)
 		}
+	}
+}
+
+func TestDVRStorage(t *testing.T) {
+	for _, bad := range []map[string]string{
+		{"REELTINEE_DVR_STORAGE": "filesystem"},
+		{"REELTINEE_DVR_STORAGE": "s3", "REELTINEE_DVR_S3_ENDPOINT": "https://s3.example.test"},
+	} {
+		if _, err := Load(env(bad)); err == nil {
+			t.Errorf("%v loads", bad)
+		}
+	}
+	c, err := Load(env(map[string]string{"REELTINEE_DVR_STORAGE": "Filesystem", "REELTINEE_DVR_PATH": "/recordings"}))
+	if err != nil || c.DVR.Storage != "filesystem" || c.DVR.Path != "/recordings" {
+		t.Fatalf("%+v %v", c.DVR, err)
+	}
+	c, err = Load(env(map[string]string{"REELTINEE_DVR_STORAGE": "s3", "REELTINEE_DVR_S3_ENDPOINT": "https://s3.example.test",
+		"REELTINEE_DVR_S3_REGION": "us-east-va", "REELTINEE_DVR_S3_BUCKET": "recs", "REELTINEE_DVR_S3_ACCESS_KEY_ID": "id",
+		"REELTINEE_DVR_S3_SECRET_ACCESS_KEY": "x", "REELTINEE_DVR_S3_PREFIX": "/dvr"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := c.DVR.S3; s.Bucket != "recs" || s.Prefix != "dvr/" || s.PathStyle || s.Region != "us-east-va" {
+		t.Errorf("%+v", s)
 	}
 }
 

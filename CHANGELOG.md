@@ -7,6 +7,23 @@ under **Upgrading**.
 
 ## Unreleased
 
+## 1.6.0 (2026-12-02)
+
+- **DVR, Reeltinee records itself:** with
+  `REELTINEE_DVR_STORAGE` = `s3` or `filesystem`, Reeltinee's own recorder
+  replaces Dispatcharr's DVR for new recordings. It reads the channel as a
+  viewer does and writes HLS segments to an S3 bucket (OVHcloud Object
+  Storage, MinIO, any S3) or a directory as they finish, with nothing on local
+  disk for S3. Recordings play while they record, and from a bucket every
+  segment is read straight from it through presigned URLs, so playback skips
+  the server's uplink. Retention, quotas and series rules are Reeltinee's;
+  series rules move off Dispatcharr once, and Dispatcharr's existing
+  recordings stay until they expire. Off by default (`dispatcharr`): nothing
+  changes until the storage is set. See README, DVR, Reeltinee's recorder.
+  - Members: once the server records itself, a recording can be watched
+    while it is still recording, and away from home it streams from cloud
+    storage instead of the home connection.
+
 ## 1.5.0 (2026-12-01)
 
 - **Home, the owner's fuller layout:** top to bottom,

@@ -146,6 +146,9 @@ const DefaultLiveWindow = 3 * time.Minute
 // LiveWindow is how much of a channel FFmpeg's live playlists keep.
 func (m *Manager) LiveWindow() time.Duration { return m.c.LiveWindow }
 
+// FFmpegPath is the ffmpeg binary the Manager runs.
+func (m *Manager) FFmpegPath() string { return m.c.FFmpeg }
+
 func (m *Manager) encoder() Encoder {
 	e := m.c.Encoder
 	if m.placeboFailed.Load() {
@@ -957,19 +960,17 @@ func (s *Session) waitCovered(ctx context.Context, r *run, at, timeout time.Dura
 	if d := s.media.Duration; d > 0 {
 		want = min(want, d)
 	}
-	// A run that failed writes an end to its playlist too: only a run that
-	// finished, or is still going, covers the position.
-	failed := func() bool {
-		select {
-		case <-r.done:
-			return r.err != nil
-		default:
-			return false
-		}
-	}
+	// A run that failed writes an end to its playlist too, before it exits:
+	// only a run that finished, or is still going, covers the position. An
+	// ended playlist short of it counts only once its run has exited
+	// cleanly (a short item); until then the exit is still to come.
 	covered := func() bool {
 		p, _ := readPlaylist(filepath.Join(s.dir, r.files.Playlist))
-		return !failed() && (p.EndList || r.start+p.Duration() >= want)
+		exited := r.exited()
+		if exited && r.err != nil {
+			return false
+		}
+		return r.start+p.Duration() >= want || (p.EndList && exited)
 	}
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()

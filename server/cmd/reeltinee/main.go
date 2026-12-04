@@ -26,8 +26,10 @@ import (
 	"github.com/reeltinee/reeltinee/internal/catalog"
 	"github.com/reeltinee/reeltinee/internal/config"
 	"github.com/reeltinee/reeltinee/internal/httpapi"
+	"github.com/reeltinee/reeltinee/internal/objstore"
 	"github.com/reeltinee/reeltinee/internal/playback"
 	"github.com/reeltinee/reeltinee/internal/ratings"
+	"github.com/reeltinee/reeltinee/internal/recorder"
 	"github.com/reeltinee/reeltinee/internal/store"
 	"github.com/reeltinee/reeltinee/internal/webui"
 
@@ -203,6 +205,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	dvrStorage, dvrPrefix, err := newDVRStorage(cfg.DVR, pb)
+	if err != nil {
+		return err
+	}
 	lib, err := api.New(st, log, api.Options{Catalog: cat, Scheduler: sched, Key: key, Playback: pb, Ratings: scores, Seerr: keep, RecheckSignIn: authn.RecheckUser,
 		ImageCacheDir: cfg.ImageCacheDir, ImageCacheBytes: int64(cfg.ImageCacheMB) << 20,
 		ReportDir:       filepath.Join(cfg.DataDir, "player-reports"),
@@ -213,7 +219,8 @@ func run() error {
 			RetentionDays: cfg.DVR.RetentionDays, RetentionGB: cfg.DVR.RetentionGB, Series: cfg.DVR.Series,
 			PaddingBeforeMin: cfg.DVR.PaddingBefore, PaddingAfterMin: cfg.DVR.PaddingAfter,
 			CommercialSkip: cfg.DVR.CommercialSkip, MaxConcurrent: cfg.DVR.MaxConcurrent,
-			QuotaRecordings: cfg.DVR.QuotaRecordings, QuotaGB: cfg.DVR.QuotaGB}})
+			QuotaRecordings: cfg.DVR.QuotaRecordings, QuotaGB: cfg.DVR.QuotaGB},
+		DVRStorage: dvrStorage, DVRPrefix: dvrPrefix})
 	if err != nil {
 		return err
 	}
@@ -249,6 +256,8 @@ func run() error {
 	})
 	// Follows the recorders and deletes expired recordings (api/dvr_sync.go).
 	background.Go(func() { lib.RunDVR(ctx) })
+	// Reeltinee's own recorder, with REELTINEE_DVR_STORAGE (api/dvr_native.go).
+	background.Go(func() { lib.RunRecorder(ctx) })
 	backgroundDone := make(chan struct{})
 	go func() {
 		background.Wait()
@@ -310,6 +319,34 @@ func detectPlacebo(c config.Playback, ffmpeg string, log *slog.Logger) playback.
 		log.Info("hdr tone mapping on the GPU with libplacebo", "libplacebo", p.String(), "reason", reason)
 	}
 	return p
+}
+
+// newDVRStorage is where Reeltinee's recorder writes (REELTINEE_DVR_STORAGE),
+// and the prefix of its keys; nil when Dispatcharr records. It needs
+// playback (FFmpeg).
+func newDVRStorage(c config.DVR, pb *api.Playback) (recorder.Storage, string, error) {
+	if c.Storage == "dispatcharr" {
+		return nil, "", nil
+	}
+	if pb == nil {
+		return nil, "", fmt.Errorf("REELTINEE_DVR_STORAGE=%s needs FFmpeg (playback is unavailable)", c.Storage)
+	}
+	switch c.Storage {
+	case "filesystem":
+		st, err := recorder.NewDirStorage(c.Path)
+		if err != nil {
+			return nil, "", fmt.Errorf("REELTINEE_DVR_PATH: %w", err)
+		}
+		return st, "", nil
+	case "s3":
+		cl, err := objstore.New(objstore.Config{Endpoint: c.S3.Endpoint, Region: c.S3.Region, Bucket: c.S3.Bucket,
+			AccessKeyID: c.S3.AccessKeyID, SecretAccessKey: c.S3.SecretAccessKey, PathStyle: c.S3.PathStyle}, nil)
+		if err != nil {
+			return nil, "", fmt.Errorf("REELTINEE_DVR_S3_*: %w", err)
+		}
+		return recorder.NewS3Storage(cl), c.S3.Prefix, nil
+	}
+	return nil, "", fmt.Errorf("REELTINEE_DVR_STORAGE: %q", c.Storage)
 }
 
 // startPlayback makes the FFmpeg relay, prober and session manager. If

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/reeltinee/reeltinee/internal/recorder"
 	"github.com/reeltinee/reeltinee/internal/source"
 )
 
@@ -117,11 +118,21 @@ func (s *Service) syncDVR(ctx context.Context) error {
 
 // syncRecorder brings the recordings of l's recorder up to date.
 func (s *Service) syncRecorder(ctx context.Context, set DVRSettings, l *loaded, now time.Time) error {
-	rec := recorderOf(l)
+	rec := s.recorderOf(l)
+	if m, ok := rec.(*mixedRecorder); ok {
+		if err := s.scheduleNativeSeries(ctx, set, l, m, now); err != nil {
+			return err
+		}
+	}
 	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	ups, err := rec.Recordings(rctx)
 	cancel()
-	if err != nil {
+	var down *legacyDown
+	partial := errors.As(err, &down)
+	if partial {
+		s.log.Warn("DVR sync: Dispatcharr unavailable; syncing Reeltinee's recordings only", "source", l.id,
+			"err", redactText(err.Error()))
+	} else if err != nil {
 		return err
 	}
 	rows, err := s.queryRecs(ctx, `WHERE r.source_id = ?`, l.id)
@@ -164,7 +175,10 @@ func (s *Service) syncRecorder(ctx context.Context, set DVRSettings, l *loaded, 
 	}
 	// Deleted in the recorder: forget them here.
 	for _, x := range rows {
-		if !seen[x.UpstreamID] {
+		native := recorder.IsNative(x.UpstreamID)
+		if !seen[x.UpstreamID] && !(partial && !native) && !(native && s.native == nil) {
+			// (With Reeltinee's recorder off, its recordings are kept: only
+			// it could delete their objects, once it is back.)
 			s.log.Info("recording gone from the recorder", "recording", x.ID, "source", l.id, "title", x.Title)
 			if err := s.forgetRec(ctx, x); err != nil {
 				return err
@@ -233,7 +247,7 @@ func (s *Service) updateRec(ctx context.Context, x recRow, u source.Recording, n
 
 // skipCommercials asks l's recorder to find the commercials in x, once.
 func (s *Service) skipCommercials(ctx context.Context, l *loaded, x recRow, now time.Time) {
-	cs, ok := l.src.(source.CommercialSkipper)
+	cs, ok := s.recorderOf(l).(source.CommercialSkipper)
 	if !ok {
 		return
 	}

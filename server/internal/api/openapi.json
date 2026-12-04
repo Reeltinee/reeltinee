@@ -2413,7 +2413,7 @@
         "tags": [
           "Playback"
         ],
-        "description": "Resolves the item, decides direct, remux or transcode, and returns a signed ticket. A channel returns a live HLS ticket; a channel with catchup returns a seekable ticket for that past program (409 not_ended while it is still on; 503 guide_unavailable while the guide loads). A media server's remote item (a plugin's, such as Gelato's) is never direct; one the server redirects to another host, or can't open, is 502 remote_source.",
+        "description": "Resolves the item, decides direct, remux or transcode, and returns a signed ticket. A channel returns a live HLS ticket; a channel with catchup returns a seekable ticket for that past program (409 not_ended while it is still on; 503 guide_unavailable while the guide loads). A media server's remote item (a plugin's, such as Gelato's) is never direct; one the server redirects to another host, or can't open, is 502 remote_source. A recording made by Reeltinee's own recorder plays while it records; a device that plays it as it is gets a remux ticket whose playlist names the segments in the recorder's storage (presigned object storage URLs, read straight from the bucket), and one that needs it converted gets 409 recording_in_progress until it has finished.",
         "security": [
           {
             "bearerAuth": []
@@ -9877,7 +9877,7 @@
           },
           "item": {
             "type": "string",
-            "description": "The ref to play (POST /api/v1/playback) and describe (GET /api/v1/items/{ref}, kind recording), once the recording has finished with something to play."
+            "description": "The ref to play (POST /api/v1/playback) and describe (GET /api/v1/items/{ref}, kind recording), once the recording has finished with something to play, or, for a recording Reeltinee's own recorder is writing, once it has written something."
           },
           "channel": {
             "type": "string",

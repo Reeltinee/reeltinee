@@ -28,6 +28,7 @@ import (
 	"github.com/reeltinee/reeltinee/internal/catalog"
 	"github.com/reeltinee/reeltinee/internal/httpapi"
 	"github.com/reeltinee/reeltinee/internal/ratings"
+	"github.com/reeltinee/reeltinee/internal/recorder"
 	"github.com/reeltinee/reeltinee/internal/source"
 	"github.com/reeltinee/reeltinee/internal/store"
 	"github.com/reeltinee/reeltinee/internal/watch"
@@ -84,6 +85,15 @@ type Options struct {
 	// defaults an admin's changes override (see dvr_settings.go); nil
 	// for DefaultDVRSettings.
 	DVR *DVRSettings
+	// DVRStorage, when set, is where Reeltinee's own recorder writes
+	// (internal/recorder; REELTINEE_DVR_STORAGE): every IPTV source then
+	// records with it, and recordings Dispatcharr already holds are kept
+	// until they expire (see dvr_native.go). It needs Playback (FFmpeg and
+	// the relay). DVRPrefix starts its keys.
+	DVRStorage recorder.Storage
+	DVRPrefix  string
+	// DVRFFmpeg is the ffmpeg the recorder runs; Playback's if empty.
+	DVRFFmpeg string
 	// Seerr turns on "Keep in the library" for streamed films and series
 	// (see keep.go; only with the seerr build tag); nil for off.
 	Seerr *Keeper
@@ -146,6 +156,9 @@ type Service struct {
 	// dvr orders DVR syncs; dvrDefaults are Options.DVR (see dvr.go).
 	dvr         dvrState
 	dvrDefaults DVRSettings
+	// native is Reeltinee's own recorder, nil when the DVR records only
+	// through Dispatcharr (see dvr_native.go).
+	native *recorder.Recorder
 
 	// recs is Options' Recommendations and RecommendationRows; similar
 	// keeps sources' suggestions (see recommend.go).
@@ -212,6 +225,21 @@ func New(st *store.Store, log *slog.Logger, opts Options) (*Service, error) {
 	s.overviews.max, s.colls.max, s.watched.max = cacheEntries, cacheEntries, cacheEntries
 	s.reg = &registry{s: s}
 	s.guides.entries = map[catalog.Scope]*guideEntry{}
+	if opts.DVRStorage != nil {
+		if s.pb == nil || s.pb.Relay == nil || s.pb.Manager == nil {
+			return nil, errors.New("api: the DVR's storage needs playback (FFmpeg)")
+		}
+		ff := opts.DVRFFmpeg
+		if ff == "" {
+			ff = s.pb.Manager.FFmpegPath()
+		}
+		rec, err := recorder.New(recorder.Options{Store: st, Storage: opts.DVRStorage, Prefix: opts.DVRPrefix,
+			FFmpeg: ff, Open: s.openForRecording, Log: log})
+		if err != nil {
+			return nil, err
+		}
+		s.native = rec
+	}
 	return s, nil
 }
 

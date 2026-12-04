@@ -112,6 +112,21 @@ type DVR struct {
 	// QuotaRecordings and QuotaGB cap each user's scheduled recordings
 	// and the space their finished ones take; 0 for none.
 	QuotaRecordings, QuotaGB int
+	// Storage is what records: "dispatcharr" (Dispatcharr's DVR, for a
+	// source with a dvr_api_key), or Reeltinee's own recorder writing to
+	// "s3" (S3) or "filesystem" (Path, a local or mounted directory).
+	Storage string
+	Path    string
+	S3      DVRS3
+}
+
+// DVRS3 is the bucket Reeltinee's recorder writes to with Storage "s3"
+// (REELTINEE_DVR_S3_*). Prefix starts every key and ends in "/".
+type DVRS3 struct {
+	Endpoint, Region, Bucket     string
+	AccessKeyID, SecretAccessKey string
+	Prefix                       string
+	PathStyle                    bool
 }
 
 // Playback is how the server runs FFmpeg.
@@ -339,6 +354,32 @@ func Load(getenv func(string) string) (Config, error) {
 		MaxConcurrent:   count("REELTINEE_DVR_MAX_CONCURRENT", 0),
 		QuotaRecordings: count("REELTINEE_DVR_QUOTA_RECORDINGS", 0),
 		QuotaGB:         count("REELTINEE_DVR_QUOTA_GB", 0),
+		Storage:         strings.ToLower(get("REELTINEE_DVR_STORAGE", "dispatcharr")),
+		Path:            get("REELTINEE_DVR_PATH", ""),
+	}
+	switch c.DVR.Storage {
+	case "dispatcharr":
+	case "filesystem":
+		if c.DVR.Path == "" {
+			errs = append(errs, errors.New("REELTINEE_DVR_STORAGE=filesystem needs REELTINEE_DVR_PATH"))
+		}
+	case "s3":
+		c.DVR.S3 = DVRS3{Endpoint: get("REELTINEE_DVR_S3_ENDPOINT", ""), Region: get("REELTINEE_DVR_S3_REGION", ""),
+			Bucket: get("REELTINEE_DVR_S3_BUCKET", ""), AccessKeyID: get("REELTINEE_DVR_S3_ACCESS_KEY_ID", ""),
+			SecretAccessKey: get("REELTINEE_DVR_S3_SECRET_ACCESS_KEY", ""),
+			Prefix:          strings.Trim(get("REELTINEE_DVR_S3_PREFIX", "recordings/"), "/") + "/",
+			PathStyle:       boolean("REELTINEE_DVR_S3_PATH_STYLE", false)}
+		if c.DVR.S3.Prefix == "/" {
+			c.DVR.S3.Prefix = ""
+		}
+		for name, v := range map[string]string{"ENDPOINT": c.DVR.S3.Endpoint, "REGION": c.DVR.S3.Region,
+			"BUCKET": c.DVR.S3.Bucket, "ACCESS_KEY_ID": c.DVR.S3.AccessKeyID, "SECRET_ACCESS_KEY": c.DVR.S3.SecretAccessKey} {
+			if v == "" {
+				errs = append(errs, fmt.Errorf("REELTINEE_DVR_STORAGE=s3 needs REELTINEE_DVR_S3_%s", name))
+			}
+		}
+	default:
+		errs = append(errs, fmt.Errorf("REELTINEE_DVR_STORAGE: want dispatcharr, s3 or filesystem, got %q", c.DVR.Storage))
 	}
 	switch c.DVR.Record {
 	case "everyone", "admins", "per_user":

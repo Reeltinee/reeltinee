@@ -202,6 +202,13 @@ func newFixtureProbe(t *testing.T, maxTranscodes int, probe string) *fixture {
 // FAKE_MODE and the like).
 func newFixtureFFmpeg(t *testing.T, maxTranscodes int, probe string, env ...string) *fixture {
 	t.Helper()
+	return newFixtureWith(t, maxTranscodes, probe, nil, env...)
+}
+
+// newFixtureWith is newFixtureFFmpeg with opt changing the API's options
+// too.
+func newFixtureWith(t *testing.T, maxTranscodes int, probe string, opt func(*Options), env ...string) *fixture {
+	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -224,6 +231,9 @@ func newFixtureFFmpeg(t *testing.T, maxTranscodes int, probe string, env ...stri
 		Env: []string{"REELTINEE_FAKE=ffprobe", "FAKE_MODE=ok", "FAKE_DIR=" + f.probeDir, "FAKE_PROBE_JSON=" + probe}}
 	f.env = newEnvWith(t, func(o *Options) {
 		o.Playback = &Playback{Manager: f.mgr, Prober: prober, Relay: relay, MaxTranscodes: maxTranscodes, Passthrough: true}
+		if opt != nil {
+			opt(o)
+		}
 	})
 	return f
 }

@@ -305,6 +305,11 @@ type Stream struct {
 	// form of it (an older one): the ticket lists this one. Empty when it
 	// is the same.
 	FoundID string
+	// Client, when set, is what URL (and every URL its playlist names) is
+	// read through instead of the source's own client: a recording in
+	// object storage, whose reads are signed (recorder.OpenRecording).
+	// Such a stream is never handed to a device.
+	Client *http.Client
 }
 
 // Player opens an item. The returned URL must pass CheckURL before

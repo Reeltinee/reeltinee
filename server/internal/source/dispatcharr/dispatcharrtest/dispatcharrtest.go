@@ -65,6 +65,10 @@ type Server struct {
 	*httptest.Server
 	// File is what a recording's file/ answers.
 	File []byte
+	// Live is what every channel's Xtream live stream (/live/...) sends,
+	// in LiveSeconds of real time, as a live channel paces itself.
+	Live        []byte
+	LiveSeconds int
 
 	mu       sync.Mutex
 	channels []Channel
@@ -165,6 +169,24 @@ func (s *Server) Refuse(msg string) {
 	s.refuse = msg
 }
 
+// live sends Live paced over LiveSeconds.
+func (s *Server) live(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "video/mp2t")
+	chunks := max(s.LiveSeconds, 1) * 10
+	size := (len(s.Live) + chunks - 1) / chunks
+	for i := 0; i < len(s.Live); i += size {
+		if _, err := w.Write(s.Live[i:min(i+size, len(s.Live))]); err != nil {
+			return
+		}
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -183,6 +205,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/xmltv.php":
 		s.xmltv(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/live/") && s.Live != nil {
+		s.live(w, r)
 		return
 	}
 	if !strings.HasPrefix(r.URL.Path, "/api/") {

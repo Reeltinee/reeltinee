@@ -59,6 +59,21 @@ on one kind of hardware. Expect rough edges, read the
   something, and **Playback: Reeltinee / Browser** in the player's settings
   switches between them.
 
+## Apps
+
+Reeltinee is a web app first: everything works in a browser, and it installs to
+a phone's home screen. There are also native apps, in beta:
+
+- **iPhone, iPad and Apple TV**: [join the TestFlight beta](https://testflight.apple.com/join/jB6ynhxJ)
+  ([source](https://github.com/reeltinee/reeltinee-ios)).
+- **Android phones and tablets, Google TV and Android TV**: one signed APK for
+  all of them, from
+  [the latest release](https://github.com/reeltinee/reeltinee-android/releases/latest)
+  ([source and install steps](https://github.com/reeltinee/reeltinee-android#installing)).
+
+Each app asks for your server's address the first time it opens, then shows a
+code to approve from a device that is already signed in to Reeltinee.
+
 ## Requirements
 
 - A Linux host on x86-64 (amd64) with Docker or another container runtime.
@@ -77,7 +92,7 @@ on one kind of hardware. Expect rough edges, read the
 # compose.yaml
 services:
   reeltinee:
-    image: ghcr.io/reeltinee/reeltinee:1.0.0
+    image: ghcr.io/reeltinee/reeltinee:1.6.0
     restart: unless-stopped
     ports:
       - "127.0.0.1:8080:8080"   # this machine only, until it is behind https
@@ -217,6 +232,16 @@ and Google's Cast library in Chromium browsers.
 Reeltinee is not affiliated with or endorsed by Jellyfin, Emby, Plex,
 SiliconDust (HDHomeRun), AIOStreams, Dispatcharr, Seerr or any TV provider;
 their names are used only to say what Reeltinee works with.
+
+## How it's made
+
+Reeltinee is written by AI coding agents (Anthropic's Claude) under its
+maintainer's direction. The maintainer decides what Reeltinee does and how it
+looks and behaves, and uses it at home every day; the agents write the code and
+review each other's changes, and nothing merges until the tests pass in CI (Go
+unit and integration tests and the web app's tests; every public image is
+also checked to start unprivileged on a read-only root). Bug reports and pull requests are
+read and answered the same way.
 
 ## Origins
 

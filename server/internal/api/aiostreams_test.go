@@ -42,6 +42,10 @@ type aioFixture struct {
 	aioHeat2   source.Ref
 	manifest   string
 	slowCalled chan struct{}
+	// slowLeft gets a value when Home gives up on a slow request (its
+	// context ends); slowRelease, closed at cleanup, ends the rest.
+	slowLeft    chan struct{}
+	slowRelease chan struct{}
 
 	mu sync.Mutex
 	// streamReqs are the stream requests the addon answered, by path.
@@ -58,14 +62,19 @@ func (x *aioFixture) streamRequests() []string {
 func newAIOFixture(t *testing.T) *aioFixture {
 	t.Helper()
 	f := newFixture(t, 0)
-	x := &aioFixture{fixture: f, slowCalled: make(chan struct{}, 10)}
+	x := &aioFixture{fixture: f, slowCalled: make(chan struct{}, 10), slowLeft: make(chan struct{}, 10), slowRelease: make(chan struct{})}
 	media := f.up.URL + "/media/heat2.mkv"
 	x.addon = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/slow/") {
+			// It never answers: only the caller's giving up ends it.
 			x.slowCalled <- struct{}{}
 			select {
 			case <-r.Context().Done():
-			case <-time.After(10 * time.Second):
+				select {
+				case x.slowLeft <- struct{}{}:
+				default:
+				}
+			case <-x.slowRelease:
 			}
 			return
 		}
@@ -139,6 +148,7 @@ func newAIOFixture(t *testing.T) *aioFixture {
 		}
 	}))
 	t.Cleanup(x.addon.Close)
+	t.Cleanup(func() { close(x.slowRelease) }) // before Close, which waits for handlers
 	x.manifest = x.addon.URL + aioSecret + "/manifest.json"
 	t.Setenv(aioEnv, x.manifest)
 
@@ -290,23 +300,28 @@ func TestAIOStreamsHome(t *testing.T) {
 		t.Errorf("no warning logged")
 	}
 
-	// A slow addon holds Home up for no more than shelfTimeout.
+	// A slow addon holds Home up for no more than shelfTimeout: it never
+	// answers, so Home answering at all is shelfTimeout ending the wait,
+	// and the addon sees its request given up. (No bound on how long Home
+	// took: on a loaded runner under -race the other rows alone can take
+	// seconds.)
 	old := shelfTimeout
 	shelfTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { shelfTimeout = old })
 	t.Setenv(aioEnv, x.addon.URL+"/slow"+aioSecret+"/manifest.json")
-	start := time.Now()
 	ids = rowIDs(x.home(x.ann))
-	if took := time.Since(start); took > 3*time.Second {
-		t.Errorf("home took %s", took)
-	}
 	if slices.Contains(ids, movies) || len(ids) != 11 {
 		t.Fatalf("rows %v with a slow addon", ids)
 	}
 	select {
 	case <-x.slowCalled:
 	default:
-		t.Error("the slow addon was never asked")
+		t.Fatal("the slow addon was never asked")
+	}
+	select {
+	case <-x.slowLeft:
+	case <-time.After(time.Minute):
+		t.Error("Home never gave up on the slow addon")
 	}
 	assertNoAIOURL(t, x.logs.String())
 }

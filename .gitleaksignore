@@ -1,6 +1,7 @@
-# Made-up keys in tests (gitleaks fingerprints): none of these is a real credential.
+# Made-up keys in tests (gitleaks fingerprints): none of these is a real credential (objstore_test.go holds AWS's published documentation example).
 server/internal/api/plex_test.go:generic-api-key:13
 server/internal/api/jellyfin_test.go:generic-api-key:25
 server/internal/playback/redact_test.go:generic-api-key:35
 server/internal/source/jellyfin/jellyfin_test.go:generic-api-key:23
 server/internal/source/plex/plex_test.go:generic-api-key:25
+server/internal/objstore/objstore_test.go:generic-api-key:19

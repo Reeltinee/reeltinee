@@ -185,7 +185,7 @@ logging it as deprecated, and adopts a data directory's `klieg.db` as
 | `REELTINEE_SEERR_URL` | | only in a build with the `seerr` tag: the base URL of a proxy in front of Seerr that makes each request as the member (see Keep in the library); off unless `REELTINEE_SEERR_TOKEN_FILE` is set too |
 | `REELTINEE_SEERR_TOKEN_FILE` | | a file holding Reeltinee's credential for that proxy, sent as `X-Api-Key`; read on each call, so it can be rotated in place. Never logged |
 | `REELTINEE_MAX_SESSIONS_PER_USER` | `3` | plays per user, direct and live ones included: one more ends their oldest once it has started (a play that fails to start ends nothing), and while this many of theirs are still starting another is a 429 `busy`. `0` is no limit |
-| `REELTINEE_DVR_ENABLED` | `true` | the DVR (see DVR); it records only once a source has a Dispatcharr `dvr_api_key` |
+| `REELTINEE_DVR_ENABLED` | `true` | the DVR (see DVR); it records once a source has a Dispatcharr `dvr_api_key`, or with `REELTINEE_DVR_STORAGE` set |
 | `REELTINEE_DVR_RECORD` | `everyone` | who may record: `everyone`, `admins` or `per_user` |
 | `REELTINEE_DVR_VISIBILITY` | `shared` | who sees a recording: `shared`, `private` or `per_recording` |
 | `REELTINEE_DVR_RETENTION_DAYS` | `14` | days after it finished that a recording is deleted; `0` keeps it |
@@ -197,8 +197,16 @@ logging it as deprecated, and adopts a data directory's `klieg.db` as
 | `REELTINEE_DVR_MAX_CONCURRENT` | `0` | overlapping recordings per source; `0` is its stream limit less one, or none |
 | `REELTINEE_DVR_QUOTA_RECORDINGS` | `0` | per-user cap on upcoming recordings; `0` is none |
 | `REELTINEE_DVR_QUOTA_GB` | `0` | per-user cap on GB recorded; `0` is none |
+| `REELTINEE_DVR_STORAGE` | `dispatcharr` | what records: `dispatcharr` (Dispatcharr's DVR), or Reeltinee's own recorder writing to `s3` (an S3 bucket) or `filesystem` (a directory). See DVR, Reeltinee's recorder |
+| `REELTINEE_DVR_PATH` | | with `filesystem`: the directory, local or mounted (NFS, a volume) |
+| `REELTINEE_DVR_S3_ENDPOINT` | | with `s3`: the store's URL, e.g. `https://s3.us-east-va.io.cloud.ovh.us` |
+| `REELTINEE_DVR_S3_REGION` | | with `s3`: its signing region, e.g. `us-east-va` |
+| `REELTINEE_DVR_S3_BUCKET` | | with `s3`: the bucket |
+| `REELTINEE_DVR_S3_ACCESS_KEY_ID`, `REELTINEE_DVR_S3_SECRET_ACCESS_KEY` | | with `s3`: the key. It needs get, put, delete and list on the bucket, nothing more. Never logged |
+| `REELTINEE_DVR_S3_PREFIX` | `recordings/` | with `s3`: what every key starts with |
+| `REELTINEE_DVR_S3_PATH_STYLE` | `false` | with `s3`: `true` puts the bucket in the URL's path (`endpoint/bucket/key`), as MinIO wants; `false` in its host name (`bucket.endpoint/key`) |
 
-The `REELTINEE_DVR_*` settings can all be changed by an admin under Settings, DVR
+The `REELTINEE_DVR_*` settings, all but the storage ones, can be changed by an admin under Settings, DVR
 (`PUT /api/v1/admin/settings/dvr`; see DVR), the same way. Eight of the
 others can also be changed while the server runs, by an admin under the
 web app's Settings, Server (`PUT /api/v1/admin/settings/playback`):
@@ -1762,6 +1770,53 @@ down is retried at the next sync, so no file is left that nobody can see.
   warns of overlaps, but can't see live viewers' connections ahead of time.
 
 Plex is untested with the DVR; it isn't a recorder in any case.
+
+#### Reeltinee's recorder
+
+With `REELTINEE_DVR_STORAGE` set to `s3` or `filesystem`, Reeltinee records
+itself (`internal/recorder`), and every Xtream, M3U and HDHomeRun source can
+record, with or without a `dvr_api_key`:
+
+- **Recording.** At its start, a recording opens the channel as a viewer
+  does (through the source, so a Dispatcharr source holds one provider
+  connection, shared with anyone watching that channel) and FFmpeg copies its
+  video and audio, unconverted, into 6-second MPEG-TS HLS segments. FFmpeg
+  writes them over HTTP to Reeltinee on a loopback port, and each is uploaded
+  to the storage as soon as it is finished: `<prefix><recording id>/`, with
+  `index.m3u8` beside the segments. Nothing is written to local disk with
+  `s3`. If the stream breaks off, it is opened again every 5 seconds until
+  the recording's stop time; the next segment starts with a discontinuity,
+  and the recording ends `interrupted`. A server restart mid-recording
+  resumes it.
+- **Watching.** A recording plays while it records, as soon as its first
+  segment is stored: its `item` is set from then on, and its playlist grows
+  (an HLS EVENT playlist) until it ends. Where the device plays the recording
+  as it is (the usual H.264 and AAC), the ticket's playlist is served by
+  Reeltinee, but every segment in it is read from the storage: with `s3`, a
+  presigned URL (good for the ticket's media URL lifetime, at most 12 hours),
+  so the media comes straight from the bucket and never through the server's
+  uplink. With `filesystem`, signed URLs of Reeltinee's. A device that needs a
+  conversion is served the usual way, through FFmpeg, once the recording has
+  finished (409 `recording_in_progress` until then).
+- **The bucket** needs a CORS rule letting the web app's origin `GET` and
+  `HEAD` (headers `Range`, `Origin`; exposing `Content-Length`,
+  `Content-Range`, `ETag`), since browsers read segments from it directly;
+  and devices must reach its host. A lifecycle rule expiring the prefix some
+  days after `retention_days` is a good backstop: Reeltinee deletes first.
+- **Retention, quotas and conflicts** are the DVR's settings, as above;
+  Reeltinee deletes a recording's objects when it expires or is deleted.
+- **Series rules** are Reeltinee's own: each sync schedules a rule's airings
+  in the next 24 hours from the guide (same guide channel, exact title), with
+  the DVR's padding. The guide marks no airing as new, so "new" skips an
+  episode, by its subtitle, that the rule has already recorded; an airing
+  with no subtitle is recorded.
+- **Moving from Dispatcharr.** A source that has a `dvr_api_key` keeps
+  Dispatcharr for the recordings it already holds: they sync, play and
+  expire as before, while new recordings go to Reeltinee's recorder. Each
+  series rule is removed from Dispatcharr once
+  (`recording_series.moved_at`), so its airings are recorded once. The key
+  can be removed once Dispatcharr's recordings are gone.
+- Commercial skip is Dispatcharr's only; Reeltinee's recordings have none.
 
 ## Agents
 

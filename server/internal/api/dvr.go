@@ -11,6 +11,7 @@ import (
 
 	"github.com/reeltinee/reeltinee/internal/catalog"
 	"github.com/reeltinee/reeltinee/internal/httpapi"
+	"github.com/reeltinee/reeltinee/internal/recorder"
 	"github.com/reeltinee/reeltinee/internal/source"
 )
 
@@ -269,20 +270,11 @@ func (s *Service) querySeries(ctx context.Context, where string, args ...any) ([
 func (s *Service) recorders() []*loaded {
 	var out []*loaded
 	for _, l := range s.reg.snapshot() {
-		if recorderOf(l) != nil {
+		if s.recorderOf(l) != nil {
 			out = append(out, l)
 		}
 	}
 	return out
-}
-
-// recorderOf is l's recorder, nil if it can't record.
-func recorderOf(l *loaded) source.Recorder {
-	if l == nil || !source.Has(l.src, source.Record) {
-		return nil
-	}
-	rec, _ := l.src.(source.Recorder)
-	return rec
 }
 
 // concurrentLimit is how many recordings may overlap on l; 0 for no limit.
@@ -303,6 +295,8 @@ type dvrView struct {
 	// active: enabled, and some source can record.
 	active bool
 	record bool
+	// recorderOf is Service.recorderOf.
+	recorderOf func(*loaded) source.Recorder
 }
 
 func (s *Service) dvrViewFor(ctx context.Context, a *access) (*dvrView, error) {
@@ -310,7 +304,7 @@ func (s *Service) dvrViewFor(ctx context.Context, a *access) (*dvrView, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &dvrView{a: a, set: set, active: set.Enabled && len(s.recorders()) > 0}
+	d := &dvrView{a: a, set: set, active: set.Enabled && len(s.recorders()) > 0, recorderOf: s.recorderOf}
 	if d.active {
 		switch {
 		case a.admin, set.Record == recordEveryone:
@@ -362,7 +356,7 @@ func (d *dvrView) mayDelete(owner string) bool {
 
 // recordable is whether the user may record the channels of v.
 func (d *dvrView) recordable(v visible) bool {
-	return d != nil && d.active && d.set.Enabled && d.record && recorderOf(v.loaded) != nil
+	return d != nil && d.active && d.set.Enabled && d.record && d.recorderOf(v.loaded) != nil
 }
 
 // expires is when retention deletes x; zero if it keeps it.
@@ -405,7 +399,7 @@ func (s *Service) recJSON(ctx context.Context, d *dvrView, x recRow, overlaps in
 	if e, err := s.cat.Get(ctx, d.a.catalog, catalog.ItemKey{SourceID: v.id, ViewKey: v.scope.ViewKey, ItemID: x.ChannelItem}); err == nil {
 		out.ChannelName, out.ChannelImage = e.Title, s.img.path(v.id, e.Image)
 	}
-	if x.State.Finished() {
+	if watchable(x) {
 		ref := source.Ref{Source: x.SourceID, Item: source.RecordingItem(x.UpstreamID)}
 		out.Item = ref.String()
 		if p, err := s.watch.Get(ctx, d.a.userID, ref); err == nil {
@@ -413,6 +407,13 @@ func (s *Service) recJSON(ctx context.Context, d *dvrView, x recRow, overlaps in
 		}
 	}
 	return out
+}
+
+// watchable says x can be played: it has finished with something to
+// play, or it is one of Reeltinee's own recordings, which play while they
+// record once something is written (dvr_native.go).
+func watchable(x recRow) bool {
+	return x.State.Finished() || (x.State == source.RecordingActive && recorder.IsNative(x.UpstreamID) && x.Bytes > 0)
 }
 
 // overlapping are the rows in all, other than x, that are not over and
@@ -616,7 +617,7 @@ func (s *Service) createRecording(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rec := recorderOf(v.loaded)
+	rec := s.recorderOf(v.loaded)
 	if rec == nil {
 		httpapi.Error(w, http.StatusConflict, "not_recordable", "this channel's source can't record")
 		return
@@ -830,7 +831,7 @@ func (s *Service) createSeries(w http.ResponseWriter, r *http.Request, d *dvrVie
 		httpapi.Error(w, http.StatusForbidden, "series_forbidden", "this server records single airings only")
 		return
 	}
-	sr, ok := v.src.(source.SeriesRecorder)
+	sr, ok := s.recorderOf(v.loaded).(source.SeriesRecorder)
 	if !ok || prog.Title == "" {
 		httpapi.Error(w, http.StatusConflict, "not_recordable", "this source can't record series")
 		return
@@ -938,7 +939,7 @@ func (s *Service) deleteSeries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if l := s.reg.get(x.SourceID); l != nil {
-		if sr, ok := l.src.(source.SeriesRecorder); ok && source.Has(l.src, source.Record) {
+		if sr, ok := s.recorderOf(l).(source.SeriesRecorder); ok {
 			ctx, cancel := sourceCtx(r)
 			err := sr.RemoveSeries(ctx, source.SeriesRule{ChannelID: x.ChannelItem, EPGID: x.EPGID, Title: x.Title, NewOnly: x.NewOnly})
 			cancel()
@@ -1008,7 +1009,7 @@ func (s *Service) stillScheduled(ctx context.Context, x recRow) error {
 	if x.State != source.RecordingScheduled || !x.Start.After(time.Now().Add(cancelMargin)) {
 		return errStarted
 	}
-	rec := recorderOf(s.reg.get(x.SourceID))
+	rec := s.recorderOf(s.reg.get(x.SourceID))
 	if rec == nil {
 		return errNoRecorder
 	}
@@ -1036,7 +1037,7 @@ var errNoRecorder = fmt.Errorf("the recording's source can't record now: %w", so
 // removeRec deletes x at its recorder (gone already is fine), then in
 // Reeltinee, with the watch state of it.
 func (s *Service) removeRec(ctx context.Context, x recRow) error {
-	rec := recorderOf(s.reg.get(x.SourceID))
+	rec := s.recorderOf(s.reg.get(x.SourceID))
 	if rec == nil {
 		return errNoRecorder
 	}
@@ -1112,8 +1113,8 @@ func (s *Service) recordingStream(w http.ResponseWriter, r *http.Request, a *acc
 		s.internalError(w, r, err)
 		return stream, true, false
 	}
-	rec := recorderOf(v.loaded)
-	if !sees || !x.State.Finished() || rec == nil {
+	rec := s.recorderOf(v.loaded)
+	if !sees || !watchable(x) || rec == nil {
 		notFound(w)
 		return stream, true, false
 	}
@@ -1135,7 +1136,7 @@ func (s *Service) recordingItem(ctx context.Context, a *access, ref source.Ref) 
 		return Detail{}, false, err
 	}
 	x, sees, err := s.recordingByItem(ctx, d, ref)
-	if err != nil || !sees || !x.State.Finished() {
+	if err != nil || !sees || !watchable(x) {
 		return Detail{}, false, err
 	}
 	v := a.sources[x.SourceID]
