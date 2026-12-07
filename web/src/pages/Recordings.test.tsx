@@ -56,9 +56,9 @@ const SERIES: RecordingSeries = {
   created_at: '2026-11-10T00:00:00Z',
 };
 
-function setup(recs: Recording[]) {
+function setup(recs: Recording[], rules: RecordingSeries[] = [SERIES]) {
   let list = recs;
-  let series = [SERIES];
+  let series = rules;
   const f = routedFetch({
     'GET /api/v1/dvr': () => json(200, INFO),
     'GET /api/v1/recordings': () => json(200, { recordings: list }),
@@ -105,7 +105,7 @@ describe('Recordings', () => {
     ]);
     const rows = await screen.findAllByTestId('recording-row');
     expect(rows.map((r) => r.getAttribute('data-state'))).toEqual(['scheduled', 'completed']);
-    expect(rows[0]!.textContent).toContain('by maya');
+    expect(rows[0]!.textContent).toContain('Scheduled by maya');
     expect(within(rows[0]!).queryByRole('button')).toBeNull();
     expect(within(rows[1]!).getByRole('link', { name: 'Play' }).getAttribute('href')).toBe('/play/cmVj?start=600000');
     expect(rows[1]!.textContent).toContain('Deletes in 14 days');
@@ -119,6 +119,30 @@ describe('Recordings', () => {
     expect(ask).toHaveBeenCalled();
     await waitFor(() => expect(screen.queryAllByTestId('recording-row')).toHaveLength(0));
     expect(f.calls.some((c) => c.method === 'DELETE' && c.url.endsWith('/recordings/done'))).toBe(true);
+  });
+
+  it('asks before deleting another member’s recording or stopping their series', async () => {
+    const owner = { id: 'u2', username: 'maya' };
+    const f = setup([rec({ id: 'done', mine: false, owner })], [{ ...SERIES, mine: false, owner }]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    const deletion = screen.getByRole('dialog', { name: 'maya scheduled this. Delete it for everyone?' });
+    const cancel = within(deletion).getByRole('button', { name: 'Cancel' });
+    expect(document.activeElement).toBe(cancel);
+    fireEvent.click(cancel);
+    expect(f.calls.some((c) => c.method === 'DELETE')).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Stop series' }));
+    const stopping = screen.getByRole('dialog', { name: 'maya scheduled this. Cancel it for everyone?' });
+    fireEvent.click(within(stopping).getByRole('button', { name: 'Stop series' }));
+    await waitFor(() => expect(screen.queryByTestId('series-row')).toBeNull());
+    expect(f.calls.some((c) => c.method === 'DELETE' && c.url.endsWith('/recording-series/s1'))).toBe(true);
+  });
+
+  it('says why a series rule records nothing new', async () => {
+    setup([], [SERIES, { ...SERIES, id: 's2', title: 'Late Show', problem: 'channel_gone' }]);
+    const rows = await screen.findAllByTestId('series-row');
+    expect(within(rows[0]!).queryByTestId('series-problem')).toBeNull();
+    expect(within(rows[1]!).getByTestId('series-problem').textContent).toContain('Channel gone');
   });
 
   it('stops a series rule', async () => {

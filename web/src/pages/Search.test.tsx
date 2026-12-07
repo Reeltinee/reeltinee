@@ -5,7 +5,7 @@ import { channelOrder, MINUTE } from '../lib/guide';
 import { forgetPrefs } from '../lib/prefs';
 import { json } from '../test/fakes';
 import { givePrefs } from '../test/prefs';
-import { Search } from './Search';
+import { PARTIAL_TEXT, Search, SEARCHING_TEXT } from './Search';
 
 const source = { id: 'src', name: 'Tuner', kind: 'hdhr' };
 const iso = (t: number) => new Date(t).toISOString();
@@ -51,33 +51,41 @@ describe('Search', () => {
       vi.stubGlobal('fetch', fetch);
       render(<Search query={new URLSearchParams('q=blade runner')} />);
       // Not "No results" while a source is still searching.
-      await screen.findByText('Still searching…');
+      await screen.findByText(SEARCHING_TEXT);
       expect(screen.queryByText(/No results/)).toBeNull();
       await act(async () => {
         await vi.advanceTimersByTimeAsync(3500);
       });
       await screen.findByRole('link', { name: /Blade Runner/ });
       expect(fetch).toHaveBeenCalledTimes(2);
-      expect(screen.queryByText('Still searching…')).toBeNull();
+      expect(screen.queryByText(SEARCHING_TEXT)).toBeNull();
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('gives up asking after a few tries and says nothing was found', async () => {
+  it('gives up asking after a few tries, says results may be missing, and offers to search again', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       const fetch = vi.fn(async (_input: RequestInfo | URL) => json(200, { items: [], incomplete: true }));
       vi.stubGlobal('fetch', fetch);
       render(<Search query={new URLSearchParams('q=nothing')} />);
-      await screen.findByText('Still searching…');
-      for (let i = 0; i < 4; i++) {
+      await screen.findByText(SEARCHING_TEXT);
+      expect(screen.queryByText(PARTIAL_TEXT)).toBeNull();
+      for (let i = 0; i < 8; i++) {
         await act(async () => {
           await vi.advanceTimersByTimeAsync(3500);
         });
       }
-      expect(fetch).toHaveBeenCalledTimes(4);
+      // The first answer and four more tries, each after the one before had answered.
+      expect(fetch).toHaveBeenCalledTimes(5);
       await screen.findByText(/No results found/);
+      // Not presented as all there is.
+      expect(screen.getByText(PARTIAL_TEXT)).toBeTruthy();
+      expect(screen.queryByText(SEARCHING_TEXT)).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Search again' }));
+      await screen.findByText(SEARCHING_TEXT);
+      expect(fetch).toHaveBeenCalledTimes(6);
     } finally {
       vi.useRealTimers();
     }
@@ -171,7 +179,7 @@ describe('Search', () => {
       const films = Array.from({ length: 70 }, (_, i) => film(i));
       const fetch = vi.fn(async (input: RequestInfo | URL) => {
         const url = new URL(String(input), 'http://x');
-        return json(200, { items: url.searchParams.get('kinds') === 'movie' ? films : first });
+        return json(200, url.searchParams.get('kinds') === 'movie' ? { items: films } : { items: first, more: ['movie', 'series'] });
       });
       vi.stubGlobal('fetch', fetch);
       render(<Search query={new URLSearchParams('q=film')} />);
@@ -191,6 +199,112 @@ describe('Search', () => {
       expect(screen.getByText('Show 19')).toBeTruthy();
       expect(screen.getByRole('button', { name: 'Show more Series' })).toBeTruthy();
       expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('offers Show more only for the kinds the server says have more, not for a full page', async () => {
+      // 50 in all, every film among them (searching "a" showed Movies (15+), and Show more found none).
+      const first = [...Array.from({ length: 15 }, (_, i) => film(i)), ...Array.from({ length: 35 }, (_, i) => show(i))];
+      vi.stubGlobal('fetch', vi.fn(async () => json(200, { items: first, more: ['series'] })));
+      render(<Search query={new URLSearchParams('q=a')} />);
+      await screen.findByText('Film 14');
+      expect(screen.getByRole('heading', { name: 'Movies (15)' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Show more Movies' })).toBeNull();
+      expect(screen.getByRole('heading', { name: 'Series (35+)' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Show more Series' })).toBeTruthy();
+    });
+
+    it('keeps the "+" after Show more when the server says that kind has more still', async () => {
+      const first = [film(0), ...Array.from({ length: 49 }, (_, i) => show(i))];
+      const shows = Array.from({ length: 100 }, (_, i) => show(i));
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = new URL(String(input), 'http://x');
+          return json(200, url.searchParams.get('kinds') === 'series' ? { items: shows, more: ['series'] } : { items: first, more: ['series'] });
+        }),
+      );
+      render(<Search query={new URLSearchParams('q=show')} />);
+      await screen.findByText('Show 48');
+      fireEvent.click(screen.getByRole('button', { name: 'Show more Series' }));
+      await screen.findByText('Show 99');
+      expect(screen.getByRole('heading', { name: 'Series (100+)' })).toBeTruthy();
+      expect(screen.getByRole('heading', { name: 'Movies (1)' })).toBeTruthy();
+    });
+  });
+
+  describe('a cold search (a source still searching)', () => {
+    const film = (i: number): Item => ({ ref: `aio:m${i}`, kind: 'movie', title: `Man ${i}`, source });
+
+    it('keeps the "+" and Show more on a short incomplete answer, and Show more asks again until complete', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        // A cold "man": 7 films, the streaming catalog still searching; then 44 once warm.
+        const short = Array.from({ length: 7 }, (_, i) => film(i));
+        const full = Array.from({ length: 44 }, (_, i) => film(i));
+        let movieCalls = 0;
+        const fetch = vi.fn(async (input: RequestInfo | URL) => {
+          const url = new URL(String(input), 'http://x');
+          if (url.searchParams.get('kinds') === 'movie') {
+            movieCalls++;
+            return json(200, movieCalls === 1 ? { items: short, incomplete: true, more: ['movie'] } : { items: full });
+          }
+          return json(200, { items: short, incomplete: true, more: ['movie', 'series'] });
+        });
+        vi.stubGlobal('fetch', fetch);
+        render(<Search query={new URLSearchParams('q=man')} />);
+        await screen.findByText('Man 6');
+        expect(screen.getByRole('heading', { name: 'Movies (7+)' })).toBeTruthy();
+        expect(screen.getByText(SEARCHING_TEXT)).toBeTruthy();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Show more Movies' }));
+        await screen.findByText('Loading more Movies…');
+        // Its answer is incomplete too: it is asked again a few seconds later.
+        for (let i = 0; i < 2; i++) {
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(3500);
+          });
+        }
+        await screen.findByText('Man 43');
+        expect(screen.getByRole('heading', { name: 'Movies (44)' })).toBeTruthy();
+        expect(movieCalls).toBe(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe('a cold search, Show more incomplete', () => {
+    const film = (i: number): Item => ({ ref: `aio:m${i}`, kind: 'movie', title: `Man ${i}`, source });
+    const show = (i: number): Item => ({ ref: `aio:s${i}`, kind: 'series', title: `Show ${i}`, source });
+
+    it('keeps the first page\'s results when Show more answers incomplete with fewer', async () => {
+      const first = Array.from({ length: 10 }, (_, i) => film(i));
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = new URL(String(input), 'http://x');
+          return json(
+            200,
+            url.searchParams.get('kinds') === 'movie'
+              ? { items: [film(0), film(20)], incomplete: true, more: ['movie'] }
+              : { items: first, more: ['movie'] },
+          );
+        }),
+      );
+      render(<Search query={new URLSearchParams('q=heist')} />);
+      await screen.findByText('Man 9');
+      fireEvent.click(screen.getByRole('button', { name: 'Show more Movies' }));
+      await screen.findByText('Man 20');
+      expect(screen.getByText('Man 9')).toBeTruthy();
+      expect(screen.getByRole('heading', { name: 'Movies (11+)' })).toBeTruthy();
+    });
+
+    it('offers Show more for a kind with nothing found yet while a source is still searching', async () => {
+      vi.stubGlobal('fetch', vi.fn(async () => json(200, { items: [show(1)], incomplete: true, more: ['movie', 'series'] })));
+      render(<Search query={new URLSearchParams('q=vault')} />);
+      await screen.findByText('Show 1');
+      expect(screen.getByRole('heading', { name: 'Movies (0+)' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Show more Movies' })).toBeTruthy();
     });
   });
 

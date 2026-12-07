@@ -41,7 +41,7 @@ hits (id, shared) AS MATERIALIZED (
 	SELECT i.id, count(DISTINCT g.value)
 	FROM sc CROSS JOIN catalog_items i ON i.source_id = sc.source_id AND i.view_key = sc.view_key AND i.kind = :kind,
 		json_each(i.genres) g
-	WHERE g.value IN (SELECT value FROM json_each(:genres))
+	WHERE g.value IN (SELECT value FROM json_each(:genres))`+a.restrictAnd("i")+`
 	GROUP BY i.id
 )
 SELECT `+itemCols+`
@@ -50,7 +50,7 @@ CROSS JOIN catalog_items i ON i.id = h.id
 CROSS JOIN sc isc ON isc.source_id = i.source_id AND isc.view_key = i.view_key
 WHERE NOT EXISTS (SELECT 1 FROM ex WHERE ex.source_id = i.source_id AND ex.view_key = i.view_key AND ex.item_id = i.item_id)
 	AND NOT (i.dup = 1 AND i.dedup_key IN (SELECT dedup_key FROM exd))
-	AND `+hiddenSQL("isc.pref")+`
+	AND `+hiddenSQL(a, "isc.pref")+`
 ORDER BY h.shared DESC,
 	CASE WHEN :year > 0 AND i.year > 0 THEN abs(i.year - :year) ELSE 1000 END,
 	i.rating DESC, i.sort_title, i.source_id, i.view_key, i.item_id

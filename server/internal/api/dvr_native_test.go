@@ -5,13 +5,16 @@ package api
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/reeltinee/reeltinee/internal/catalog"
 	"github.com/reeltinee/reeltinee/internal/objstore"
 	"github.com/reeltinee/reeltinee/internal/objstore/objstoretest"
 	"github.com/reeltinee/reeltinee/internal/recorder"
@@ -58,7 +61,7 @@ func liveTS(t *testing.T, seconds string) []byte {
 	return data
 }
 
-func newNativeFixture(t *testing.T) *nativeFixture {
+func newNativeFixture(t *testing.T, opts ...func(*dispatcharrtest.Server)) *nativeFixture {
 	t.Helper()
 	live := liveTS(t, "30")
 	ffmpeg, _ := exec.LookPath("ffmpeg")
@@ -84,6 +87,9 @@ func newNativeFixture(t *testing.T) *nativeFixture {
 		{EPGID: "news.us", Start: x.evening.Add(25 * time.Hour), Stop: x.evening.Add(26 * time.Hour), Title: "Evening", Subtitle: "Part 2"},
 	})
 	x.d.Live, x.d.LiveSeconds = live, 30
+	for _, o := range opts {
+		o(x.d)
+	}
 	t.Cleanup(x.d.Close)
 	_, x.root = x.user("root", true)
 	_, x.ann = x.user("ann", false)
@@ -240,6 +246,149 @@ func TestNativeSeries(t *testing.T) {
 	}
 	if removed != 1 {
 		t.Errorf("Dispatcharr's rule removed %d times", removed)
+	}
+}
+
+// scheduled are ann's scheduled recordings.
+func (x *nativeFixture) scheduled() []Recording {
+	x.t.Helper()
+	return decode[RecordingList](x.t, x.do("GET", "/api/v1/recordings?state=scheduled", x.ann, nil)).Recordings
+}
+
+// entry is ref's catalog entry.
+func (x *nativeFixture) entry(ref source.Ref) catalog.Entry {
+	x.t.Helper()
+	k := catalog.ItemKey{SourceID: ref.Source, ItemID: ref.Item}
+	e, err := x.cat.Get(context.Background(), catalog.Access{Scopes: []catalog.Scope{k.Scope()}}, k)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return e
+}
+
+// refreshGuides drops the cached guides, so the next read fetches them, as
+// the guide's refresh does.
+func (x *nativeFixture) refreshGuides() {
+	x.svc.guides.mu.Lock()
+	x.svc.guides.entries = map[catalog.Scope]*guideEntry{}
+	x.svc.guides.mu.Unlock()
+	x.svc.guides.fetchWG.Wait()
+}
+
+// guideMark is the recording mark on the program titled title at start on
+// channel ref, in the guide's day from from.
+func (x *nativeFixture) guideMark(tok string, ref source.Ref, title string, start, from time.Time) *ProgrammeRecording {
+	x.t.Helper()
+	q := url.Values{"from": {strconv.FormatInt(from.Unix(), 10)}, "to": {strconv.FormatInt(from.Add(24*time.Hour).Unix(), 10)}}
+	// The first read starts the guide's fetch; the second waits for it.
+	var g Guide
+	for i := 0; i < 50; i++ {
+		w := x.do("GET", "/api/v1/guide?"+q.Encode(), tok, nil)
+		expect(x.t, w, http.StatusOK, "")
+		g = decode[Guide](x.t, w)
+		if !g.Incomplete {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	for _, c := range g.Channels {
+		if c.Channel.Ref != ref.String() {
+			continue
+		}
+		for _, p := range c.Programmes {
+			if p.Title == title && p.Start.Equal(start) {
+				return p.Recording
+			}
+		}
+		x.t.Fatalf("no %q at %v on %s: %+v", title, start, ref, c.Programmes)
+	}
+	x.t.Fatalf("no %s in the guide", ref)
+	return nil
+}
+
+// Renumbering a channel in Dispatcharr changes its Xtream epg_channel_id
+// (Dispatcharr sends the number there). A series rule follows its channel,
+// not the guide ID it had: its new airings are still scheduled, the guide
+// still marks them, and the channel that took the old number gets nothing.
+func TestNativeSeriesAfterRenumber(t *testing.T) {
+	x := newNativeFixture(t, func(d *dispatcharrtest.Server) { d.Numbered = true })
+	w := x.do("POST", "/api/v1/recordings", x.ann, map[string]any{"channel": x.news.String(),
+		"start": x.evening.UTC().Format(time.RFC3339), "series": "all"})
+	expect(t, w, http.StatusCreated, "")
+	rule := decode[ScheduleResult](t, w).Series
+	if got := x.scheduled(); len(got) != 2 {
+		t.Fatalf("before the renumber: %+v", got)
+	}
+	// News (1) moves to 5, and Flash (3) takes News's old number.
+	x.d.Renumber(7, 5)
+	x.d.Renumber(9, 1)
+	later := x.evening.Add(6 * time.Hour)
+	x.d.AddProgramme(dispatcharrtest.Programme{EPGID: "news.us", Start: later, Stop: later.Add(time.Hour), Title: "Evening",
+		Subtitle: "Part 3"})
+	other := later.Add(2 * time.Hour)
+	x.d.AddProgramme(dispatcharrtest.Programme{EPGID: "flash.us", Start: other, Stop: other.Add(time.Hour), Title: "Evening"})
+	x.index()
+	x.refreshGuides()
+	if e := x.entry(x.news); e.EPGID != "5" {
+		t.Fatalf("News's guide ID after the renumber: %q", e.EPGID)
+	}
+	newMark := x.guideMark(x.ann, x.news, "Evening", later, x.evening) // and loads the new guide
+	otherMark := x.guideMark(x.ann, x.flash, "Evening", other, x.evening)
+	x.svc.syncDVRNow(context.Background())
+	got := x.scheduled()
+	if len(got) != 3 {
+		t.Fatalf("after the renumber: %+v", got)
+	}
+	for _, r := range got {
+		if r.Channel != x.news.String() || r.Series != rule.ID || r.ProgrammeStart.Equal(other) {
+			t.Errorf("scheduled %+v", r)
+		}
+	}
+	if m := newMark; m == nil || m.State != "series" || m.Series != rule.ID {
+		t.Errorf("News's new airing marked %+v", m)
+	}
+	if m := otherMark; m != nil {
+		t.Errorf("Flash, now on News's old number, marked %+v", m)
+	}
+	list := decode[RecordingSeriesList](t, x.do("GET", "/api/v1/recording-series", x.ann, nil)).Series
+	if len(list) != 1 {
+		t.Errorf("rules %+v", list)
+	}
+}
+
+// A series rule whose channel the source no longer has is kept, says so,
+// and schedules nothing; it records again once the channel is back.
+func TestNativeSeriesChannelGone(t *testing.T) {
+	x := newNativeFixture(t, func(d *dispatcharrtest.Server) { d.Numbered = true })
+	w := x.do("POST", "/api/v1/recordings", x.ann, map[string]any{"channel": x.news.String(),
+		"start": x.evening.UTC().Format(time.RFC3339), "series": "all"})
+	expect(t, w, http.StatusCreated, "")
+	for _, r := range x.scheduled() {
+		expect(t, x.do("DELETE", "/api/v1/recordings/"+r.ID, x.ann, nil), http.StatusNoContent, "")
+	}
+	news := x.d.DropChannel(7)
+	x.index()
+	x.refreshGuides()
+	x.guideMark(x.ann, x.flash, "Bulletin", x.flashStart, x.flashStart) // loads the new guide
+	x.svc.syncDVRNow(context.Background())
+	if got := x.scheduled(); len(got) != 0 {
+		t.Fatalf("scheduled with the channel gone: %+v", got)
+	}
+	list := decode[RecordingSeriesList](t, x.do("GET", "/api/v1/recording-series", x.ann, nil)).Series
+	if len(list) != 1 || list[0].Problem != "channel_gone" {
+		t.Fatalf("rules %+v", list)
+	}
+	x.d.AddChannel(news)
+	x.index()
+	x.refreshGuides()
+	x.guideMark(x.ann, x.news, "Evening", x.evening, x.evening)
+	x.svc.syncDVRNow(context.Background())
+	if got := x.scheduled(); len(got) != 2 {
+		t.Fatalf("with the channel back: %+v", got)
+	}
+	list = decode[RecordingSeriesList](t, x.do("GET", "/api/v1/recording-series", x.ann, nil)).Series
+	if len(list) != 1 || list[0].Problem != "" {
+		t.Fatalf("rules %+v", list)
 	}
 }
 

@@ -5,7 +5,7 @@ import { NEW_PLAYER_FALLBACK } from '../lib/player';
 import { forgetPrefs } from '../lib/prefs';
 import { givePrefs } from '../test/prefs';
 import type { FileEngineOptions, LiveEngineOptions } from '../lib/webgpu';
-import { detailLine, liveLine, Player } from './Player';
+import { detailLine, liveLine, Player, PlayerPage } from './Player';
 
 // jsdom has no media playback: give <video> enough to run.
 beforeEach(() => {
@@ -51,6 +51,47 @@ function setup(t = ticket(), poster?: string) {
 }
 
 const deletes = (f: ReturnType<typeof routedFetch>) => f.calls.filter((c) => c.method === 'DELETE');
+
+describe('PlayerPage, watching a live recording from the start', () => {
+  const channel = 'src:c1';
+  const recording = 'src:recording';
+  const source = { id: 'src', name: 'TV', kind: 'hdhr' };
+  const tune = (status: 201 | 409) => {
+    const start = new Date(Date.now() - 180_000).toISOString();
+    const f = routedFetch({
+      'GET /api/v1/items/*': () => json(200, { kind: 'channel', ref: channel, title: 'TV', source }),
+      'GET /api/v1/recordings': () => json(200, {
+        recordings: [
+          { item: 'src:recent', channel, state: 'recording', start: new Date().toISOString() },
+          { item: recording, channel, state: 'recording', title: 'The News', start },
+        ],
+      }),
+      'POST /api/v1/playback': (c) => (c.body as { item: string }).item === recording && status === 409
+        ? json(409, { error: { code: 'recording_in_progress', message: 'Recording in progress' } })
+        : json(201, ticket()),
+      'POST /api/v1/playback/t1/progress': () => noContent(),
+      'DELETE /api/v1/playback/t1': () => noContent(),
+    });
+    render(<PlayerPage ref_={channel} start={0} onClose={vi.fn()} onChannelStep={vi.fn()} client={f.client} />);
+    return () => f.calls.filter((c) => c.url === '/api/v1/playback').map((c) => (c.body as { item: string }).item);
+  };
+
+  it('opens the eligible recording at the beginning, then silently falls back to live on 409', async () => {
+    const attempted = tune(409);
+    const choice = await screen.findByRole('dialog', { name: 'Watch from the start?' });
+    expect(attempted()).toEqual([]);
+    expect(document.activeElement).toBe(within(choice).getByRole('button', { name: 'Watch live' }));
+    fireEvent.click(within(choice).getByRole('button', { name: 'Watch from the start' }));
+    await waitFor(() => expect(attempted()).toEqual([recording, channel]));
+    expect(screen.queryByText('Recording in progress')).toBeNull();
+  });
+
+  it('starts the live channel when selected', async () => {
+    const attempted = tune(201);
+    fireEvent.click(await screen.findByRole('button', { name: 'Watch live' }));
+    await waitFor(() => expect(attempted()).toEqual([channel]));
+  });
+});
 
 describe('Player', () => {
   it('opens a ticket on mount and ends it on unmount', async () => {
@@ -731,7 +772,7 @@ describe('Player, next episode', () => {
       act(() => {
         vi.advanceTimersByTime(6000);
       });
-      await waitFor(() => expect(onNext).toHaveBeenCalledWith('src:e6'));
+      await waitFor(() => expect(onNext).toHaveBeenCalledWith('src:e6', true));
     } finally {
       vi.useRealTimers();
     }
@@ -750,7 +791,7 @@ describe('Player, next episode', () => {
     const { container, onNext, onClose } = setupEpisode();
     await screen.findByRole('region', { name: 'Next episode' });
     fireEvent(container.querySelector('video')!, new Event('ended'));
-    await waitFor(() => expect(onNext).toHaveBeenCalledWith('src:e6'));
+    await waitFor(() => expect(onNext).toHaveBeenCalledWith('src:e6', true));
     expect(onClose).not.toHaveBeenCalled();
   });
 
@@ -1360,5 +1401,57 @@ describe('Player, the line under the title', () => {
     };
     expect(liveLine(nn as never)).toMatch(/^11 News One · .+ · next Weather$/);
     expect(liveLine(null)).toBe('');
+  });
+});
+
+describe('Player, seek bar preview', () => {
+  // 60 thumbnails of 160x90, one every 10 s, 10 across and 2 down: 20 to a sheet, 3 sheets.
+  const trickplay = { width: 160, height: 90, tile_width: 10, tile_height: 2, count: 60, interval_ms: 10_000, sheets: 3 };
+  beforeEach(() => {
+    vi.stubGlobal(
+      'Image',
+      class {
+        set src(_: string) {}
+      },
+    );
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  async function sliderOf(t = ticket({ trickplay })) {
+    setup(t);
+    const slider = await screen.findByRole('slider', { name: 'Position' });
+    await waitFor(() => expect((slider as HTMLInputElement).disabled).toBe(false));
+    // 1000 px across from x = 0.
+    slider.getBoundingClientRect = () => ({ left: 0, width: 1000, right: 1000, top: 0, bottom: 20, height: 20, x: 0, y: 0, toJSON: () => ({}) });
+    return slider;
+  }
+
+  it('shows the thumbnail and the time where the pointer is, and not once it leaves', async () => {
+    const slider = await sliderOf();
+    expect(screen.queryByTestId('seek-preview')).toBeNull();
+    // Halfway through 600 s: 300 s, thumbnail 30, the second sheet's cell 10 (column 0, row 1).
+    fireEvent.pointerMove(slider, { clientX: 500 });
+    const thumb = await screen.findByTestId('seek-thumb');
+    expect(thumb.style.backgroundImage).toContain('/api/v1/playback/t1/trickplay/1.jpg');
+    expect(thumb.style.backgroundPosition).toBe('0px -90px');
+    expect(screen.getByTestId('seek-preview').textContent).toBe('5:00');
+    fireEvent.pointerLeave(slider);
+    expect(screen.queryByTestId('seek-preview')).toBeNull();
+  });
+
+  it('shows it for a key that moves the slider', async () => {
+    const slider = await sliderOf();
+    fireEvent.input(slider, { target: { value: '125' } });
+    await screen.findByTestId('seek-preview');
+    // 125 s: thumbnail 12, the first sheet's cell at column 2, row 1.
+    expect(screen.getByTestId('seek-preview').textContent).toBe('2:05');
+    expect(screen.getByTestId('seek-thumb').style.backgroundPosition).toBe('-320px -90px');
+  });
+
+  it('shows nothing when the ticket has no preview', async () => {
+    const slider = await sliderOf(ticket());
+    fireEvent.pointerMove(slider, { clientX: 500 });
+    fireEvent.input(slider, { target: { value: '125' } });
+    expect(screen.queryByTestId('seek-preview')).toBeNull();
   });
 });

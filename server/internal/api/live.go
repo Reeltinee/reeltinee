@@ -229,16 +229,58 @@ func passable(stream source.Stream, m playback.MediaInfo, d playback.Decision, p
 // finding or starting its session: viewers arriving meanwhile wait, then
 // join it, or are given its failure.
 func (s *Service) playLive(w http.ResponseWriter, r *http.Request, a *access, ref source.Ref, v visible,
-	stream source.Stream, profile playback.DeviceProfile, req PlayRequest, lim PlaybackLimits) {
+	stream *source.Stream, profile playback.DeviceProfile, req PlayRequest, lim PlaybackLimits) {
 	key := liveKey(v, ref)
 	opts := lim.decideOptions()
 	opts.Audio, opts.Subtitle, opts.Live, opts.Convert = req.Audio, req.Subtitle, true, req.Convert
-	unlock, ok := s.plays.lockLive(r.Context(), key)
-	if !ok {
-		return
+	asked := ref // the channel asked for, even when a backup plays
+	var sess *playback.Session
+	var res *reservation
+	var joined bool
+	var err error
+	if stream == nil {
+		// The source gave no stream at all: straight to the backups.
+		err = &channelError{status: http.StatusBadGateway, code: "source_unavailable",
+			msg: "the source gave no usable stream", channel: true}
+	} else {
+		unlock, ok := s.plays.lockLive(r.Context(), key)
+		if !ok {
+			return
+		}
+		sess, res, joined, err = s.claimLive(r, a, ref, v, key, *stream, profile, opts, req.Raw, req.liveRaw(), lim)
+		unlock()
 	}
-	sess, res, joined, err := s.claimLive(r, a, ref, v, key, stream, profile, opts, req.Raw, req.liveRaw(), lim)
-	unlock()
+	if err != nil && failsOver(err) && r.Context().Err() == nil {
+		// Fall over to the channel's backups, in order.
+		for _, b := range s.liveBackups(r.Context(), a, ref) {
+			player, ok := b.v.src.(source.Player)
+			if !ok {
+				continue
+			}
+			ctx, cancel := sourceCtx(r)
+			bs, oerr := player.Open(ctx, b.v.viewer(a.userID), b.ref.Item)
+			cancel()
+			if oerr != nil || !bs.Live {
+				continue
+			}
+			bkey := liveKey(b.v, b.ref)
+			unlock, ok := s.plays.lockLive(r.Context(), bkey)
+			if !ok {
+				return
+			}
+			s2, r2, j2, e2 := s.claimLive(r, a, b.ref, b.v, bkey, bs, profile, opts, req.Raw, req.liveRaw(), lim)
+			unlock()
+			if e2 == nil {
+				s.log.Info("playback: live failover", "source", v.id, "backup_source", b.v.id, "why", redactText(err.Error()))
+				sess, res, joined, err = s2, r2, j2, nil
+				ref, v = b.ref, b.v
+				break
+			}
+			if r.Context().Err() != nil {
+				break
+			}
+		}
+	}
 	if err != nil {
 		var ce *channelError
 		switch {
@@ -292,7 +334,7 @@ func (s *Service) playLive(w http.ResponseWriter, r *http.Request, a *access, re
 	// session first, so it isn't restarted).
 	s.endEvicted(r.Context(), res.commit(t, lim.MaxPerUser))
 	// Python's live view counts, which order a person's usual channels.
-	if err := s.watch.RecordLiveView(r.Context(), a.userID, ref); err != nil {
+	if err := s.watch.RecordLiveView(r.Context(), a.userID, asked); err != nil {
 		s.log.Warn("playback: recording a live view failed", "err", redactText(err.Error()))
 	}
 	s.log.Info("playback: live ticket", "ticket", t.id, "user", t.userID, "source", v.id, "session", sess.ID(),

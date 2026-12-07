@@ -59,6 +59,9 @@ type itemDTO struct {
 	// file (see remoteItem), and is never kept, logged or sent on: a
 	// plugin's can be a URL with the provider's credentials in it.
 	Path string `json:"Path"`
+	// OfficialRating is the age rating as the metadata writes it ("PG-13",
+	// "TV-MA", "DE-12"); empty for none.
+	OfficialRating string `json:"OfficialRating"`
 }
 
 type personDTO struct {
@@ -116,6 +119,9 @@ type mediaSource struct {
 
 // mediaStream is MediaStream, the server's own probe of one stream.
 type mediaStream struct {
+	// Index is the stream's number in the server's list, embedded streams
+	// first; it is what the subtitle stream route takes.
+	Index    int     `json:"Index"`
 	Type     string  `json:"Type"` // Video, Audio, Subtitle, EmbeddedImage...
 	Codec    string  `json:"Codec"`
 	Profile  string  `json:"Profile"`
@@ -227,7 +233,7 @@ func (ms mediaSource) remote() bool {
 // listFields are the ItemFields a catalog needs beyond the defaults.
 // ProductionYear, CommunityRating and CriticRating are always returned
 // (they are not ItemFields values, so they aren't asked for).
-const listFields = "ProviderIds,DateCreated,Genres"
+const listFields = "ProviderIds,DateCreated,Genres,OfficialRating"
 
 // libraryFields are listFields and what remoteItem reads, for listing a
 // library.
@@ -286,6 +292,8 @@ func (c *client) mapItem(d itemDTO, category string) source.Item {
 		Genres:   d.Genres,
 		Added:    parseTime(d.DateCreated),
 		Remote:   remoteItem(d),
+
+		ContentRating: strings.TrimSpace(d.OfficialRating),
 	}
 	if r := d.CriticRating; r > 0 && r <= 100 {
 		it.Ratings.RTCritic = int(math.Round(r))

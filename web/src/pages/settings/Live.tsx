@@ -1,7 +1,8 @@
 // A person's preferences for the home page and live TV: the page Reeltinee
 // opens on, the clock times are written in, the category the guide opens
 // on, and their channels: which come first (their favorites) and which
-// are left out of the guide. Each change is saved as it is made.
+// are left out of the guide, and the order of their Home rows and which are
+// hidden. Each change is saved as it is made.
 //
 // A favorite channel is an item favorited (PUT /items/{ref}/favorite), as
 // a film is; which ones are comes from the home page's favorites row.
@@ -26,6 +27,7 @@ import {
   Toggle,
 } from '../../components/ui';
 import { useGet } from '../../lib/hooks';
+import { DEFAULT_HOME_ROWS, homeRowLabel, moveHomeRow } from '../../lib/homeRows';
 import { savePrefs, usePrefs } from '../../lib/prefs';
 import { categoryLabel } from '../Library';
 import { useFavoriteChannels } from '../Guide';
@@ -113,6 +115,8 @@ export function LiveSection({ client = api }: { client?: Client }) {
           </SettingRow>
         </div>
       </section>
+
+      <HomeRowsPanel />
 
       <section class={SECTION} aria-labelledby="guide-title">
         <h2 id="guide-title" class={SECTION_TITLE}>
@@ -257,6 +261,43 @@ function ChannelsPanel({ client }: { client: Client }) {
           Showing the first {ROWS} of {found.length}. Search to find another.
         </p>
       )}
+    </section>
+  );
+}
+
+/** The Home rows: each with buttons to move it and a switch to show or hide it, and a way back to the default. */
+function HomeRowsPanel() {
+  const rows = usePrefs().home_rows;
+  const save = (next: Preferences['home_rows']) => void savePrefs({ home_rows: next });
+  const isDefault = rows.length === DEFAULT_HOME_ROWS.length && rows.every((r, i) => r.id === DEFAULT_HOME_ROWS[i]!.id && !r.hidden);
+  return (
+    <section class={SECTION} aria-labelledby="home-rows-title">
+      <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 mb-1">
+        <h2 id="home-rows-title" class={SECTION_TITLE + ' !mb-0'}>
+          Home rows
+        </h2>
+        <button type="button" class={BTN_SMALL} disabled={isDefault} onClick={() => save(DEFAULT_HOME_ROWS)}>
+          Reset to default
+        </button>
+      </div>
+      <p class="text-[13px] leading-snug text-gray-400 mb-3">Choose which rows Home shows and in what order, on every device you sign in on.</p>
+      <ul aria-label="Home rows" class="divide-y divide-white/8">
+        {rows.map((r, i) => {
+          const name = homeRowLabel(r.id);
+          return (
+            <li key={r.id} class="flex items-center gap-3 min-h-14 py-1.5">
+              <span class={'flex-1 min-w-0 truncate text-[15px] ' + (r.hidden ? 'text-gray-500' : '')}>{name}</span>
+              <button type="button" class={BTN_SMALL} aria-label={`Move ${name} up`} disabled={i === 0} onClick={() => save(moveHomeRow(rows, i, -1))}>
+                Move up
+              </button>
+              <button type="button" class={BTN_SMALL} aria-label={`Move ${name} down`} disabled={i === rows.length - 1} onClick={() => save(moveHomeRow(rows, i, 1))}>
+                Move down
+              </button>
+              <Toggle label={`${name}: show on Home`} checked={!r.hidden} onChange={(on) => save(rows.map((x) => (x.id === r.id ? { ...x, hidden: !on } : x)))} />
+            </li>
+          );
+        })}
+      </ul>
     </section>
   );
 }

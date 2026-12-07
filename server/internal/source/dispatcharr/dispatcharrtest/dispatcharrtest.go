@@ -69,6 +69,11 @@ type Server struct {
 	// in LiveSeconds of real time, as a live channel paces itself.
 	Live        []byte
 	LiveSeconds int
+	// Numbered answers as Dispatcharr's Xtream output does: a channel's
+	// epg_channel_id, and its channel ID in xmltv.php, is its number
+	// (apps/output/views.py), not its guide's tvg_id (EPGID). Renumbering
+	// a channel changes both.
+	Numbered bool
 
 	mu       sync.Mutex
 	channels []Channel
@@ -89,6 +94,54 @@ func New(channels []Channel, guide []Programme) *Server {
 	s := &Server{channels: channels, guide: guide, recs: map[int]*Recording{}, next: 1, File: bytes.Repeat([]byte{0x1a}, 4096)}
 	s.Server = httptest.NewServer(s)
 	return s
+}
+
+// Renumber gives channel id the number n, as an admin does in
+// Dispatcharr.
+func (s *Server) Renumber(id, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.channels {
+		if s.channels[i].ID == id {
+			s.channels[i].Number = n
+		}
+	}
+}
+
+// DropChannel deletes channel id, as an admin does in Dispatcharr, and
+// returns it.
+func (s *Server) DropChannel(id int) Channel {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, c := range s.channels {
+		if c.ID == id {
+			s.channels = append(s.channels[:i], s.channels[i+1:]...)
+			return c
+		}
+	}
+	return Channel{}
+}
+
+// AddChannel adds c, as an admin does in Dispatcharr.
+func (s *Server) AddChannel(c Channel) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.channels = append(s.channels, c)
+}
+
+// AddProgramme adds p to the guide, as a guide refresh brings a new day.
+func (s *Server) AddProgramme(p Programme) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.guide = append(s.guide, p)
+}
+
+// xtreamEPG is c's ID in the Xtream output's guide.
+func (s *Server) xtreamEPG(c Channel) string {
+	if s.Numbered {
+		return strconv.Itoa(c.Number)
+	}
+	return c.EPGID
 }
 
 // Requests are the API requests so far, as "METHOD path".
@@ -392,8 +445,11 @@ func (s *Server) playerAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, []map[string]any{{"category_id": "1", "category_name": "TV"}})
 	case "get_live_streams":
 		out := []map[string]any{}
-		for _, c := range s.channels {
-			out = append(out, map[string]any{"num": c.Number, "name": c.Name, "stream_id": c.ID, "epg_channel_id": c.EPGID,
+		s.mu.Lock()
+		channels := append([]Channel(nil), s.channels...)
+		s.mu.Unlock()
+		for _, c := range channels {
+			out = append(out, map[string]any{"num": c.Number, "name": c.Name, "stream_id": c.ID, "epg_channel_id": s.xtreamEPG(c),
 				"category_id": "1", "stream_type": "live"})
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -413,21 +469,38 @@ func (s *Server) xmltv(w http.ResponseWriter, r *http.Request) {
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><tv>`)
 	for _, c := range channels {
-		fmt.Fprintf(&b, `<channel id="%s"><display-name>%s</display-name></channel>`, html.EscapeString(c.EPGID), html.EscapeString(c.Name))
+		fmt.Fprintf(&b, `<channel id="%s"><display-name>%s</display-name></channel>`, html.EscapeString(s.xtreamEPG(c)), html.EscapeString(c.Name))
 	}
 	const layout = "20060102150405 -0700"
 	for _, p := range guide {
-		fmt.Fprintf(&b, `<programme start="%s" stop="%s" channel="%s"><title>%s</title>`, p.Start.UTC().Format(layout),
-			p.Stop.UTC().Format(layout), html.EscapeString(p.EPGID), html.EscapeString(p.Title))
-		if p.Subtitle != "" {
-			fmt.Fprintf(&b, `<sub-title>%s</sub-title>`, html.EscapeString(p.Subtitle))
+		// Each channel on the program's guide carries it under its own ID.
+		ids := []string{}
+		for _, c := range channels {
+			if c.EPGID == p.EPGID {
+				ids = append(ids, s.xtreamEPG(c))
+			}
 		}
-		if p.Description != "" {
-			fmt.Fprintf(&b, `<desc>%s</desc>`, html.EscapeString(p.Description))
+		if len(ids) == 0 {
+			ids = []string{p.EPGID}
 		}
-		b.WriteString(`</programme>`)
+		for _, id := range ids {
+			s.programme(&b, p, id)
+		}
 	}
 	b.WriteString(`</tv>`)
 	w.Header().Set("Content-Type", "application/xml")
 	_, _ = w.Write([]byte(b.String()))
+}
+
+func (s *Server) programme(b *strings.Builder, p Programme, channel string) {
+	const layout = "20060102150405 -0700"
+	fmt.Fprintf(b, `<programme start="%s" stop="%s" channel="%s"><title>%s</title>`, p.Start.UTC().Format(layout),
+		p.Stop.UTC().Format(layout), html.EscapeString(channel), html.EscapeString(p.Title))
+	if p.Subtitle != "" {
+		fmt.Fprintf(b, `<sub-title>%s</sub-title>`, html.EscapeString(p.Subtitle))
+	}
+	if p.Description != "" {
+		fmt.Fprintf(b, `<desc>%s</desc>`, html.EscapeString(p.Description))
+	}
+	b.WriteString(`</programme>`)
 }

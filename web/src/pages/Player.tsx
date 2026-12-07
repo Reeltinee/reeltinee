@@ -68,9 +68,10 @@ import { pageTitle } from '../brand/theme';
 import { createPortal } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { api, type Client } from '../api/client';
+import { listRecordings } from '../api/dvr';
 import { getNowNext } from '../api/guide';
 import { getNextEpisode } from '../api/playback';
-import type { CatchupRequest, Detail, Item, NextEpisode, NowNext, Segment, Ticket } from '../api/types';
+import type { CatchupRequest, Detail, Item, NextEpisode, NowNext, Recording, Segment, Ticket } from '../api/types';
 import {
   AirPlayIcon,
   CastIcon,
@@ -84,6 +85,8 @@ import {
   SkipForwardIcon,
   VolumeIcon,
 } from '../components/Icons';
+import { ChoiceDialog } from '../components/ChoiceDialog';
+import { SeekPreview } from '../components/SeekPreview';
 import { TrackMenu } from '../components/TrackMenu';
 import { RecordControls, useDVR } from '../components/Record';
 import { Badge, BTN_PRIMARY, BTN_SECONDARY, ICON_BTN, ICON_BTN_PRIMARY } from '../components/ui';
@@ -99,9 +102,26 @@ import { PlaybackController, skippable, upNextAt, type ControllerOptions, type N
 import { navigate } from '../lib/router';
 import { loadTrackChoice, preferredAudio, preferredSubtitle, saveTrackChoice, type TrackChoice } from '../lib/tracks';
 import { PictureSubtitle } from '../components/PictureSubtitle';
+import { SubtitleSearch } from '../components/SubtitleSearch';
+import { clampOffset, recalledOffset, rememberOffset } from '../lib/subtitleOffset';
 import { samplePicture } from '../lib/pictureCheck';
 import { openDocumentPip, openStreamPip, pipRoute, pipSupport, pipWindowSize, syncStreamVideo, videoPip, engineCanvas, type PipSession } from '../lib/pip';
+import { useWatchIdle, WatchIdle } from '../lib/watchIdle';
 import { loadEngine, newPlayerAvailable, newPlayerSound, newPlayerWanted, prepareNewPlayer, primeNewPlayer, setNewPlayerWanted, webgpuPossible, type Engine } from '../lib/webgpu';
+
+const WATCH_FROM_START_MIN_AGE_MS = 2 * 60_000;
+const WATCH_FROM_START_CHOICE_MS = 10_000;
+const DVR_LOOKUP_MS = 2000;
+
+export function recordingFromStart(recordings: Recording[], channel: string, now: number): Recording | undefined {
+  return recordings.find((r) =>
+    r.channel === channel && r.state === 'recording' && r.item && now - Date.parse(r.start) > WATCH_FROM_START_MIN_AGE_MS
+  );
+}
+
+// The next episode replaces the current route. Carry the inactivity timer
+// across that single navigation, including the time spent in earlier episodes.
+let autoNext: { ref: string; timer: WatchIdle } | undefined;
 
 /**
  * /play/{ref}: start is ms from the query, or null to resume where the
@@ -116,6 +136,7 @@ export function PlayerPage({
   trailer,
   onClose,
   onChannelStep,
+  client = api,
 }: {
   ref_: string;
   start: number | null;
@@ -123,23 +144,73 @@ export function PlayerPage({
   trailer?: boolean;
   onClose: () => void;
   onChannelStep?: PlayerProps['onChannelStep'];
+  client?: Client;
 }) {
   // The resume point must be the server's, not a remembered one. A
   // catch-up program has none, and its channel has no details (404).
-  const d = useGet<Detail>(catchup || trailer ? null : '/items/' + encodeURIComponent(ref_), undefined, api, { fresh: true });
-  const title = trailer ? 'Trailer' : (d.data?.title ?? '');
+  const d = useGet<Detail>(catchup || trailer ? null : '/items/' + encodeURIComponent(ref_), undefined, client, { fresh: true });
+  const [watchIdle] = useState(() => {
+    const carried = autoNext?.ref === ref_ ? autoNext.timer : undefined;
+    autoNext = undefined;
+    return carried ?? new WatchIdle();
+  });
+  const checkDVR = !catchup && !trailer && (!!onChannelStep || d.data?.kind === 'channel' || (!d.loading && !d.data));
+  const checkingTitle = !catchup && !trailer && !onChannelStep && d.loading;
+  const [tune, setTune] = useState<Recording | 'checking' | 'live'>('checking');
+  const [fromStart, setFromStart] = useState<Recording>();
+  useEffect(() => {
+    if (!checkDVR) return;
+    const ac = new AbortController();
+    const timeout = setTimeout(() => {
+      ac.abort();
+      setTune('live');
+    }, DVR_LOOKUP_MS);
+    listRecordings('scheduled', client, ac.signal).then((list) => {
+      if (!ac.signal.aborted) setTune(recordingFromStart(list, ref_, Date.now()) ?? 'live');
+    }).catch(() => {
+      if (!ac.signal.aborted) setTune('live');
+    }).finally(() => clearTimeout(timeout));
+    return () => {
+      clearTimeout(timeout);
+      ac.abort();
+    };
+  }, [checkDVR, ref_, client]);
+  useEffect(() => {
+    if (typeof tune !== 'object') return;
+    const timeout = setTimeout(() => setTune('live'), WATCH_FROM_START_CHOICE_MS);
+    return () => clearTimeout(timeout);
+  }, [tune]);
+  const title = fromStart?.title ?? (trailer ? 'Trailer' : (d.data?.title ?? ''));
   // An episode's line names its series and season: its parent and grandparent.
   const seasonRef = d.data?.kind === 'episode' ? d.data.parent : undefined;
-  const season = useGet<Detail>(seasonRef ? '/items/' + encodeURIComponent(seasonRef) : null, undefined, api);
+  const season = useGet<Detail>(seasonRef ? '/items/' + encodeURIComponent(seasonRef) : null, undefined, client);
   const seriesRef = season.data?.parent;
-  const series = useGet<Detail>(seriesRef ? '/items/' + encodeURIComponent(seriesRef) : null, undefined, api);
+  const series = useGet<Detail>(seriesRef ? '/items/' + encodeURIComponent(seriesRef) : null, undefined, client);
   const details = trailer ? undefined : detailLine(d.data, { season: season.data?.number, series: series.data?.title });
   useEffect(() => {
     document.title = pageTitle(title || undefined);
   }, [title]);
   // Without a start, wait for the details' resume point (none if they fail).
   const startMs = start ?? (catchup || trailer ? 0 : d.loading ? null : (d.data?.resume_seconds ?? 0) * 1000);
-  if (startMs === null) {
+  if (typeof tune === 'object') {
+    return (
+      <div class="fixed inset-0 fill-screen bg-black">
+        <ChoiceDialog
+          title="Watch from the start?"
+          primary="Watch live"
+          secondary="Watch from the start"
+          onPrimary={() => setTune('live')}
+          onSecondary={() => {
+            setFromStart(tune);
+            setTune('live');
+          }}
+        >
+          <p class="text-sm text-gray-300">{tune.title}</p>
+        </ChoiceDialog>
+      </div>
+    );
+  }
+  if (checkingTitle || startMs === null || (checkDVR && tune === 'checking')) {
     return (
       <div class="fixed inset-0 fill-screen bg-black flex items-center justify-center" role="status">
         <p class="text-lg text-gray-400">Loading...</p>
@@ -148,17 +219,25 @@ export function PlayerPage({
   }
   return (
     <Player
-      item={ref_}
+      key={fromStart?.item ?? ref_}
+      item={fromStart?.item ?? ref_}
+      client={client}
       title={title}
-      details={details}
+      details={fromStart ? undefined : details}
       poster={d.data?.image}
-      startMs={startMs}
+      startMs={fromStart ? 0 : startMs}
       catchup={catchup}
       trailer={trailer}
       onClose={onClose}
-      onChannelStep={onChannelStep}
+      onChannelStep={fromStart ? undefined : onChannelStep}
+      onRecordingInProgress={fromStart ? () => setFromStart(undefined) : undefined}
+      watchIdle={watchIdle}
       episode={d.data?.kind === 'episode'}
-      onNext={openEpisode}
+      subtitleSearch={!!d.data?.subtitle_search && !catchup && !trailer && !fromStart}
+      onNext={(next, automatic) => {
+        if (automatic) autoNext = { ref: next, timer: watchIdle };
+        openEpisode(next);
+      }}
     />
   );
 }
@@ -300,7 +379,11 @@ export interface PlayerProps {
   /** The item is an episode: offer the next one near the end. */
   episode?: boolean;
   /** Plays the next episode, by ref, in place of this one. */
-  onNext?: (ref: string) => void;
+  onNext?: (ref: string, automatic?: true) => void;
+  watchIdle?: WatchIdle;
+  onRecordingInProgress?: () => void;
+  /** The item's Jellyfin can search subtitle providers (Detail.subtitle_search): the subtitle menu offers "Search for subtitles…". */
+  subtitleSearch?: boolean;
 }
 
 /** A live channel's line: "11 CBS · 7:00 – 8:00 PM · next The News". */
@@ -375,7 +458,7 @@ const NEW_PLAYER = {
   sound: newPlayerSound,
 };
 
-export function Player({ item, title, details, poster, startMs, catchup, trailer, onClose, client, loadHls, newPlayer = NEW_PLAYER, onChannelStep, episode, onNext }: PlayerProps) {
+export function Player({ item, title, details, poster, startMs, catchup, trailer, onClose, client, loadHls, newPlayer = NEW_PLAYER, onChannelStep, episode, onNext, watchIdle, onRecordingInProgress, subtitleSearch }: PlayerProps) {
   const box = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
   /** Where the new player draws, over the video. */
@@ -429,6 +512,9 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     retryable: true,
   });
   const [menuOpen, setMenuOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  /** Subtitle timing in seconds: per playback, and the last one for this item is remembered for the session (lib/subtitleOffset.ts). */
+  const [subOffset, setSubOffset] = useState(() => recalledOffset(item));
   const [menuToggle, setMenuToggle] = useState(0);
   /** The last ticket's, so the picker stays put while a new ticket starts. */
   const lastTicket = useRef<Ticket | null>(null);
@@ -453,6 +539,15 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   const airplayPossible = useMemo(() => 'WebKitPlaybackTargetAvailabilityEvent' in window, []);
   /** The slider while it is being dragged, in ms. */
   const [drag, setDrag] = useState<number | null>(null);
+  /**
+   * Where the seek bar's preview thumbnail is: the item time, and the
+   * pointer's place across the bar (width w). Set by hovering or dragging
+   * the bar, or, for a moment, by a key moving it.
+   */
+  const [peek, setPeek] = useState<{ ms: number; x: number; w: number } | null>(null);
+  const peekTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** A pointer is over the seek bar: its place, not the slider's whole seconds, is the preview's. */
+  const pointerOnBar = useRef(false);
   /** A live scrubber being dragged: seconds into the live window. */
   const [liveDrag, setLiveDrag] = useState<number | null>(null);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -469,12 +564,15 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   const [upNextLeft, setUpNextLeft] = useState(UP_NEXT_SECONDS);
   /** Whether the next-episode card shows, for the keys. */
   const upNextRef = useRef(false);
-  const nextRef = useRef<(() => void) | null>(null);
+  const nextRef = useRef<((automatic?: boolean) => void) | null>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   const stepRef = useRef(onChannelStep);
   stepRef.current = onChannelStep;
   const live = !!st.ticket?.live;
+  const [idleTimer] = useState(() => watchIdle ?? new WatchIdle());
+  const [watchLeft, keepWatching] = useWatchIdle(idleTimer, !!st.ticket && !trailer, live, pipOpen?.controls?.ownerDocument.defaultView ?? undefined);
+  const watchPrompt = watchLeft !== null;
   const programme = (st.ticket ?? lastTicket.current)?.programme;
   const nowNext = useNowNext(item, live, client);
   const dvr = useDVR(client, live);
@@ -517,6 +615,8 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
       client,
       loadHls,
       onChange: setSt,
+      onRecordingInProgress,
+      subtitleOffset: recalledOffset(item),
       audio: choice.current.audio,
       subtitle: choice.current.subtitle,
       version: choice.current.version,
@@ -637,24 +737,29 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     return () => ac.abort();
   }, [episode]);
 
+  const advancing = useRef(false);
   /** Plays the next episode now, this one ending as watched. */
-  const playNext = useCallback(() => {
+  const playNext = useCallback((automatic = false) => {
     const ref = next?.item?.ref;
-    if (!ref || !onNext) return;
+    if (!ref || !onNext || advancing.current) return;
+    advancing.current = true;
     void ctl.current?.finish();
-    onNext(ref);
-  }, [next, onNext]);
+    if (automatic) {
+      idleTimer.autoplay();
+      onNext(ref, true);
+    } else onNext(ref);
+  }, [next, onNext, idleTimer]);
   nextRef.current = next && !upNextOff ? playNext : null;
 
   const autoplayRef = useRef(autoplay);
   autoplayRef.current = autoplay;
   useEffect(() => {
-    if (st.phase !== 'ended') return;
+    if (st.phase !== 'ended' || watchPrompt) return;
     // Not playing on by itself: the card stays up for Play or Cancel.
     if (nextRef.current && !autoplayRef.current) return;
-    if (nextRef.current) nextRef.current();
+    if (nextRef.current) nextRef.current(true);
     else closeRef.current();
-  }, [st.phase]);
+  }, [st.phase, watchPrompt]);
   /** Dismisses the next-episode card; once the video has ended there is nothing left to watch. */
   const dismissNext = useCallback(() => {
     setUpNextOff(true);
@@ -690,6 +795,10 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     if (document.fullscreenElement) void document.exitFullscreen?.().catch(() => {});
     closeRef.current();
   }, []);
+
+  useEffect(() => {
+    if (watchLeft === 0) close();
+  }, [watchLeft, close]);
 
   const showControls = useCallback(() => {
     setShown(true);
@@ -833,7 +942,10 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     const set: string[] = [];
     for (const [action, h] of handlers) {
       try {
-        ms.setActionHandler(action as MediaSessionAction, h);
+        ms.setActionHandler(action as MediaSessionAction, (details) => {
+          idleTimer.input(Date.now());
+          h(details);
+        });
         set.push(action);
       } catch {
         // Not an action this browser knows.
@@ -848,7 +960,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
         }
       }
     };
-  }, []);
+  }, [idleTimer]);
 
   useEffect(() => {
     const ms = typeof navigator !== 'undefined' ? navigator.mediaSession : undefined;
@@ -1023,7 +1135,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   const webgpu = st.mode === 'webgpu';
   const pipPossible = !!pipOpen || pipRoute(webgpu, pipSupport(window, video.current)) !== null;
   const pipControls = pipOpen?.controls ?? null;
-  const visible = shown || paused || !ready || menuOpen;
+  const visible = shown || paused || !ready || menuOpen || searchOpen;
   const at = c?.positionMs() ?? startMs;
   const skipping = ready ? skippable(st.ticket, at) : null;
   skipRef.current = skipping;
@@ -1043,8 +1155,8 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     return () => clearInterval(id);
   }, [upNextShown, paused, autoplay]);
   useEffect(() => {
-    if (upNextShown && autoplay && upNextLeft <= 0) nextRef.current?.();
-  }, [upNextShown, upNextLeft, autoplay]);
+    if (!watchPrompt && upNextShown && autoplay && upNextLeft <= 0) nextRef.current?.(true);
+  }, [upNextShown, upNextLeft, autoplay, watchPrompt]);
   // Above the controls bar while it shows, near the bottom otherwise.
   const overlayPlace = visible
     ? { class: barHeight ? '' : 'bottom-36 sm:bottom-28', style: barHeight ? { bottom: barHeight + 'px' } : undefined }
@@ -1085,6 +1197,17 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
       role="region"
       aria-label={title ? `Player: ${title}` : 'Player'}
     >
+      {watchPrompt && (
+        <ChoiceDialog
+          title="Are you still watching?"
+          primary="Keep watching"
+          secondary="Stop"
+          onPrimary={keepWatching}
+          onSecondary={close}
+        >
+          <p class="text-sm text-gray-300">Stopping in {watchLeft} seconds.</p>
+        </ChoiceDialog>
+      )}
       <video
         ref={video}
         class={'w-full h-full object-contain bg-black' + (webgpu ? ' invisible' : '')}
@@ -1185,6 +1308,23 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
             </button>
           )}
         </div>
+      )}
+
+      {searchOpen && (
+        <SubtitleSearch
+          itemRef={item}
+          language={subtitleLanguageOf(prefs())}
+          client={client}
+          onClose={() => {
+            setSearchOpen(false);
+            box.current?.focus({ preventScroll: true });
+          }}
+          onRestart={(language) => {
+            setSearchOpen(false);
+            box.current?.focus({ preventScroll: true });
+            c?.restartWithSubtitles(language);
+          }}
+        />
       )}
 
       {casting.connected && (
@@ -1322,11 +1462,27 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
             </div>
           </div>
         ) : (
-          <div class="flex flex-col gap-1">
+          <div class="relative flex flex-col gap-1">
+            {peek && st.ticket?.trickplay && (
+              <SeekPreview ticketId={st.ticket.id} trickplay={st.ticket.trickplay} ms={peek.ms} x={peek.x} barWidth={peek.w} />
+            )}
             <input
               type="range"
               aria-label="Position"
               class="range w-full"
+              onPointerMove={(e) => {
+                const tp = st.ticket?.trickplay;
+                const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                if (!tp || dur <= 0 || r.width <= 0) return;
+                pointerOnBar.current = true;
+                if (peekTimer.current) clearTimeout(peekTimer.current);
+                const x = Math.min(Math.max(e.clientX - r.left, 0), r.width);
+                setPeek({ ms: (x / r.width) * dur, x, w: r.width });
+              }}
+              onPointerLeave={() => {
+                pointerOnBar.current = false;
+                setPeek(null);
+              }}
               style={`--fill:${dur > 0 ? Math.min(100, (pos / dur) * 100) : 0}%`}
               min={0}
               max={Math.max(1, Math.round(dur / 1000))}
@@ -1334,7 +1490,17 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
               value={Math.round(pos / 1000)}
               disabled={!ready || dur <= 0}
               aria-valuetext={`${clock(pos)} of ${clock(dur)}`}
-              onInput={(e) => setDrag(Number((e.target as HTMLInputElement).value) * 1000)}
+              onInput={(e) => {
+                const input = e.target as HTMLInputElement;
+                setDrag(Number(input.value) * 1000);
+                if (st.ticket?.trickplay && dur > 0 && !pointerOnBar.current) {
+                  // A key moved the slider: show where it is for a moment.
+                  const w = input.getBoundingClientRect().width;
+                  setPeek({ ms: Number(input.value) * 1000, x: (Number(input.value) * 1000 * w) / dur, w });
+                  if (peekTimer.current) clearTimeout(peekTimer.current);
+                  peekTimer.current = setTimeout(() => setPeek(null), 1500);
+                }
+              }}
               onChange={(e) => {
                 setDrag(null);
                 c?.seekTo(Number((e.target as HTMLInputElement).value) * 1000);
@@ -1448,6 +1614,20 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
                 c?.setSubtitle(i);
                 remember({ ...(c ? c.choice() : { subtitle: i }), subtitlePicked: true });
               }}
+              subtitleTiming={
+                c?.canOffsetSubtitle()
+                  ? {
+                      offset: subOffset,
+                      onChange: (n) => {
+                        const v = clampOffset(n);
+                        c.setSubtitleOffset(v);
+                        rememberOffset(item, v);
+                        setSubOffset(v);
+                      },
+                    }
+                  : undefined
+              }
+              onSearch={subtitleSearch && !casting.connected ? () => setSearchOpen(true) : undefined}
               preferred={
                 tracks
                   ? {
@@ -1625,7 +1805,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
               <button
                 type="button"
                 class={BTN_PRIMARY}
-                onClick={playNext}
+                onClick={() => playNext()}
                 aria-label="▶ Play"
                 title="Play the next episode (Enter)"
               >

@@ -3,7 +3,8 @@
 // /library is the landing: a search box, an All / Movies / Shows switch, a
 // sort and filter chips (Unwatched, Favorites, Decade), then the caller's
 // genres, collections, what is coming soon (titles yet to come out, to
-// favorite ahead of time) and decades and their favorites, from GET
+// favorite ahead of time), Stream now (what the libraries stream rather
+// than hold, by genre) and decades and their favorites, from GET
 // /library/landing. A tile opens the grid: /movies and /series with
 // ?genre=, ?decade=, ?unwatched=true and ?sort= (vod.html, series.html
 // "Browse All"), infinite scroll by cursor. Under All, a filter shows the
@@ -568,7 +569,8 @@ export function LibraryLanding({ query, client = api }: { query: URLSearchParams
     !data.decades?.length &&
     !data.collections?.length &&
     !data.favorites_count &&
-    !data.coming_soon?.items.length
+    !data.coming_soon?.items.length &&
+    !data.stream_now?.length
   )
     body = (
       <div class="text-center text-gray-400 py-12 px-4">
@@ -590,6 +592,9 @@ export function LibraryLanding({ query, client = api }: { query: URLSearchParams
         {data?.coming_soon && (
           <PosterShelf id="library-coming-soon" title={data.coming_soon.title || 'Coming soon'} items={data.coming_soon.items} badges />
         )}
+        {data?.stream_now?.map((row) => (
+          <PosterShelf key={row.id} id={'library-' + row.id.replace(/_/g, '-')} title={row.title} items={row.items} />
+        ))}
         <DecadeTiles decades={data?.decades ?? []} kind={kind} />
         <FavoritesLink n={data?.favorites_count ?? 0} show={show} kind={kind} />
       </>

@@ -96,8 +96,8 @@ describe('RecordControls', () => {
     expect(screen.queryByRole('button', { name: 'Record' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Cancel recording' }));
     await waitFor(() => expect(changes).toHaveLength(1));
-    expect(f.calls[0]!.method).toBe('DELETE');
-    expect(f.calls[0]!.url).toContain('/recordings/r9');
+    const del = f.calls.find((c) => c.method === 'DELETE');
+    expect(del?.url).toContain('/recordings/r9');
     expect(changes[0]).toEqual({ kind: 'airing', channel: 'ch1', start: PROG.start, mark: null });
   });
 
@@ -105,7 +105,7 @@ describe('RecordControls', () => {
     const { f, changes } = setup({ mark: { state: 'series', series: 's1' } });
     fireEvent.click(screen.getByRole('button', { name: 'Stop series' }));
     await waitFor(() => expect(changes).toHaveLength(1));
-    expect(f.calls[0]!.url).toContain('/recording-series/s1');
+    expect(f.calls.find((c) => c.method === 'DELETE')?.url).toContain('/recording-series/s1');
     expect(changes[0]).toEqual({ kind: 'series', channel: 'ch1', title: 'Evening News', id: null });
   });
 });

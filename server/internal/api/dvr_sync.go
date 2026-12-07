@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 	"time"
 
@@ -46,6 +45,9 @@ type dvrState struct {
 	mu   sync.Mutex
 	last time.Time
 	wake chan struct{}
+	// problems are the series rules Reeltinee's recorder couldn't follow
+	// at the last sync, by ID: seriesChannel's problem, logged once.
+	problems map[string]string
 }
 
 // poke has the DVR loop sync and sweep now.
@@ -149,14 +151,16 @@ func (s *Service) syncRecorder(ctx context.Context, set DVRSettings, l *loaded, 
 	}
 	bySeries := map[seriesKey]seriesRow{}
 	for _, x := range series {
-		bySeries[seriesKey{l.id, strings.ToLower(x.EPGID), x.Title}] = x
+		bySeries[seriesKey{l.id, x.ChannelItem, x.Title}] = x
 	}
 	seen := map[string]bool{}
 	for _, u := range ups {
 		seen[u.ID] = true
 		x, ok := byUp[u.ID]
 		if !ok {
-			sr, ok := bySeries[seriesKey{l.id, strings.ToLower(u.EPGID), u.Title}]
+			// By channel, not by the airing's guide ID: Dispatcharr's
+			// guide ID for it needn't be the source's (see seriesKey).
+			sr, ok := bySeries[seriesKey{l.id, u.ChannelID, u.Title}]
 			if !ok || u.ChannelID == "" || u.Title == "" {
 				// Not Reeltinee's: made in the recorder's own UI.
 				continue

@@ -19,7 +19,7 @@ func TestPreferences(t *testing.T) {
 		return decode[Preferences](t, w)
 	}
 	def := Preferences{Subtitles: "off", AutoplayNext: true, SkipSeconds: 10, FavoritesFirst: true,
-		HiddenChannels: []string{}, StartPage: "home", NewPlayer: true}
+		HiddenChannels: []string{}, StartPage: "home", NewPlayer: true, HomeRows: resolveHomeRows(nil)}
 
 	expect(t, e.do("GET", path, "", nil), http.StatusUnauthorized, "unauthenticated")
 	expect(t, e.do("PATCH", path, "", map[string]any{"clock": "24"}), http.StatusUnauthorized, "unauthenticated")
@@ -32,7 +32,7 @@ func TestPreferences(t *testing.T) {
 	}
 	if want := `{"audio_language":"","subtitles":"off","subtitle_language":"","autoplay_next":true,"skip_seconds":10,` +
 		`"max_height":0,"data_saver":false,"favorites_first":true,"hidden_channels":[],"guide_category":"","clock":"",` +
-		`"start_page":"home","new_player":true}`; strings.TrimSpace(w.Body.String()) != want {
+		`"start_page":"home","new_player":true,"home_rows":` + defaultHomeRowsJSON + `}`; strings.TrimSpace(w.Body.String()) != want {
 		t.Errorf("defaults as JSON:\n%s\nwant\n%s", w.Body, want)
 	}
 

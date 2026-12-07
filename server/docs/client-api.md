@@ -117,7 +117,8 @@ object with each play request.
 | POST | /api/v1/auth/refresh | 0.1.0 | Rotate tokens (no token) |
 | POST | /api/v1/auth/logout | 0.1.0 | Sign out |
 | GET | /api/v1/home | 0.1.0 | Home rows |
-| GET | /api/v1/me/preferences | 0.13.0 | Guide preferences |
+| GET | /api/v1/me | 1.11.0 | `kids: true` means a kids profile: hide the admin pages, recording, Keep and problem reports (the server refuses them anyway) |
+| GET | /api/v1/me/preferences | 0.13.0 | Guide preferences; `home_rows` (1.11.0) is the Home rows in the person's order, each `{id, hidden}` |
 | GET | /api/v1/categories | 0.1.0 | Channel categories (`?kind=channel`) |
 | GET | /api/v1/guide | 0.2.0 | Guide pages |
 | GET | /api/v1/channels/{ref}/now | 0.2.0 | Now and next on a channel |
@@ -140,6 +141,7 @@ object with each play request.
 | POST | /api/v1/playback/{id}/progress | 0.1.0 | Report position |
 | POST | /api/v1/playback/{id}/seek | 0.1.0 | Seek through the server |
 | DELETE | /api/v1/playback/{id} | 0.1.0 | Stop |
+| GET | /api/v1/playback/{id}/trickplay/{name} | 1.11.0 | A preview thumbnail sheet (`{n}.jpg`) of the ticket's `trickplay` (Jellyfin) |
 | GET | /api/v1/playback/{id}/{name} | 0.1.0 | The ticket's stream (the ticket's `url` and `raw_url`; `raw_url` since 0.8.0) |
 | GET | /api/v1/images/{ref} | 0.1.0 | Artwork, by the paths the server returns |
 | GET | /api/v1/dvr | 0.19.0 | Whether recording is offered |

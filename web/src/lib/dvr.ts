@@ -1,7 +1,7 @@
 // The DVR's marks in the guide and its words: what a program's record
 // button does, what a recording's state and remaining time read as.
 
-import type { Programme, ProgrammeRecording, Recording } from '../api/types';
+import type { Programme, ProgrammeRecording, Recording, RecordingSeries } from '../api/types';
 
 /**
  * Changes made on this page since the guide was loaded, so a mark shows at
@@ -87,4 +87,14 @@ export function expiresLabel(expiresAt: string | null, now: number): string {
   const hours = Math.round(left / (60 * 60_000));
   if (hours < 48) return `Deletes in ${hours} hours`;
   return `Deletes in ${Math.round(hours / 24)} days`;
+}
+
+type DVRPermission = Pick<Recording | RecordingSeries, 'mine' | 'owner' | 'can_delete'>;
+
+export function scheduledBy(entry?: DVRPermission): string {
+  return entry && !entry.mine && entry.owner ? `Scheduled by ${entry.owner.username}` : '';
+}
+
+export function sharedDVRConfirmation(entry: DVRPermission, action: 'Cancel' | 'Delete'): string {
+  return entry.mine ? '' : `${entry.owner?.username ?? 'Another member'} scheduled this. ${action} it for everyone?`;
 }

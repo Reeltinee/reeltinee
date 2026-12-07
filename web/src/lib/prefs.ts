@@ -15,6 +15,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { getPreferences, patchPreferences } from '../api/account';
 import { api, type Client, errorMessage } from '../api/client';
 import type { Preferences, PreferencesPatch } from '../api/types';
+import { DEFAULT_HOME_ROWS, readHomeRows } from './homeRows';
 import { newPlayerWanted, setNewPlayerWanted } from './webgpu';
 
 export const DEFAULTS: Preferences = {
@@ -30,6 +31,7 @@ export const DEFAULTS: Preferences = {
   clock: '',
   start_page: 'home',
   new_player: true,
+  home_rows: DEFAULT_HOME_ROWS,
 };
 
 export const HEIGHTS = [1080, 720, 480];
@@ -119,6 +121,7 @@ export function readPrefs(v: unknown): Preferences {
     clock: oneOf(o.clock, ['', '12', '24'] as const, DEFAULTS.clock),
     start_page: oneOf(o.start_page, ['home', 'guide', 'movies', 'series'] as const, DEFAULTS.start_page),
     new_player: bool(o.new_player, DEFAULTS.new_player),
+    home_rows: readHomeRows(o.home_rows),
   };
 }
 

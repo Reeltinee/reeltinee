@@ -167,7 +167,7 @@ import {
 import type { CatchupRequest, DeviceProfile, MediaVersion, ProfileName, RawLimit, Segment, SubtitleTrack, Ticket } from '../api/types';
 import { browserProfile, measureProfile, rawDecodeLimit } from './deviceProfile';
 import { heightRawLimit, lowDataHeight, lowDataProfile, lowDataRawLimit } from './lowData';
-import { cueText, parseVtt, parseVttFrom, pictureCue, type Cue, type PictureCue } from './vtt';
+import { cueText, parseVtt, parseVttFrom, pictureCue, shiftCue, type Cue, type PictureCue } from './vtt';
 import { classifyPixels, judgePicture, PICTURE_CHECK_INTERVAL_MS, type PictureSample } from './pictureCheck';
 import { newPlayerPaused, newPlayerStarted, newPlayerStartFailed, type Engine, type EnginePlayer, type EngineStatus } from './webgpu';
 import { PlayHealth, type PlayEnd } from './playHealth';
@@ -252,6 +252,7 @@ export interface ControllerOptions {
   /** Loads hls.js; null if it can't be used. */
   loadHls?: () => Promise<HlsClass | null>;
   onChange?: (s: PlayerState) => void;
+  onRecordingInProgress?: () => void;
   /** How often progress is reported, playing or paused. */
   progressEveryMs?: number;
   /** How long an HLS stream may stay paused before it is let go of. */
@@ -275,6 +276,8 @@ export interface ControllerOptions {
   lowData?: boolean | (() => boolean);
   /** How often a shown WebVTT subtitle is read again for new cues. */
   subtitleRefreshMs?: number;
+  /** The subtitle timing to start with, in seconds (see setSubtitleOffset); 0 if unset. */
+  subtitleOffset?: number;
   /** Logs state changes and media events to the console; ?debug=player or localStorage reeltinee.debug. */
   debug?: boolean;
   /** The new player; never used without. */
@@ -326,6 +329,8 @@ export const FILE_TICK_MS = 250;
 
 /** How far past what a subtitle read has reached a seek may go before it reads from there instead. */
 const SUBTITLE_AHEAD_MS = 10_000;
+/** How long after the last change of subtitle timing the new player's subtitle file is read again. */
+const SUBTITLE_OFFSET_REREAD_MS = 300;
 // The longest a ticket waits for the engine to say what audio it decodes past the
 // server's table (rawAudio): the host bounds its probe at 2 s, and a build that
 // doesn't must not hold up the start. Past it the ticket asks with none.
@@ -617,6 +622,14 @@ export class PlaybackController {
   private subFrom = 0;
   private subReached = 0;
   private subDone = false;
+  /** Seconds the subtitle shows later than its file says (negative: earlier); per playback, set by setSubtitleOffset. */
+  private subOffset = 0;
+  /** The cues of the WebVTT track in a TextTrack, as the file says, so a change of offset can place them again. */
+  private textCues: Cue[] = [];
+  private shownText: TextTrack | null = null;
+  private subOffsetTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The language of a subtitle just downloaded, to show its file from the next ticket (restartWithSubtitles). */
+  private newSubtitleIn: string | undefined;
   /** The tickets ended (DELETEd, or ended by the server): none is ended twice. */
   private readonly endedTickets = new Set<string>();
   /** Whether a ticket has been asked for yet: the first counts toward the item's retries. */
@@ -646,6 +659,7 @@ export class PlaybackController {
     this.lastMs = opts.startMs;
     this.audio = opts.audio;
     this.subtitle = opts.subtitle ?? null;
+    this.subOffset = opts.subtitleOffset ?? 0;
     this.version = opts.version;
     this.maxHeight = opts.maxHeight;
     this.versionPicked = opts.version !== undefined && !!opts.versionPicked;
@@ -779,7 +793,10 @@ export class PlaybackController {
         this.client,
       );
     } catch (e) {
-      if (!this.stopped) this.fail(startError(e), !(e instanceof ApiError && e.code === 'busy'));
+      if (this.stopped) return;
+      if (e instanceof ApiError && e.status === 409 && e.code === 'recording_in_progress' && this.opts.onRecordingInProgress) {
+        this.opts.onRecordingInProgress();
+      } else this.fail(startError(e), !(e instanceof ApiError && e.code === 'busy'));
       return;
     }
     // Where this copy starts: startMs, or that scaled to its length.
@@ -811,6 +828,16 @@ export class PlaybackController {
         this.notify(CONVERT_FALLBACK);
       }
       this.audio = t.tracks.audio.find((a) => a.selected)?.index ?? this.audio;
+    }
+    if (this.newSubtitleIn) {
+      // A subtitle was just downloaded: the newest of the media server's own files in its language, which has the largest index.
+      const language = this.newSubtitleIn;
+      this.newSubtitleIn = undefined;
+      const fresh = t.tracks.subtitles.filter((x) => x.external && x.language === language).sort((x, y) => y.index - x.index)[0];
+      if (fresh) {
+        this.subtitle = fresh.index;
+        this.set({ subtitle: fresh.index });
+      }
     }
     const sub = t.tracks.subtitles.find((x) => x.selected);
     if (this.subtitle === null && sub && this.subtitleLanguage) {
@@ -1573,7 +1600,8 @@ export class PlaybackController {
     if (this.captionsChosen()) {
       text = this.engineCaptions;
     } else if (this.engineFile) {
-      const at = this.positionMs() / 1000;
+      // A cue is in the file's time; the offset moves it later.
+      const at = this.positionMs() / 1000 - this.subOffset;
       const now = this.cues.filter((c) => c.start <= at && at < c.end);
       text = now
         .filter((c) => !c.picture)
@@ -1598,7 +1626,8 @@ export class PlaybackController {
     const ac = new AbortController();
     this.subAbort = ac;
     const gen = this.subGen;
-    const from = Math.max(0, Math.floor(fromMs));
+    // With the subtitle shown later, the cues for now are earlier in the file.
+    const from = Math.max(0, Math.floor(fromMs - Math.max(0, this.subOffset) * 1000));
     this.subFrom = this.subReached = from;
     this.subDone = false;
     // Each read parses only what is new: a picture subtitle's cues add up to megabytes.
@@ -1970,7 +1999,8 @@ export class PlaybackController {
       this.fileSeek = { ms: target, until: Date.now() + 3000 };
       this.lastMs = target;
       const s = this.shownTrack();
-      if (s && (target < this.subFrom || (!this.subDone && target > this.subReached + SUBTITLE_AHEAD_MS))) {
+      const inFile = target - this.subOffset * 1000;
+      if (s && (inFile < this.subFrom || (!this.subDone && inFile > this.subReached + SUBTITLE_AHEAD_MS))) {
         this.readFileSubtitle(s, target);
       }
       this.fileTick();
@@ -2166,6 +2196,23 @@ export class PlaybackController {
     void this.retry();
   }
 
+  /**
+   * Plays again from the current position with the item's subtitles as the
+   * server lists them now, showing the newest of the media server's own
+   * subtitle files in language: for a subtitle just downloaded to it, which
+   * an open ticket's tracks (fixed when it was made) don't include.
+   */
+  restartWithSubtitles(language: string) {
+    const t = this.s.ticket;
+    if (t && !t.live) this.releaseTracks(t);
+    this.subtitle = null;
+    this.set({ subtitle: null });
+    this.subtitleLanguage = language;
+    this.newSubtitleIn = language;
+    if (!t || (this.s.phase !== 'ready' && this.s.phase !== 'seeking')) return;
+    void this.retry();
+  }
+
   /** What the viewer has chosen, to keep for the item. */
   choice(): {
     audio?: number;
@@ -2219,6 +2266,8 @@ export class PlaybackController {
     for (const x of Array.from(v.textTracks ?? [])) if (x !== tt) x.mode = 'disabled';
     tt.mode = 'showing';
     const track = tt;
+    this.shownText = tt;
+    this.textCues = [];
     const url = s.url!;
     const gen = this.subGen;
     const seen = new Set<string>();
@@ -2235,12 +2284,61 @@ export class PlaybackController {
           const key = `${c.start}|${c.end}|${c.text}`;
           if (seen.has(key)) continue;
           seen.add(key);
-          track.addCue(new VTTCue(c.start, c.end, c.text));
+          this.textCues.push(c);
+          this.addTextCue(track, c);
         }
       }
       this.subTimer = setTimeout(() => void load(), this.opts.subtitleRefreshMs ?? 10_000);
     };
     void load();
+  }
+
+  /** Adds cue c to a TextTrack, moved by the subtitle offset; a cue moved before the start is left out. */
+  private addTextCue(track: TextTrack, c: Cue) {
+    const moved = shiftCue(c, this.subOffset);
+    if (moved) track.addCue(new VTTCue(moved.start, moved.end, moved.text));
+  }
+
+  /** The subtitle timing now, in seconds. */
+  subtitleOffset(): number {
+    return this.subOffset;
+  }
+
+  /**
+   * Whether the subtitle showing can be moved in time: a WebVTT track, or a
+   * picture track the new player draws. Burned-in subtitles are part of the
+   * picture and closed captions are the video's own, so neither can.
+   */
+  canOffsetSubtitle(): boolean {
+    return this.shownTrack() !== null;
+  }
+
+  /**
+   * Shows the subtitle seconds later than its file says (negative: earlier),
+   * for this playback only. A TextTrack's cues are placed again; the new
+   * player's cues are moved as it draws them, and the file is read again
+   * from where the moved cues begin.
+   */
+  setSubtitleOffset(seconds: number) {
+    if (!Number.isFinite(seconds) || seconds === this.subOffset) return;
+    this.subOffset = seconds;
+    const tt = this.shownText;
+    if (tt) {
+      for (const c of Array.from(tt.cues ?? [])) tt.removeCue(c);
+      for (const c of this.textCues) this.addTextCue(tt, c);
+      return;
+    }
+    if (!this.engineFile) return;
+    this.engineTick();
+    const s = this.shownTrack();
+    if (!s) return;
+    // Cues from before now, which the offset brings into view, may not have been read: read again once the presses stop.
+    if (this.subOffsetTimer) clearTimeout(this.subOffsetTimer);
+    this.subOffsetTimer = setTimeout(() => {
+      this.subOffsetTimer = null;
+      const again = this.shownTrack();
+      if (again) this.readFileSubtitle(again, this.positionMs());
+    }, SUBTITLE_OFFSET_REREAD_MS);
   }
 
   /**
@@ -2266,6 +2364,10 @@ export class PlaybackController {
     this.subTimer = null;
     this.subAbort?.abort();
     this.subAbort = null;
+    if (this.subOffsetTimer) clearTimeout(this.subOffsetTimer);
+    this.subOffsetTimer = null;
+    this.shownText = null;
+    this.textCues = [];
     this.cues = [];
     this.cueKeys.clear();
     if (this.s.subtitleText || this.s.subtitlePicture) this.set({ subtitleText: '', subtitlePicture: null });

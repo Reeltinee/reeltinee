@@ -240,6 +240,7 @@ func run() error {
 	sched.Targets = lib.Targets
 	authn.OnAccountsApplied(lib.AccountsApplied)
 	authn.OnOIDCSignIn(lib.BindLinkedAccounts)
+	authn.OnRestricted(lib.Restricted)
 	var background sync.WaitGroup
 	background.Go(func() {
 		if err := sched.Run(ctx); err != nil {
@@ -258,6 +259,9 @@ func run() error {
 	background.Go(func() { lib.RunDVR(ctx) })
 	// Reeltinee's own recorder, with REELTINEE_DVR_STORAGE (api/dvr_native.go).
 	background.Go(func() { lib.RunRecorder(ctx) })
+	// Fetches the guides added by URL and matches channels to them
+	// (api/lineupguide.go).
+	background.Go(func() { lib.RunGuides(ctx) })
 	backgroundDone := make(chan struct{})
 	go func() {
 		background.Wait()

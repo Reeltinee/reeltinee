@@ -40,6 +40,7 @@ type Keeper = seerr.Client
 
 // registerKeep adds the keep routes.
 func (s *Service) registerKeep(user func(string, http.HandlerFunc)) {
+	user("POST /api/v1/items/{ref}/issue", limited(s.keeps, s.reportIssue))
 	user("GET /api/v1/items/{ref}/keep", s.keepHandler(false))
 	user("POST /api/v1/items/{ref}/keep", limited(s.keeps, s.keepHandler(true)))
 	// The same by TMDB ID, for a title Reeltinee may not list (a delegate's
@@ -65,6 +66,12 @@ func (s *Service) keepTMDBHandler(ask bool) http.HandlerFunc {
 			notFound(w)
 			return
 		}
+		if a, ok := s.access(w, r); !ok {
+			return
+		} else if a.restricted() {
+			notFound(w)
+			return
+		}
 		raw := r.PathValue("tmdb")
 		tmdb, err := strconv.Atoi(raw)
 		if err != nil || tmdb <= 0 || len(raw) > 10 || strconv.Itoa(tmdb) != raw {
@@ -86,11 +93,21 @@ type Keep struct {
 }
 
 // keepTitle is what an item is at Seerr; ok is false for one that can't
-// be kept: Keep is off, the item is from a library, isn't a film or a
-// series, or has no TMDB ID.
+// be kept: Keep is off, the item is a library's own file (a stream a
+// library relays, such as a STRM file of the Discover catalog, can be
+// kept: the index says which), isn't a film or a series, or has no TMDB
+// ID.
 func (s *Service) keepTitle(ctx context.Context, a *access, v visible, ref source.Ref, kind source.ItemKind, ids source.ProviderIDs) (seerr.Kind, int, bool) {
-	if s.seerr == nil || source.IsLibrary(v.src) {
+	// A kids profile asks for nothing: a request is a title nobody has
+	// rated for them yet.
+	if s.seerr == nil || a.restricted() {
 		return "", 0, false
+	}
+	if source.IsLibrary(v.src) {
+		e, err := s.cat.Get(ctx, a.catalog, catalogKey(v, ref))
+		if err != nil || !e.Remote {
+			return "", 0, false
+		}
 	}
 	if kind == "" || len(ids) == 0 {
 		// The index's, else the source's detail (a title the index
@@ -109,6 +126,10 @@ func (s *Service) keepTitle(ctx context.Context, a *access, v visible, ref sourc
 			return "", 0, false
 		}
 	}
+	return seerrTitle(kind, ids)
+}
+
+func seerrTitle(kind source.ItemKind, ids source.ProviderIDs) (seerr.Kind, int, bool) {
 	var k seerr.Kind
 	switch kind {
 	case source.KindMovie:

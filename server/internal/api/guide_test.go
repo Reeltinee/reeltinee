@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -309,6 +310,68 @@ func TestChannelNumberQuery(t *testing.T) {
 	for _, q := range []string{"", "0", "1e3", "inf", ".5", "5.", "1.2.3", "-1", "0x10", "12 ab", "1234567890123"} {
 		if _, ok := channelNumber(q); ok {
 			t.Errorf("%q read as a number", q)
+		}
+	}
+}
+
+// A search's limit is shared by its kinds: a full page says nothing of
+// which kinds have more, so More names only those that do. Searching "a"
+// showed Movies (15+) though all 15 were shown, and Show more found none.
+func TestSearchMoreByKind(t *testing.T) {
+	e := newEnv(t)
+	_, root := e.user("root", true)
+	e.source(root, "fakeguide", "Mixed", map[string]any{"url": "http://192.0.2.1"})
+	items := []source.Item{}
+	for i := 1; i <= 3; i++ {
+		items = append(items, source.Item{ID: fmt.Sprintf("m%d", i), Kind: source.KindMovie, Title: fmt.Sprintf("Alpha A %d", i)})
+	}
+	for i := 1; i <= 20; i++ {
+		items = append(items,
+			source.Item{ID: fmt.Sprintf("c%d", i), Kind: source.KindChannel, Title: fmt.Sprintf("Alpha C %02d", i), Number: float64(500 + i)},
+			source.Item{ID: fmt.Sprintf("s%d", i), Kind: source.KindSeries, Title: fmt.Sprintf("Alpha S %02d", i)})
+	}
+	setCatalog("Mixed", "", source.Catalog{Items: items})
+	e.index()
+	defer e.svc.guides.fetchWG.Wait()
+	search := func(query string) Items {
+		t.Helper()
+		return decode[Items](t, e.do("GET", "/api/v1/search?"+query, root, nil))
+	}
+	count := func(its []Item) map[string]int {
+		n := map[string]int{}
+		for _, it := range its {
+			n[it.Kind]++
+		}
+		return n
+	}
+
+	// The page is full: all three movies are on it, so movies have no more.
+	r := search("q=alpha&limit=10")
+	if n := count(r.Items); len(r.Items) != 10 || n["movie"] != 3 {
+		t.Fatalf("full page: %v", titles(r.Items))
+	}
+	if !slices.Equal(r.More, []string{"channel", "series"}) {
+		t.Errorf("full page: more %v, want channel and series", r.More)
+	}
+	// Every result fits: nothing has more.
+	if r := search("q=alpha&limit=50"); len(r.Items) != 43 || len(r.More) != 0 {
+		t.Errorf("all fit: %d items, more %v", len(r.Items), r.More)
+	}
+	// One kind alone: more only beyond the limit, never at exactly it.
+	for _, c := range []struct {
+		query string
+		n     int
+		more  bool
+	}{
+		{"q=alpha&kinds=movie&limit=3", 3, false},
+		{"q=alpha&kinds=movie&limit=2", 2, true},
+		{"q=alpha&kinds=channel&limit=20", 20, false},
+		{"q=alpha&kinds=channel&limit=19", 19, true},
+		{"q=alpha&kinds=series&limit=20", 20, false},
+	} {
+		r := search(c.query)
+		if len(r.Items) != c.n || (len(r.More) > 0) != c.more {
+			t.Errorf("%s: %d items, more %v", c.query, len(r.Items), r.More)
 		}
 	}
 }

@@ -522,7 +522,8 @@ func (s *Source) discoverRead(ctx context.Context, r discoverRead) ([]source.Ite
 }
 
 // catalogs reads cats at once (searched for query, unless it is empty),
-// each catalog's items at its index. It fails only when every one does.
+// each catalog's items at its index. It fails only when every one does;
+// when some do, the others' items come with source.ErrPartial.
 func (s *Source) catalogs(ctx context.Context, cats []catalogDTO, query string) ([][]source.Item, error) {
 	lists := make([][]source.Item, len(cats))
 	errs := make([]error, len(cats))
@@ -628,8 +629,18 @@ func firstNonEmpty(s ...string) string {
 // cacheTTL is how long the manifest, a catalog or a meta is kept.
 const cacheTTL = 5 * time.Minute
 
-// requestTimeout bounds each request to the addon but a stream list.
-const requestTimeout = 6 * time.Second
+// requestTimeout bounds each request to the addon but a stream list or
+// a catalog search.
+var requestTimeout = 6 * time.Second
+
+// searchTimeout bounds a catalog's search. AIOStreams' TMDB search
+// catalogs answer a cold search (a word not searched lately) only once
+// they have paged through TMDB, which took longer than requestTimeout: the
+// search came back without that catalog's films and series ("man" found 7
+// films, then 44 once warm). A search that gives up sooner (a source's
+// share of a search, sourcesearch.go) leaves the request running, so a
+// longer bound costs no member a wait.
+var searchTimeout = 18 * time.Second
 
 // streamsTimeout bounds a request for a film's or episode's streams,
 // which AIOStreams answers only once it has asked each of its own addons

@@ -10,9 +10,10 @@ import { useEffect, useState } from 'preact/hooks';
 import { api, type Client, errorMessage } from '../api/client';
 import { deleteRecording, deleteSeries, listRecordings, listSeries } from '../api/dvr';
 import type { Recording, RecordingSeries } from '../api/types';
+import { ChoiceDialog } from '../components/ChoiceDialog';
 import { useDVR } from '../components/Record';
 import { Artwork, Badge, BTN_SMALL, ErrorBox, LINK, LiveTVTabs, NAV, PageTitle, PANEL, playHref } from '../components/ui';
-import { expiresLabel, stateLabel } from '../lib/dvr';
+import { expiresLabel, scheduledBy, sharedDVRConfirmation, stateLabel } from '../lib/dvr';
 import { bytes, day } from '../lib/format';
 import { timeRange } from '../lib/guide';
 import { useClock } from '../lib/hooks';
@@ -21,10 +22,17 @@ import { Link } from '../lib/router';
 /** How often the lists are asked for again while the page is open (a recording's state moves on its own). */
 const REFRESH_MS = 60_000;
 
+// Why a series rule records nothing new now (RecordingSeries.problem).
+const SERIES_PROBLEMS: Record<NonNullable<RecordingSeries['problem']>, string> = {
+  channel_gone: 'Channel gone: nothing new is recorded until it is back',
+  no_guide: 'No guide for this channel: nothing new is recorded until it has one',
+};
+
 export function Recordings({ client = api }: { client?: Client }) {
   const dvr = useDVR(client);
   const [recs, setRecs] = useState<Recording[] | null>(null);
   const [series, setSeries] = useState<RecordingSeries[]>([]);
+  const [confirm, setConfirm] = useState<{ title: string; action: string; run: () => void }>();
   const [error, setError] = useState('');
   const [tick, setTick] = useState(0);
   const [now] = useClock(REFRESH_MS);
@@ -49,8 +57,6 @@ export function Recordings({ client = api }: { client?: Client }) {
   }, [client, tick, now]);
 
   const remove = async (r: Recording) => {
-    const upcoming = r.state === 'scheduled' || r.state === 'recording';
-    if (!upcoming && !window.confirm(`Delete the recording of ${r.title}? It can't be brought back.`)) return;
     try {
       await deleteRecording(r.id, client);
       setRecs((list) => list?.filter((x) => x.id !== r.id) ?? null);
@@ -69,6 +75,20 @@ export function Recordings({ client = api }: { client?: Client }) {
     }
   };
 
+  const askRemove = (r: Recording) => {
+    const upcoming = r.state === 'scheduled' || r.state === 'recording';
+    const action = upcoming ? 'Cancel' : 'Delete';
+    const title = sharedDVRConfirmation(r, action);
+    if (title) setConfirm({ title, action: upcoming ? 'Cancel recording' : 'Delete recording', run: () => void remove(r) });
+    else if (upcoming || window.confirm(`Delete the recording of ${r.title}? It can't be brought back.`)) void remove(r);
+  };
+
+  const askStop = (s: RecordingSeries) => {
+    const title = sharedDVRConfirmation(s, 'Cancel');
+    if (title) setConfirm({ title, action: 'Stop series', run: () => void stop(s) });
+    else void stop(s);
+  };
+
   const ahead = (recs ?? []).filter((r) => r.state === 'scheduled' || r.state === 'recording');
   ahead.sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
   const done = (recs ?? []).filter((r) => r.state !== 'scheduled' && r.state !== 'recording');
@@ -76,6 +96,18 @@ export function Recordings({ client = api }: { client?: Client }) {
 
   return (
     <div class="pb-8">
+      {confirm && (
+        <ChoiceDialog
+          title={confirm.title}
+          primary="Cancel"
+          secondary={confirm.action}
+          onPrimary={() => setConfirm(undefined)}
+          onSecondary={() => {
+            setConfirm(undefined);
+            confirm.run();
+          }}
+        />
+      )}
       <div class="flex items-center gap-3 mb-3 min-w-0">
         <PageTitle class="truncate mr-auto">Live TV</PageTitle>
         <LiveTVTabs at="recordings" />
@@ -107,7 +139,7 @@ export function Recordings({ client = api }: { client?: Client }) {
           </h2>
           <ul class="space-y-2">
             {ahead.map((r) => (
-              <RecordingRow key={r.id} r={r} now={now} onDelete={remove} />
+              <RecordingRow key={r.id} r={r} now={now} onDelete={askRemove} />
             ))}
           </ul>
         </section>
@@ -121,7 +153,7 @@ export function Recordings({ client = api }: { client?: Client }) {
           {done.length ? (
             <ul class="space-y-2">
               {done.map((r) => (
-                <RecordingRow key={r.id} r={r} now={now} onDelete={remove} />
+                <RecordingRow key={r.id} r={r} now={now} onDelete={askRemove} />
               ))}
             </ul>
           ) : (
@@ -146,14 +178,19 @@ export function Recordings({ client = api }: { client?: Client }) {
                       s.new_only ? 'New episodes' : 'Every airing',
                       s.keep_last > 0 ? `keeps the last ${s.keep_last}` : '',
                       `${s.recordings} recorded`,
-                      !s.mine && s.owner ? `by ${s.owner.username}` : '',
+                      scheduledBy(s),
                     ]
                       .filter(Boolean)
                       .join(' · ')}
                   </div>
+                  {s.problem && (
+                    <div class="text-xs text-amber-200" data-testid="series-problem">
+                      {SERIES_PROBLEMS[s.problem]}
+                    </div>
+                  )}
                 </div>
                 {s.can_delete && (
-                  <button type="button" class={BTN_SMALL} onClick={() => void stop(s)}>
+                  <button type="button" class={BTN_SMALL} onClick={() => askStop(s)}>
                     Stop series
                   </button>
                 )}
@@ -175,7 +212,7 @@ function RecordingRow({ r, now, onDelete }: { r: Recording; now: number; onDelet
     day(r.programme_start),
     timeRange(Date.parse(r.programme_start), Date.parse(r.programme_stop)),
     !upcoming && r.bytes ? bytes(r.bytes) : '',
-    !r.mine && r.owner ? `by ${r.owner.username}` : '',
+    scheduledBy(r),
     !r.shared ? 'private' : '',
   ]
     .filter(Boolean)

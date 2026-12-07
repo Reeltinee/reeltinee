@@ -18,6 +18,7 @@ import { Fragment } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { AudioTrack, MediaVersion, Quality, SubtitleTrack } from '../api/types';
 import { LOW_DATA_SETTINGS, type LowDataSetting } from '../lib/lowData';
+import { formatOffset, OFFSET_LIMIT, OFFSET_STEP, stepOffset } from '../lib/subtitleOffset';
 import { audioDetail, subtitleDetail } from '../lib/tracks';
 import { CaptionsIcon, SettingsIcon } from './Icons';
 
@@ -37,6 +38,16 @@ export interface TrackMenuProps {
   disabled?: boolean;
   onAudio: (index: number) => void;
   onSubtitle: (index: number | null) => void;
+  /**
+   * Subtitle timing (lib/subtitleOffset.ts): offered on the subtitles page
+   * while the subtitle showing can be moved in time (not a burned-in one);
+   * offset is in seconds, later when positive. There is no audio delay: the
+   * browser's player and the Reeltinee engine play the sound with the
+   * picture and neither can hold it back apart from it.
+   */
+  subtitleTiming?: { offset: number; onChange: (seconds: number) => void };
+  /** "Search for subtitles…" on the subtitles page, where the title's Jellyfin can search; opens the search panel. */
+  onSearch?: () => void;
   /**
    * Reeltinee Preferred: the tracks the account's languages pick, whether
    * each follows them now (the viewer picked no track of their own), and
@@ -114,7 +125,7 @@ export function TrackMenu(p: TrackMenuProps) {
   const versions = p.versions && p.versions.length > 1 ? [...p.versions.filter((v) => !v.streamed), ...p.versions.filter((v) => v.streamed)] : [];
   const main: Sub[] = [];
   if (p.audio.length > 1) main.push('audio');
-  if (p.subtitles.length > 0) main.push('subtitles');
+  if (p.subtitles.length > 0 || p.onSearch) main.push('subtitles');
   const more: Sub[] = [];
   if (p.quality) more.push('quality');
   if (p.lowData) more.push('savedata');
@@ -404,6 +415,17 @@ export function TrackMenu(p: TrackMenuProps) {
               })}
             </div>
           )}
+          {page === 'subtitles' && p.subtitleTiming && <SubtitleTiming timing={p.subtitleTiming} />}
+          {page === 'subtitles' && p.onSearch && (
+            <button
+              type="button"
+              role="menuitem"
+              class={ITEM + ' mt-1 border-t border-white/10'}
+              onClick={() => pick(p.onSearch!)}
+            >
+              <span>Search for subtitles…</span>
+            </button>
+          )}
           {page === 'quality' && p.quality && (
             <div role="group" aria-label="Quality">
               <button
@@ -500,6 +522,54 @@ export function TrackMenu(p: TrackMenuProps) {
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+/** The Subtitle timing row: − and + move it a step (0.1 s), Reset puts it back; the menu stays open for repeated presses. */
+function SubtitleTiming({ timing }: { timing: { offset: number; onChange: (seconds: number) => void } }) {
+  const at = formatOffset(timing.offset);
+  const step = 'w-10 h-9 shrink-0 rounded-lg bg-white/10 text-lg leading-none hover:bg-white/20 focus:bg-white/25 focus-visible:-outline-offset-2 disabled:opacity-40';
+  return (
+    <div role="group" aria-label="Subtitle timing" class="mt-1 border-t border-white/10 px-3 py-2">
+      <p class="text-xs text-gray-400">Subtitle timing</p>
+      <div class="mt-1 flex items-center gap-2">
+        <button
+          type="button"
+          role="menuitem"
+          class={step}
+          aria-label="Subtitles earlier by 0.1 seconds"
+          disabled={timing.offset <= -OFFSET_LIMIT}
+          onClick={() => timing.onChange(stepOffset(timing.offset, -1))}
+        >
+          −
+        </button>
+        <output class="min-w-16 text-center tabular-nums" aria-live="polite" aria-label="Subtitle timing">
+          {at}
+        </output>
+        <button
+          type="button"
+          role="menuitem"
+          class={step}
+          aria-label="Subtitles later by 0.1 seconds"
+          disabled={timing.offset >= OFFSET_LIMIT}
+          onClick={() => timing.onChange(stepOffset(timing.offset, 1))}
+        >
+          +
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="ml-auto px-3 h-9 rounded-lg hover:bg-white/10 focus:bg-white/15 focus-visible:-outline-offset-2 disabled:opacity-40"
+          disabled={timing.offset === 0}
+          onClick={() => timing.onChange(0)}
+        >
+          Reset
+        </button>
+      </div>
+      <p class="mt-1 text-xs leading-snug text-gray-400">
+        Moves the subtitle by {OFFSET_STEP.toFixed(1)} s a press, up to {OFFSET_LIMIT} s either way, for this video only.
+      </p>
     </div>
   );
 }

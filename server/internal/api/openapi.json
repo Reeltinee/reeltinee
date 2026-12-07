@@ -1511,7 +1511,8 @@
           "500": {
             "$ref": "#/components/responses/InternalServerError"
           }
-        }
+        },
+        "description": "Channel categories start with the admins' custom groups (across sources) and favorites lists (their channels in the list's order, under their names in the list), whose source is `{\"id\": \"lineup\"}`; their refs work as `category` in the channel list and the guide."
       }
     },
     "/api/v1/genres": {
@@ -1678,6 +1679,155 @@
           }
         },
         "description": "The next episode in the episode's season, or else the first of the next season (specials are skipped after a numbered season), with that season's number. item is absent after the last episode, for an item that isn't an episode, or when the source can't say where the episode belongs."
+      }
+    },
+    "/api/v1/items/{ref}/subtitles/search": {
+      "get": {
+        "summary": "Search subtitle providers",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "description": "Opaque film or episode ref of a Jellyfin source.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "language",
+            "in": "query",
+            "description": "ISO 639-2 or 639-3 code, such as eng.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z]{2,3}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleResults"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "Not found, or the item's source can't search for subtitles (code subtitle_search_unavailable).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          }
+        },
+        "description": "Asks the item's Jellyfin, as the caller's own Jellyfin user, to search its subtitle providers (a plugin such as OpenSubtitles) for subtitles in a language. The list is empty when Jellyfin has no subtitle provider. Only Jellyfin items: others answer 404 subtitle_search_unavailable. Detail.subtitle_search says whether to offer it. Limited to 10 searches and downloads a minute for each user."
+      }
+    },
+    "/api/v1/items/{ref}/subtitles/{id}": {
+      "post": {
+        "summary": "Download a subtitle into Jellyfin",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "description": "Opaque film or episode ref of a Jellyfin source.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "A result's id from the search.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Jellyfin downloaded the subtitle and keeps it with the item."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "Not found, or the item's source can't search for subtitles (code subtitle_search_unavailable).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          }
+        },
+        "description": "Has the item's Jellyfin download the subtitle and save it with the item, as the caller's own Jellyfin user (who needs Jellyfin's subtitle management permission). Jellyfin keeps it as an external subtitle file."
       }
     },
     "/api/v1/items/{ref}/similar": {
@@ -2679,6 +2829,71 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/playback/{id}/trickplay/{name}": {
+      "get": {
+        "summary": "Fetch a preview thumbnail sheet",
+        "tags": [
+          "Playback"
+        ],
+        "description": "One sheet of the preview thumbnails a ticket's trickplay describes, for a seek bar. The caller must own the ticket; a ticket without trickplay, another user's ticket and an index past the last sheet are 404. The sheet is fetched through the source's image guard, so it has an image type, a strong ETag and a private Cache-Control, and a request whose If-None-Match names that ETag is answered 304.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Playback session ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sheet's number from 0 to sheets - 1, then .jpg (0.jpg).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The sheet's JPEG.",
+            "content": {
+              "image/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "The sheet is the one If-None-Match names; no body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
           }
         }
       }
@@ -5804,6 +6019,66 @@
         }
       }
     },
+    "/api/v1/items/{ref}/issue": {
+      "post": {
+        "summary": "Report a problem to Seerr",
+        "description": "Reports a problem as the signed-in OIDC member. An episode is reported against its series.",
+        "x-reeltinee-build-tag": "seerr",
+        "tags": ["Library"],
+        "security": [{"bearerAuth": []}, {"cookieAuth": []}],
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "description": "Opaque movie, series, or episode ref.",
+            "required": true,
+            "schema": {"type": "string"}
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["type"],
+                "additionalProperties": false,
+                "properties": {
+                  "type": {"type": "string", "enum": ["video", "audio", "subtitles", "other"]},
+                  "message": {"type": "string", "maxLength": 500, "description": "Optional message, trimmed before validation and submission."}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Report sent.",
+            "content": {
+              "application/json": {
+                "schema": {"type": "object", "required": ["ok"], "properties": {"ok": {"const": true}}}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {
+            "description": "no_seerr_user: the caller has no OIDC identity or Seerr user.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "404": {
+            "description": "Title unavailable, or not_in_seerr when the title has no Seerr media.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "429": {"$ref": "#/components/responses/TooManyRequests"},
+          "500": {"$ref": "#/components/responses/InternalServerError"},
+          "502": {
+            "description": "seerr_unavailable: the proxy or Seerr could not complete the report.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          }
+        }
+      }
+    },
     "/api/v1/items/{ref}/keep": {
       "get": {
         "summary": "Keep in the library: state",
@@ -6564,6 +6839,2399 @@
         },
         "description": "Requests a title through Seerr as the member's own Seerr user, within their quota, and answers its state then. Delegates: server/README.md \"Delegates\"."
       }
+    },
+    "/api/v1/admin/channels": {
+      "get": {
+        "summary": "List channels with their lineup",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Every channel of every live source, hidden ones included, as its source sent it and as viewers see it, with what decided each field.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Matches name, the source's name, guide ID or number.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "description": "Source ID.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "description": "A source group ref, or a custom group ID.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "shown, hidden, no_guide, placeholder, edited, review or lost.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "number (default), name or source.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 to 500, default 100.",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "next from the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminChannelList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channels/lost": {
+      "get": {
+        "summary": "List edits whose channel vanished",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Each with channels of the same source and normalized name it could move to.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LostEditList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channels/bulk": {
+      "post": {
+        "summary": "Change many channels",
+        "tags": [
+          "Admin"
+        ],
+        "description": "refs or filter, and one of set (as PATCH), number_from, review or undo. At most 50,000 channels.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChannelBulkRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelBulkResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channels/{ref}": {
+      "get": {
+        "summary": "Get a channel's lineup",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "description": "Channel ref.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminChannel"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "patch": {
+        "summary": "Edit a channel",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Present fields set the edit; null clears a field, back to the rules and the source. A stale version is a 409.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "description": "Channel ref.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChannelEditRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminChannel"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channels/{ref}/edit": {
+      "delete": {
+        "summary": "Undo every edit of a channel",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "description": "Channel ref.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "description": "The edit's version.",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channels/{ref}/move-edit": {
+      "post": {
+        "summary": "Move a lost edit to another channel",
+        "tags": [
+          "Admin"
+        ],
+        "description": "People's favorites, view counts and list places move with it.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "description": "Channel ref.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveEditRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminChannel"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channel-rules": {
+      "get": {
+        "summary": "List channel rules",
+        "tags": [
+          "Admin"
+        ],
+        "description": "In order, each with how many channels it matches.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelRuleList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "post": {
+        "summary": "Add a channel rule",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Added last. A bad pattern is a 400 bad_pattern.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChannelRuleRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelRule"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channel-rules/order": {
+      "put": {
+        "summary": "Reorder channel rules",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrderRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelRuleList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channel-rules/preview": {
+      "post": {
+        "summary": "Preview a channel rule",
+        "tags": [
+          "Admin"
+        ],
+        "description": "What a rule, saved (id) or not, would match and how the lineup would change.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RulePreviewRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RulePreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channel-rules/{id}": {
+      "patch": {
+        "summary": "Update a channel rule",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Rule, group or list ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChannelRuleRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelRule"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a channel rule",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Rule, group or list ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "description": "The rule's version.",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channel-groups": {
+      "get": {
+        "summary": "List custom groups and favorites lists",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelGroupList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "post": {
+        "summary": "Add a custom group or favorites list",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChannelGroupRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelGroup"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channel-groups/order": {
+      "put": {
+        "summary": "Reorder custom groups or favorites lists",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "group (default) or list.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrderRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelGroupList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channel-groups/source": {
+      "get": {
+        "summary": "List source groups",
+        "tags": [
+          "Admin"
+        ],
+        "description": "With how many channels each has, how many are shown and what decides it.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "source",
+            "in": "query",
+            "description": "Source ID.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Matches the name.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceGroupList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channel-groups/{id}": {
+      "patch": {
+        "summary": "Update a custom group or favorites list",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Rule, group or list ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChannelGroupRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelGroup"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a custom group or favorites list",
+        "tags": [
+          "Admin"
+        ],
+        "description": "A group's channels go back to the rules and the source.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Rule, group or list ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "description": "The group's version.",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channel-groups/{id}/channels": {
+      "get": {
+        "summary": "List a favorites list's channels",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Rule, group or list ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListChannels"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "put": {
+        "summary": "Set a favorites list's channels",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Every channel, in order, each with an optional name of its own in the list.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Rule, group or list ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ListChannelsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListChannels"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channel-defaults/{source}": {
+      "get": {
+        "summary": "Get a source's lineup defaults",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "source",
+            "in": "path",
+            "description": "Source ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelDefaults"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "put": {
+        "summary": "Set a source's lineup defaults",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "source",
+            "in": "path",
+            "description": "Source ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChannelDefaults"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelDefaults"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channel-names": {
+      "get": {
+        "summary": "Get the channel-name editor",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Its entries, a starter list and a sample of names it changes.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NameStripsView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "put": {
+        "summary": "Set the channel-name editor",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Replaces every entry, in order.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NameStripList"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NameStripsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/settings/guide": {
+      "get": {
+        "summary": "Get the guide settings",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuideSettings"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "put": {
+        "summary": "Set the guide settings",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GuideSettings"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuideSettings"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/guide-sources": {
+      "get": {
+        "summary": "List guides",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Each source's own guide and the XMLTV guides added by URL, in priority order, with how their last reads went. URLs come back with credentials hidden.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuideSourceList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "post": {
+        "summary": "Add an XMLTV guide by URL",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Added last; fetched in the background. A private address needs an allow_hosts entry.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GuideSourceRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuideSource"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/guide-sources/order": {
+      "put": {
+        "summary": "Reorder guides",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Every guide's ID once, the first tried first when matching.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrderRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuideSourceList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/guide-sources/{id}": {
+      "patch": {
+        "summary": "Update a guide",
+        "tags": [
+          "Admin"
+        ],
+        "description": "A source's own guide takes name, refresh_min, offset_min and enabled only. The redacted URL sent back unchanged keeps the stored one.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Guide ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GuideSourceRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuideSource"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a guide added by URL",
+        "tags": [
+          "Admin"
+        ],
+        "description": "A source's own guide is a 409 own_guide: turn it off instead.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Guide ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "description": "The guide's version.",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/guide-sources/{id}/refresh": {
+      "post": {
+        "summary": "Read a guide again now",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Guide ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Started."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/guide-sources/{id}/runs": {
+      "get": {
+        "summary": "List a guide's recent reads",
+        "tags": [
+          "Admin"
+        ],
+        "description": "The last 20, newest first.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Guide ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuideRunList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/guide-sources/{id}/channels": {
+      "get": {
+        "summary": "List a guide's channels",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Guide ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Matches the ID or a name.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 to 500, default 100.",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuideSourceChannelList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channels/{ref}/guide-candidates": {
+      "get": {
+        "summary": "List guide channels a channel could use",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Same guide ID, same name, same number or a similar name, best first; q searches every guide.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "description": "Channel ref.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Matches a guide channel's ID or names.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuideCandidates"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/guide/suggestions": {
+      "get": {
+        "summary": "List suggested guide matches",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Similar-name matches waiting for an admin, best first.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuideSuggestionList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/guide/suggestions/accept": {
+      "post": {
+        "summary": "Accept suggested guide matches",
+        "tags": [
+          "Admin"
+        ],
+        "description": "refs, or every suggestion at or above min_score. Each becomes a manual mapping.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcceptSuggestionsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelBulkResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/guide/health": {
+      "get": {
+        "summary": "Get the guide's health",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Counts of channels by guide coverage, things that need a look, and every guide's state.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuideHealth"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/program-fixes": {
+      "get": {
+        "summary": "List program fixes",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Find-and-replace fixes on program titles and descriptions, in order, with a sample of titles they change.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProgramFixes"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "put": {
+        "summary": "Set program fixes",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Replaces every fix, in order. A bad pattern is a 400 bad_pattern.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProgramFixes"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProgramFixes"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channels/duplicates": {
+      "get": {
+        "summary": "List duplicate channels",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Channels with the same name as viewers see it, across sources, each with its backups.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DuplicateList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channels/duplicates/merge": {
+      "post": {
+        "summary": "Merge duplicate channels",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Keeps one channel shown, hides the others and makes them its backups, in order.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MergeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelBulkResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/channels/{ref}/backups": {
+      "put": {
+        "summary": "Set a channel's backups",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Up to 5 other channels, in order. When the channel can't be played (no stream, unreadable, or no free tuner), playback tries them in turn, hidden or not.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "description": "Channel ref.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminChannel"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -6799,6 +9467,10 @@
           "owned": {
             "type": "boolean",
             "description": "In search and in More like this (GET /api/v1/items/{ref}/similar), on every item: true for one from a media library the server holds (Jellyfin, Emby, Plex), false for one only streamed or from IPTV (Xtream, M3U, AIOStreams), so a client can tell YOURS from STREAM. Left out elsewhere."
+          },
+          "streams": {
+            "type": "boolean",
+            "description": "A film a media library relays from elsewhere rather than holds (a STRM file, such as the Discover catalog's): it plays from a stream that may take a few seconds to start, and Keep in the library asks for a copy (Detail.keep)."
           }
         }
       },
@@ -6861,6 +9533,14 @@
               "keep": {
                 "type": "boolean",
                 "description": "The title plays from a stream and the caller may ask for it to be kept in the library: GET and POST /api/v1/items/{ref}/keep."
+              },
+              "report_issue": {
+                "type": "boolean",
+                "description": "Seerr is configured and the OIDC caller may report a problem with this title through POST /api/v1/items/{ref}/issue."
+              },
+              "subtitle_search": {
+                "type": "boolean",
+                "description": "The item is a film or episode of a Jellyfin source, so the caller can search for subtitles and download one: GET /api/v1/items/{ref}/subtitles/search and POST /api/v1/items/{ref}/subtitles/{id}."
               }
             }
           }
@@ -6896,6 +9576,52 @@
             "items": {
               "$ref": "#/components/schemas/Item"
             }
+          }
+        }
+      },
+      "SubtitleResults": {
+        "type": "object",
+        "description": "GET /items/{ref}/subtitles/search: what Jellyfin's subtitle providers offer. Empty when Jellyfin has no subtitle provider.",
+        "required": [
+          "subtitles"
+        ],
+        "properties": {
+          "subtitles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubtitleResult"
+            }
+          }
+        }
+      },
+      "SubtitleResult": {
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "For POST /items/{ref}/subtitles/{id}."
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "format": {
+            "type": "string",
+            "description": "The subtitle's file format, such as srt."
+          },
+          "downloads": {
+            "type": "integer",
+            "description": "How often the provider says it was downloaded."
+          },
+          "hash_match": {
+            "type": "boolean",
+            "description": "The provider matched this video file's hash."
           }
         }
       },
@@ -7037,6 +9763,10 @@
           },
           "recording": {
             "$ref": "#/components/schemas/ProgrammeRecording"
+          },
+          "placeholder": {
+            "type": "boolean",
+            "description": "An admin's stand-in block for a channel with no guide; it can't be recorded or played back."
           }
         }
       },
@@ -7496,6 +10226,10 @@
           "selected": {
             "type": "boolean",
             "description": "The track this ticket was started with."
+          },
+          "external": {
+            "type": "boolean",
+            "description": "A subtitle file the media server keeps beside the video (a downloaded one, say), not a stream in it. Jellyfin sources only. Always webvtt with a url, on any ticket, read by Reeltinee from the source as the caller; its indexes are the server's own and larger than the file's streams'. Chosen with subtitle or subtitle_language like any track (a track in the file in the language comes first)."
           }
         }
       },
@@ -7607,6 +10341,10 @@
             },
             "description": "The stretches of the item a player can offer to skip, in order, in item positions (the player's time 0 is start_offset_ms). Absent when the source knows none (only Jellyfin 10.10+ media segments and Emby's chapter markers say)."
           },
+          "trickplay": {
+            "$ref": "#/components/schemas/Trickplay",
+            "description": "The preview thumbnails of the version playing, for a seek bar to show on hover. Absent when the source has none (only Jellyfin 10.9+ makes them), and on a streamed copy or a channel."
+          },
           "raw_url": {
             "type": "string",
             "description": "On a channel's ticket asked for with raw: a signed live HLS playlist of the channel's MPEG-TS as the source sends it (copied, 1-second segments, the last two minutes). Absent when the server couldn't start it; play url instead. On a movie or episode played from its file for raw: url itself, the original file, read with Range."
@@ -7614,6 +10352,42 @@
           "probe_url": {
             "type": "string",
             "description": "With raw_url: a signed URL answering ffprobe's JSON about the raw ingest's third newest segment, or about the file of a movie or episode (without format.filename); add kind=streams (format and streams) or kind=frame (the first video frame)."
+          }
+        }
+      },
+      "Trickplay": {
+        "type": "object",
+        "description": "Preview thumbnails: count of them, width by height pixels each, one every interval_ms from the start of the item (the player's time 0 is start_offset_ms into it), on sheets sheets of tile_width across and tile_height down, in order. The thumbnail for item time t is number floor(t / interval_ms); sheet floor(n / (tile_width * tile_height)) holds it, at column n mod tile_width and row floor(n / tile_width) mod tile_height. GET /api/v1/playback/{id}/trickplay/{n}.jpg is a sheet.",
+        "required": [
+          "width",
+          "height",
+          "tile_width",
+          "tile_height",
+          "count",
+          "interval_ms",
+          "sheets"
+        ],
+        "properties": {
+          "width": {
+            "type": "integer"
+          },
+          "height": {
+            "type": "integer"
+          },
+          "tile_width": {
+            "type": "integer"
+          },
+          "tile_height": {
+            "type": "integer"
+          },
+          "count": {
+            "type": "integer"
+          },
+          "interval_ms": {
+            "type": "integer"
+          },
+          "sheets": {
+            "type": "integer"
           }
         }
       },
@@ -8175,6 +10949,35 @@
               "type": "string"
             },
             "description": "Source kinds, best first."
+          },
+          "kids": {
+            "$ref": "#/components/schemas/KidsPolicy"
+          }
+        }
+      },
+      "KidsPolicy": {
+        "type": "object",
+        "description": "Makes members a kids profile, enforced by the server on every list, search, detail, row, playback ticket, recording and guide. A user in several groups that set it gets the strictest: the lowest max_age, allow_unrated only if every one allows it, the categories every one lists. A user in no group that sets it gets the default policy's. Admins are never restricted.",
+        "required": [
+          "max_age"
+        ],
+        "properties": {
+          "max_age": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18,
+            "description": "The highest age rating allowed: films and series rated for older are hidden. 0 allows only titles for all ages."
+          },
+          "allow_unrated": {
+            "type": "boolean",
+            "description": "Whether films and series with no rating, or one the server can't read, are allowed. Default false."
+          },
+          "live_categories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names of the channel categories live TV is limited to, compared without regard to case; none, or [], allows no live TV."
           }
         }
       },
@@ -8562,6 +11365,10 @@
             "items": {
               "type": "string"
             }
+          },
+          "kids": {
+            "type": "boolean",
+            "description": "True for a user with a kids profile (see KidsPolicy); absent otherwise. The server enforces the profile itself; this is for apps to leave out what it forbids: the admin pages, scheduling a recording, requests and problem reports."
           },
           "has_password": {
             "type": "boolean",
@@ -10081,6 +12888,14 @@
           "created_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "problem": {
+            "type": "string",
+            "enum": [
+              "channel_gone",
+              "no_guide"
+            ],
+            "description": "Set when the rule records nothing new now: its source no longer has the channel (channel_gone), or the channel has no guide (no_guide). The rule is kept and records again once its channel is back with a guide. A rule follows its channel, not the channel's guide ID, so a renumber in Dispatcharr doesn't stop it."
           }
         }
       },
@@ -10331,6 +13146,13 @@
           "coming_soon": {
             "$ref": "#/components/schemas/HomeRow",
             "description": "Home's coming_soon row, of the landing's kind: titles the streaming sources list that are yet to come out, soonest first. Absent when there are none."
+          },
+          "stream_now": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HomeRow"
+            },
+            "description": "Shelves of the films and series the caller's media libraries stream rather than hold: stream_top_rated (Top rated to stream), then stream_genre_<n> for the genres with the most of them. Absent for a caller who sees none."
           }
         }
       },
@@ -10513,6 +13335,1690 @@
             "description": "Its name in a menu, such as 720p."
           }
         }
+      },
+      "ChannelGroupRef": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "custom": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ChannelSetBy": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "number": {
+            "type": "string"
+          },
+          "group": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "hidden": {
+            "type": "string"
+          },
+          "guide": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "string"
+          },
+          "placeholder": {
+            "type": "string"
+          }
+        },
+        "description": "What decided each field: source, default, review, strip, rule:<id>, group:<id>, guide or edit."
+      },
+      "AdminChannelValues": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "number": {
+            "type": "number"
+          },
+          "group": {
+            "$ref": "#/components/schemas/ChannelGroupRef"
+          },
+          "image": {
+            "type": "string",
+            "description": "Image API path."
+          },
+          "epg_id": {
+            "type": "string"
+          },
+          "hidden": {
+            "type": "boolean"
+          }
+        }
+      },
+      "AdminChannel": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "source": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              }
+            }
+          },
+          "source_values": {
+            "$ref": "#/components/schemas/AdminChannelValues"
+          },
+          "effective": {
+            "$ref": "#/components/schemas/AdminChannelValues"
+          },
+          "edit": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "number": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "group": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "description": "A custom group's ID."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "image": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "description": "An http(s) URL."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "hidden": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "guide_mode": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "description": "auto, own, manual or none."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "guide_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "guide_channel": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "offset_min": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "description": "-720 to 720."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "placeholder_min": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "description": "0, 30, 60, 120 or 180."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "version": {
+                "type": "integer"
+              },
+              "updated_at": {
+                "type": "string"
+              },
+              "updated_by": {
+                "type": "string"
+              }
+            }
+          },
+          "set_by": {
+            "$ref": "#/components/schemas/ChannelSetBy"
+          },
+          "guide": {
+            "type": "object",
+            "properties": {
+              "guide_id": {
+                "type": "string",
+                "description": "Empty for the source's own guide."
+              },
+              "guide_name": {
+                "type": "string"
+              },
+              "channel_id": {
+                "type": "string"
+              },
+              "method": {
+                "type": "string",
+                "description": "own, guide_id, name, number, fuzzy, manual or none."
+              },
+              "offset_min": {
+                "type": "integer"
+              }
+            }
+          },
+          "placeholder_min": {
+            "type": "integer"
+          },
+          "review": {
+            "type": "string",
+            "description": "reviewed or waiting."
+          },
+          "lost": {
+            "type": "boolean"
+          },
+          "backups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChannelBrief"
+            }
+          },
+          "now": {
+            "$ref": "#/components/schemas/ProgrammeBrief"
+          },
+          "next": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProgrammeBrief"
+            },
+            "description": "On GET of one channel: up to three programs after now."
+          }
+        },
+        "required": [
+          "ref",
+          "source",
+          "source_values",
+          "effective",
+          "set_by",
+          "guide",
+          "placeholder_min",
+          "review",
+          "lost"
+        ]
+      },
+      "ChannelBrief": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
+      "AdminChannelList": {
+        "type": "object",
+        "properties": {
+          "channels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdminChannel"
+            }
+          },
+          "counts": {
+            "type": "object",
+            "properties": {},
+            "description": "Channels per state, for the filter without its state."
+          },
+          "total": {
+            "type": "integer"
+          },
+          "next": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "channels",
+          "counts",
+          "total"
+        ]
+      },
+      "ChannelEditRequest": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "number": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "group": {
+            "anyOf": [
+              {
+                "type": "string",
+                "description": "A custom group's ID."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "image": {
+            "anyOf": [
+              {
+                "type": "string",
+                "description": "An http(s) URL."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hidden": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "guide_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "description": "auto, own, manual or none."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "guide_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "guide_channel": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "offset_min": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "description": "-720 to 720."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "placeholder_min": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "description": "0, 30, 60, 120 or 180."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "description": "The edit's version; 0 or absent skips the check."
+          }
+        }
+      },
+      "ChannelBulkRequest": {
+        "type": "object",
+        "properties": {
+          "refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "filter": {
+            "type": "object",
+            "properties": {
+              "q": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "group": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            }
+          },
+          "set": {
+            "$ref": "#/components/schemas/ChannelEditRequest"
+          },
+          "number_from": {
+            "type": "number"
+          },
+          "review": {
+            "type": "string",
+            "description": "shown or hidden."
+          },
+          "undo": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ChannelBulkResult": {
+        "type": "object",
+        "properties": {
+          "changed": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "changed"
+        ]
+      },
+      "MoveEditRequest": {
+        "type": "object",
+        "properties": {
+          "to": {
+            "type": "string",
+            "description": "The channel's ref."
+          }
+        },
+        "required": [
+          "to"
+        ]
+      },
+      "LostEdit": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "source": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              }
+            }
+          },
+          "seen_name": {
+            "type": "string"
+          },
+          "lost_at": {
+            "type": "string"
+          },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChannelBrief"
+            }
+          }
+        }
+      },
+      "LostEditList": {
+        "type": "object",
+        "properties": {
+          "edits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LostEdit"
+            }
+          }
+        },
+        "required": [
+          "edits"
+        ]
+      },
+      "ChannelRuleCondition": {
+        "type": "object",
+        "properties": {
+          "field": {
+            "type": "string",
+            "description": "source, group or name."
+          },
+          "op": {
+            "type": "string",
+            "description": "is, is_not, matches or not_matches."
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "field",
+          "op",
+          "values"
+        ]
+      },
+      "ChannelRuleMatch": {
+        "type": "object",
+        "properties": {
+          "all": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChannelRuleCondition"
+            }
+          }
+        },
+        "required": [
+          "all"
+        ],
+        "description": "1 to 3 conditions, all of which must hold."
+      },
+      "ChannelRuleAction": {
+        "type": "object",
+        "properties": {
+          "do": {
+            "type": "string",
+            "description": "show, hide, group, rename, offset or placeholder."
+          },
+          "group": {
+            "type": "string"
+          },
+          "find": {
+            "type": "string",
+            "description": "A regular expression."
+          },
+          "replace": {
+            "type": "string"
+          },
+          "minutes": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "do"
+        ]
+      },
+      "ChannelRule": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "position": {
+            "type": "integer"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "match": {
+            "$ref": "#/components/schemas/ChannelRuleMatch"
+          },
+          "action": {
+            "$ref": "#/components/schemas/ChannelRuleAction"
+          },
+          "version": {
+            "type": "integer"
+          },
+          "matched": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "position",
+          "enabled",
+          "match",
+          "action",
+          "version",
+          "matched"
+        ]
+      },
+      "ChannelRuleList": {
+        "type": "object",
+        "properties": {
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChannelRule"
+            }
+          }
+        },
+        "required": [
+          "rules"
+        ]
+      },
+      "ChannelRuleRequest": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "match": {
+            "$ref": "#/components/schemas/ChannelRuleMatch"
+          },
+          "action": {
+            "$ref": "#/components/schemas/ChannelRuleAction"
+          },
+          "version": {
+            "type": "integer"
+          }
+        }
+      },
+      "RulePreviewRequest": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "A saved rule this replaces."
+          },
+          "position": {
+            "type": "integer"
+          },
+          "match": {
+            "$ref": "#/components/schemas/ChannelRuleMatch"
+          },
+          "action": {
+            "$ref": "#/components/schemas/ChannelRuleAction"
+          }
+        },
+        "required": [
+          "match",
+          "action"
+        ]
+      },
+      "RulePreview": {
+        "type": "object",
+        "properties": {
+          "channels": {
+            "type": "integer"
+          },
+          "groups": {
+            "type": "integer"
+          },
+          "shown": {
+            "type": "integer"
+          },
+          "before": {
+            "type": "integer"
+          },
+          "sample": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdminChannel"
+            }
+          }
+        },
+        "required": [
+          "channels",
+          "groups",
+          "shown",
+          "before",
+          "sample"
+        ]
+      },
+      "OrderRequest": {
+        "type": "object",
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "ids"
+        ]
+      },
+      "ChannelGroup": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "group or list."
+          },
+          "name": {
+            "type": "string"
+          },
+          "position": {
+            "type": "integer"
+          },
+          "number_from": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "type": "integer"
+          },
+          "channels": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "name",
+          "position",
+          "number_from",
+          "version",
+          "channels"
+        ]
+      },
+      "ChannelGroupList": {
+        "type": "object",
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChannelGroup"
+            }
+          }
+        },
+        "required": [
+          "groups"
+        ]
+      },
+      "ChannelGroupRequest": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "group (default) or list; on create only."
+          },
+          "name": {
+            "type": "string"
+          },
+          "number_from": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "type": "integer"
+          }
+        }
+      },
+      "ListChannel": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "description": "The list's own name for it."
+          },
+          "channel": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "hidden": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ListChannels": {
+        "type": "object",
+        "properties": {
+          "channels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ListChannel"
+            }
+          }
+        },
+        "required": [
+          "channels"
+        ]
+      },
+      "ListChannelsRequest": {
+        "type": "object",
+        "properties": {
+          "channels": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "ref": {
+                  "type": "string"
+                },
+                "name": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "ref"
+              ]
+            }
+          }
+        },
+        "required": [
+          "channels"
+        ]
+      },
+      "SourceGroup": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "channels": {
+            "type": "integer"
+          },
+          "shown": {
+            "type": "integer"
+          },
+          "decided_by": {
+            "type": "string"
+          }
+        }
+      },
+      "SourceGroupList": {
+        "type": "object",
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceGroup"
+            }
+          }
+        },
+        "required": [
+          "groups"
+        ]
+      },
+      "ChannelDefaults": {
+        "type": "object",
+        "properties": {
+          "unmatched": {
+            "type": "string",
+            "description": "shown or hidden."
+          },
+          "hold_new": {
+            "type": "boolean"
+          },
+          "logos": {
+            "type": "string",
+            "description": "source, guide or guide_if_missing."
+          },
+          "index_min": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "records_series_via": {
+            "type": "string",
+            "description": "dispatcharr when series record through Dispatcharr's DVR."
+          }
+        }
+      },
+      "NameStrip": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string",
+            "description": "Empty for every source."
+          },
+          "text": {
+            "type": "string"
+          },
+          "place": {
+            "type": "string",
+            "description": "prefix, suffix or anywhere."
+          }
+        },
+        "required": [
+          "text",
+          "place"
+        ]
+      },
+      "NameStripList": {
+        "type": "object",
+        "properties": {
+          "strips": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NameStrip"
+            }
+          }
+        },
+        "required": [
+          "strips"
+        ]
+      },
+      "NameStripsView": {
+        "type": "object",
+        "properties": {
+          "strips": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NameStrip"
+            }
+          },
+          "suggested": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NameStrip"
+            }
+          },
+          "sample": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source": {
+                  "type": "string"
+                },
+                "before": {
+                  "type": "string"
+                },
+                "after": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "strips",
+          "suggested",
+          "sample"
+        ]
+      },
+      "GuideSettings": {
+        "type": "object",
+        "properties": {
+          "placeholder_min": {
+            "type": "integer",
+            "description": "Placeholders for channels no guide matches; 0 for none."
+          },
+          "methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "fuzzy_accept": {
+            "type": "integer",
+            "description": "Similar-name matches at or above this score apply on their own; 0 never."
+          }
+        }
+      },
+      "ProgrammeBrief": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "stop": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "placeholder": {
+            "type": "boolean",
+            "description": "A stand-in block for a channel with no guide."
+          }
+        },
+        "required": [
+          "title",
+          "start",
+          "stop"
+        ]
+      },
+      "GuideSource": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "position": {
+            "type": "integer"
+          },
+          "source_id": {
+            "type": "string",
+            "description": "Set for a source's own guide."
+          },
+          "source_name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "description": "With credentials hidden."
+          },
+          "allow_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "refresh_min": {
+            "type": "integer",
+            "description": "15 to 10080."
+          },
+          "offset_min": {
+            "type": "integer",
+            "description": "-720 to 720."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string",
+            "description": "ok, failing, loading, off or never."
+          },
+          "last_read": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_error": {
+            "type": "string"
+          },
+          "failures": {
+            "type": "integer",
+            "description": "Failed reads in a row."
+          },
+          "took_ms": {
+            "type": "integer"
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "programs": {
+            "type": "integer"
+          },
+          "channels": {
+            "type": "integer"
+          },
+          "channels_used": {
+            "type": "integer"
+          },
+          "reaches": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When its last program ends."
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "position",
+          "allow_hosts",
+          "refresh_min",
+          "offset_min",
+          "enabled",
+          "version",
+          "state",
+          "failures",
+          "took_ms",
+          "bytes",
+          "programs",
+          "channels",
+          "channels_used"
+        ]
+      },
+      "GuideSourceList": {
+        "type": "object",
+        "properties": {
+          "guides": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GuideSource"
+            }
+          }
+        },
+        "required": [
+          "guides"
+        ]
+      },
+      "GuideSourceRequest": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "1 to 100 characters."
+          },
+          "url": {
+            "type": "string",
+            "description": "An http or https URL to an XMLTV file, gzip or not."
+          },
+          "allow_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "refresh_min": {
+            "type": "integer",
+            "description": "15 to 10080, default 360."
+          },
+          "offset_min": {
+            "type": "integer",
+            "description": "-720 to 720."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "integer"
+          }
+        }
+      },
+      "GuideRun": {
+        "type": "object",
+        "properties": {
+          "started": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "finished": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "programs": {
+            "type": "integer"
+          },
+          "channels": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "started",
+          "finished",
+          "ok",
+          "bytes",
+          "programs",
+          "channels"
+        ]
+      },
+      "GuideRunList": {
+        "type": "object",
+        "properties": {
+          "runs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GuideRun"
+            }
+          }
+        },
+        "required": [
+          "runs"
+        ]
+      },
+      "GuideSourceChannel": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string"
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "icon": {
+            "type": "string",
+            "description": "Image API path."
+          },
+          "lcn": {
+            "type": "string"
+          },
+          "programs": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "channel_id",
+          "names",
+          "programs"
+        ]
+      },
+      "GuideSourceChannelList": {
+        "type": "object",
+        "properties": {
+          "channels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GuideSourceChannel"
+            }
+          }
+        },
+        "required": [
+          "channels"
+        ]
+      },
+      "GuideCandidate": {
+        "type": "object",
+        "properties": {
+          "guide_id": {
+            "type": "string"
+          },
+          "guide_name": {
+            "type": "string"
+          },
+          "channel_id": {
+            "type": "string"
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "icon": {
+            "type": "string"
+          },
+          "why": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "same_id, same_name, same_number, similar_name or search."
+            }
+          },
+          "score": {
+            "type": "integer",
+            "description": "0 to 100."
+          },
+          "now": {
+            "$ref": "#/components/schemas/ProgrammeBrief"
+          }
+        },
+        "required": [
+          "guide_id",
+          "guide_name",
+          "channel_id",
+          "names",
+          "why",
+          "score"
+        ]
+      },
+      "GuideCandidates": {
+        "type": "object",
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GuideCandidate"
+            }
+          }
+        },
+        "required": [
+          "candidates"
+        ]
+      },
+      "GuideSuggestion": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "guide_id": {
+            "type": "string"
+          },
+          "guide_name": {
+            "type": "string"
+          },
+          "channel_id": {
+            "type": "string"
+          },
+          "channel_name": {
+            "type": "string"
+          },
+          "score": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ref",
+          "name",
+          "source",
+          "guide_id",
+          "guide_name",
+          "channel_id",
+          "channel_name",
+          "score"
+        ]
+      },
+      "GuideSuggestionList": {
+        "type": "object",
+        "properties": {
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GuideSuggestion"
+            }
+          }
+        },
+        "required": [
+          "suggestions"
+        ]
+      },
+      "AcceptSuggestionsRequest": {
+        "type": "object",
+        "properties": {
+          "refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "min_score": {
+            "type": "integer"
+          }
+        },
+        "description": "refs or min_score, not both."
+      },
+      "HealthIssue": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "guide_failing, lost_guide, lost_edit or review."
+          },
+          "title": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "guide_id": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string",
+            "description": "A channel a lost edit could move to."
+          },
+          "refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "kind",
+          "title",
+          "detail"
+        ]
+      },
+      "GuideHealth": {
+        "type": "object",
+        "properties": {
+          "counts": {
+            "type": "object",
+            "properties": {},
+            "description": "shown, total, sources, with_guide, placeholder, no_guide, edits, lost and waiting."
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HealthIssue"
+            }
+          },
+          "guides": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GuideSource"
+            }
+          }
+        },
+        "required": [
+          "counts",
+          "issues",
+          "guides"
+        ]
+      },
+      "ProgramFix": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "guide_id": {
+            "type": "string",
+            "description": "Empty for every guide."
+          },
+          "field": {
+            "type": "string",
+            "description": "title, description or both."
+          },
+          "find": {
+            "type": "string",
+            "description": "1 to 500 bytes; a regular expression when regex."
+          },
+          "replace": {
+            "type": "string"
+          },
+          "regex": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled",
+          "field",
+          "find",
+          "replace",
+          "regex"
+        ]
+      },
+      "FixedSample": {
+        "type": "object",
+        "properties": {
+          "guide": {
+            "type": "string"
+          },
+          "before": {
+            "type": "string"
+          },
+          "after": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "guide",
+          "before",
+          "after"
+        ]
+      },
+      "ProgramFixes": {
+        "type": "object",
+        "properties": {
+          "fixes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProgramFix"
+            }
+          },
+          "sample": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FixedSample"
+            }
+          }
+        },
+        "required": [
+          "fixes"
+        ]
+      },
+      "DuplicateChannel": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "number": {
+            "type": "number"
+          },
+          "hidden": {
+            "type": "boolean"
+          },
+          "backups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "ref",
+          "name",
+          "source",
+          "number",
+          "hidden",
+          "backups"
+        ]
+      },
+      "DuplicateGroup": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "channels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DuplicateChannel"
+            }
+          }
+        },
+        "required": [
+          "name",
+          "channels"
+        ]
+      },
+      "DuplicateList": {
+        "type": "object",
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DuplicateGroup"
+            }
+          }
+        },
+        "required": [
+          "groups"
+        ]
+      },
+      "MergeRequest": {
+        "type": "object",
+        "properties": {
+          "keep": {
+            "type": "string",
+            "description": "The channel to keep."
+          },
+          "others": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "keep",
+          "others"
+        ],
+        "description": "others: 1 to 5 other channels."
+      },
+      "BackupsRequest": {
+        "type": "object",
+        "properties": {
+          "refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "refs"
+        ]
       }
     },
     "responses": {

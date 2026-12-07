@@ -14,6 +14,7 @@ import { setFavorite, setPlayed } from '../api/playback';
 import type { Detail as DetailT, Home, HomeItem, Item, Items } from '../api/types';
 import { BackIcon, CheckIcon, PlayIcon, PlusIcon } from '../components/Icons';
 import { KeepBlock } from '../components/Keep';
+import { ReportIssue } from '../components/ReportIssue';
 import { percent, SimilarShelf } from '../components/Shelf';
 import { TrailerDialog } from '../components/Trailer';
 import { Artwork, Badge, chip, ErrorBox, GUTTER, Loading, NAV, playHref, Progress, tint } from '../components/ui';
@@ -103,6 +104,7 @@ function Meta({ d, kind }: { d: DetailT; kind: Kind }) {
     ) : null,
     d.genres?.length ? <span>{d.genres.slice(0, 3).join(', ')}</span> : null,
     <Badge>{d.source.name}</Badge>,
+    d.streams ? <span>Streams, may take a few seconds to start</span> : null,
   ].filter(Boolean);
   return (
     <p class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] sm:text-[15px] text-gray-300">
@@ -370,6 +372,7 @@ function TitlePage({ d, kind, play, children }: { d: DetailT; kind: Kind; play: 
           )}
           <Marks d={d} kind={kind} coming={!!when} />
           {d.keep && <KeepBlock itemRef={d.ref} />}
+          {d.report_issue && <ReportIssue key={d.ref} itemRef={d.ref} />}
         </div>
       </div>
       {children}

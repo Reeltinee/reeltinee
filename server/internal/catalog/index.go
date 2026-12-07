@@ -155,15 +155,31 @@ func (c *Catalog) refresh(ctx context.Context, src source.Source, v View) (items
 	}
 	now := c.now()
 	s := slice{src: src, view: v.Key, at: unix(now)}
-	s.rows = buildRows(Scope{src.ID(), v.Key}, cat.Items, kinds, s.at)
-	s.cats = buildCategories(cat.Categories, s.rows)
+	rows := buildRows(Scope{src.ID(), v.Key}, cat.Items, kinds, s.at)
+	cats := buildCategories(cat.Categories, rows)
+	// Channels go through the lineup (lineup.go): kept as the source sent
+	// them, and written to catalog_items as viewers should see them.
+	for _, r := range rows {
+		if r.kind == source.KindChannel {
+			s.chans = append(s.chans, r)
+		} else {
+			s.rows = append(s.rows, r)
+		}
+	}
+	for _, ct := range cats {
+		if ct.kind == source.KindChannel {
+			s.chanCats = append(s.chanCats, ct)
+		} else {
+			s.cats = append(s.cats, ct)
+		}
+	}
 
 	c.write.Lock()
 	defer c.write.Unlock()
 	if changed, err = c.write1(ctx, &s); err != nil {
 		return 0, 0, err
 	}
-	return len(s.rows), changed, nil
+	return len(s.rows) + len(s.chans), changed, nil
 }
 
 // row is one catalog_items row to write.
@@ -184,8 +200,11 @@ type row struct {
 	catchup   int // days
 	remote    bool
 	ratings   string // ratingsJSON
-	ids       [len(providers)]string
-	hash      int64
+	// contentRating is the source's age rating; the row also stores its
+	// ContentAge.
+	contentRating string
+	ids           [len(providers)]string
+	hash          int64
 	// Set by grouping.
 	dedupKey string
 	dup      bool
@@ -200,6 +219,7 @@ func buildRows(sc Scope, items []source.Item, kinds []source.ItemKind, at int64)
 	}
 	seen := make(map[string]bool, len(items))
 	rows := make([]*row, 0, len(items))
+	rated := ratedParents(items)
 	for _, it := range items {
 		if it.ID == "" || !want[it.Kind] || seen[it.ID] {
 			continue
@@ -222,6 +242,8 @@ func buildRows(sc Scope, items []source.Item, kinds []source.ItemKind, at int64)
 			catchup:   max(it.CatchupDays, 0),
 			remote:    it.Remote,
 			ratings:   ratingsJSON(it.Ratings),
+
+			contentRating: inheritedRating(it, rated),
 		}
 		if r.year == 0 {
 			_, r.year = titleYear(it.Title)
@@ -233,6 +255,40 @@ func buildRows(sc Scope, items []source.Item, kinds []source.ItemKind, at int64)
 		rows = append(rows, r)
 	}
 	return rows
+}
+
+// ratedParents maps the ID of each series and season that has an age rating
+// to it.
+func ratedParents(items []source.Item) map[string]string {
+	var out map[string]string
+	for _, it := range items {
+		if r := strings.TrimSpace(it.ContentRating); r != "" && it.ID != "" && (it.Kind == source.KindSeries || it.Kind == source.KindSeason) {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[it.ID] = r
+		}
+	}
+	return out
+}
+
+// inheritedRating is it's age rating: its own, else for a season its
+// series', and for an episode its season's or series'. A show is rated as
+// a whole, and a source need not repeat the rating on every episode.
+func inheritedRating(it source.Item, rated map[string]string) string {
+	if r := strings.TrimSpace(it.ContentRating); r != "" {
+		return r
+	}
+	switch it.Kind {
+	case source.KindSeason:
+		return rated[it.ParentID]
+	case source.KindEpisode:
+		if r := rated[it.ParentID]; r != "" {
+			return r
+		}
+		return rated[it.SeriesID]
+	}
+	return ""
 }
 
 func finite(f float64) float64 {
@@ -320,6 +376,10 @@ func (r *row) contentHash() int64 {
 		// Likewise.
 		str(r.ratings)
 	}
+	if r.contentRating != "" {
+		// Likewise, and so a rating a source starts to give is written.
+		str(r.contentRating)
+	}
 	return int64(h.Sum64())
 }
 
@@ -364,6 +424,9 @@ type slice struct {
 	at   int64
 	rows []*row
 	cats []catRow
+	// The source's channels and channel groups, as it sent them.
+	chans    []*row
+	chanCats []catRow
 }
 
 // stored is what the index holds for a row before the write.
@@ -410,8 +473,12 @@ func (c *Catalog) write1(ctx context.Context, s *slice) (changed int, err error)
 		if err != nil {
 			return err
 		}
-		changed = n + m
-		return replaceCategories(ctx, tx, sc, s.cats)
+		if err := replaceCategories(ctx, tx, sc, s.cats); err != nil {
+			return err
+		}
+		k, err := writeLineup(ctx, tx, s)
+		changed = n + m + k
+		return err
 	})
 	return changed, err
 }
@@ -441,15 +508,19 @@ func (c *Catalog) writeFirst(ctx context.Context, s *slice, others []regrouped) 
 		if _, err := applyGroups(ctx, tx, others); err != nil {
 			return err
 		}
-		return replaceCategories(ctx, tx, Scope{s.src.ID(), s.view}, s.cats)
+		if err := replaceCategories(ctx, tx, Scope{s.src.ID(), s.view}, s.cats); err != nil {
+			return err
+		}
+		_, err := writeLineup(ctx, tx, s)
+		return err
 	})
-	return len(s.rows) + len(others), err
+	return len(s.rows) + len(s.chans) + len(others), err
 }
 
 // storedSlice reads the slice's current rows by item ID.
 func (c *Catalog) storedSlice(ctx context.Context, sc Scope) (map[string]stored, error) {
 	rows, err := c.st.R.QueryContext(ctx, `SELECT item_id, id, row_hash, dedup_key, dup FROM catalog_items
-		WHERE source_id = ? AND view_key = ?`, sc.SourceID, sc.ViewKey)
+		WHERE source_id = ? AND view_key = ? AND kind <> 'channel'`, sc.SourceID, sc.ViewKey)
 	if err != nil {
 		return nil, err
 	}
@@ -585,19 +656,19 @@ func (c *Catalog) tuneWriter(ctx context.Context) error {
 const writeChunk = 1000
 
 // insertCols is the number of columns insertSQL writes per row.
-const insertCols = 25
+const insertCols = 27
 
 // insertSQL inserts n rows.
 func insertSQL(n int) string {
 	var b strings.Builder
 	b.WriteString(`INSERT INTO catalog_items (source_id, view_key, item_id, kind, title, sort_title, year,
 	category, number, image, rating, genres, added, parent_id, epg_id, tmdb, imdb, tvdb,
-	dedup_key, dup, row_hash, indexed_at, catchup_days, remote, ratings) VALUES `)
+	dedup_key, dup, row_hash, indexed_at, catchup_days, remote, ratings, content_rating, content_age) VALUES `)
 	for i := range n {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		b.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+		b.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
 	}
 	return b.String()
 }
@@ -657,7 +728,8 @@ func rowValues(rows []*row, at int64) []any {
 	for _, r := range rows {
 		vals = append(vals, r.key.SourceID, r.key.ViewKey, r.key.ItemID, string(r.kind),
 			r.title, r.sortTitle, r.year, r.category, r.number, r.image, r.rating, r.genres, r.added,
-			r.parentID, r.epgID, r.ids[0], r.ids[1], r.ids[2], r.dedupKey, r.dup, r.hash, at, r.catchup, r.remote, r.ratings)
+			r.parentID, r.epgID, r.ids[0], r.ids[1], r.ids[2], r.dedupKey, r.dup, r.hash, at, r.catchup, r.remote, r.ratings,
+			r.contentRating, ContentAge(r.contentRating))
 	}
 	return vals
 }
@@ -712,7 +784,7 @@ func applyGroups(ctx context.Context, tx *sql.Tx, rs []regrouped) (int, error) {
 }
 
 func replaceCategories(ctx context.Context, tx *sql.Tx, sc Scope, cats []catRow) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_categories WHERE source_id = ? AND view_key = ?`,
+	if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_categories WHERE source_id = ? AND view_key = ? AND kind <> 'channel'`,
 		sc.SourceID, sc.ViewKey); err != nil {
 		return err
 	}

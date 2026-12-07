@@ -5,7 +5,190 @@ Reeltinee's releases, newest first. Versions follow
 settings, the API or the database in ways that need attention, and says so here
 under **Upgrading**.
 
-## Unreleased
+## 1.11.0 (2026-12-07)
+
+- **Your own Home rows:** each person can reorder and hide the rows on Home
+  (Continue watching, Unfinished series, Your channels, Favorites, Top rated
+  you haven't seen, New films and New episodes) under Settings, Live TV &
+  Home, with Move up, Move down, a Show/Hide switch and Reset to default.
+  The choice is saved on the server, so every device shows the same Home,
+  and a row added in a later release appears where Home puts it. A hidden
+  row asks for nothing. The API adds `home_rows` to
+  `/api/v1/me/preferences`.
+- **Seek bar previews:** hovering or dragging the web player's seek bar (and
+  moving it with the keys) shows the picture at that time above the bar,
+  from Jellyfin's trickplay thumbnails (10.9+), for the version playing.
+  A ticket from `POST /api/v1/playback` gains an optional `trickplay`, and
+  `GET /api/v1/playback/{id}/trickplay/{n}.jpg` serves a sheet through the
+  server without showing Jellyfin's address or key. Titles without
+  thumbnails, and other sources, are unchanged.
+- **Kids profile:** a group's policy can now carry `"kids": {"max_age",
+  "allow_unrated", "live_categories"}`. Its members see only films and series
+  rated up to `max_age` (and, if `allow_unrated`, those without a rating) and
+  only the live channels in the listed categories, everywhere the server
+  answers: lists, search, details, seasons and episodes, Home rows, Continue
+  watching, Up next, recommendations, favorites, Discover and Stream now,
+  playback, the guide, On now, and recordings. Keep (requests) and problem
+  reports are off for them. Several groups combine to the strictest, and
+  admins are never restricted. Jellyfin's and Emby's `OfficialRating` is the
+  source of ratings (a season or episode without one is its series'); other
+  sources give none, so their titles are unrated. Titles indexed before this
+  release are unrated until their source is indexed again. `GET /api/v1/me`
+  says `"kids": true`. The web admin's Groups and Default policy forms have
+  the controls.
+- **Subtitle timing in the web player:** the subtitle menu has Subtitle
+  timing, - and + in 0.1-second steps from -10 to +10 seconds and a Reset,
+  for the text and picture subtitles the player draws (not burned-in ones
+  or closed captions). It applies to this playback only; the last setting for
+  a title is kept until the page is closed. There is no audio delay: the
+  browser's player and the Reeltinee engine play the sound with the picture
+  and can't hold it back on its own.
+- **Search for subtitles:** for a Jellyfin film or episode the subtitle menu
+  has "Search for subtitles…": pick a language (your subtitle language to
+  start with), see what Jellyfin's subtitle providers offer, with a hash-match
+  badge, and download one into Jellyfin. If Jellyfin has no subtitle
+  provider plugin, the panel says so. The API adds `subtitle_search` to
+  details, `GET /api/v1/items/{ref}/subtitles/search` and
+  `POST /api/v1/items/{ref}/subtitles/{id}`, limited to 10 a minute for each
+  user.
+- **External subtitles from Jellyfin:** subtitle files Jellyfin keeps beside
+  a film or episode (a downloaded `.srt`, say) now show in the player's
+  subtitle menu with the file's own, as text subtitles with the timing
+  control. Reeltinee reads them from Jellyfin as the viewer; Jellyfin's
+  address and key stay on the server. A subtitle just downloaded appears
+  after "Restart with these subtitles". The API adds `external` to subtitle
+  tracks.
+- "Report a problem" is offered only for titles Seerr has a media entry for:
+  streamed titles nobody asked for used to answer `not_in_seerr`.
+
+**Upgrading:** migration 0017 adds `content_rating` and `content_age` to the
+catalog. It runs on start and needs nothing from you; titles indexed before it
+count as unrated until their source is indexed again (libraries are indexed
+every hour, or use Refresh now on the source in Settings), so a kids profile
+without "Allow titles without a rating" sees few titles until then.
+
+## 1.10.0 (2026-12-07)
+
+- Live TV offers to play from the beginning when a visible recording of the
+  channel has been running for more than two minutes.
+- The web player asks if you're still watching after four hours without input
+  or three consecutive autoplay transitions. It stops after a minute without
+  a response.
+- Shared DVR entries show who scheduled them and ask before canceling or
+  deleting another member's recording or series rule.
+- Signed-in OIDC members can report video, audio, subtitle, and other problems
+  from title details when the server is built with Seerr and a proxy is configured.
+
+## 1.9.0 (2026-12-06)
+
+- **Streamed library titles:** a film a media library streams rather than
+  holds (a Jellyfin STRM file, such as a Discover catalog's) now says so.
+  Its poster carries a STREAM mark and its page says "Streams, may take a
+  few seconds to start". It no longer counts as owned, and "Keep in the
+  library" (Seerr) is offered for it. Such titles stay out of Home's
+  Recently added and New films, so a catalog added all at once doesn't push
+  the household's own new arrivals out. Instead the Library has **Stream
+  now** shelves: Top rated to stream, then one shelf for each of the genres
+  with the most titles. Only viewers a streamed library is shared with see
+  any of it. The API adds `streams` to items and `stream_now` to
+  `/api/v1/library/landing`.
+
+## 1.8.1 (2026-12-05)
+
+- **Fixed:** the Channels & guide page's Channels tab stayed on "Loading
+  channels…" when no channel was hidden, edited, a placeholder or waiting
+  for review. `/api/v1/admin/channels` and `/api/v1/admin/guide/health` now
+  send every count, 0 when nothing counts toward it, and the page reads a
+  missing count as 0. Admin pages only; viewers were not affected.
+- The Match channels panel on the Guides tab filters by group as well as by
+  source.
+
+## 1.8.0 (2026-12-05)
+
+- **Channels & guide settings:** admins get a Channels & guide page beside
+  Sources: every channel with search, filters and changes to many at once;
+  one channel's name, number, group, logo, guide and backups; rules, groups,
+  favorites lists and name cleanup; extra guides, matching channels to them
+  and program fixes; and a health view of what needs a look.
+- **Channels and guides, groundwork:** channels are now kept as each
+  source sends them, apart from what viewers see, so that admins' edits,
+  rules and extra guides (coming in this release) survive every re-index.
+  Nothing changes until an admin edits something: the lineup and guide are
+  exactly what the sources send. The database migrates once (migration 16).
+- **Channels and guides, admin API:** `/api/v1/admin/channels` lists every
+  live channel as its source sent it and as viewers see it, with what decided
+  each field; channels can be renamed, renumbered, regrouped, given a logo,
+  shown or hidden, one at a time or in bulk. Ordered rules with a live
+  preview, custom groups with numbering ranges, favorites lists, per-source
+  defaults (hide what no rule shows, hold new channels for review, prefer the
+  guide's logos), and a channel-name editor that strips prefixes and suffixes
+  such as `US| ` and ` HD`. A hidden channel is gone for everyone: lists, the
+  guide, search, and every request that names it, playback included.
+- **Channels and guides, extra guides and matching:** admins can add XMLTV
+  guides by URL (gzip or not), each read on its own schedule, and order them
+  after the sources' own guides. A channel its source's guide has no programs
+  for is matched to the first guide with the same guide ID, name or number;
+  similar names become suggestions to accept, or are taken on their own above
+  a score set in the guide settings. Any channel can be mapped by hand from a
+  ranked list of candidates, shifted by an offset (per guide or per channel),
+  or given placeholder blocks named after it when no guide has it.
+  Placeholders can't be recorded or played back. Find-and-replace fixes clean
+  program titles and descriptions, in every guide or one. A health page lists
+  failing guides (the last good copy stays in use), channels whose guide ID
+  is missing, edits whose channel vanished and channels waiting for review.
+  With no guide added and nothing mapped, the guide is exactly what the
+  sources send.
+- **Channels and guides, favorites, backups and schedules:** custom groups
+  now show as one category across sources, and favorites lists as categories
+  of their own, their channels in the list's order and under their names in
+  the list, in Live TV and the guide. A channel can have up to five backup
+  channels, from any source: when it can't be played (no stream, unreadable,
+  or every tuner in use), playback tries them in turn. The Health tab lists
+  channels with the same name and merges them into one, the others hidden as
+  its backups. Each source can be re-indexed on a schedule of its own.
+
+## 1.7.2 (not released: these changes shipped in 1.8.0)
+
+- **Search, a cold search no longer looks complete when it isn't:** the first
+  search for a word could show only some of the movies and series that match,
+  with no "+" and no Show more ("man" showed 7 films; 44 match). AIOStreams'
+  TMDB search catalogs take longer on a word not searched lately, and each
+  request to them was cut off at 6 seconds. A catalog search now gets up to 18
+  seconds, and its answer may be up to 32 MiB (it was 8 MiB). While a source is
+  still searching, the answer is marked incomplete and keeps "+" and Show more
+  for the kinds that source serves (`more`), and a kind's Show more shares the
+  first page's search; the app asks again until it is complete, each time
+  after the last answer is in.
+  - Members: a first search says "Still searching…" and fills in. A kind with
+    nothing found yet still offers Show more, and Show more never shows fewer
+    than the first page did. If a source still hasn't finished after a few
+    tries, the page says "Some results may be missing." and offers **Search
+    again**.
+- **DVR, series rules survive a renumber in Dispatcharr:** Dispatcharr's
+  Xtream output sends a channel's number as its guide ID, and series rules
+  were kept by guide ID, so renumbering a channel there silently stopped its
+  rules: the guide no longer marked their airings, Reeltinee's recorder
+  scheduled no new episodes, and it could record the channel at the times
+  of a program with the same title on the channel that took the old number.
+  A rule now follows its channel by the source's own ID for it (the Xtream
+  stream ID) and reads the channel's guide ID afresh. A rule whose channel is
+  gone, or has no guide, is kept and says so in the Series list instead of
+  stopping without a word. The database migrates once (migration 15); two
+  rules for one program on one channel (one made again after a renumber)
+  become the older, with both rules' recordings.
+  - Members: a series you record keeps recording after the channel is
+    renumbered; a series whose channel is gone says "Channel gone" under
+    Recordings, Series.
+
+## 1.7.1 (2026-12-05)
+
+- **Search, Show more only where there is more:** the 50 results a search
+  asks for are shared by Live TV, Movies and Series, and when all 50 came back
+  each kind was marked "+" with **Show more**, even one whose results were all
+  shown already (searching "a" showed Movies (15+), and Show more found
+  nothing). The search answer now says which kinds have more (`more`), and
+  only those show "+" and Show more.
+  - Members: Show more no longer appears under a kind that has no more results.
 
 ## 1.7.0 (2026-12-04)
 

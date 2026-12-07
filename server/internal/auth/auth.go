@@ -124,6 +124,9 @@ type Service struct {
 	// onSignedIn is told of each OIDC sign-in, before its session is
 	// handed over (see OnOIDCSignIn).
 	onSignedIn func(ctx context.Context, userID, issuer, subject string)
+	// restricted says whether a user has a kids profile (see
+	// OnRestricted).
+	restricted func(ctx context.Context, userID string, isAdmin bool) bool
 
 	// Sign-in limits: strict per account and address, so a guesser can't
 	// lock the owner out from elsewhere; a looser ceiling per account

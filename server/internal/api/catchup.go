@@ -83,7 +83,7 @@ func catchupDays(v visible, it source.Item) int {
 // back, can be played from it at now: it has ended and started within
 // the archive (catchup.can_play).
 func catchupOK(days int, p source.Programme, now time.Time) bool {
-	return days > 0 && !p.Stop.After(now) && p.Stop.After(p.Start) &&
+	return days > 0 && !p.Placeholder && !p.Stop.After(now) && p.Stop.After(p.Start) &&
 		!p.Start.Before(now.AddDate(0, 0, -days)) && p.Start.Before(now)
 }
 

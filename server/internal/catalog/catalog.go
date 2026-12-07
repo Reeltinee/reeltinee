@@ -97,6 +97,10 @@ type Access struct {
 	// Progress are copies the person has progress in; such a copy wins over
 	// every preference, for them.
 	Progress []source.Ref
+	// Kids, if set, is a kids profile: queries leave out the films and
+	// series it forbids by age rating, and the channels outside its live
+	// categories (see Restriction). Nil restricts nothing.
+	Kids *Restriction
 }
 
 // Errors queries return.

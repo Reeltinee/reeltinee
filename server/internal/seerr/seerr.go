@@ -86,6 +86,9 @@ const (
 type Status struct {
 	State   State
 	Release time.Time
+	// HasMedia: Seerr holds a media entry for the title (it was asked
+	// for or found in the library), so a problem can be reported on it.
+	HasMedia bool
 }
 
 // Member is who a request is made for: a member signed in through Pocket
@@ -218,6 +221,20 @@ func (c *Client) Request(ctx context.Context, m Member, kind Kind, tmdb int) (St
 	return c.Status(ctx, m, kind, tmdb)
 }
 
+// ReportIssue finds the title's Seerr media ID and reports a problem as the member.
+func (c *Client) ReportIssue(ctx context.Context, m Member, kind Kind, tmdb, issueType int, message string) error {
+	var d details
+	if err := c.title(ctx, m, kind, tmdb, &d); err != nil {
+		return err
+	}
+	if d.MediaInfo == nil || d.MediaInfo.ID <= 0 {
+		return ErrNotFound
+	}
+	return c.call(ctx, m, http.MethodPost, "/api/v1/issue", map[string]any{
+		"issueType": issueType, "message": message, "mediaId": d.MediaInfo.ID,
+	}, nil)
+}
+
 func (c *Client) forget(m Member, kind Kind, tmdb int) {
 	c.mu.Lock()
 	delete(c.kept, key{m.Subject, kind, tmdb})
@@ -237,6 +254,7 @@ type details struct {
 		} `json:"results"`
 	} `json:"releases"`
 	MediaInfo *struct {
+		ID     int `json:"id"`
 		Status int `json:"status"`
 	} `json:"mediaInfo"`
 	// Proxy is the proxy's own reading of the title's state, which
@@ -273,14 +291,21 @@ const (
 
 func (c *Client) fetch(ctx context.Context, m Member, kind Kind, tmdb int) (Status, error) {
 	var d details
-	if err := c.call(ctx, m, http.MethodGet, "/api/v1/"+string(kind)+"/"+strconv.Itoa(tmdb), nil, &d); err != nil {
-		var se statusError
-		if errors.As(err, &se) && se == http.StatusNotFound {
-			return Status{}, ErrNotFound
-		}
+	if err := c.title(ctx, m, kind, tmdb, &d); err != nil {
 		return Status{}, err
 	}
-	return stateOf(d, kind, c.now()), nil
+	st := stateOf(d, kind, c.now())
+	st.HasMedia = d.MediaInfo != nil && d.MediaInfo.ID > 0
+	return st, nil
+}
+
+func (c *Client) title(ctx context.Context, m Member, kind Kind, tmdb int, d *details) error {
+	err := c.call(ctx, m, http.MethodGet, "/api/v1/"+string(kind)+"/"+strconv.Itoa(tmdb), nil, d)
+	var se statusError
+	if errors.As(err, &se) && se == http.StatusNotFound {
+		return ErrNotFound
+	}
+	return err
 }
 
 func stateOf(d details, kind Kind, now time.Time) Status {

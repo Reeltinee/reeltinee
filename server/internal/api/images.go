@@ -257,26 +257,42 @@ func (s *Service) image(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	v, ok := a.sources[sourceID]
-	if !ok {
-		notFound(w)
-		return
+	var g *guard
+	var client *http.Client
+	var hdr http.Header
+	if sourceID == guideImageSource {
+		// An extra guide's logo: public addresses only, with no source's
+		// credentials.
+		g = &guard{res: s.res, strict: true, maxRedirects: 3, ownHeaders: true}
+		client = g.client()
+	} else {
+		v, ok := a.sources[sourceID]
+		if !ok {
+			notFound(w)
+			return
+		}
+		g, client = v.net.images()
+		if ia, ok := v.src.(source.ImageAuthorizer); ok {
+			hdr = ia.ImageHeader(raw)
+		}
 	}
+	s.serveImage(w, r, a.userID, sourceID, raw, g, client, hdr)
+}
+
+// serveImage sends the image at raw from the cache or, if it isn't there,
+// fetches it as image describes, for userID's slot. It answers every
+// failure itself.
+func (s *Service) serveImage(w http.ResponseWriter, r *http.Request, userID, sourceID, raw string, g *guard, client *http.Client, hdr http.Header) {
 	key := imageKey(sourceID, raw)
 	img, ok := s.img.cache.get(key)
 	if !ok {
 		var err error
 		img, err = s.img.load(r.Context(), key, func(ctx context.Context) (*cachedImage, error) {
-			release, err := s.img.acquire(ctx, a.userID)
+			release, err := s.img.acquire(ctx, userID)
 			if err != nil {
 				return nil, err
 			}
 			defer release()
-			g, client := v.net.images()
-			var hdr http.Header
-			if ia, ok := v.src.(source.ImageAuthorizer); ok {
-				hdr = ia.ImageHeader(raw)
-			}
 			body, ct, err := fetchImage(ctx, raw, g, client, hdr)
 			if err != nil {
 				return nil, err
@@ -297,7 +313,7 @@ func (s *Service) image(w http.ResponseWriter, r *http.Request) {
 				return // the caller went away
 			}
 			// The URL itself may hold a token: log the source only.
-			s.log.Debug("image fetch failed", "source", v.id, "err", redactText(err.Error()))
+			s.log.Debug("image fetch failed", "source", sourceID, "err", redactText(err.Error()))
 			httpapi.Error(w, http.StatusBadGateway, "image_unavailable", "the image couldn't be fetched")
 			return
 		}

@@ -190,7 +190,7 @@ func (f *fakeJellyfin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if start == 0 {
 			items[0] = map[string]any{
 				"Id": movie1, "Name": "Heat", "Type": "Movie", "ProductionYear": 1995,
-				"CommunityRating": 8.3, "CriticRating": 87.0, "Genres": []string{"Crime", "Drama"},
+				"CommunityRating": 8.3, "CriticRating": 87.0, "OfficialRating": "R", "Genres": []string{"Crime", "Drama"},
 				"DateCreated": "2024-03-04T05:06:07.1234567Z",
 				"ProviderIds": map[string]string{"Tmdb": "949", "Imdb": "tt0113277", "TmdbCollection": "x"},
 				"ImageTags":   map[string]string{"Primary": "tag 1"},
@@ -469,7 +469,7 @@ func TestListPagingAndMapping(t *testing.T) {
 		if r.URL.Query().Get("parentId") == moviesLib {
 			q := r.URL.Query()
 			pages = append(pages, q.Get("startIndex")+"/"+q.Get("limit"))
-			if q.Get("fields") != "ProviderIds,DateCreated,Genres,Path" {
+			if q.Get("fields") != "ProviderIds,DateCreated,Genres,OfficialRating,Path" {
 				t.Errorf("fields %q", q.Get("fields"))
 			}
 		}
@@ -487,6 +487,8 @@ func TestListPagingAndMapping(t *testing.T) {
 		Genres:      []string{"Crime", "Drama"},
 		Added:       time.Date(2024, 3, 4, 5, 6, 7, 123456700, time.UTC),
 		ProviderIDs: source.ProviderIDs{"tmdb": "949", "imdb": "tt0113277"},
+
+		ContentRating: "R",
 	}
 	if fmt.Sprintf("%+v", heat) != fmt.Sprintf("%+v", want) {
 		t.Errorf("got  %+v\nwant %+v", heat, want)

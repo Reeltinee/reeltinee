@@ -31,10 +31,24 @@ func TestPartialSearchIsNotKept(t *testing.T) {
 		t.Errorf("a partial answer was kept: %d runs", runs)
 	}
 
-	ss := &sourceSearch{pending: 1, results: make(chan sourceHits, 1)}
+	ss := &sourceSearch{es: []*lateSearch{e}, vs: []visible{{}}, want: nil}
 	ss.ctx, ss.cancel = context.WithCancel(context.Background())
-	ss.results <- sourceHits{items: e.items, partial: true}
 	if hs := ss.wait(); len(hs) != 1 || !ss.late {
 		t.Errorf("partial hits %d, incomplete %v", len(hs), ss.late)
+	}
+}
+
+// A search that finished counts though the deadline has passed too (a
+// slow index search under load): its answer isn't dropped as late.
+func TestFinishedSearchCountsAfterDeadline(t *testing.T) {
+	e := &lateSearch{done: make(chan struct{}), items: []source.Item{{ID: "m1", Kind: source.KindMovie, Title: "Heat"}}}
+	close(e.done)
+	for range 50 {
+		ss := &sourceSearch{es: []*lateSearch{e}, vs: []visible{{}}, want: []source.ItemKind{source.KindMovie}}
+		ss.ctx, ss.cancel = context.WithCancel(context.Background())
+		ss.cancel() // the deadline has passed
+		if hs := ss.wait(); len(hs) != 1 || len(hs[0].items) != 1 || ss.late {
+			t.Fatalf("finished search after the deadline: %d hits, late %v", len(hs), ss.late)
+		}
 	}
 }

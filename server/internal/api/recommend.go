@@ -221,6 +221,9 @@ func (s *Service) moreLike(ctx context.Context, a *access, seed Item, limit int,
 			case v.src.Identity() == source.PerUser:
 				// Not in the index (a Gelato stand-in): the source
 				// answered as the caller's own account.
+				if !s.kidsAllowsSource(ctx, a, v, sug) {
+					continue
+				}
 				it = s.itemJSON(v, sug)
 			default:
 				continue
@@ -414,6 +417,9 @@ func (s *Service) likeStreamed(ctx, dctx context.Context, a *access, seed Item, 
 				continue
 			}
 		case errors.Is(err, catalog.ErrNotFound):
+			if !s.kidsAllowsSource(ctx, a, c.v, c.it) {
+				continue
+			}
 			item = s.itemJSON(c.v, c.it)
 		default:
 			return nil, err

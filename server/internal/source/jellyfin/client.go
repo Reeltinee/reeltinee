@@ -92,6 +92,8 @@ type flavor struct {
 	progress func(ctx context.Context, c *client, v source.Viewer, item string, played bool, at int64, idle bool) error
 	// segments reads where an item's intro, recap and credits are.
 	segments func(ctx context.Context, c *client, v source.Viewer, item string) ([]source.Segment, error)
+	// trickplay: the server makes trickplay thumbnails (Jellyfin 10.9+).
+	trickplay bool
 	// tokenHeader, if set, carries the key too, beside Authorization.
 	tokenHeader string
 	// playSession puts PlaybackInfo's PlaySessionId on stream URLs.
@@ -99,10 +101,11 @@ type flavor struct {
 }
 
 var jellyfinFlavor = flavor{
-	name:     "jellyfin",
-	id:       normID,
-	progress: jellyfinProgress,
-	segments: jellyfinSegments,
+	name:      "jellyfin",
+	id:        normID,
+	progress:  jellyfinProgress,
+	segments:  jellyfinSegments,
+	trickplay: true,
 	path: func(ep endpoint, user, item string) (string, url.Values) {
 		q := url.Values{}
 		if user != "" {
@@ -246,6 +249,22 @@ func (c *client) call(ctx context.Context, method string, ep endpoint, v source.
 // the way for anything a viewer sees; do alone is for the few admin calls
 // that act for no viewer (the SSO plugin's lookup, sso.go).
 func (c *client) do(ctx context.Context, method, path string, q url.Values, body, out any) error {
+	b, err := c.raw(ctx, method, path, q, body, maxBody)
+	if err != nil {
+		return err
+	}
+	if out == nil || len(bytes.TrimSpace(b)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(b, out); err != nil {
+		return fmt.Errorf("%s: decoding response: %w: %w", c.flavor.name+" "+method+" "+path, err, source.ErrUnavailable)
+	}
+	return nil
+}
+
+// raw is do without decoding: it returns the response body, at most limit
+// bytes (more is an error).
+func (c *client) raw(ctx context.Context, method, path string, q url.Values, body any, limit int) ([]byte, error) {
 	u := c.base + path
 	if len(q) > 0 {
 		u += "?" + q.Encode()
@@ -256,7 +275,7 @@ func (c *client) do(ctx context.Context, method, path string, q url.Values, body
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("%s: %w", op, err)
+			return nil, fmt.Errorf("%s: %w", op, err)
 		}
 		rd = bytes.NewReader(b)
 	}
@@ -264,7 +283,7 @@ func (c *client) do(ctx context.Context, method, path string, q url.Values, body
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, u, rd)
 	if err != nil {
-		return fmt.Errorf("%s: %w", op, err)
+		return nil, fmt.Errorf("%s: %w", op, err)
 	}
 	c.setAuth(req.Header)
 	req.Header.Set("Accept", "application/json")
@@ -279,38 +298,32 @@ func (c *client) do(ctx context.Context, method, path string, q url.Values, body
 		if errors.As(err, &ue) {
 			err = ue.Err
 		}
-		return fmt.Errorf("%s: %w: %w", op, err, source.ErrUnavailable)
+		return nil, fmt.Errorf("%s: %w: %w", op, err, source.ErrUnavailable)
 	}
 	defer resp.Body.Close()
 
 	switch s := resp.StatusCode; {
 	case s >= 200 && s < 300:
 	case s == http.StatusUnauthorized:
-		return fmt.Errorf("%s: %w: %w", op, ErrKeyRejected, source.ErrUnavailable)
+		return nil, fmt.Errorf("%s: %w: %w", op, ErrKeyRejected, source.ErrUnavailable)
 	case s == http.StatusNotFound, s == http.StatusBadRequest, s == http.StatusForbidden:
 		// Jellyfin answers 404 for an item the user may not see, 400 for
 		// an ID it can't parse and 403 for a library the user lacks.
-		return fmt.Errorf("%s: HTTP %d: %w", op, s, source.ErrNotFound)
+		return nil, fmt.Errorf("%s: HTTP %d: %w", op, s, source.ErrNotFound)
 	case s >= 500 || s == http.StatusTooManyRequests:
-		return fmt.Errorf("%s: HTTP %d: %w", op, s, source.ErrUnavailable)
+		return nil, fmt.Errorf("%s: HTTP %d: %w", op, s, source.ErrUnavailable)
 	default:
-		return fmt.Errorf("%s: HTTP %d", op, s)
+		return nil, fmt.Errorf("%s: HTTP %d", op, s)
 	}
 
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
-		return fmt.Errorf("%s: reading response: %w: %w", op, err, source.ErrUnavailable)
+		return nil, fmt.Errorf("%s: reading response: %w: %w", op, err, source.ErrUnavailable)
 	}
-	if len(b) > maxBody {
-		return fmt.Errorf("%s: response over %d bytes: %w", op, maxBody, source.ErrUnavailable)
+	if len(b) > limit {
+		return nil, fmt.Errorf("%s: response over %d bytes: %w", op, limit, source.ErrUnavailable)
 	}
-	if out == nil || len(bytes.TrimSpace(b)) == 0 {
-		return nil
-	}
-	if err := json.Unmarshal(b, out); err != nil {
-		return fmt.Errorf("%s: decoding response: %w: %w", op, err, source.ErrUnavailable)
-	}
-	return nil
+	return b, nil
 }
 
 // items runs an item query page by page and returns every item.

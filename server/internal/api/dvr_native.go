@@ -180,9 +180,37 @@ func (s *Service) RunRecorder(ctx context.Context) {
 	s.native.Close()
 }
 
+// Problems a series rule can have, in RecordingSeries.Problem.
+const (
+	// seriesChannelGone: the source no longer has the rule's channel.
+	seriesChannelGone = "channel_gone"
+	// seriesNoGuide: the rule's channel has no guide now.
+	seriesNoGuide = "no_guide"
+)
+
+// seriesChannel is the guide ID that rule x's channel has now, in the
+// catalog's last index of its source, or a problem (seriesChannelGone,
+// seriesNoGuide) and "". A rule follows its channel by the source's item
+// ID, and reads the channel's guide ID afresh each time: it can change
+// under the same channel (see seriesKey).
+func (s *Service) seriesChannel(ctx context.Context, x seriesRow) (epgID, problem string, err error) {
+	k := catalog.ItemKey{SourceID: x.SourceID, ItemID: x.ChannelItem}
+	e, err := s.cat.Get(ctx, catalog.Access{Scopes: []catalog.Scope{k.Scope()}}, k)
+	switch {
+	case errors.Is(err, catalog.ErrNotFound) || (err == nil && e.Kind != source.KindChannel):
+		return "", seriesChannelGone, nil
+	case err != nil:
+		return "", "", err
+	case e.EPGID == "":
+		return "", seriesNoGuide, nil
+	}
+	return e.EPGID, "", nil
+}
+
 // scheduleNativeSeries moves l's series rules off Dispatcharr (once each)
 // and schedules each rule's airings in the next seriesLookahead from the
-// guide: same EPG channel, the exact title, and with "new" only, an
+// guide: the rule's channel (by item ID, at its guide ID now; see
+// seriesChannel), the exact title, and with "new" only, an
 // episode (by subtitle) the rule hasn't recorded. The guide marks no
 // airing as new, so an airing with no subtitle is recorded.
 func (s *Service) scheduleNativeSeries(ctx context.Context, set DVRSettings, l *loaded, m *mixedRecorder, now time.Time) error {
@@ -235,8 +263,27 @@ func (s *Service) scheduleNativeSeries(ctx context.Context, set DVRSettings, l *
 		}
 	}
 	limit := concurrentLimit(set, l)
+	if s.dvr.problems == nil {
+		s.dvr.problems = map[string]string{}
+	}
 	for _, x := range rules {
-		for _, p := range idx.window(x.EPGID, now, now.Add(seriesLookahead)) {
+		epgID, problem, err := s.seriesChannel(ctx, x)
+		if err != nil {
+			return err
+		}
+		if problem != s.dvr.problems[x.ID] {
+			if problem != "" {
+				s.log.Warn("DVR: series rule can't be followed; nothing new is scheduled for it", "series", x.ID,
+					"title", x.Title, "channel", x.ChannelItem, "problem", problem)
+			} else {
+				s.log.Info("DVR: series rule followed again", "series", x.ID, "title", x.Title)
+			}
+			s.dvr.problems[x.ID] = problem
+		}
+		if problem != "" {
+			continue
+		}
+		for _, p := range idx.window(epgID, now, now.Add(seriesLookahead)) {
 			if p.Title != x.Title || !p.Stop.After(now) || have[airing{x.ChannelItem, p.Start.Unix()}] {
 				continue
 			}
@@ -244,7 +291,7 @@ func (s *Service) scheduleNativeSeries(ctx context.Context, set DVRSettings, l *
 				continue
 			}
 			want := recRow{SourceID: l.id, ChannelItem: x.ChannelItem, SeriesID: x.ID, UserID: x.UserID, Shared: x.Shared,
-				Title: p.Title, Subtitle: p.Subtitle, Description: p.Description, EPGID: x.EPGID, ProgStart: p.Start,
+				Title: p.Title, Subtitle: p.Subtitle, Description: p.Description, EPGID: epgID, ProgStart: p.Start,
 				ProgStop: p.Stop, Start: p.Start.Add(-time.Duration(set.PaddingBeforeMin) * time.Minute),
 				Stop: p.Stop.Add(time.Duration(set.PaddingAfterMin) * time.Minute), State: source.RecordingScheduled,
 				CreatedAt: now}

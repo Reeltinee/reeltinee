@@ -30,6 +30,9 @@ type Channel struct {
 	ID    string
 	Names []string // display-name values
 	LCNs  []string // lcn values
+	// Icon is the channel's logo (<icon src>), an absolute http(s) URL, or
+	// "".
+	Icon string
 }
 
 // Guide is a parsed XMLTV feed.
@@ -44,6 +47,9 @@ type xmlChannel struct {
 	ID    string   `xml:"id,attr"`
 	Names []string `xml:"display-name"`
 	LCNs  []string `xml:"lcn"`
+	Icons []struct {
+		Src string `xml:"src,attr"`
+	} `xml:"icon"`
 }
 
 // xmlProgramme is one <programme> element.
@@ -127,11 +133,13 @@ func ParseWith(r io.Reader, o Options) (Guide, error) {
 			if id == "" {
 				continue
 			}
-			out.Channels = append(out.Channels, Channel{
-				ID:    id,
-				Names: trimStrings(xc.Names),
-				LCNs:  trimStrings(xc.LCNs),
-			})
+			ch := Channel{ID: id, Names: trimStrings(xc.Names), LCNs: trimStrings(xc.LCNs)}
+			for _, ic := range xc.Icons {
+				if ch.Icon = resolveIcon(ic.Src, base); ch.Icon != "" {
+					break
+				}
+			}
+			out.Channels = append(out.Channels, ch)
 		case "programme":
 			var xp xmlProgramme
 			if err := dec.DecodeElement(&xp, &se); err != nil {

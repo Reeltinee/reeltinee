@@ -5,13 +5,15 @@
 // and New episodes. Never "Because you watched" (owner, 2026-11-29). On a computer
 // the card focused or under the pointer shows its backdrop and title above
 // the row; a phone has the row alone. The full lineup is under Live TV,
-// recordings too, and Coming soon is in the Library.
+// recordings too, and Coming soon is in the Library. Each person orders and
+// hides these rows in Settings (lib/homeRows.ts; the account's home_rows).
 //
 // What's on comes from GET /channels/{ref}/now, a request per channel (a
 // dozen or so at most), asked again as programs end. Which cards and
 // channels are lib/home.ts's.
 
 import { pageTitle } from '../brand/theme';
+import { Fragment, type ComponentChildren } from 'preact';
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { api, type Client } from '../api/client';
 import { getNowNext } from '../api/guide';
@@ -39,6 +41,7 @@ import {
   type ContinueCard,
   type LiveCard,
 } from '../lib/home';
+import { homeRowIds, type HomeRowId } from '../lib/homeRows';
 import { markIntroReady } from '../lib/intro';
 import { usePrefs } from '../lib/prefs';
 import { Link } from '../lib/router';
@@ -408,34 +411,82 @@ export function HomePage({ client = api }: { client?: Client }) {
   }, []);
 
   const prefs = usePrefs();
+  // The person's order, less the rows they hid. A hidden row asks for
+  // nothing: no channel's schedule is fetched for it.
+  const order = homeRowIds(prefs.home_rows);
+  const on = (id: HomeRowId) => order.includes(id);
+  const showLive = on('continue_watching');
+  const showYours = on('your_channels');
   const home = useGet<Home>('/home', undefined, client);
   const [now] = useClock(TICK_MS);
   const [recent] = useState(recentChannels);
   const homeKnown = !home.loading;
   const liveRefs = useMemo(
-    () => (homeKnown ? rowLiveRefs(home.data, recent, prefs.hidden_channels) : []),
-    [homeKnown, home.data, recent, prefs.hidden_channels],
+    () => (homeKnown && showLive ? rowLiveRefs(home.data, recent, prefs.hidden_channels) : []),
+    [homeKnown, home.data, recent, prefs.hidden_channels, showLive],
   );
-  const yourRefs = useMemo(() => (homeKnown ? yourChannelRefs(home.data, prefs.hidden_channels) : []), [homeKnown, home.data, prefs.hidden_channels]);
+  const yourRefs = useMemo(
+    () => (homeKnown && showYours ? yourChannelRefs(home.data, prefs.hidden_channels) : []),
+    [homeKnown, home.data, prefs.hidden_channels, showYours],
+  );
   const asked = useMemo(() => [...new Set([...liveRefs, ...yourRefs])], [liveRefs, yourRefs]);
   const { nn, settled } = useNowNexts(asked, client);
   useEffect(() => {
     if (homeKnown) markIntroReady();
   }, [homeKnown]);
 
-  const cards = continueCards(home.data, liveRefs, nn, now);
+  const cards = showLive ? continueCards(home.data, liveRefs, nn, now) : [];
   // A channel live in Continue Watching stays under Your channels too (owner).
   const yours = liveCards(yourRefs, nn, now);
   const yoursLoading = yourRefs.length > 0 && !yours.length && yourRefs.some((r) => !settled.has(r));
-  const series = unfinishedSeries(home.data);
-  const starts = startSeries(home.data);
-  const favs = favoriteTitles(home.data);
-  const top = topRatedUnseen(home.data);
-  const fresh = newTitles(home.data);
+  const series = on('unfinished_series') ? unfinishedSeries(home.data) : [];
+  const starts = on('unfinished_series') ? startSeries(home.data) : [];
+  const favs = on('favorites') ? favoriteTitles(home.data) : [];
+  const top = on('top_rated') ? topRatedUnseen(home.data) : [];
+  const fresh = on('new_films') || on('new_episodes') ? newTitles(home.data) : { films: [], series: [] };
   const [active, setActive] = useState(0);
+  const rowViews: Record<HomeRowId, ComponentChildren> = {
+    continue_watching: home.loading ? (
+      <SkeletonShelf id="continue_watching" title="Continue Watching" wide />
+    ) : (
+      cards.length > 0 && (
+        <Shelf id="continue_watching" title="Continue Watching">
+          {cards.map((c, i) => (
+            <RowCard key={about(c).key} card={c} now={now} onActive={() => setActive(i)} />
+          ))}
+        </Shelf>
+      )
+    ),
+    unfinished_series: series.length + starts.length > 0 && (
+      <Shelf id="unfinished_series" title="Unfinished series">
+        {series.map((it) => (
+          <SeriesCard key={it.series} item={it} />
+        ))}
+        {starts.map((it) => (
+          <StartCard key={it.ref} item={it} />
+        ))}
+      </Shelf>
+    ),
+    your_channels: yoursLoading ? (
+      <SkeletonShelf id="your_channels" title="Your channels" wide />
+    ) : (
+      yours.length > 0 && (
+        <Shelf id="your_channels" title="Your channels" more="/channels" moreLabel="Guide">
+          {yours.map((c) => (
+            <RowCard key={c.channel.ref} card={c} now={now} onActive={() => {}} />
+          ))}
+        </Shelf>
+      )
+    ),
+    favorites: <PosterShelf id="favorites" title="Favorites" items={favs} more={LIBRARY + '?favorites=1'} />,
+    top_rated: <PosterShelf id="top_rated" title="Top rated you haven't seen" items={top} more={gridHref('movie', { sort: 'rating', unwatched: true })} />,
+    new_films: <PosterShelf id="new_films" title="New films" items={fresh.films} more={gridHref('movie', { sort: 'added' })} />,
+    new_episodes: <PosterShelf id="new_episodes" title="New episodes" items={fresh.series} more={gridHref('series', { sort: 'added' })} />,
+  };
   const shown = cards[Math.min(active, cards.length - 1)];
+  const allHidden = order.length === 0;
   const empty =
-    homeKnown && !home.error && !yoursLoading && !cards.length && !series.length && !starts.length && !yours.length && !favs.length && !top.length && !fresh.films.length && !fresh.series.length;
+    !allHidden && homeKnown && !home.error && !yoursLoading && !cards.length && !series.length && !starts.length && !yours.length && !favs.length && !top.length && !fresh.films.length && !fresh.series.length;
 
   return (
     <div class="min-w-0 pb-8" onKeyDown={arrowNav}>
@@ -451,42 +502,21 @@ export function HomePage({ client = api }: { client?: Client }) {
             <ErrorBox retry={home.reload}>{home.error}</ErrorBox>
           </div>
         )}
-        {home.loading ? (
-          <SkeletonShelf id="continue_watching" title="Continue Watching" wide />
-        ) : (
-          cards.length > 0 && (
-            <Shelf id="continue_watching" title="Continue Watching">
-              {cards.map((c, i) => (
-                <RowCard key={about(c).key} card={c} now={now} onActive={() => setActive(i)} />
-              ))}
-            </Shelf>
-          )
+        {order.map((id) => (
+          <Fragment key={id}>{rowViews[id]}</Fragment>
+        ))}
+        {allHidden && (
+          <div class="text-center text-gray-400 py-12 px-4">
+            <p class="text-xl mb-2">Every Home row is hidden</p>
+            <p>
+              Show them again in{' '}
+              <Link href="/settings/live" class={LINK}>
+                Settings
+              </Link>
+              .
+            </p>
+          </div>
         )}
-        {series.length + starts.length > 0 && (
-          <Shelf id="unfinished_series" title="Unfinished series">
-            {series.map((it) => (
-              <SeriesCard key={it.series} item={it} />
-            ))}
-            {starts.map((it) => (
-              <StartCard key={it.ref} item={it} />
-            ))}
-          </Shelf>
-        )}
-        {yoursLoading ? (
-          <SkeletonShelf id="your_channels" title="Your channels" wide />
-        ) : (
-          yours.length > 0 && (
-            <Shelf id="your_channels" title="Your channels" more="/channels" moreLabel="Guide">
-              {yours.map((c) => (
-                <RowCard key={c.channel.ref} card={c} now={now} onActive={() => {}} />
-              ))}
-            </Shelf>
-          )
-        )}
-        <PosterShelf id="favorites" title="Favorites" items={favs} more={LIBRARY + '?favorites=1'} />
-        <PosterShelf id="top_rated" title="Top rated you haven't seen" items={top} more={gridHref('movie', { sort: 'rating', unwatched: true })} />
-        <PosterShelf id="new_films" title="New films" items={fresh.films} more={gridHref('movie', { sort: 'added' })} />
-        <PosterShelf id="new_episodes" title="New episodes" items={fresh.series} more={gridHref('series', { sort: 'added' })} />
         {empty && (
           <div class="text-center text-gray-400 py-12 px-4">
             <p class="text-xl mb-2">Nothing to watch yet</p>

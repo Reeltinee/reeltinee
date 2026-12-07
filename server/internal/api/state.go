@@ -255,7 +255,7 @@ func (s *Service) home(w http.ResponseWriter, r *http.Request) {
 	for _, row := range out {
 		for i := range row.Items {
 			v, ok := a.sources[row.Items[i].Source.ID]
-			row.Items[i].Owned = ok && source.IsLibrary(v.src)
+			row.Items[i].Owned = ok && source.IsLibrary(v.src) && !row.Items[i].Streams
 		}
 	}
 	httpapi.JSON(w, http.StatusOK, Home{Rows: out})
@@ -271,6 +271,12 @@ func (s *Service) resolve(ctx context.Context, a *access, ref source.Ref) (Item,
 	if _, rec := source.RecordingID(ref.Item); rec {
 		d, ok, err := s.recordingItem(ctx, a, ref)
 		return d.Item, ok, err
+	}
+	// Continue watching, favorites and the seeds of recommendations may
+	// hold what a kids profile has since been kept from, or an episode of
+	// it, which the index doesn't hold: none of it is a row's to show.
+	if !s.kidsAllows(ctx, a, v, ref) {
+		return Item{}, false, nil
 	}
 	e, err := s.cat.Get(ctx, a.catalog, catalogKey(v, ref))
 	if err == nil {
@@ -498,7 +504,7 @@ func (s *Service) onNowRow(ctx context.Context, a *access) ([]HomeItem, error) {
 func (s *Service) recentRow(ctx context.Context, a *access) ([]HomeItem, error) {
 	var all []catalog.Entry
 	for _, kind := range []source.ItemKind{source.KindMovie, source.KindSeries} {
-		p, err := s.cat.List(ctx, kind, catalog.ListOptions{Access: a.catalog, Sort: catalog.SortAdded, Limit: homeRow})
+		p, err := s.cat.List(ctx, kind, catalog.ListOptions{Access: a.catalog, Sort: catalog.SortAdded, Limit: homeRow, Remote: &notRemote})
 		if err != nil {
 			return nil, err
 		}
@@ -542,6 +548,13 @@ func ratedOnly(items []Item) []HomeItem {
 	return out
 }
 
+// notRemote leaves the streams media libraries relay (catalog
+// ListOptions.Remote) out of recently_added, new_films and new_series:
+// a streamed catalog adds hundreds of titles at once, which would push
+// the household's own new arrivals out. They have the Library's
+// stream_now shelves instead (see streamNow).
+var notRemote = false
+
 // newFilmsRow is the newest films in the catalog: recently_added's films.
 func (s *Service) newFilmsRow(ctx context.Context, a *access) ([]HomeItem, error) {
 	return s.newestRow(ctx, a, source.KindMovie)
@@ -554,7 +567,7 @@ func (s *Service) newSeriesRow(ctx context.Context, a *access) ([]HomeItem, erro
 }
 
 func (s *Service) newestRow(ctx context.Context, a *access, kind source.ItemKind) ([]HomeItem, error) {
-	p, err := s.cat.List(ctx, kind, catalog.ListOptions{Access: a.catalog, Sort: catalog.SortAdded, Limit: homeRow})
+	p, err := s.cat.List(ctx, kind, catalog.ListOptions{Access: a.catalog, Sort: catalog.SortAdded, Limit: homeRow, Remote: &notRemote})
 	if err != nil {
 		return nil, err
 	}
@@ -755,6 +768,9 @@ func (s *Service) shelfItem(ctx context.Context, a *access, v visible, it source
 		}
 		return item, ok, nil
 	case errors.Is(err, catalog.ErrNotFound):
+		if !s.kidsAllowsSource(ctx, a, v, it) {
+			return Item{}, false, nil
+		}
 		return s.itemJSON(v, it), true, nil
 	default:
 		return Item{}, false, err

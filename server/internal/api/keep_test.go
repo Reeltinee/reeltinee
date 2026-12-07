@@ -59,7 +59,7 @@ func (p *keepProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }
 
 func TestKeep(t *testing.T) {
-	proxy := &keepProxy{status: map[string]int{"/api/v1/movie/101": 0, "/api/v1/tv/202": 5, "/api/v1/movie/303": 0}}
+	proxy := &keepProxy{status: map[string]int{"/api/v1/movie/101": 0, "/api/v1/tv/202": 5, "/api/v1/movie/303": 0, "/api/v1/movie/404": 0}}
 	srv := httptest.NewServer(proxy)
 	t.Cleanup(srv.Close)
 	tf := filepath.Join(t.TempDir(), "token")
@@ -85,6 +85,8 @@ func TestKeep(t *testing.T) {
 	}})
 	setCatalog("L", "acct", source.Catalog{Items: []source.Item{
 		{ID: "owned", Kind: source.KindMovie, Title: "Owned film", ProviderIDs: source.ProviderIDs{"tmdb": "303"}},
+		// A STRM file the library relays (the Discover catalog's).
+		{ID: "strm", Kind: source.KindMovie, Title: "Discover film", Remote: true, ProviderIDs: source.ProviderIDs{"tmdb": "404"}},
 	}})
 	s := e.source(root, "fake", "S", map[string]any{"url": "http://192.0.2.1/s"})
 	l := e.source(root, "fakeuser", "L", map[string]any{"url": "http://192.0.2.1/l"})
@@ -109,6 +111,12 @@ func TestKeep(t *testing.T) {
 		}
 		expect(t, e.do("GET", "/api/v1/items/"+r+"/keep", member, nil), http.StatusNotFound, "not_found")
 	}
+	// A stream a library relays can be kept, though the library's own
+	// file can't.
+	if !detailKeep(member, ref(l, "strm")) {
+		t.Fatal("not offered for a library's stream")
+	}
+	expect(t, e.do("GET", "/api/v1/items/"+ref(l, "strm")+"/keep", member, nil), http.StatusOK, "")
 	if detailKeep(local, ref(s, "film")) {
 		t.Fatal("offered to a local account")
 	}

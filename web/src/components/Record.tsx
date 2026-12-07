@@ -7,9 +7,10 @@
 import { useState } from 'preact/hooks';
 import { api, type Client, errorMessage } from '../api/client';
 import { deleteRecording, deleteSeries, scheduleRecording } from '../api/dvr';
-import type { DVRInfo, Programme, ProgrammeRecording } from '../api/types';
-import { type MarkChange, recordableAt, stateLabel, upcoming } from '../lib/dvr';
+import type { DVRInfo, Programme, ProgrammeRecording, Recording, RecordingSeries } from '../api/types';
+import { type MarkChange, recordableAt, scheduledBy, sharedDVRConfirmation, stateLabel, upcoming } from '../lib/dvr';
 import { useGet } from '../lib/hooks';
+import { ChoiceDialog } from './ChoiceDialog';
 import { Badge, BTN_SMALL } from './ui';
 
 /** GET /dvr, remembered across pages; undefined until it answers or while the DVR can't be asked. */
@@ -58,7 +59,16 @@ export function RecordControls({
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<{ text: string; bad: boolean } | null>(null);
   const [shared, setShared] = useState(true);
-  if (!info?.enabled || !info.can_record || !recordable) return null;
+  const [confirm, setConfirm] = useState<{ title: string; action: string; run: () => void }>();
+  // A guide mark names the recording or rule. The DVR lists carry ownership and permissions.
+  const recs = useGet<{ recordings: Recording[] }>(mark?.id ? '/recordings' : null, undefined, client, { fresh: true });
+  const rules = useGet<{ series: RecordingSeries[] }>(mark?.series ? '/recording-series' : null, undefined, client, { fresh: true });
+  const recording = recs.data?.recordings?.find((r) => r.id === mark?.id);
+  const rule = rules.data?.series?.find((s) => s.id === mark?.series);
+  const target = mark?.series ? rule : recording;
+  const attribution = [...new Set([scheduledBy(recording), scheduledBy(rule)].filter(Boolean))];
+  const canSchedule = !!info?.enabled && info.can_record && recordable;
+  if (!mark && !canSchedule) return null;
 
   const run = async (f: () => Promise<string>) => {
     setBusy(true);
@@ -74,7 +84,7 @@ export function RecordControls({
   const schedule = (series?: 'all') =>
     run(async () => {
       const r = await scheduleRecording(
-        { channel, start: programme.start, series, shared: info.choose_visibility ? shared : undefined },
+        { channel, start: programme.start, series, shared: info?.choose_visibility ? shared : undefined },
         client,
       );
       if (r.series) onChange({ kind: 'series', channel, title: programme.title, id: r.series.id });
@@ -97,28 +107,38 @@ export function RecordControls({
       return 'Series stopped; recorded episodes stay.';
     });
 
+  const askCancel = (id: string, series: boolean) => {
+    const action = series ? 'Stop series' : mark?.state === 'recording' ? 'Stop recording' : 'Cancel recording';
+    const perform = () => void (series ? stopSeries(id) : cancel(id));
+    const title = target ? sharedDVRConfirmation(target, 'Cancel') : '';
+    if (title) setConfirm({ title, action, run: perform });
+    else perform();
+  };
+
+  // Until the lists answer, offer it as before: the server refuses what the member may not delete.
+  const canDelete = target?.can_delete ?? true;
   const open = recordableAt(programme, now);
   const buttons = [];
-  if (mark?.series) {
+  if (mark?.series && canDelete) {
     buttons.push(
-      <button key="stop" type="button" class={buttonClass} disabled={busy} onClick={() => void stopSeries(mark.series!)}>
+      <button key="stop" type="button" class={buttonClass} disabled={busy} onClick={() => askCancel(mark.series!, true)}>
         Stop series
       </button>,
     );
-  } else if (mark?.id && upcoming(mark)) {
+  } else if (!mark?.series && mark?.id && canDelete && upcoming(mark)) {
     buttons.push(
-      <button key="cancel" type="button" class={buttonClass} disabled={busy} onClick={() => void cancel(mark.id!)}>
+      <button key="cancel" type="button" class={buttonClass} disabled={busy} onClick={() => askCancel(mark.id!, false)}>
         {mark.state === 'recording' ? 'Stop recording' : 'Cancel recording'}
       </button>,
     );
-  } else if (!mark && open) {
+  } else if (!mark && canSchedule && open) {
     buttons.push(
       <button key="rec" type="button" class={buttonClass} data-record="" disabled={busy} onClick={() => void schedule()}>
         <span class="inline-block w-2 h-2 rounded-full bg-red-500 mr-1.5" aria-hidden="true" />
         Record
       </button>,
     );
-    if (info.series) {
+    if (info?.series) {
       buttons.push(
         <button key="series" type="button" class={buttonClass} disabled={busy} onClick={() => void schedule('all')}>
           Record series
@@ -135,8 +155,21 @@ export function RecordControls({
           {stateLabel(mark.state)}
         </Badge>
       )}
+      {attribution.map((by) => <span key={by} class="text-xs text-gray-300">{by}</span>)}
       {buttons}
-      {!mark && open && info.choose_visibility && (
+      {confirm && (
+        <ChoiceDialog
+          title={confirm.title}
+          primary="Cancel"
+          secondary={confirm.action}
+          onPrimary={() => setConfirm(undefined)}
+          onSecondary={() => {
+            setConfirm(undefined);
+            confirm.run();
+          }}
+        />
+      )}
+      {!mark && open && info?.choose_visibility && (
         <label class="text-xs text-gray-300 flex items-center gap-1">
           <input type="checkbox" checked={shared} onChange={(e) => setShared((e.target as HTMLInputElement).checked)} />
           Shared

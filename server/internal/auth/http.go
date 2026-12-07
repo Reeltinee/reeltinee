@@ -537,6 +537,11 @@ type Me struct {
 	Email       string   `json:"email"`
 	IsAdmin     bool     `json:"is_admin"`
 	Groups      []string `json:"groups,omitempty"`
+	// Kids is true for a user with a kids profile (a group's policy
+	// limits what they may watch). The server enforces it on every
+	// request; this is for apps to leave out what they can't do, such as
+	// the admin pages and scheduling a recording.
+	Kids bool `json:"kids,omitempty"`
 	// HasPassword says whether the account has a password, which
 	// POST /me/password can change; false for one that only signs in
 	// through the sign-in provider or a paired device (GET /me only).
@@ -580,9 +585,11 @@ func (s *Service) me(w http.ResponseWriter, r *http.Request) {
 		s.authError(w, err)
 		return
 	}
+	kids := s.restricted != nil && s.restricted(r.Context(), u.ID, u.IsAdmin)
 	httpapi.JSON(w, http.StatusOK, Me{
 		ID: u.ID, Username: u.Username, DisplayName: u.DisplayName, Email: u.Email, IsAdmin: u.IsAdmin && !sess.Paired(),
 		Groups:      groups,
+		Kids:        kids,
 		HasPassword: &hasPassword,
 		Session:     &MeSession{ID: sess.ID, Method: sess.Method, SignedInAt: sess.LastAuthAt.UTC()},
 	})

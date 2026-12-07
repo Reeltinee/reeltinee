@@ -3,6 +3,7 @@
 // their account; admins also the server, sources, groups and users. Each is its own page, linked by a
 // row of tabs (pills, which scroll sideways on a phone rather than clip).
 
+import { Fragment } from 'preact';
 import { pageTitle } from '../../brand/theme';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { AdminUser, Group, Source, SourceList, UserList } from '../../api/types';
@@ -70,9 +71,17 @@ export function Settings({ tab }: { tab: Tab }) {
       {/* A phone scrolls the row; a wider screen wraps it, so every tab shows. */}
       <nav ref={nav} class="shelf flex gap-2 overflow-x-auto py-1 mb-5 -mx-4 px-4 sm:mx-0 sm:px-0.5 sm:flex-wrap sm:overflow-visible" aria-label="Settings">
         {TABS.filter((t) => admin || !t.admin).map((t) => (
-          <Link key={t.tab} href={t.href} aria-current={shown === t.tab ? 'page' : undefined} class={chip(shown === t.tab)}>
-            {t.label}
-          </Link>
+          <Fragment key={t.tab}>
+            <Link href={t.href} aria-current={shown === t.tab ? 'page' : undefined} class={chip(shown === t.tab)}>
+              {t.label}
+            </Link>
+            {/* Channels & guide is its own, wider page, beside Sources. */}
+            {t.tab === 'sources' && (
+              <Link href="/settings/channels" class={chip(false)}>
+                Channels & guide
+              </Link>
+            )}
+          </Fragment>
         ))}
       </nav>
       {shown === 'playback' && <PlaybackSection />}

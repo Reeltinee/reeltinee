@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/reeltinee/reeltinee/internal/catalog"
 	"github.com/reeltinee/reeltinee/internal/httpapi"
+	"github.com/reeltinee/reeltinee/internal/lineup"
 	"github.com/reeltinee/reeltinee/internal/source"
 )
 
@@ -64,6 +66,11 @@ type Item struct {
 	// media libraries, false for one only streamed or from IPTV, as
 	// HomeItem's Owned is on Home.
 	Owned *bool `json:"owned,omitempty"`
+	// Streams is set for a film a media library relays from elsewhere
+	// rather than holds (a STRM file, such as the Discover catalog's): it
+	// plays from a stream that takes a few seconds longer to start, and
+	// "Keep in the library" asks for a copy (Detail.Keep).
+	Streams bool `json:"streams,omitempty"`
 }
 
 // Copy is another copy of an item.
@@ -93,6 +100,11 @@ type Detail struct {
 	// Keep: the title plays from a stream and the user may ask for it to
 	// be kept in the library (see keep.go).
 	Keep bool `json:"keep,omitempty"`
+	// ReportIssue offers problem reporting through Seerr (see keep_issue.go).
+	ReportIssue bool `json:"report_issue,omitempty"`
+	// SubtitleSearch offers searching for and downloading subtitles
+	// through the item's media server (Jellyfin; see subtitles.go).
+	SubtitleSearch bool `json:"subtitle_search,omitempty"`
 }
 
 // Page is a page of a list: Next is the cursor for the next page, empty
@@ -106,9 +118,16 @@ type Page struct {
 type Items struct {
 	Items []Item `json:"items"`
 	// Incomplete is set on a search when a source hadn't answered in
-	// time: its search goes on, and the same search asked again in a few
-	// seconds includes what it found (sourcesearch.go).
+	// time, or answered without some of its results (AIOStreams with a
+	// catalog failing): its search goes on, and the same search asked
+	// again in a few seconds includes what it found (sourcesearch.go).
 	Incomplete bool `json:"incomplete,omitempty"`
+	// More, on a search, lists the kinds asked for that have more
+	// results than these: asked for alone with a higher limit, they find
+	// more. A search's limit is shared by its kinds, so a full page alone
+	// doesn't say which. On an incomplete search it also lists the kinds
+	// the unfinished source serves, which may have more (searchMore).
+	More []string `json:"more,omitempty"`
 }
 
 // CategoryJSON is a category; ID is an opaque ref to pass as ?category=.
@@ -156,6 +175,7 @@ func (s *Service) itemJSON(v visible, it source.Item) Item {
 		Genres:  it.Genres,
 		Source:  brief(v),
 		Image:   s.img.path(v.id, it.Image),
+		Streams: it.Remote && source.IsLibrary(v.src),
 	}
 	if it.Category != "" {
 		out.Category = source.Ref{Source: v.id, Item: it.Category}.String()
@@ -236,6 +256,7 @@ func (s *Service) listHandler(kind source.ItemKind) http.HandlerFunc {
 		}
 		q := r.URL.Query()
 		o := catalog.ListOptions{Access: a.catalog, Cursor: q.Get("cursor")}
+		lineupItem := "" // a custom group's or favorites list's category
 		if len(o.Cursor) > 2048 {
 			httpapi.Error(w, http.StatusBadRequest, "bad_cursor", "invalid cursor")
 			return
@@ -257,12 +278,15 @@ func (s *Service) listHandler(kind source.ItemKind) http.HandlerFunc {
 				badRequest(w, "invalid category")
 				return
 			}
-			if _, ok := a.sources[ref.Source]; !ok {
+			if ref.Source == lineupSource && kind == source.KindChannel {
+				lineupItem = ref.Item
+			} else if _, ok := a.sources[ref.Source]; !ok {
 				// A category of a source the caller can't see is empty.
 				httpapi.JSON(w, http.StatusOK, Page{Items: []Item{}})
 				return
+			} else {
+				o.Category = catalog.CategoryRef{SourceID: ref.Source, ID: ref.Item}
 			}
-			o.Category = catalog.CategoryRef{SourceID: ref.Source, ID: ref.Item}
 		}
 		if o.Genre = q.Get("genre"); len(o.Genre) > 200 {
 			badRequest(w, "genre is too long")
@@ -287,7 +311,17 @@ func (s *Service) listHandler(kind source.ItemKind) http.HandlerFunc {
 			badRequest(w, "unwatched is true or false")
 			return
 		}
-		p, err := s.cat.List(r.Context(), kind, o)
+		var p catalog.Page
+		var err error
+		if lineupItem != "" {
+			var known bool
+			if p, known, err = s.lineupPage(r.Context(), a, o, lineupItem); err == nil && !known {
+				badRequest(w, "invalid category")
+				return
+			}
+		} else {
+			p, err = s.cat.List(r.Context(), kind, o)
+		}
 		if errors.Is(err, catalog.ErrBadCursor) {
 			httpapi.Error(w, http.StatusBadRequest, "bad_cursor", "invalid cursor, or made for another sort")
 			return
@@ -353,38 +387,126 @@ func (s *Service) search(w http.ResponseWriter, r *http.Request) {
 	if limit == 0 {
 		limit = 20
 	}
+	asked := kinds
+	if len(asked) == 0 {
+		asked = []source.ItemKind{source.KindChannel, source.KindMovie, source.KindSeries}
+	}
+	// One kind is asked for one more than limit: whether it came tells
+	// whether that kind has more.
+	ask := limit
+	if len(asked) == 1 {
+		ask = limit + 1
+	}
 	// The sources' own searches run beside the index's, each for at most
 	// sourceSearchTimeout.
-	live := s.startSourceSearch(r.Context(), a, q, kinds, limit)
-	es, err := s.cat.Search(r.Context(), q, a.catalog, kinds, limit)
-	if err != nil {
-		live.cancel()
-		s.internalError(w, r, err)
-		return
-	}
-	if len(kinds) > 0 && !slices.Contains(kinds, source.KindChannel) {
-		out := s.mergeSourceSearch(r.Context(), a, live, s.entriesJSON(a, es), limit)
-		markOwned(a, out)
-		s.rateList(r.Context(), out)
-		httpapi.JSON(w, http.StatusOK, Items{Items: out, Incomplete: live.late})
-		return
-	}
-	// Live channels: also those numbered q and those whose program on
-	// now matches it, each with what's on. Guides are only read as cached
-	// (a search never waits for a source's guide), so on a cold start
-	// they appear once the guide has loaded.
+	live := s.startSourceSearch(r.Context(), a, q, kinds)
+	// Live channels' guides, for channels whose program on now matches q.
+	// Guides are only read as cached (a search never waits for a source's
+	// guide), so on a cold start they appear once the guide has loaded.
 	guides := map[string]guideIndex{}
-	for id, v := range a.sources {
-		if idx, _ := s.guideWithin(r.Context(), v, a.userID, 0); len(idx) > 0 {
-			guides[id] = idx
+	if slices.Contains(asked, source.KindChannel) {
+		for id, v := range a.sources {
+			if idx, _ := s.guideWithin(r.Context(), v, a.userID, 0); len(idx) > 0 {
+				guides[id] = idx
+			}
 		}
 	}
 	now := time.Now()
-	es, err = s.liveMatches(r.Context(), a, q, es, guides, now, limit)
+	out, err := s.searchItems(r.Context(), a, live, q, kinds, ask, guides, now)
 	if err != nil {
 		live.cancel()
 		s.internalError(w, r, err)
 		return
+	}
+	more, err := s.searchMore(r.Context(), a, live, q, asked, out, limit, guides, now)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	out = out[:min(len(out), limit)]
+	markOwned(a, out)
+	s.rateList(r.Context(), out)
+	httpapi.JSON(w, http.StatusOK, Items{Items: out, More: more, Incomplete: live.late})
+}
+
+// searchMore says which of the asked kinds have results beyond those in
+// out, the first limit of which are shown. A search's limit is shared by
+// its kinds, so a full page doesn't mean each kind has more ("a" filled
+// 50 with live channels, movies and series, and all its 15 movies were
+// among them): each kind shown n times when the page is full is asked
+// again alone, for n+1. Out holds one more than limit when one kind was
+// asked.
+//
+// A kind a source hadn't finished searching (it was late, or answered
+// without some of its catalogs: live.lateKinds) is listed too, whatever
+// was found: a cold AIOStreams search found 7 films for "man" with no
+// "more", and 44 once warm. Asked for alone ("Show more"), it may find
+// the rest.
+func (s *Service) searchMore(ctx context.Context, a *access, live *sourceSearch, q string, asked []source.ItemKind,
+	out []Item, limit int, guides map[string]guideIndex, now time.Time) ([]string, error) {
+	more, err := s.searchMoreFound(ctx, a, live, q, asked, out, limit, guides, now)
+	if err != nil {
+		return nil, err
+	}
+	live.wait()
+	for _, k := range asked {
+		if slices.Contains(live.lateKinds, k) && !slices.Contains(more, string(k)) {
+			more = append(more, string(k))
+		}
+	}
+	// In the order asked.
+	slices.SortStableFunc(more, func(x, y string) int {
+		return cmp.Compare(slices.Index(asked, source.ItemKind(x)), slices.Index(asked, source.ItemKind(y)))
+	})
+	return more, nil
+}
+
+// searchMoreFound says which of the asked kinds were found beyond those
+// in out (searchMore).
+func (s *Service) searchMoreFound(ctx context.Context, a *access, live *sourceSearch, q string, asked []source.ItemKind,
+	out []Item, limit int, guides map[string]guideIndex, now time.Time) ([]string, error) {
+	if len(asked) == 1 {
+		if len(out) > limit {
+			return []string{string(asked[0])}, nil
+		}
+		return nil, nil
+	}
+	if len(out) < limit {
+		return nil, nil
+	}
+	shown := map[string]int{}
+	for _, it := range out[:limit] {
+		shown[it.Kind]++
+	}
+	var more []string
+	for _, k := range asked {
+		n := shown[string(k)]
+		got, err := s.searchItems(ctx, a, live, q, []source.ItemKind{k}, n+1, guides, now)
+		if err != nil {
+			return nil, err
+		}
+		if len(got) > n {
+			more = append(more, string(k))
+		}
+	}
+	return more, nil
+}
+
+// searchItems finds up to limit items of kinds (every kind if none)
+// matching q: the index's, live channels numbered q or whose program on now
+// (in guides) matches it, each with what's on, and then the sources' own
+// results (live) the index doesn't hold.
+func (s *Service) searchItems(ctx context.Context, a *access, live *sourceSearch, q string, kinds []source.ItemKind,
+	limit int, guides map[string]guideIndex, now time.Time) ([]Item, error) {
+	es, err := s.cat.Search(ctx, q, a.catalog, kinds, limit)
+	if err != nil {
+		return nil, err
+	}
+	if len(kinds) > 0 && !slices.Contains(kinds, source.KindChannel) {
+		return s.mergeSourceSearch(ctx, a, live, s.entriesJSON(a, es), kinds, limit), nil
+	}
+	if es, err = s.liveMatches(ctx, a, q, es, guides, now, limit); err != nil {
+		return nil, err
 	}
 	out := make([]Item, 0, len(es))
 	for _, e := range es {
@@ -400,10 +522,7 @@ func (s *Service) search(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, it)
 	}
-	out = s.mergeSourceSearch(r.Context(), a, live, out, limit)
-	markOwned(a, out)
-	s.rateList(r.Context(), out)
-	httpapi.JSON(w, http.StatusOK, Items{Items: out, Incomplete: live.late})
+	return s.mergeSourceSearch(ctx, a, live, out, kinds, limit), nil
 }
 
 // searchAiringMax bounds the EPG IDs one source contributes to a search
@@ -476,15 +595,34 @@ func (s *Service) categories(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	cs, err := s.cat.Categories(r.Context(), a.catalog.Scopes, kind)
+	cs, err := s.cat.CategoriesFor(r.Context(), a.catalog, kind)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
 	out := CategoryList{Categories: []CategoryJSON{}}
+	if kind == "" || kind == source.KindChannel {
+		// Custom groups and favorites lists, across sources, first.
+		lcs, err := s.lineupCategories(r.Context(), a)
+		if err != nil {
+			s.internalError(w, r, err)
+			return
+		}
+		for _, c := range lcs {
+			if a.kidsCategoryOK(c.Name) {
+				out.Categories = append(out.Categories, c)
+			}
+		}
+	}
 	for _, c := range cs {
 		v, ok := a.sources[c.SourceID]
 		if !ok || v.scope.ViewKey != c.ViewKey {
+			continue
+		}
+		if _, custom := lineup.GroupFromCategory(c.ID); custom {
+			continue // listed once above
+		}
+		if c.Kind == source.KindChannel && !a.kidsCategoryOK(c.Name) {
 			continue
 		}
 		out.Categories = append(out.Categories, CategoryJSON{
@@ -522,22 +660,47 @@ func (s *Service) genres(w http.ResponseWriter, r *http.Request) {
 // refFor parses the {name} ref and finds its source among those the caller
 // may see. A malformed ref, or one from a hidden source, is 404 alike.
 func (s *Service) refFor(w http.ResponseWriter, r *http.Request, a *access, name string) (source.Ref, visible, bool) {
-	return s.refIn(w, a, r.PathValue(name))
+	return s.refIn(r.Context(), w, a, r.PathValue(name))
 }
 
-// refIn is refFor for a ref given some other way (a request body).
-func (s *Service) refIn(w http.ResponseWriter, a *access, raw string) (source.Ref, visible, bool) {
+// refIn is refFor for a ref given some other way (a request body). For a
+// kids profile an item they may not see is 404 too, on every path that
+// takes a ref: detail, seasons, episodes, played, favorite, playback.
+func (s *Service) refIn(ctx context.Context, w http.ResponseWriter, a *access, raw string) (source.Ref, visible, bool) {
+	ref, v, ok := s.refParse(w, a, raw)
+	if ok && !s.kidsAllows(ctx, a, v, ref) {
+		notFound(w)
+		return ref, visible{}, false
+	}
+	return ref, v, ok
+}
+
+// refParse is refIn without the kids profile's check, for a ref that
+// isn't an item (a collection's).
+func (s *Service) refParse(w http.ResponseWriter, a *access, raw string) (source.Ref, visible, bool) {
 	ref, err := source.ParseRef(raw)
 	if err != nil || len(ref.Item) > 1024 {
 		notFound(w)
 		return ref, visible{}, false
 	}
 	v, ok := a.sources[ref.Source]
-	if !ok {
+	if !ok || s.channelHidden(v, ref.Item) {
 		notFound(w)
 		return ref, visible{}, false
 	}
 	return ref, v, true
+}
+
+// channelHidden reports whether item is a channel the lineup hides from
+// everyone (lineup.go): its source sent it, but it has no catalog row.
+// Hidden means gone on every path that takes a ref, playback included.
+func (s *Service) channelHidden(v visible, item string) bool {
+	var hidden bool
+	err := s.st.R.QueryRowContext(context.Background(), `SELECT EXISTS (SELECT 1 FROM catalog_channel_src
+			WHERE source_id = ?1 AND view_key = ?2 AND item_id = ?3)
+		AND NOT EXISTS (SELECT 1 FROM catalog_items WHERE source_id = ?1 AND view_key = ?2 AND item_id = ?3)`,
+		v.id, v.scope.ViewKey, item).Scan(&hidden)
+	return err == nil && hidden
 }
 
 // sourceError answers an adapter's error: not found (or no account) is
@@ -592,6 +755,8 @@ func (s *Service) item(w http.ResponseWriter, r *http.Request) {
 		}
 		s.rate(r.Context(), true, &out.Item)
 		out.Keep = s.keepOffered(r, a, v, ref, entry.Item)
+		out.ReportIssue = s.issueOffered(r, a, v, entry.Item)
+		out.SubtitleSearch = subtitlesOffered(v, entry.Kind)
 		httpapi.JSON(w, http.StatusOK, out)
 		return
 	}
@@ -613,6 +778,8 @@ func (s *Service) item(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			s.rate(r.Context(), true, &out.Item)
+			out.ReportIssue = s.issueOffered(r, a, v, entry.Item)
+			out.SubtitleSearch = subtitlesOffered(v, entry.Kind)
 			httpapi.JSON(w, http.StatusOK, out)
 			return
 		}
@@ -631,6 +798,11 @@ func (s *Service) item(w http.ResponseWriter, r *http.Request) {
 		LocalTrailers:  localTrailersJSON(v, d.LocalTrailers),
 		ResumeSeconds:  int64(d.Resume / time.Second),
 		Played:         d.Played,
+	}
+	if a.restricted() {
+		// Trailers are no items of the index or the source's detail: a
+		// kids profile can't play one, so it is offered none.
+		out.LocalTrailers = nil
 	}
 	if _, atSource := tracksFavorites(v); atSource {
 		out.Favorite = d.Favorite
@@ -653,9 +825,17 @@ func (s *Service) item(w http.ResponseWriter, r *http.Request) {
 		if len(out.ProviderIDs) == 0 {
 			out.ProviderIDs = entry.ProviderIDs
 		}
+		// Only a listing reads an item's path, so the index knows.
+		out.Streams = out.Streams || (entry.Remote && source.IsLibrary(v.src))
 	}
 	s.rate(r.Context(), true, &out.Item)
 	out.Keep = s.keepOffered(r, a, v, ref, source.Item{Kind: d.Kind, ProviderIDs: out.ProviderIDs})
+	d.ProviderIDs = out.ProviderIDs
+	if indexed && d.ProviderIDs["tmdb"] == "" && entry.ProviderIDs["tmdb"] != "" {
+		d.ProviderIDs = entry.ProviderIDs
+	}
+	out.ReportIssue = s.issueOffered(r, a, v, d.Item)
+	out.SubtitleSearch = subtitlesOffered(v, d.Kind)
 	httpapi.JSON(w, http.StatusOK, out)
 }
 
@@ -693,7 +873,7 @@ func (s *Service) episodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	season, err := source.ParseRef(r.PathValue("season"))
-	if err != nil || season.Source != ref.Source {
+	if err != nil || season.Source != ref.Source || !s.kidsAllows(r.Context(), a, v, season) {
 		notFound(w)
 		return
 	}
@@ -718,6 +898,9 @@ func (s *Service) writeChildren(w http.ResponseWriter, a *access, v visible, ite
 	}
 	out := Items{Items: make([]Item, 0, len(items))}
 	for _, it := range items {
+		if a.restricted() && strings.TrimSpace(it.ContentRating) != "" && !a.catalog.Kids.AllowsRating(it.ContentRating) {
+			continue // rated above the profile, though its series is not
+		}
 		out.Items = append(out.Items, s.itemJSON(v, it))
 	}
 	httpapi.JSON(w, http.StatusOK, out)

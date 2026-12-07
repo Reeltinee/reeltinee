@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,8 +19,14 @@ import (
 )
 
 const (
-	// maxBody caps any one response.
+	// maxBody caps any one response but a catalog search's, and is the
+	// largest kept in the cache.
 	maxBody = 8 << 20
+	// maxSearchBody caps a catalog search's response. A TMDB search
+	// catalog's answer to a short word ("man") can run past maxBody; one
+	// that does is used but not cached (the search that asked keeps its
+	// results, sourcesearch.go).
+	maxSearchBody = 32 << 20
 	// cacheMax bounds the cached responses.
 	cacheMax = 500
 )
@@ -107,8 +114,12 @@ func (c *client) page(ctx context.Context, cat catalogDTO, extra []extraArg) (it
 		}
 		path += "/" + strings.Join(args, "&")
 	}
+	lim := limits{requestTimeout, maxBody}
+	if slices.ContainsFunc(extra, func(e extraArg) bool { return e.name == "search" }) {
+		lim = limits{searchTimeout, maxSearchBody}
+	}
 	var res catalogResponse
-	if err := c.get(ctx, op, path+".json", true, &res); err != nil {
+	if err := c.getWithin(ctx, op, path+".json", lim, &res); err != nil {
 		return nil, 0, err
 	}
 	items = make([]source.Item, 0, len(res.Metas))
@@ -156,13 +167,30 @@ func (c *client) streams(ctx context.Context, typ, id string) ([]streamDTO, erro
 // when keep is set and the answer is fresh there (or shared with the same
 // request under way). op names the request in errors.
 //
-// A kept request runs on its own, for up to requestTimeout, whether or
-// not its callers wait that long: a search that gives up first (a
-// source's share of a search is shorter than requestTimeout) still leaves
-// the answer cached for the next. A cold start's first manifest read
+// A kept request runs on its own, for up to requestTimeout (a catalog
+// search: searchTimeout, getWithin), whether or not its callers wait that
+// long: a search that gives up first (a source's share of a search is
+// shorter than requestTimeout) still leaves the answer cached for the next
+// (unless it is over maxBody: fly). A cold start's first manifest read
 // could otherwise be cut short by every search until something more
 // patient (Home) read it.
 func (c *client) get(ctx context.Context, op, path string, keep bool, out any) error {
+	if !keep {
+		return c.getWithin(ctx, op, path, limits{}, out)
+	}
+	return c.getWithin(ctx, op, path, limits{requestTimeout, maxBody}, out)
+}
+
+// limits bound a kept request: how long it may take, and how large its
+// answer may be.
+type limits struct {
+	timeout time.Duration
+	max     int
+}
+
+// getWithin is get, kept within lim; a zero lim is a request not kept.
+func (c *client) getWithin(ctx context.Context, op, path string, lim limits, out any) error {
+	keep := lim != limits{}
 	op = "aiostreams: " + op
 	base, err := c.base()
 	if err != nil {
@@ -170,7 +198,7 @@ func (c *client) get(ctx context.Context, op, path string, keep bool, out any) e
 	}
 	key := base + path
 	if !keep {
-		b, err := c.fetch(ctx, op, base, key, streamsTimeout)
+		b, err := c.fetch(ctx, op, base, key, limits{streamsTimeout, maxBody})
 		if err != nil {
 			return err
 		}
@@ -184,7 +212,7 @@ func (c *client) get(ctx context.Context, op, path string, keep bool, out any) e
 	if !ok {
 		f = &flight{done: make(chan struct{})}
 		c.flights[key] = f
-		go c.fly(context.WithoutCancel(ctx), op, base, key, reflect.TypeOf(out).Elem(), f)
+		go c.fly(context.WithoutCancel(ctx), op, base, key, lim, reflect.TypeOf(out).Elem(), f)
 	}
 	c.mu.Unlock()
 	select {
@@ -200,10 +228,11 @@ func (c *client) get(ctx context.Context, op, path string, keep bool, out any) e
 
 // fly makes the kept request f for key, and caches its answer if it
 // decodes as typ and isn't empty: an addon still warming up answers with
-// no catalogs or no metas, and asking again soon may find more.
-func (c *client) fly(ctx context.Context, op, base, key string, typ reflect.Type, f *flight) {
-	f.body, f.err = c.fetch(ctx, op, base, key, requestTimeout)
-	if f.err == nil {
+// no catalogs or no metas, and asking again soon may find more. An answer
+// over maxBody (a catalog search's may be) isn't cached either.
+func (c *client) fly(ctx context.Context, op, base, key string, lim limits, typ reflect.Type, f *flight) {
+	f.body, f.err = c.fetch(ctx, op, base, key, lim)
+	if f.err == nil && len(f.body) <= maxBody {
 		v := reflect.New(typ).Interface()
 		if f.err = decode(op, f.body, v); f.err == nil {
 			if e, ok := v.(interface{ empty() bool }); !ok || !e.empty() {
@@ -217,10 +246,10 @@ func (c *client) fly(ctx context.Context, op, base, key string, typ reflect.Type
 	close(f.done)
 }
 
-// fetch requests key (base and a path), for up to timeout, and reads the
-// answer.
-func (c *client) fetch(ctx context.Context, op, base, key string, timeout time.Duration) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+// fetch requests key (base and a path), for up to lim.timeout, and reads
+// the answer, of up to lim.max bytes.
+func (c *client) fetch(ctx context.Context, op, base, key string, lim limits) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, lim.timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, key, nil)
 	if err != nil {
@@ -239,12 +268,15 @@ func (c *client) fetch(ctx context.Context, op, base, key string, timeout time.D
 	default:
 		return nil, fmt.Errorf("%s: HTTP %d: %w", op, s, source.ErrUnavailable)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if resp.ContentLength > int64(lim.max) {
+		return nil, fmt.Errorf("%s: response over %d bytes: %w", op, lim.max, source.ErrUnavailable)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, int64(lim.max)+1))
 	if err != nil {
 		return nil, fmt.Errorf("%s: reading response: %s: %w", op, scrub(err, base), source.ErrUnavailable)
 	}
-	if len(b) > maxBody {
-		return nil, fmt.Errorf("%s: response over %d bytes: %w", op, maxBody, source.ErrUnavailable)
+	if len(b) > lim.max {
+		return nil, fmt.Errorf("%s: response over %d bytes: %w", op, lim.max, source.ErrUnavailable)
 	}
 	return b, nil
 }

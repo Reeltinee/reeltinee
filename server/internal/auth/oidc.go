@@ -504,6 +504,12 @@ func (s *Service) OnOIDCSignIn(f func(ctx context.Context, userID, issuer, subje
 	s.onSignedIn = f
 }
 
+// OnRestricted sets f to say whether a user has a kids profile, for
+// GET /api/v1/me. Set it before serving.
+func (s *Service) OnRestricted(f func(ctx context.Context, userID string, isAdmin bool) bool) {
+	s.restricted = f
+}
+
 // signInHookTimeout bounds OnOIDCSignIn's hook.
 const signInHookTimeout = 5 * time.Second
 

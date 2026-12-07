@@ -140,6 +140,27 @@ describe('Library landing', () => {
     }
   });
 
+  it('shows Stream now shelves for what the libraries stream, each poster marked Stream', async () => {
+    const strm = (n: number) => ({ ref: `jf:d${n}`, kind: 'movie', title: `Streamed ${n}`, source, owned: false, streams: true });
+    const f = routes({
+      'GET /api/v1/library/landing': () =>
+        json(200, {
+          ...LANDING,
+          stream_now: [
+            { id: 'stream_top_rated', title: 'Top rated to stream', items: [strm(1), strm(2)] },
+            { id: 'stream_genre_1', title: 'Science Fiction to stream', items: [strm(3)] },
+          ],
+        }),
+    });
+    render(<LibraryLanding query={new URLSearchParams()} client={f.client} />);
+
+    const top = (await screen.findByRole('heading', { name: 'Top rated to stream' })).closest('section')!;
+    const film = within(top).getByRole('link', { name: /Streamed 1/ });
+    expect(film.getAttribute('href')).toBe('/movies/jf:d1');
+    expect(within(film).getByText('Stream')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Science Fiction to stream' })).toBeTruthy();
+  });
+
   it('has no Coming soon when the landing sends none', async () => {
     render(<LibraryLanding query={new URLSearchParams()} client={routes().client} />);
     await screen.findByRole('heading', { name: 'Genres' });

@@ -3,11 +3,11 @@
 
 import { useEffect, useState } from 'preact/hooks';
 import { api, ApiError } from '../../api/client';
-import type { Group, Policy, Source } from '../../api/types';
+import type { Category, Group, Policy, Source } from '../../api/types';
 import { CloseIcon } from '../../components/Icons';
-import { Badge, BTN_DANGER, BTN_PRIMARY, BTN_SECONDARY, CHECKBOX, Field, INPUT, ROW, ROW_BODY, ROW_SUMMARY, SECTION, SECTION_TITLE } from '../../components/ui';
+import { Badge, BTN_DANGER, BTN_PRIMARY, BTN_SECONDARY, CHECKBOX, Field, INPUT, ROW, ROW_BODY, ROW_SUMMARY, SECTION, SECTION_TITLE, SELECT } from '../../components/ui';
 import { AdminError, type KnownUser, resolveUser, UserPicker } from './common';
-import { describePolicy, formToPolicy, type PolicyForm, policyToForm } from './policy';
+import { describePolicy, formToPolicy, type PolicyForm, policyToForm, RATING_CHOICES } from './policy';
 
 export function GroupsSection({
   groups,
@@ -133,7 +133,68 @@ function PolicyEditor({
           class={INPUT + ' text-sm'}
         />
       </Field>
+      <KidsControls id={id} value={value} onChange={onChange} />
     </div>
+  );
+}
+
+function KidsControls({ id, value, onChange }: { id: string; value: PolicyForm; onChange: (f: PolicyForm) => void }) {
+  const [names, setNames] = useState<string[]>([]);
+  useEffect(() => {
+    if (!value.kids) return;
+    api
+      .get<{ categories: Category[] }>('/categories?kind=channel')
+      .then((r) => setNames([...new Set(r.categories.map((c) => c.name))].sort((a, b) => a.localeCompare(b))))
+      .catch(() => setNames([]));
+  }, [value.kids]);
+  // A saved name no longer in the lineup stays listed so it can be unchecked.
+  const all = [...new Set([...names, ...value.liveCategories])];
+  return (
+    <fieldset class="space-y-3">
+      <legend class="block text-sm font-medium mb-1">Kids profile</legend>
+      <label class="flex items-center gap-2 cursor-pointer">
+        <input type="checkbox" role="switch" class={CHECKBOX} checked={value.kids} onChange={(e) => onChange({ ...value, kids: (e.target as HTMLInputElement).checked })} />
+        <span class="text-sm">Kids profile (blocks titles above the highest allowed rating everywhere)</span>
+      </label>
+      {value.kids && (
+        <div class="ml-6 space-y-3">
+          <Field label="Highest allowed rating" htmlFor={id + '-max-age'}>
+            <select id={id + '-max-age'} class={SELECT + ' text-sm'} value={String(value.maxAge)} onChange={(e) => onChange({ ...value, maxAge: Number((e.target as HTMLSelectElement).value) })}>
+              {RATING_CHOICES.map((r) => (
+                <option key={r.age} value={String(r.age)}>
+                  {r.label}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" role="switch" class={CHECKBOX} checked={value.allowUnrated} onChange={(e) => onChange({ ...value, allowUnrated: (e.target as HTMLInputElement).checked })} />
+            <span class="text-sm">Allow titles without a rating</span>
+          </label>
+          <fieldset>
+            <legend class="block text-sm font-medium mb-1">Live TV categories</legend>
+            <p class="text-xs text-gray-400 mb-1">Only these categories show. None checked allows every category.</p>
+            <div class="flex flex-wrap gap-x-4 gap-y-1">
+              {all.length === 0 && <span class="text-xs text-gray-400">No categories yet.</span>}
+              {all.map((n) => (
+                <label key={n} class="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    class={CHECKBOX}
+                    checked={value.liveCategories.includes(n)}
+                    onChange={(e) => {
+                      const on = (e.target as HTMLInputElement).checked;
+                      onChange({ ...value, liveCategories: on ? [...value.liveCategories, n] : value.liveCategories.filter((x) => x !== n) });
+                    }}
+                  />
+                  <span class="text-sm">{n}</span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
+        </div>
+      )}
+    </fieldset>
   );
 }
 

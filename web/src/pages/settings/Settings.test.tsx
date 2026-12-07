@@ -44,9 +44,10 @@ describe('Settings', () => {
     expect(screen.getByRole('heading', { name: 'Sound and subtitles' })).toBeTruthy();
   });
 
-  it('gives admins the server, sources, groups, users and agents too', () => {
+  it('gives admins the server, sources, channels, groups, users and agents too', () => {
     renderSettings('account', true);
-    expect(tabs()).toEqual(['Playback', 'Live TV & Home', 'Appearance', 'Account', 'Server', 'DVR', 'Sources', 'Groups', 'Users', 'Agents']);
+    expect(tabs()).toEqual(['Playback', 'Live TV & Home', 'Appearance', 'Account', 'Server', 'DVR', 'Sources', 'Channels & guide', 'Groups', 'Users', 'Agents']);
+    expect(screen.getByRole('link', { name: 'Channels & guide' }).getAttribute('href')).toBe('/settings/channels');
     expect(screen.getByRole('link', { name: 'Account' }).getAttribute('aria-current')).toBe('page');
     expect(screen.getByRole('link', { name: 'Server' }).getAttribute('href')).toBe('/settings/server');
   });

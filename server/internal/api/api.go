@@ -130,6 +130,8 @@ type Service struct {
 	starts *userLimiter
 	// keeps limits each user's requests to keep a title (see keep.go).
 	keeps *userLimiter
+	// subtitles limits each user's subtitle searches and downloads (see subtitles.go).
+	subtitles *userLimiter
 
 	pb      *Playback
 	media   *mediaSigner
@@ -159,6 +161,10 @@ type Service struct {
 	// native is Reeltinee's own recorder, nil when the DVR records only
 	// through Dispatcharr (see dvr_native.go).
 	native *recorder.Recorder
+	// guideHook, if set, is told when the guide's settings change.
+	guideHook func()
+	// gm manages extra guides, matching and resolving lineup guide keys.
+	gm *guideMgr
 
 	// recs is Options' Recommendations and RecommendationRows; similar
 	// keeps sources' suggestions (see recommend.go).
@@ -221,10 +227,12 @@ func New(st *store.Store, log *slog.Logger, opts Options) (*Service, error) {
 	s.telemetry = newUserLimiter(telemetryBurst, telemetryEvery)
 	s.starts = newUserLimiter(playStartBurst, playStartEvery)
 	s.keeps = newUserLimiter(keepBurst, keepEvery)
+	s.subtitles = newUserLimiter(subtitleBurst, subtitleEvery)
 	s.recs.on, s.recs.rows = opts.Recommendations, min(max(opts.RecommendationRows, 0), MaxRecommendationRows)
 	s.overviews.max, s.colls.max, s.watched.max = cacheEntries, cacheEntries, cacheEntries
 	s.reg = &registry{s: s}
 	s.guides.entries = map[catalog.Scope]*guideEntry{}
+	s.gm = newGuideMgr()
 	if opts.DVRStorage != nil {
 		if s.pb == nil || s.pb.Relay == nil || s.pb.Manager == nil {
 			return nil, errors.New("api: the DVR's storage needs playback (FFmpeg)")
@@ -277,6 +285,8 @@ func (s *Service) Register(api *httpapi.Server, g Guard) {
 	user("GET /api/v1/series/{ref}/seasons", s.seasons)
 	user("GET /api/v1/series/{ref}/seasons/{season}/episodes", s.episodes)
 	user("GET /api/v1/images/{ref}", s.image)
+	user("GET /api/v1/items/{ref}/subtitles/search", limited(s.subtitles, s.searchSubtitles))
+	user("POST /api/v1/items/{ref}/subtitles/{id}", limited(s.subtitles, s.downloadSubtitle))
 	user("PUT /api/v1/items/{ref}/played", s.setPlayed(true))
 	user("DELETE /api/v1/items/{ref}/played", s.setPlayed(false))
 	user("PUT /api/v1/items/{ref}/favorite", s.setFavorite(true))
@@ -299,6 +309,7 @@ func (s *Service) Register(api *httpapi.Server, g Guard) {
 	user("POST /api/v1/playback/{id}/seek", s.seek)
 	user("POST /api/v1/playback/{id}/progress", s.progress)
 	user("DELETE /api/v1/playback/{id}", s.stopPlay)
+	user("GET /api/v1/playback/{id}/trickplay/{name}", s.trickplaySheet)
 	// Signed, or signed in: players fetch these without credentials.
 	api.Handle("GET /api/v1/playback/{id}/{name}", s.mediaHandler(g))
 	api.HandleFunc("OPTIONS /api/v1/playback/{id}/{name}", mediaPreflight)
@@ -340,6 +351,8 @@ func (s *Service) Register(api *httpapi.Server, g Guard) {
 	admin("GET /api/v1/admin/dvr/users", s.listDVRUsers)
 	admin("PUT /api/v1/admin/dvr/users/{id}", s.putDVRUser)
 
+	s.registerLineup(admin, change)
+
 	admin("GET /api/v1/admin/users", s.listUsers)
 	admin("POST /api/v1/admin/users", s.createUser)
 	admin("GET /api/v1/admin/users/{id}", s.getUser)
@@ -366,9 +379,20 @@ func (s *Service) Targets(ctx context.Context) ([]catalog.Target, error) {
 	if err != nil {
 		return nil, err
 	}
+	every := map[string]time.Duration{}
+	if rows, err := s.st.R.QueryContext(ctx, `SELECT source_id, index_min FROM channel_source_defaults WHERE index_min IS NOT NULL`); err == nil {
+		for rows.Next() {
+			var id string
+			var m int
+			if rows.Scan(&id, &m) == nil {
+				every[id] = time.Duration(m) * time.Minute
+			}
+		}
+		rows.Close()
+	}
 	out := make([]catalog.Target, 0, len(srcs))
 	for _, l := range srcs {
-		t := catalog.Target{Source: l.src}
+		t := catalog.Target{Source: l.src, Every: every[l.id]}
 		if l.src.Identity() == source.PerUser {
 			t.Views = views[l.id]
 		}

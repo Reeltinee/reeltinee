@@ -329,9 +329,10 @@ its own settings.
 The signed-in user's own account:
 
 - `GET /api/v1/me` is `{id, username, display_name, email, is_admin, groups,
-  has_password, session}`: `groups` their groups' names, `session` this
+  has_password, session, kids}`: `groups` their groups' names, `session` this
   sign-in's `{id, method, signed_in_at}` (`method` is `password`, `pairing`
-  or `oidc`).
+  or `oidc`), `kids` true (and left out otherwise) for a user with a kids
+  profile.
 - `POST /api/v1/me/password` with `{"current_password", "new_password"}`
   (204) changes the password and signs out the user's other sessions. An
   account without a password is a 400 `no_password`, a wrong current
@@ -361,6 +362,15 @@ The signed-in user's own account:
   | `clock` | `""` (follow the device), `"12"`, `"24"` | `""` |
   | `start_page` | `"home"`, `"guide"`, `"movies"`, `"series"` | `"home"` |
   | `new_player` | true, false: the new player | true |
+  | `home_rows` | the Home rows in the person's order: `[{"id": "continue_watching", "hidden": false}, ...]` | every row, in Home's order, none hidden |
+
+  `home_rows` ids are `continue_watching`, `unfinished_series`,
+  `your_channels`, `favorites`, `top_rated`, `new_films` and `new_episodes`.
+  A PATCH may send any part of the list: ids the server doesn't know and
+  repeats are dropped (not an error), and a row left out keeps its default
+  place beside its neighbors, visible. GET always answers the resolved list,
+  every row once, so clients don't merge it themselves. A row Home has no data
+  for is skipped by the client whatever its place.
 
 Every `/api/v1/admin/...` route, reads included, needs an admin whose
 sign-in is at most an hour old: an older one gets a 403 `reauth_required`
@@ -532,6 +542,45 @@ username}`, and `oidc_group` the provider group whose members belong to it
 - `PUT /{id}/members/{user}` (`{user}` a user ID) adds a member and answers
   the group; `DELETE /{id}/members/{user}` (204) removes one.
 
+#### Kids profile
+
+A group's policy can add a kids profile, which the server enforces on every
+path (clients only hide controls):
+
+```json
+{"kids": {"max_age": 10, "allow_unrated": false, "live_categories": ["Kids TV"]}}
+```
+
+- `max_age` (0 to 18): the highest age rating allowed. Films and series rated
+  for older people are gone from every list, search, detail, season and
+  episode list, Home row, recommendation, favorite, Continue watching and
+  Up next entry, and playback is a 404, as are a stream or search result a
+  source offers (Discover, Stream now) that is rated higher. 0 is titles
+  for all ages only. Ratings come from the source (Jellyfin's and Emby's
+  `OfficialRating`; Xtream, M3U, Plex and AIOStreams give none, so their
+  titles are unrated), read as US film (G to NC-17) and TV (TV-Y to TV-MA)
+  ratings, a bare age ("12", "16+") or one with a country in front ("DE-12",
+  "FSK-16", "GB-15", "AU-M", "CA-14A"); a season or episode without a rating
+  is its series'. G, TV-Y, TV-G are 0; TV-Y7 7; PG and TV-PG 10; PG-13 13;
+  TV-14 14; R and TV-MA 17; NC-17 18.
+- `allow_unrated`: also allow titles with no rating, or one the server
+  can't read ("NR", "Not Rated", "Unrated" count as none). Default `false`.
+  Titles indexed before a rating was kept are unrated until their source is
+  indexed again.
+- `live_categories`: names of the channel categories (groups) live TV is
+  limited to, compared without regard to case. Only their channels are in
+  the channel list, guide, search, On now and categories, and recordings and
+  series rules on other channels are hidden; none (or `[]`) means no live
+  TV at all. A kids profile has no program artwork from the library's
+  titles, no Keep (requests) and no problem reports.
+
+A user is restricted when any of their groups sets `kids`; several combine to
+the strictest (the lowest `max_age`, `allow_unrated` only if every one allows
+it, the categories every one lists). A user in no group that sets it gets the
+default policy's `kids`, if it has one. Admins are never restricted, and there is
+no way to switch a profile off from another group: take the user out of the
+group. `GET /api/v1/me` has `"kids": true` for a restricted user.
+
 A user in no group that sets `sources` gets the default policy, which is
 **every enabled source** until an admin changes it
 (`PUT /api/v1/admin/settings/default-policy`, e.g.
@@ -663,7 +712,7 @@ sent as MDBList's `apikey` query parameter, and kept out of logs and errors.
 Only in a server built with the `seerr` build tag (`go build -tags seerr`,
 or `--build-arg GO_TAGS=seerr` to `server/Dockerfile`): it needs a proxy of your own in front of Seerr
 (described below), so the published image leaves it out. Without the tag the routes below don't
-exist, no detail says `keep`, and `REELTINEE_SEERR_URL` is only warned about.
+exist, details omit `keep` and `report_issue`, and `REELTINEE_SEERR_URL` is only warned about.
 
 A streamed film or series (from a source that isn't a media library, such as
 AIOStreams) with a TMDB ID can be asked for through Seerr, so it is kept in
@@ -674,9 +723,19 @@ the library. Its detail has `keep: true` when `REELTINEE_SEERR_URL` and
 `available`, `blocked`) and `POST` asks for it (a series: every season).
 Local accounts can't ask: the request must be the member's own.
 
+**Report a problem.** When the proxy is configured and the member signed in
+through OIDC, details for a movie or series with a TMDB ID include
+`report_issue: true` (only when Seerr has a media entry for the title). For an episode the series supplies the TMDB ID.
+`POST /api/v1/items/{ref}/issue` accepts a `type` of `video`, `audio`,
+`subtitles`, or `other`, and an optional `message` of up to 500 characters
+after trimming. It returns 201 with `{"ok":true}`, 404 `not_in_seerr` if
+there is no Seerr media, 403 `no_seerr_user` if the member has no linked
+identity or the proxy refuses them, or 502 `seerr_unavailable` on other
+proxy failures. Reports are logged without the message.
+
 Reeltinee never holds Seerr's API key. It calls a proxy that answers
-`GET /api/v1/movie/{tmdb}`, `GET /api/v1/tv/{tmdb}` and
-`POST /api/v1/request` under the configured URL, with `X-Api-Key` (the
+`GET /api/v1/movie/{tmdb}`, `GET /api/v1/tv/{tmdb}`,
+`POST /api/v1/request`, and `POST /api/v1/issue` under the configured URL, with `X-Api-Key` (the
 credential file) and `X-Reeltinee-User-Subject` (the member's OIDC subject;
 `X-Reeltinee-User-Email` and `X-Reeltinee-User-Name` too). The proxy maps the
 subject to the member's Seerr user and sets the request's user itself, so
@@ -686,6 +745,10 @@ its own status to a title (a `homelab` object with a `status` field, the
 proxy's own reading of the request), Reeltinee uses it; otherwise it reads Seerr's
 media status and release dates. A title's state is kept a minute per
 member; redirects are never followed. Nothing in Reeltinee deletes a request.
+For a report, Reeltinee reads `mediaInfo.id` from the movie or TV lookup
+and sends it as `mediaId` to `POST /api/v1/issue` with `message` and
+`issueType` (1 for video, 2 for audio, 3 for subtitles, and 4 for other).
+The proxy attributes the report to the member using the same headers.
 
 ### Trailers
 
@@ -746,9 +809,25 @@ markers; a source that takes more than 5 seconds to answer gives none, and
 a stretch under a second is left out. Stretches of one type that overlap
 (a source listing the same intro twice) are given once, spanning both.
 
+`trickplay`, when the source made preview thumbnails for the version
+playing (Jellyfin 10.9+, read as the viewer with `fields=Trickplay`), is
+`{"width", "height", "tile_width", "tile_height", "count", "interval_ms",
+"sheets"}`: `count` pictures of `width` by `height` pixels, one every
+`interval_ms` from the item's start (item time, like `segments`), laid out
+in order on `sheets` sheets of `tile_width` across and `tile_height` down.
+The size is the smallest of the version's with a width of at least 240,
+else its largest. `GET /api/v1/playback/{id}/trickplay/{n}.jpg` (n from 0 to
+`sheets` - 1) is a sheet, for the ticket's own user only: it is fetched with
+the image proxy's limits (5 MiB, `image/*` only, the source's address
+guard), cache and `ETag`, and neither Jellyfin's address nor its key leave the
+server. It is 404 for another user's ticket, a ticket without `trickplay`
+(any other source, a streamed copy, a title Jellyfin made none for) and an
+index past the last sheet. The web player shows the picture for the time
+under the pointer, or a key's, above its seek bar.
+
 `tracks` lists `audio` (`{index, language, label, codec, channels,
 default, selected}`) and `subtitles` (`{index, language, label, forced,
-default, delivery, url, selected}`). Changing either track means a new
+default, delivery, url, selected, external}`). Changing either track means a new
 ticket at the current position with `audio` or `subtitle` (end the old
 one), except for showing or hiding a `webvtt` subtitle or `captions`:
 
@@ -795,6 +874,55 @@ one), except for showing or hiding a `webvtt` subtitle or `captions`:
 
 A `subtitle` that names no such track (or teletext, which needs FFmpeg's
 libzvbi, not in Reeltinee's image) is ignored, as is an unknown `audio`.
+
+### External subtitles
+
+A Jellyfin item's version can have text subtitle files beside its video (a
+downloaded or uploaded `.srt`, `.ass`, `.ssa` or `.vtt`): Jellyfin's
+MediaStreams with `IsExternal`. They are not streams in the file Reeltinee
+probes, so a ticket adds them to `tracks.subtitles` itself, after the file's
+own, with `external: true` and `delivery: "webvtt"` on every ticket, whatever
+its method. Their `url` is the ticket's own `ext<index>.vtt` (signed like the
+other media URLs): Reeltinee reads the file with Jellyfin's
+`GET /Videos/{itemId}/{mediaSourceId}/Subtitles/{index}/Stream.vtt` as the
+viewer, after checking that the viewer's PlaybackInfo lists that index as an
+external text subtitle of the version playing, so Jellyfin's address and key
+never reach a client. `index` is Jellyfin's own stream number (always past the
+file's streams; one that equals a stream of the probed file is left out).
+`subtitle` names one like any track, and `subtitle_language` picks one only
+when the file has no subtitle in that language. Picture-based subtitle files
+are not offered, nor are those of Emby, Plex or streamed copies. Jellyfin
+that can't answer, or answers late (5 s), gives a ticket with none.
+
+### Subtitle search and download
+
+A film or episode of a Jellyfin source can get subtitles from Jellyfin's
+own subtitle providers (a plugin such as OpenSubtitles). Details carry
+`subtitle_search: true` for such an item (not Emby's, Plex's or any other
+source's, and not a series or season); the web player then offers
+"Search for subtitles…" in its subtitle menu.
+
+- `GET /api/v1/items/{ref}/subtitles/search?language=eng` (an ISO 639-2 or
+  639-3 code, required) asks Jellyfin's `GET /Items/{itemId}/RemoteSearch/Subtitles/{language}`
+  and answers `{"subtitles": [{id, name, provider, format, downloads,
+  hash_match}]}`, nothing more of what the provider sends. The list is
+  empty when Jellyfin has no subtitle provider plugin.
+- `POST /api/v1/items/{ref}/subtitles/{id}` (a result's `id`) asks Jellyfin's
+  `POST /Items/{itemId}/RemoteSearch/Subtitles/{subtitleId}` to download it
+  and keep it with the item, and answers 204. Jellyfin queues a refresh of
+  the item itself and saves it as an external subtitle file (see External
+  subtitles); the web player offers "Restart with these subtitles"
+  afterward, which plays the item again from where it is, now with that file
+  among its tracks.
+
+Both check, as the viewer's own Jellyfin user, that the item is theirs to see
+before anything is asked of a provider. An item of a source that can't
+search (or one the viewer can't see) answers 404, `subtitle_search_unavailable`
+for the first and `not_found` for the second; a bad language or ID is 400. A user may
+make 10 searches and downloads a minute (then 429 `rate_limited` with
+`Retry-After`). Jellyfin decides who may search and download (its
+subtitle management permission, and the API key's), so a refusal there reads
+as 404.
 
 ### Versions
 
@@ -1519,8 +1647,13 @@ caller's channels numbered `q` (when it is a number such as `101` or
 `4.1`; listed first) and those whose program on now has every word of
 `q` as a word prefix of its title (listed after the title matches). Each
 item appears once and the list is cut to `limit`. A channel found has what's
-on now as `"now": {programme}` (left out when the guide has nothing). Only
-the sources the caller can see are searched, as for the guide. Search reads
+on now as `"now": {programme}` (left out when the guide has nothing).
+`"more": ["channel", ...]` lists the kinds asked for that have results
+beyond those listed: asked for alone with a higher `limit`, they find more
+(left out when none has). `limit` is shared by the kinds, so a full list
+alone doesn't say which have more: each kind on a full list is searched again
+alone for one more than it has (one kind alone is asked for one more than
+`limit`). Only the sources the caller can see are searched, as for the guide. Search reads
 guides only as cached and never waits for a fetch, so just after a start
 (or a new source) matches by what's on, and `now`, appear once that
 source's guide has loaded.
@@ -1761,8 +1894,12 @@ down is retried at the next sync, so no file is left that nobody can see.
   default 0) on top of Reeltinee's padding. A series rule's airings get only
   Dispatcharr's offsets, so set those to taste (for example 1 and 2 minutes).
 - *Series rules* match Dispatcharr's guide by EPG channel and exact title,
-  with "new only" as Dispatcharr judges it. The guide marks an airing a rule
-  will record once the airing is in Reeltinee's guide.
+  with "new only" as Dispatcharr judges it. Reeltinee keeps each rule on its
+  channel (the source's own ID for it), not on the channel's guide ID, which
+  a source can change under the same channel: Dispatcharr's Xtream output
+  sends the channel's number as the guide ID. The guide marks an airing a
+  rule will record (same channel, exact title) once the airing is in
+  Reeltinee's guide.
 - *Retention and quotas* are Reeltinee's alone (see above). A recording someone
   makes in Dispatcharr's UI counts toward neither.
 - *Conflicts.* Dispatcharr doesn't check connection limits, so Reeltinee refuses
@@ -1806,8 +1943,12 @@ record, with or without a `dvr_api_key`:
 - **Retention, quotas and conflicts** are the DVR's settings, as above;
   Reeltinee deletes a recording's objects when it expires or is deleted.
 - **Series rules** are Reeltinee's own: each sync schedules a rule's airings
-  in the next 24 hours from the guide (same guide channel, exact title), with
-  the DVR's padding. The guide marks no airing as new, so "new" skips an
+  in the next 24 hours from the guide (the rule's channel, at the guide ID it
+  has now, and the exact title), with the DVR's padding. A renumber in
+  Dispatcharr, which changes the channel's guide ID, doesn't stop a rule. A
+  rule whose channel the source no longer has, or whose channel has no
+  guide, is kept and schedules nothing; the Series list says so (`problem`
+  on `GET /api/v1/recording-series`) and the server logs it once. The guide marks no airing as new, so "new" skips an
   episode, by its subtitle, that the rule has already recorded; an airing
   with no subtitle is recorded.
 - **Moving from Dispatcharr.** A source that has a `dvr_api_key` keeps

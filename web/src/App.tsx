@@ -14,6 +14,8 @@ import { Pair } from './pages/Pair';
 import { Recordings } from './pages/Recordings';
 import { PlayerPage } from './pages/Player';
 import { Search } from './pages/Search';
+import { ChannelEditPage } from './pages/settings/channels/ChannelEdit';
+import { ChannelsPage } from './pages/settings/channels/ChannelsPage';
 import { Settings, settingsTab } from './pages/settings/Settings';
 import { guidePlayHref, setLastChannel, stepChannel } from './lib/guide';
 import { clearCache } from './lib/hooks';
@@ -58,6 +60,8 @@ function Routes({ path, query }: { path: string; query: URLSearchParams }) {
   if ((m = match('/series/:ref', path))) return <SeriesDetail key={m.ref} ref_={m.ref!} />;
   if ((m = match('/collections/:ref', path))) return <CollectionPage key={m.ref} ref_={m.ref!} />;
   if (path === '/search') return <Search query={query} />;
+  if (path === '/settings/channels') return <ChannelsPage query={query} />;
+  if ((m = match('/settings/channels/:ref', path))) return <ChannelEditPage key={m.ref} ref_={m.ref!} />;
   const tab = settingsTab(path);
   if (tab) return <Settings tab={tab} />;
   if (path === '/pair') return <Pair initialCode={query.get('code') ?? ''} />;

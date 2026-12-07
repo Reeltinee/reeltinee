@@ -77,6 +77,7 @@ type guideEntry struct {
 	failedAt time.Time     // last failed fetch
 	failures int           // failed fetches in a row
 	loading  chan struct{} // non-nil while a fetch runs; closed when it ends
+	took     time.Duration // how long the last successful fetch took
 }
 
 // guideIndex is programs by lower-cased EPG ID, each sorted by start.
@@ -142,33 +143,41 @@ func (s *Service) guideFor(ctx context.Context, v visible, userID string) (idx g
 // guideWithin is guideFor waiting at most wait for a first fetch; with
 // wait 0 it answers from what is cached, starting a fetch if one is due.
 func (s *Service) guideWithin(ctx context.Context, v visible, userID string, wait time.Duration) (idx guideIndex, complete bool) {
+	base, at, complete := s.ownGuide(ctx, v, userID, wait)
+	return s.resolved(ctx, v, base, at), complete
+}
+
+// ownGuide is guideWithin for the source's own guide alone, with when it
+// was fetched.
+func (s *Service) ownGuide(ctx context.Context, v visible, userID string, wait time.Duration) (idx guideIndex, at time.Time, complete bool) {
 	gr, ok := v.src.(source.GuideReader)
 	if !ok || !source.Has(v.src, source.Guide) {
-		return nil, true
+		return nil, time.Time{}, true
 	}
 	c := &s.guides
 	key := v.scope
 	now := time.Now()
+	refresh := s.ownRefresh(v.id)
 	c.mu.Lock()
 	e := c.entries[key]
 	if e == nil || e.src != v.src {
 		e = &guideEntry{src: v.src}
 		c.entries[key] = e
 	}
-	fresh := !e.at.IsZero() && now.Sub(e.at) < guideRefresh
+	fresh := !e.at.IsZero() && now.Sub(e.at) < refresh
 	if !fresh && e.loading == nil && now.Sub(e.failedAt) >= retryAfter(e.failures) {
 		e.loading = make(chan struct{})
 		c.fetchWG.Add(1)
 		go s.fetchGuide(e, gr, v, v.viewer(userID))
 	}
-	idx, loading, failed := e.progs, e.loading, e.failedAt.After(e.at)
+	idx, loading, failed, at := e.progs, e.loading, e.failedAt.After(e.at), e.at
 	c.mu.Unlock()
 	if idx != nil || loading == nil {
 		// Fresh, stale while being refreshed, or failed: use what is here.
-		return idx, idx != nil || !failed
+		return idx, at, idx != nil || !failed
 	}
 	if wait <= 0 {
-		return nil, false
+		return nil, at, false
 	}
 	t := time.NewTimer(wait)
 	defer t.Stop()
@@ -178,9 +187,9 @@ func (s *Service) guideWithin(ctx context.Context, v visible, userID string, wai
 	case <-ctx.Done():
 	}
 	c.mu.Lock()
-	idx, ok = e.progs, e.progs != nil && e.loading == nil
+	idx, ok, at = e.progs, e.progs != nil && e.loading == nil, e.at
 	c.mu.Unlock()
-	return idx, ok
+	return idx, at, ok
 }
 
 // fetchGuide reads a source's guide for the span the API serves and
@@ -192,7 +201,9 @@ func (s *Service) fetchGuide(e *guideEntry, gr source.GuideReader, v visible, vi
 	defer cancel()
 	now := time.Now()
 	from, to := now.Add(-guidePast-time.Hour), now.Add(guideAhead+time.Hour)
+	started := time.Now()
 	progs, err := gr.Guide(ctx, viewer, from, to)
+	took := time.Since(started)
 	var idx guideIndex
 	if err == nil {
 		idx = newGuideIndex(progs, from, to)
@@ -202,7 +213,7 @@ func (s *Service) fetchGuide(e *guideEntry, gr source.GuideReader, v visible, vi
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err == nil {
-		e.progs, e.at, e.failures = idx, time.Now(), 0
+		e.progs, e.at, e.failures, e.took = idx, time.Now(), 0, took
 	} else {
 		e.failedAt = time.Now()
 		e.failures++
@@ -253,7 +264,7 @@ func airing(ps []source.Programme, now time.Time) (source.Programme, bool) {
 func (g guideIndex) airingMatching(words []string, now time.Time, max int) []string {
 	var out []string
 	for k, ps := range g {
-		if p, ok := airing(ps, now); ok && titleMatches(p.Title, words) {
+		if p, ok := airing(ps, now); ok && !p.Placeholder && titleMatches(p.Title, words) {
 			out = append(out, k)
 		}
 	}
@@ -302,6 +313,9 @@ type Programme struct {
 	Description string    `json:"description,omitempty"`
 	Categories  []string  `json:"categories,omitempty"`
 	Catchup     bool      `json:"catchup,omitempty"`
+	// Placeholder: an admin's stand-in block for a channel with no
+	// guide, named after the channel; it can't be recorded or played back.
+	Placeholder bool `json:"placeholder,omitempty"`
 	// Image is the program's artwork (its guide icon, or the poster of
 	// the film or series it matches) and Backdrop wide artwork (the
 	// match's backdrop), both image API paths, absent when there is none:
@@ -316,7 +330,10 @@ type Programme struct {
 // programmeJSON describes p, a program on a channel of v's.
 func (s *Service) programmeJSON(a *access, v visible, p source.Programme) Programme {
 	out := Programme{Start: p.Start.UTC(), Stop: p.Stop.UTC(), Title: p.Title, Subtitle: p.Subtitle,
-		Description: p.Description, Categories: p.Categories}
+		Description: p.Description, Categories: p.Categories, Placeholder: p.Placeholder}
+	if p.Placeholder {
+		return out
+	}
 	out.Image, out.Backdrop = s.programmeArt(a, v, p)
 	return out
 }
@@ -421,20 +438,34 @@ func (s *Service) guide(w http.ResponseWriter, r *http.Request) {
 	o.Access = a.catalog
 	out := Guide{From: from, To: to, Channels: []GuideChannel{}}
 	now := time.Now()
+	lineupItem := ""
 	if c := q.Get("category"); c != "" {
 		ref, err := source.ParseRef(c)
 		if err != nil {
 			badRequest(w, "invalid category")
 			return
 		}
-		if _, ok := a.sources[ref.Source]; !ok {
+		if ref.Source == lineupSource {
+			lineupItem = ref.Item
+		} else if _, ok := a.sources[ref.Source]; !ok {
 			// A category of a source the caller can't see is empty.
 			httpapi.JSON(w, http.StatusOK, out)
 			return
+		} else {
+			o.Category = catalog.CategoryRef{SourceID: ref.Source, ID: ref.Item}
 		}
-		o.Category = catalog.CategoryRef{SourceID: ref.Source, ID: ref.Item}
 	}
-	p, err := s.cat.Channels(r.Context(), o)
+	var p catalog.Page
+	var err error
+	if lineupItem != "" {
+		var known bool
+		if p, known, err = s.lineupPage(r.Context(), a, o, lineupItem); err == nil && !known {
+			badRequest(w, "invalid category")
+			return
+		}
+	} else {
+		p, err = s.cat.Channels(r.Context(), o)
+	}
 	if errors.Is(err, catalog.ErrBadCursor) {
 		httpapi.Error(w, http.StatusBadRequest, "bad_cursor", "invalid cursor")
 		return
@@ -471,7 +502,7 @@ func (s *Service) guide(w http.ResponseWriter, r *http.Request) {
 			for _, pr := range g.idx.window(e.EPGID, from, to) {
 				pj := s.programmeJSON(a, v, pr)
 				pj.Catchup = catchupOK(days, pr, now)
-				pj.Recording = marks.mark(v, e.Key.ItemID, e.EPGID, pr, now)
+				pj.Recording = marks.mark(v, e.Key.ItemID, pr, now)
 				gc.Programmes = append(gc.Programmes, pj)
 			}
 		}
@@ -522,7 +553,7 @@ func (s *Service) channelNow(w http.ResponseWriter, r *http.Request) {
 	if e.EPGID != "" {
 		for _, pr := range idx.window(e.EPGID, now, now.Add(guideMaxWindow)) {
 			pj := s.programmeJSON(a, v, pr)
-			pj.Recording = marks.mark(v, ref.Item, e.EPGID, pr, now)
+			pj.Recording = marks.mark(v, ref.Item, pr, now)
 			switch {
 			case out.Now == nil && out.Next == nil && !pr.Start.After(now):
 				out.Now = &pj

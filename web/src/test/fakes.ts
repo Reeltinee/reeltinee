@@ -35,7 +35,7 @@ export function routedFetch(routes: Record<string, Handler>) {
     }
     throw new Error('unexpected request ' + c.method + ' ' + u);
   });
-  return { client: new Client({ fetch: fn as unknown as typeof fetch }), calls };
+  return { client: new Client({ fetch: fn as unknown as typeof fetch }), calls, fetch: fn as unknown as typeof fetch };
 }
 
 export const json = (status: number, body: unknown) =>

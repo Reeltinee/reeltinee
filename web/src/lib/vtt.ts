@@ -9,6 +9,19 @@ export interface Cue {
   text: string;
 }
 
+/**
+ * The cue moved by offset seconds (later when positive), or null when it is
+ * over before the video starts. A cue that would begin before the start
+ * begins at 0, so it still shows while its time lasts.
+ */
+export function shiftCue<T extends Cue>(cue: T, offset: number): T | null {
+  // Whole milliseconds, so 0.1 steps don't leave 10.299999999 behind.
+  const ms = (t: number) => Math.round(t * 1000) / 1000;
+  const end = ms(cue.end + offset);
+  if (end <= 0) return null;
+  return { ...cue, start: Math.max(0, ms(cue.start + offset)), end };
+}
+
 const TIMING = /^((?:\d+:)?\d{1,2}:\d{2}\.\d{3})\s+-->\s+((?:\d+:)?\d{1,2}:\d{2}\.\d{3})/;
 
 function seconds(t: string): number {

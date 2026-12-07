@@ -21,3 +21,7 @@ func (s *Service) registerKeep(func(string, http.HandlerFunc)) {}
 func (s *Service) keepOffered(*http.Request, *access, visible, source.Ref, source.Item) bool {
 	return false
 }
+
+func (s *Service) issueOffered(*http.Request, *access, visible, source.Item) bool {
+	return false
+}

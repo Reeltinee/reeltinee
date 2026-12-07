@@ -302,6 +302,11 @@ type ticket struct {
 	// segments are the item's intro, recap, preview and credits, as its
 	// source knows them.
 	segments []Segment
+	// trickplay are the preview thumbnail sheets of the version playing,
+	// and trickplayVersion that version's ID (the sheet route asks the
+	// source for it); nil when the source has none.
+	trickplay        *source.Trickplay
+	trickplayVersion string
 
 	// native is a native recording played straight from its storage
 	// (dvr_native.go): no session, and its playlist is served here.
@@ -323,6 +328,13 @@ type ticket struct {
 	// canvas over a picture of display aspect picAspect.
 	textSubs    []int
 	pictureSubs []int
+	// extSubs are the source's external text subtitles of the version
+	// playing (extVersion, "" for the first), served as WebVTT by
+	// serveExternalSubtitle; extSelected is the one the play shows, if it
+	// is one of them (extsubs.go).
+	extSubs     []source.ExternalSubtitle
+	extVersion  string
+	extSelected *int
 	picAspect   float64
 	subOrigin   time.Duration
 	// probeMu serializes a raw direct ticket's probes; probes keeps each
@@ -674,6 +686,9 @@ type Ticket struct {
 	// (its intro, a recap, a preview, the credits), in order, in item
 	// positions like start_ms: the player's time 0 is StartOffsetMs.
 	Segments []Segment `json:"segments,omitempty"`
+	// Trickplay describes the preview thumbnails a seek bar can show, when
+	// the source made them for the version playing (Jellyfin 10.9+).
+	Trickplay *Trickplay `json:"trickplay,omitempty"`
 	// RawURL and ProbeURL, on a channel's ticket asked for with raw: a
 	// live HLS playlist of the channel's MPEG-TS as the source sends it
 	// (1-second segments, the last two minutes), and ffprobe's JSON about
@@ -745,6 +760,10 @@ type SubtitleTrack struct {
 	Delivery string `json:"delivery"`
 	URL      string `json:"url,omitempty"`
 	Selected bool   `json:"selected,omitempty"`
+	// External marks a subtitle file the media server keeps beside the
+	// video, not a stream in it (a downloaded one, say): "webvtt" with a
+	// URL whatever the ticket's method, the largest indexes in the list.
+	External bool `json:"external,omitempty"`
 }
 
 // maxProfileList bounds each list in a device profile a client sends,
@@ -827,7 +846,7 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ref, v, ok := s.refIn(w, a, req.Item)
+	ref, v, ok := s.refIn(r.Context(), w, a, req.Item)
 	if !ok {
 		return
 	}
@@ -904,8 +923,10 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 		req.Convert = true
 	}
 	segments := func(time.Duration) []Segment { return nil }
+	trickplay := func(string) *source.Trickplay { return nil }
 	if !isRec {
 		segments = s.segmentsOf(r, v, ref, viewer)
+		trickplay = s.trickplayOf(r, v, ref, viewer)
 	}
 	var stream source.Stream
 	if isRec {
@@ -916,11 +937,17 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 		stream, err = player.Open(ctx, viewer, ref.Item)
 		cancel()
 		if err != nil {
+			if !errors.Is(err, source.ErrNotFound) && !errors.Is(err, source.ErrNoAccount) && r.Context().Err() == nil &&
+				len(s.liveBackups(r.Context(), a, ref)) > 0 {
+				// A channel with backups: one of them may play.
+				s.playLive(w, r, a, ref, v, nil, profile, req, lim)
+				return
+			}
 			s.sourceError(w, r, v, err)
 			return
 		}
 		if stream.Live {
-			s.playLive(w, r, a, ref, v, stream, profile, req, lim)
+			s.playLive(w, r, a, ref, v, &stream, profile, req, lim)
 			return
 		}
 	}
@@ -1027,6 +1054,22 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 	probing = false
 	profile, decision, raw, notRaw := plan.profile, plan.decision, plan.raw, plan.notRaw
 	req.Audio, req.Subtitle = plan.audio, plan.subtitle
+	// The item's own subtitle files kept beside the video, for the version playing.
+	var extSubs []source.ExternalSubtitle
+	extVersion, extSelected := "", (*int)(nil)
+	if !isRec && sv == nil && !req.Trailer {
+		switch {
+		case vc != nil:
+			extVersion = vc.chosen
+		case len(one) > 0:
+			extVersion = one[0].ID
+		}
+		if extSubs = s.externalSubtitlesOf(r.Context(), v, ref, viewer, extVersion, media); len(extSubs) > 0 {
+			if i := pickExternal(extSubs, req.Subtitle, req.SubtitleLanguage); i >= 0 {
+				extSelected = &i
+			}
+		}
+	}
 	res, err := s.reserveYielding(r.Context(), a.userID, true, lim)
 	if err != nil {
 		s.startError(w, r, err)
@@ -1073,7 +1116,18 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 		ss := sv.src
 		t.streamSrc = &ss
 	}
+	// The owned version playing: a streamed copy has no sheets of its own.
+	if sv == nil {
+		switch {
+		case vc != nil:
+			t.trickplayVersion = vc.chosen
+		case len(one) > 0:
+			t.trickplayVersion = one[0].ID
+		}
+		t.trickplay = trickplay(t.trickplayVersion)
+	}
 	t.runtime = runtime
+	t.extSubs, t.extVersion, t.extSelected = extSubs, extVersion, extSelected
 	if t.reasons == nil {
 		t.reasons = []string{}
 	}
@@ -1860,7 +1914,8 @@ func (s *Service) ticketJSON(t *ticket, m playback.MediaInfo, d playback.Decisio
 	out := Ticket{
 		ID: t.id, Method: string(t.method), DurationMs: t.duration.Milliseconds(), Reasons: t.reasons, Live: t.live,
 		Programme: t.programme, Versions: t.versions, Streamed: t.streamed, StreamedPreferred: t.preferred, Segments: t.segments,
-		Tracks: Tracks{Audio: []AudioTrack{}, Subtitles: []SubtitleTrack{}},
+		Trickplay: trickplayJSON(t.trickplay),
+		Tracks:    Tracks{Audio: []AudioTrack{}, Subtitles: []SubtitleTrack{}},
 	}
 	if !t.live {
 		out.StartMs = t.startAt.Milliseconds()
@@ -1940,6 +1995,7 @@ func (s *Service) ticketJSON(t *ticket, m playback.MediaInfo, d playback.Decisio
 		}
 		out.Tracks.Subtitles = append(out.Tracks.Subtitles, st)
 	}
+	out.Tracks.Subtitles = append(out.Tracks.Subtitles, s.externalTracks(t)...)
 	return out
 }
 
@@ -2039,6 +2095,8 @@ func (s *Service) serveMedia(w http.ResponseWriter, r *http.Request, t *ticket) 
 	switch {
 	case name == "file" && t.method == playback.Direct:
 		s.serveDirect(w, r, t)
+	case extSubtitleName.MatchString(name) && t.extSubs != nil:
+		s.serveExternalSubtitle(w, r, t, name)
 	case name == playback.RawProbe && t.raw && t.session == nil:
 		s.serveFileProbe(w, r, t)
 	case t.raw && t.session == nil && rawSubtitleName.MatchString(name):
@@ -2459,7 +2517,7 @@ func (s *Service) recheck(ctx context.Context, full bool) {
 					current = visible && sv.account == ss.account
 				}
 				if current {
-					current = s.recordingStillSeen(ctx, u.a, t.ref)
+					current = s.recordingStillSeen(ctx, u.a, t.ref) && s.kidsAllows(ctx, u.a, v, t.ref)
 				}
 			}
 		}

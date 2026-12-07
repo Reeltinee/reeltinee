@@ -1,6 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { json, routedFetch } from '../test/fakes';
+import { givePrefs } from '../test/prefs';
+import { forgetPrefs } from '../lib/prefs';
 import { rememberChannel } from '../lib/home';
 import { artMeasure, HomePage, liveLine, useLiveBackdrop } from './Home';
 import type { LiveCard } from '../lib/home';
@@ -456,5 +458,45 @@ describe('Home rows (owner)', () => {
     expect(linkNames(await shelf("Top rated you haven't seen")).join(' ')).toMatch(/Best Unseen/);
     expect(linkNames(await shelf('New films')).join(' ')).toMatch(/New Film/);
     expect(linkNames(await shelf('New episodes')).join(' ')).toMatch(/New Show/);
+  });
+});
+
+describe('Home rows, personal order', () => {
+  afterEach(() => forgetPrefs());
+  const row = (id: string, hidden = false) => ({ id, hidden });
+
+  it('shows the rows in the account order and leaves out the hidden ones', async () => {
+    await givePrefs({
+      home_rows: [row('new_episodes'), row('favorites', true), row('continue_watching'), row('unfinished_series'), row('your_channels'), row('top_rated'), row('new_films')],
+    });
+    const f = routes(home4899());
+    render(<HomePage client={f.client} />);
+    await screen.findByRole('heading', { level: 2, name: 'New episodes' });
+    await screen.findByRole('heading', { level: 2, name: 'Your channels' });
+    expect(titles()).toEqual(['New episodes', 'Continue Watching', 'Unfinished series', 'Your channels', "Top rated you haven't seen", 'New films']);
+  });
+
+  it('asks about no channel for a hidden Continue Watching or Your channels', async () => {
+    rememberChannel('src:c1');
+    await givePrefs({
+      home_rows: [row('continue_watching', true), row('your_channels', true), row('unfinished_series'), row('favorites'), row('top_rated'), row('new_films'), row('new_episodes')],
+    });
+    const f = routes(home([channel('src:c1', 'CBS', 11), channel('src:c2', 'ABC', 8)]));
+    render(<HomePage client={f.client} />);
+    await waitFor(() => expect(f.calls.some((c) => c.url === '/api/v1/home')).toBe(true));
+    await screen.findByRole('heading', { level: 2, name: 'Unfinished series' });
+    expect(f.calls.filter((c) => c.url.includes('/channels/'))).toHaveLength(0);
+    expect(screen.queryByRole('heading', { name: 'Continue Watching' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Your channels' })).toBeNull();
+    expect(screen.queryByTestId('row-backdrop')).toBeNull();
+  });
+
+  it('says so, and where to change it, when every row is hidden', async () => {
+    await givePrefs({ home_rows: [row('continue_watching', true)] });
+    const f = routes();
+    render(<HomePage client={f.client} />);
+    await screen.findByText('Every Home row is hidden');
+    expect(within(screen.getByText('Every Home row is hidden').parentElement!).getByRole('link', { name: 'Settings' }).getAttribute('href')).toBe('/settings/live');
+    expect(screen.queryByText('Nothing to watch yet')).toBeNull();
   });
 });

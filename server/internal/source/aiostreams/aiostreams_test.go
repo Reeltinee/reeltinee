@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -35,6 +36,9 @@ type fakeAddon struct {
 	cdn string
 	// hold, if set, holds each answer until it is closed.
 	hold chan struct{}
+	// searchDelay delays each catalog search's answer, as a cold TMDB
+	// search catalog does.
+	searchDelay time.Duration
 }
 
 func (f *fakeAddon) count(p string) int {
@@ -51,10 +55,13 @@ func (f *fakeAddon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	f.hits[p]++
-	status, hold := f.fail[p], f.hold
+	status, hold, delay := f.fail[p], f.hold, f.searchDelay
 	f.mu.Unlock()
 	if hold != nil {
 		<-hold
+	}
+	if delay > 0 && strings.Contains(p, "/search=") {
+		time.Sleep(delay)
 	}
 	if status != 0 {
 		http.Error(w, "nope "+secretPath, status)
@@ -118,6 +125,16 @@ func (f *fakeAddon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		js(map[string]any{"metas": []any{meta("tt0000503", "movie", "Page Two", "2003")}})
 	case "/catalog/series/abc1234.tmdb.trending/genre=Crime.json":
 		js(map[string]any{"metas": []any{meta("tt0903747", "series", "Breaking Bad", "2008–2013")}})
+	case "/catalog/movie/abc1234.tmdb.popular/search=man.json":
+		// Over maxBody, as a TMDB search catalog's answer to a short word can be.
+		pad := strings.Repeat("x", 1<<20)
+		var metas []any
+		for i := range 10 {
+			m := meta(fmt.Sprintf("tt%07d", 100+i), "movie", fmt.Sprintf("Man %d", i), "2001")
+			m["description"] = pad
+			metas = append(metas, m)
+		}
+		js(map[string]any{"metas": metas})
 	case "/catalog/series/abc1234.tmdb.search/search=heat%20wave.json":
 		js(map[string]any{"metas": []any{meta("tmdb:555", "series", "Heat Wave (series)", "2019-")}})
 	case "/meta/series/tt0903747.json":
@@ -654,6 +671,55 @@ func TestSharedRequest(t *testing.T) {
 	f.mu.Lock()
 	close(f.hold)
 	f.mu.Unlock()
+}
+
+// A cold catalog search that takes longer than requestTimeout (AIOStreams'
+// TMDB search paging through TMDB) is waited for, up to searchTimeout,
+// rather than answered partial without that catalog's films and series.
+func TestColdCatalogSearchWaited(t *testing.T) {
+	oldReq, oldSearch := requestTimeout, searchTimeout
+	requestTimeout, searchTimeout = 50*time.Millisecond, 5*time.Second
+	t.Cleanup(func() { requestTimeout, searchTimeout = oldReq, oldSearch })
+	s, f, _ := newAddon(t)
+	mustManifest(t, s)
+	f.mu.Lock()
+	f.searchDelay = 300 * time.Millisecond
+	f.mu.Unlock()
+	items, err := s.Search(context.Background(), source.Viewer{}, "heat wave", 10)
+	if err != nil {
+		t.Fatalf("slow search: %v", err)
+	}
+	want := []string{"movie:tt0113277", "series:tmdb:555", "movie:tt9999991", "movie:tt9999992"}
+	if got := ids(items); !slices.Equal(got, want) {
+		t.Fatalf("slow search %v, want %v", got, want)
+	}
+	// Other requests keep requestTimeout: a slow one fails.
+	f.mu.Lock()
+	f.searchDelay = 0
+	f.hold = make(chan struct{})
+	hold := f.hold
+	f.mu.Unlock()
+	_, err = s.c.catalog(context.Background(), catalogDTO{Type: "movie", ID: "abc1234.tmdb.popular"}, "")
+	close(hold)
+	if !errors.Is(err, source.ErrUnavailable) {
+		t.Fatalf("slow plain catalog: %v", err)
+	}
+}
+
+// A catalog search's answer may run past maxBody, up to maxSearchBody: it
+// is used, but not cached.
+func TestLargeCatalogSearch(t *testing.T) {
+	s, f, _ := newAddon(t)
+	for range 2 {
+		// The series catalog has nothing for "man" (404): partial.
+		items, err := s.Search(context.Background(), source.Viewer{}, "man", 50)
+		if (err != nil && !errors.Is(err, source.ErrPartial)) || len(items) != 10 {
+			t.Fatalf("large search: %d items, %v", len(items), err)
+		}
+	}
+	if n := f.count("/catalog/movie/abc1234.tmdb.popular/search=man.json"); n != 2 {
+		t.Fatalf("large answer read %d times, want 2 (not cached)", n)
+	}
 }
 
 // A search that gives up before a cold manifest read is answered leaves

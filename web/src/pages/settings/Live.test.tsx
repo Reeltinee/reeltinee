@@ -101,3 +101,40 @@ describe('Settings, Live TV & Home', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: '2 CBS: favorite' })).toBeNull());
   });
 });
+
+describe('Settings, Home rows', () => {
+  const names = () => within(screen.getByRole('list', { name: 'Home rows' })).getAllByRole('listitem').map((li) => li.querySelector('span')!.textContent);
+
+  it('lists every row in order with Move and Show/Hide controls, the ends unable to move off the list', async () => {
+    await givePrefs();
+    setup();
+    expect(names()).toEqual(['Continue watching', 'Unfinished series', 'Your channels', 'Favorites', "Top rated you haven't seen", 'New films', 'New episodes']);
+    expect((screen.getByRole('button', { name: 'Move Continue watching up' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Move New episodes down' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole('switch', { name: 'Favorites: show on Home' }).getAttribute('aria-checked')).toBe('true');
+    expect((screen.getByRole('button', { name: 'Reset to default' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('moves a row, hides one and saves the whole list each time', async () => {
+    await givePrefs();
+    const { patch } = setup();
+    fireEvent.click(screen.getByRole('button', { name: 'Move Continue watching down' }));
+    const moved = prefs().home_rows.map((r) => r.id);
+    expect(moved.slice(0, 2)).toEqual(['unfinished_series', 'continue_watching']);
+    expect(patch).toHaveBeenLastCalledWith('/me/preferences', { home_rows: expect.arrayContaining([{ id: 'continue_watching', hidden: false }]) });
+    await waitFor(() => expect(names().slice(0, 2)).toEqual(['Unfinished series', 'Continue watching']));
+
+    fireEvent.click(screen.getByRole('switch', { name: 'Favorites: show on Home' }));
+    expect(patch.mock.calls.at(-1)![1]).toMatchObject({ home_rows: expect.arrayContaining([{ id: 'favorites', hidden: true }]) });
+    await waitFor(() => expect(screen.getByRole('switch', { name: 'Favorites: show on Home' }).getAttribute('aria-checked')).toBe('false'));
+  });
+
+  it('puts the default order back', async () => {
+    await givePrefs({ home_rows: [{ id: 'new_films', hidden: true }, { id: 'favorites', hidden: false }] });
+    const { patch } = setup();
+    fireEvent.click(screen.getByRole('button', { name: 'Reset to default' }));
+    expect(patch.mock.calls.at(-1)![1]).toMatchObject({ home_rows: expect.arrayContaining([{ id: 'continue_watching', hidden: false }]) });
+    await waitFor(() => expect(names()[0]).toBe('Continue watching'));
+    expect(prefs().home_rows).toHaveLength(7);
+  });
+});

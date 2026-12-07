@@ -99,6 +99,11 @@ Ideas the project hasn't decided on. Nothing here is being built or promised.
   people who want to support the project, perhaps with custom app icons to
   choose from as a thank-you. Everything else stays free, and Reeltinee itself
   stays open source.
+- **A phone as the TV's remote**: browse, pick and control what plays on a TV
+  app from the Reeltinee app on a phone, with typing on the phone's keyboard
+  instead of the TV's on-screen one.
+- **Watch together across homes**: start a title in sync with someone in
+  another house, with pause, seek and resume shared by everyone watching.
 
 ## Not planned
 

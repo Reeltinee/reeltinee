@@ -11,6 +11,7 @@ import (
 
 	"github.com/reeltinee/reeltinee/internal/catalog"
 	"github.com/reeltinee/reeltinee/internal/httpapi"
+	"github.com/reeltinee/reeltinee/internal/lineup"
 	"github.com/reeltinee/reeltinee/internal/recorder"
 	"github.com/reeltinee/reeltinee/internal/source"
 )
@@ -106,6 +107,11 @@ type RecordingSeries struct {
 	KeepLast   int       `json:"keep_last"`
 	Recordings int       `json:"recordings"`
 	CreatedAt  time.Time `json:"created_at"`
+	// Problem, when set, is why the rule records nothing new now:
+	// "channel_gone" (the source no longer has its channel) or "no_guide"
+	// (its channel has no guide). The rule is kept, and records again
+	// once its channel is back with a guide.
+	Problem string `json:"problem,omitempty"`
 }
 
 // RecordingSeriesList is GET /api/v1/recording-series.
@@ -235,7 +241,10 @@ func (s *Service) queryRecs(ctx context.Context, where string, args ...any) ([]r
 	return out, rows.Err()
 }
 
-// seriesRow is a recording_series row.
+// seriesRow is a recording_series row. EPGID is the channel's guide ID
+// when the rule was made: Dispatcharr keys its own copy of the rule by it,
+// so it is what RemoveSeries sends. Matching goes by ChannelItem (see
+// seriesKey), never by EPGID.
 type seriesRow struct {
 	ID, SourceID, ChannelItem, EPGID, Title, UserID, Owner string
 	NewOnly, Shared                                        bool
@@ -297,6 +306,10 @@ type dvrView struct {
 	record bool
 	// recorderOf is Service.recorderOf.
 	recorderOf func(*loaded) source.Recorder
+	// channelOK, for a kids profile, says whether a channel is one they
+	// may see; a recording or rule on any other is not theirs to see.
+	// Nil for anyone else.
+	channelOK func(sourceID, channel string) bool
 }
 
 func (s *Service) dvrViewFor(ctx context.Context, a *access) (*dvrView, error) {
@@ -305,6 +318,18 @@ func (s *Service) dvrViewFor(ctx context.Context, a *access) (*dvrView, error) {
 		return nil, err
 	}
 	d := &dvrView{a: a, set: set, active: set.Enabled && len(s.recorders()) > 0, recorderOf: s.recorderOf}
+	if a.restricted() {
+		seen := map[[2]string]bool{}
+		d.channelOK = func(sourceID, channel string) bool {
+			k := [2]string{sourceID, channel}
+			ok, done := seen[k]
+			if !done {
+				ok = s.kidsChannelOK(ctx, a, sourceID, channel)
+				seen[k] = ok
+			}
+			return ok
+		}
+	}
 	if d.active {
 		switch {
 		case a.admin, set.Record == recordEveryone:
@@ -341,10 +366,14 @@ func (d *dvrView) shared(stored bool) bool {
 	return stored
 }
 
-// sees reports whether the user sees x: its source is one they see, and
-// they recorded it, or it is shared, or they are an admin.
-func (d *dvrView) sees(sourceID, owner string, stored bool) bool {
+// sees reports whether the user sees x: its source is one they see (and,
+// for a kids profile, its channel is one of theirs), and they recorded it,
+// or it is shared, or they are an admin.
+func (d *dvrView) sees(sourceID, channel, owner string, stored bool) bool {
 	if _, ok := d.a.sources[sourceID]; !ok {
+		return false
+	}
+	if d.channelOK != nil && !d.channelOK(sourceID, channel) {
 		return false
 	}
 	return d.a.admin || (owner != "" && owner == d.a.userID) || d.shared(stored)
@@ -464,7 +493,7 @@ func (s *Service) visibleRecs(ctx context.Context, d *dvrView, keep func(recRow)
 	}
 	var pending, done []Recording
 	for _, x := range all {
-		if !d.sees(x.SourceID, x.UserID, x.Shared) || (keep != nil && !keep(x)) {
+		if !d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared) || (keep != nil && !keep(x)) {
 			continue
 		}
 		j := s.recJSON(ctx, d, x, len(overlapping(all, x)), keeps[x.SeriesID])
@@ -536,7 +565,7 @@ func (s *Service) recFor(w http.ResponseWriter, r *http.Request, d *dvrView) (re
 		s.internalError(w, r, err)
 		return recRow{}, false
 	}
-	if len(list) == 0 || !d.sees(list[0].SourceID, list[0].UserID, list[0].Shared) {
+	if len(list) == 0 || !d.sees(list[0].SourceID, list[0].ChannelItem, list[0].UserID, list[0].Shared) {
 		notFound(w)
 		return recRow{}, false
 	}
@@ -613,7 +642,7 @@ func (s *Service) createRecording(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, "start must be the program's start, RFC 3339")
 		return
 	}
-	ref, v, ok := s.refIn(w, d.a, req.Channel)
+	ref, v, ok := s.refIn(r.Context(), w, d.a, req.Channel)
 	if !ok {
 		return
 	}
@@ -647,6 +676,13 @@ func (s *Service) createRecording(w http.ResponseWriter, r *http.Request) {
 		httpapi.Error(w, http.StatusNotFound, "programme_not_found", "the guide has no program at that time on this channel")
 		return
 	}
+	if prog.Placeholder {
+		httpapi.Error(w, http.StatusConflict, "not_recordable", "this channel has no guide here, only placeholders, which can't be recorded")
+		return
+	}
+	// A recorder (Dispatcharr's) knows the channel by its source's own
+	// guide ID, not by where the lineup takes its programs from.
+	srcEPG := s.sourceEPGID(r.Context(), v, ref.Item, e.EPGID)
 	now := time.Now()
 	if !prog.Stop.After(now) {
 		httpapi.Error(w, http.StatusConflict, "programme_ended", "this program has ended")
@@ -665,7 +701,7 @@ func (s *Service) createRecording(w http.ResponseWriter, r *http.Request) {
 		AND r.state IN ('scheduled', 'recording')`, v.id, ref.Item, prog.Start.Unix()); err != nil {
 		s.internalError(w, r, err)
 		return
-	} else if len(same) > 0 && d.sees(same[0].SourceID, same[0].UserID, same[0].Shared) {
+	} else if len(same) > 0 && d.sees(same[0].SourceID, same[0].ChannelItem, same[0].UserID, same[0].Shared) {
 		all, err := s.queryRecs(r.Context(), `WHERE r.source_id = ?`, v.id)
 		if err != nil {
 			s.internalError(w, r, err)
@@ -710,7 +746,7 @@ func (s *Service) createRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	x := recRow{ID: newRecordingID(), SourceID: v.id, UpstreamID: got.ID, ChannelItem: ref.Item, UserID: d.a.userID,
-		Shared: shared, Title: prog.Title, Subtitle: prog.Subtitle, Description: prog.Description, EPGID: e.EPGID,
+		Shared: shared, Title: prog.Title, Subtitle: prog.Subtitle, Description: prog.Description, EPGID: srcEPG,
 		ProgStart: prog.Start, ProgStop: prog.Stop, Start: want.Start, Stop: want.Stop, State: got.State, CreatedAt: now,
 		Owner: currentUser(r).Username}
 	// The recorder's times win: it starts a recording of a program on
@@ -742,7 +778,7 @@ func (d *dvrView) titlesOf(list []recRow) string {
 	var t []string
 	hidden := 0
 	for _, x := range list {
-		if d.sees(x.SourceID, x.UserID, x.Shared) {
+		if d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared) {
 			t = append(t, x.Title)
 		} else {
 			hidden++
@@ -765,7 +801,7 @@ func (d *dvrView) overlapWarnings(over []recRow) []DVRWarning {
 	}
 	ids := []string{}
 	for _, x := range over {
-		if d.sees(x.SourceID, x.UserID, x.Shared) {
+		if d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared) {
 			ids = append(ids, x.ID)
 		}
 	}
@@ -836,14 +872,15 @@ func (s *Service) createSeries(w http.ResponseWriter, r *http.Request, d *dvrVie
 		httpapi.Error(w, http.StatusConflict, "not_recordable", "this source can't record series")
 		return
 	}
-	existing, err := s.querySeries(r.Context(), `WHERE x.source_id = ? AND lower(x.epg_id) = lower(?) AND x.title = ?`,
-		v.id, e.EPGID, prog.Title)
+	srcEPG := s.sourceEPGID(r.Context(), v, ref.Item, e.EPGID)
+	existing, err := s.querySeries(r.Context(), `WHERE x.source_id = ? AND x.channel_item = ? AND x.title = ?`,
+		v.id, ref.Item, prog.Title)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
 	if len(existing) > 0 {
-		if x := existing[0]; !d.sees(x.SourceID, x.UserID, x.Shared) {
+		if x := existing[0]; !d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared) {
 			// Another user's private rule: the recorder keeps one rule
 			// per series, so it records already, but whose it is stays
 			// theirs.
@@ -857,7 +894,7 @@ func (s *Service) createSeries(w http.ResponseWriter, r *http.Request, d *dvrVie
 	if ok := s.checkQuota(w, r, d); !ok {
 		return
 	}
-	x := seriesRow{ID: newRecordingID(), SourceID: v.id, ChannelItem: ref.Item, EPGID: e.EPGID, Title: prog.Title,
+	x := seriesRow{ID: newRecordingID(), SourceID: v.id, ChannelItem: ref.Item, EPGID: srcEPG, Title: prog.Title,
 		NewOnly: req.Series == "new", Shared: shared, KeepLast: req.KeepLast, UserID: d.a.userID,
 		Owner: currentUser(r).Username, CreatedAt: time.Now()}
 	if _, err := s.st.W.ExecContext(r.Context(), `INSERT INTO recording_series (id, source_id, channel_item, epg_id, title,
@@ -867,7 +904,7 @@ func (s *Service) createSeries(w http.ResponseWriter, r *http.Request, d *dvrVie
 		return
 	}
 	ctx, cancel := sourceCtx(r)
-	err = sr.AddSeries(ctx, source.SeriesRule{ChannelID: ref.Item, EPGID: e.EPGID, Title: prog.Title, NewOnly: x.NewOnly})
+	err = sr.AddSeries(ctx, source.SeriesRule{ChannelID: ref.Item, EPGID: srcEPG, Title: prog.Title, NewOnly: x.NewOnly})
 	cancel()
 	if err != nil {
 		_, _ = s.st.W.ExecContext(context.Background(), `DELETE FROM recording_series WHERE id = ?`, x.ID)
@@ -895,6 +932,9 @@ func (s *Service) seriesJSON(ctx context.Context, d *dvrView, x seriesRow) Recor
 	if e, err := s.cat.Get(ctx, d.a.catalog, catalog.ItemKey{SourceID: v.id, ViewKey: v.scope.ViewKey, ItemID: x.ChannelItem}); err == nil {
 		out.ChannelName = e.Title
 	}
+	if _, problem, err := s.seriesChannel(ctx, x); err == nil {
+		out.Problem = problem
+	}
 	return out
 }
 
@@ -910,7 +950,7 @@ func (s *Service) listSeries(w http.ResponseWriter, r *http.Request) {
 	}
 	out := RecordingSeriesList{Series: []RecordingSeries{}}
 	for _, x := range list {
-		if d.sees(x.SourceID, x.UserID, x.Shared) {
+		if d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared) {
 			out.Series = append(out.Series, s.seriesJSON(r.Context(), d, x))
 		}
 	}
@@ -929,7 +969,7 @@ func (s *Service) deleteSeries(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
-	if len(list) == 0 || !d.sees(list[0].SourceID, list[0].UserID, list[0].Shared) {
+	if len(list) == 0 || !d.sees(list[0].SourceID, list[0].ChannelItem, list[0].UserID, list[0].Shared) {
 		notFound(w)
 		return
 	}
@@ -1073,7 +1113,7 @@ func (s *Service) recordingByItem(ctx context.Context, d *dvrView, ref source.Re
 		return recRow{}, false, err
 	}
 	x := list[0]
-	return x, d.sees(x.SourceID, x.UserID, x.Shared), nil
+	return x, d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared), nil
 }
 
 // recordingStillSeen reports, for the recheck of a playing ticket,
@@ -1093,7 +1133,7 @@ func (s *Service) recordingStillSeen(ctx context.Context, a *access, ref source.
 	if err != nil {
 		return true
 	}
-	return len(list) > 0 && d.sees(list[0].SourceID, list[0].UserID, list[0].Shared)
+	return len(list) > 0 && d.sees(list[0].SourceID, list[0].ChannelItem, list[0].UserID, list[0].Shared)
 }
 
 // recordingStream opens the recording a play request names. isRec is
@@ -1212,8 +1252,12 @@ type recAiring struct {
 	start           int64
 }
 
-// seriesKey names a series rule's programs.
-type seriesKey struct{ source, epg, title string }
+// seriesKey is what a series rule matches: its channel, by the source's
+// own item ID, and the program's exact title. Never the channel's guide
+// ID, which a source can change under the same channel: Dispatcharr's
+// Xtream output sends the channel's number as epg_channel_id, so a
+// renumber there gives the channel a new guide ID.
+type seriesKey struct{ source, channel, title string }
 
 // guideMarks are the recordings and series rules the user sees, to mark
 // the guide's programs with; nil when the DVR is off.
@@ -1235,7 +1279,7 @@ func (s *Service) guideMarksFor(ctx context.Context, a *access, from, to time.Ti
 		return nil, err
 	}
 	for _, x := range list {
-		if d.sees(x.SourceID, x.UserID, x.Shared) {
+		if d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared) {
 			g.recs[recAiring{x.SourceID, x.ChannelItem, x.ProgStart.Unix()}] = ProgrammeRecording{ID: x.ID, State: string(x.State), Series: x.SeriesID}
 		}
 	}
@@ -1244,22 +1288,22 @@ func (s *Service) guideMarksFor(ctx context.Context, a *access, from, to time.Ti
 		return nil, err
 	}
 	for _, x := range series {
-		if d.sees(x.SourceID, x.UserID, x.Shared) {
-			g.series[seriesKey{x.SourceID, strings.ToLower(x.EPGID), x.Title}] = x.ID
+		if d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared) {
+			g.series[seriesKey{x.SourceID, x.ChannelItem, x.Title}] = x.ID
 		}
 	}
 	return g, nil
 }
 
 // mark is the recording of program p on channel item of source v.
-func (g *guideMarks) mark(v visible, item, epgID string, p source.Programme, now time.Time) *ProgrammeRecording {
+func (g *guideMarks) mark(v visible, item string, p source.Programme, now time.Time) *ProgrammeRecording {
 	if g == nil {
 		return nil
 	}
 	if m, ok := g.recs[recAiring{v.id, item, p.Start.Unix()}]; ok {
 		return &m
 	}
-	if id, ok := g.series[seriesKey{v.id, strings.ToLower(epgID), p.Title}]; ok && p.Stop.After(now) {
+	if id, ok := g.series[seriesKey{v.id, item, p.Title}]; ok && p.Stop.After(now) {
 		return &ProgrammeRecording{State: "series", Series: id}
 	}
 	return nil
@@ -1267,3 +1311,16 @@ func (g *guideMarks) mark(v visible, item, epgID string, p source.Programme, now
 
 // recordable is whether the user may record v's channels.
 func (g *guideMarks) recordable(v visible) bool { return g != nil && g.view.recordable(v) }
+
+// sourceEPGID is the channel's guide ID as its source sends it, which a
+// recorder at the source (Dispatcharr) matches rules by, rather than the
+// lineup's effective one (lineup.GuideKey), which may name another guide.
+func (s *Service) sourceEPGID(ctx context.Context, v visible, item, effective string) string {
+	var epg string
+	err := s.st.R.QueryRowContext(ctx, `SELECT epg_id FROM catalog_channel_src WHERE source_id = ? AND view_key = ? AND item_id = ?`,
+		v.id, v.scope.ViewKey, item).Scan(&epg)
+	if err != nil {
+		return lineup.SourceEPGID(effective)
+	}
+	return epg
+}

@@ -105,6 +105,13 @@ type Landing struct {
 	Collections    []CollectionJSON `json:"collections"`
 	FavoritesCount int              `json:"favorites_count"`
 	ComingSoon     *HomeRow         `json:"coming_soon,omitempty"`
+	// StreamNow are shelves of the films and series the caller's media
+	// libraries relay from elsewhere rather than hold (Item.Streams: a
+	// STRM catalog such as Discover), when there are any: stream_top_rated
+	// ("Top rated to stream"), then stream_genre_<n> for the genres with
+	// the most of them (see streamNow). Absent for a caller who sees
+	// none, so only those a library was shared with get it.
+	StreamNow []HomeRow `json:"stream_now,omitempty"`
 }
 
 // CollectionDetail is GET /api/v1/collections/{ref}: the collection and
@@ -170,6 +177,13 @@ func (s *Service) landing(w http.ResponseWriter, r *http.Request) {
 	wg.Go(func() { colls = s.collectionsJSON(ctx, a, kinds) })
 	wg.Go(func() { favs, errs[len(kinds)] = s.favoritesCount(ctx, a, kinds) })
 	var soon HomeRow
+	var streams []HomeRow
+	wg.Go(func() {
+		var err error
+		if streams, err = s.streamNow(ctx, a, kinds); err != nil {
+			s.log.Warn("library: stream now left out", "err", redactText(err.Error()))
+		}
+	})
 	wg.Go(func() {
 		var err error
 		if soon, err = s.comingSoonRow(ctx, a, s.sourceShelves(ctx, a, "library"), kinds); err != nil {
@@ -233,7 +247,85 @@ func (s *Service) landing(w http.ResponseWriter, r *http.Request) {
 		}
 		out.ComingSoon = &soon
 	}
+	if len(streams) > 0 {
+		var rated []*Item
+		for _, row := range streams {
+			rated = append(rated, itemPtrs(row.Items)...)
+		}
+		s.rate(ctx, false, rated...)
+		out.StreamNow = streams
+	}
 	httpapi.JSON(w, http.StatusOK, out)
+}
+
+const (
+	// streamGenres is how many genre shelves stream_now has at most, and
+	// streamGenreMin the fewest titles a genre's shelf has.
+	streamGenres   = 6
+	streamGenreMin = 4
+)
+
+// streamNow is the landing's stream_now: the streams the caller's media
+// libraries relay (catalog ListOptions.Remote) of kinds, best rated
+// first, less what the caller has started or finished. First all of
+// them ("Top rated to stream", rated titles only), then one shelf for
+// each of the streamGenres genres with the most of them, those with at
+// least streamGenreMin. Nil when the caller sees none.
+func (s *Service) streamNow(ctx context.Context, a *access, kinds []source.ItemKind) ([]HomeRow, error) {
+	remote := true
+	counts := map[string]int{}
+	for _, k := range kinds {
+		gs, err := s.cat.GenresOf(ctx, a.catalog, k, 4*streamGenres, &remote)
+		if err != nil {
+			return nil, err
+		}
+		for _, g := range gs {
+			counts[g.Name] += g.Items
+		}
+	}
+	mine, err := s.watchedRefs(ctx, a, true)
+	if err != nil {
+		return nil, err
+	}
+	list := func(genre string) ([]Item, error) {
+		var all []catalog.Entry
+		for _, k := range kinds {
+			p, err := s.cat.List(ctx, k, catalog.ListOptions{Access: a.catalog, Sort: catalog.SortRating, Limit: homeRow,
+				Exclude: mine, Remote: &remote, Genre: genre})
+			if err != nil {
+				return nil, err
+			}
+			all = append(all, p.Items...)
+		}
+		slices.SortStableFunc(all, func(x, y catalog.Entry) int { return cmp.Compare(y.Rating, x.Rating) })
+		items := s.entriesJSON(a, all)
+		return items[:min(len(items), homeRow)], nil
+	}
+	top, err := list("")
+	if err != nil {
+		return nil, err
+	}
+	var rows []HomeRow
+	if r := ratedOnly(top); len(r) > 0 {
+		rows = append(rows, HomeRow{ID: "stream_top_rated", Title: "Top rated to stream", Items: r})
+	}
+	names := make([]string, 0, len(counts))
+	for g, n := range counts {
+		if n >= streamGenreMin {
+			names = append(names, g)
+		}
+	}
+	slices.SortFunc(names, func(x, y string) int { return cmp.Or(cmp.Compare(counts[y], counts[x]), strings.Compare(x, y)) })
+	for i, g := range names[:min(len(names), streamGenres)] {
+		items, err := list(g)
+		if err != nil {
+			return nil, err
+		}
+		if len(items) >= streamGenreMin {
+			rows = append(rows, HomeRow{ID: "stream_genre_" + strconv.Itoa(i+1), Title: g + " to stream", Items: homeItems(items)})
+		}
+	}
+	return rows, nil
 }
 
 // overview is the caller's genre and decade counts of kind, kept for
@@ -291,7 +383,25 @@ func (s *Service) collections(ctx context.Context, a *access, v visible) []sourc
 	default:
 		s.log.Warn("library: collections unavailable", "source", v.id, "err", redactText(err.Error()))
 	}
-	return list
+	return s.kidsCollections(ctx, a, v, list)
+}
+
+// kidsCollections is list with only the titles a kids profile may see; the
+// kept list itself is every account's, so it is cut here, not there.
+func (s *Service) kidsCollections(ctx context.Context, a *access, v visible, list []source.Collection) []source.Collection {
+	if !a.restricted() {
+		return list
+	}
+	out := make([]source.Collection, 0, len(list))
+	for _, c := range list {
+		c.Items = slices.DeleteFunc(slices.Clone(c.Items), func(it source.Item) bool {
+			return !s.kidsAllowsSource(ctx, a, v, it)
+		})
+		if len(c.Items) > 0 {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // collectionJSON describes c, counting only its items of kinds; ok is
@@ -353,7 +463,7 @@ func (s *Service) collection(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ref, v, ok := s.refFor(w, r, a, "ref")
+	ref, v, ok := s.refParse(w, a, r.PathValue("ref"))
 	if !ok {
 		return
 	}
@@ -450,5 +560,5 @@ func (a *access) scopeKey() string {
 		parts = append(parts, id+"\x00"+v.account)
 	}
 	slices.Sort(parts)
-	return strings.Join(parts, "\x01")
+	return strings.Join(parts, "\x01") + "\x03" + a.scopeKids()
 }

@@ -94,6 +94,11 @@ func (s *Service) upNextRow(ctx context.Context, a *access) ([]HomeItem, error) 
 		if n.Item.ID == "" || len(items) == homeRow {
 			continue
 		}
+		if a.restricted() && !(s.kidsAllows(ctx, a, v, source.Ref{Source: v.id, Item: n.Item.ID}) &&
+			s.kidsAllows(ctx, a, v, source.Ref{Source: v.id, Item: firstNonEmpty(n.SeriesID, n.Item.ID)})) {
+			// The episode as well as its series: it may be rated above it.
+			continue
+		}
 		it := HomeItem{Item: s.itemJSON(v, n.Item)}
 		if n.SeriesTitle != "" {
 			it.SeriesTitle = n.SeriesTitle
@@ -330,6 +335,7 @@ func (s *Service) todaysPick(ctx context.Context, a *access) (HomeRow, bool, err
 		th := themes[i]
 		o := th.opts
 		o.Access, o.Sort, o.Limit, o.Exclude = acc, catalog.SortRating, pickPool, mine
+		o.Remote = &notRemote // the owned half is the household's own files
 		if th.anyone {
 			if everyone == nil {
 				if everyone, err = s.watch.Watched(ctx, "", true, maxWatched); err != nil {
@@ -434,6 +440,9 @@ func (s *Service) pickStreamed(ctx, dctx context.Context, a *access, ds []visibl
 					continue
 				}
 			case errors.Is(err, catalog.ErrNotFound):
+				if !s.kidsAllowsSource(ctx, a, v, it) {
+					continue
+				}
 				item = s.itemJSON(v, it)
 			default:
 				return nil, err

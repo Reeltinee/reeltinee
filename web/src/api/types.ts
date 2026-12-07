@@ -46,6 +46,14 @@ export interface Preferences {
   clock: '' | '12' | '24';
   start_page: 'home' | 'guide' | 'movies' | 'series';
   new_player: boolean;
+  /** Every Home row once, in the person's order, with which they hid (lib/homeRows.ts). */
+  home_rows: HomeRowPref[];
+}
+
+/** One of a person's Home rows: its id and whether they hid it. */
+export interface HomeRowPref {
+  id: string;
+  hidden: boolean;
 }
 
 /** What PATCH /me/preferences takes: any of the keys, null to put one back to its default. */
@@ -110,6 +118,11 @@ export interface Item {
   released?: string;
   /** From a media library the server holds (Jellyfin, Emby, Plex), not a stream. Set on home rows and More like this. */
   owned?: boolean;
+  /**
+   * A film a media library streams rather than holds (a STRM file, such as the Discover catalog's): it may take a few
+   * seconds to start, and Keep in the library asks for a copy.
+   */
+  streams?: boolean;
   provider_ids?: Record<string, string>;
   parent?: string;
   source: SourceBrief;
@@ -150,6 +163,21 @@ export interface Detail extends Item {
   partial?: boolean;
   /** The title plays from a stream and the user may ask for it to be kept in the library. */
   keep?: boolean;
+  report_issue?: boolean;
+  /** The item is a Jellyfin film or episode: its subtitles can be searched for and downloaded (GET /items/{ref}/subtitles/search). */
+  subtitle_search?: boolean;
+}
+
+/** One subtitle a Jellyfin subtitle provider offers (GET /items/{ref}/subtitles/search). */
+export interface SubtitleResult {
+  /** For POST /items/{ref}/subtitles/{id}. */
+  id: string;
+  name: string;
+  provider?: string;
+  format?: string;
+  downloads?: number;
+  /** The provider matched this video file's hash. */
+  hash_match?: boolean;
 }
 
 /** Where a streamed title stands for keeping in the library (GET/POST /items/{ref}/keep). */
@@ -166,8 +194,13 @@ export interface Page {
 
 export interface Items {
   items: Item[];
-  /** A search a source hadn't answered in time: ask again shortly for its results. */
+  /** A search a source hadn't finished in time: ask again shortly for its results. */
   incomplete?: boolean;
+  /**
+   * On a search, the kinds asked for that have more results than these; on an
+   * incomplete one, also the kinds the unfinished source serves, which may.
+   */
+  more?: ItemKind[];
 }
 
 export interface Category {
@@ -199,6 +232,8 @@ export interface Landing {
   favorites_count: number;
   /** Home's coming_soon row, of the landing's kind; absent when there is nothing coming. */
   coming_soon?: HomeRow;
+  /** Shelves of what the caller's libraries stream rather than hold (Top rated to stream, then by genre); absent when none. */
+  stream_now?: HomeRow[];
 }
 
 export interface LandingGenre {
@@ -279,6 +314,16 @@ export interface Policy {
   /** Source IDs, or "*" for every enabled source. Absent: neither grants nor restricts. */
   sources?: string[];
   prefer?: string[];
+  /** Kids profile: blocked content ratings and the live categories allowed. */
+  kids?: KidsPolicy;
+}
+
+export interface KidsPolicy {
+  /** Highest allowed age, 0 (all ages) to 18. */
+  max_age: number;
+  allow_unrated: boolean;
+  /** Allowed live TV category names; empty means every category. */
+  live_categories: string[];
 }
 
 export interface Member {
@@ -561,6 +606,8 @@ export interface SubtitleTrack {
   label: string;
   forced?: boolean;
   default?: boolean;
+  /** A subtitle file the media server keeps beside the video (a downloaded one), not a stream in it; always "webvtt" with a url. */
+  external?: boolean;
   /**
    * "webvtt": url is a WebVTT file, growing while the session converts.
    * "burn-in": a picture-based track, shown only in a ticket asked for it
@@ -649,6 +696,11 @@ export interface Ticket {
    */
   segments?: Segment[];
   /**
+   * Preview thumbnails for the seek bar, when the source made them for the
+   * version playing (Jellyfin 10.9+). In item time, like segments.
+   */
+  trickplay?: Trickplay;
+  /**
    * The picture sizes below the source's a player may offer besides Auto,
    * tallest first; a play asks for one with max_height, converted on the
    * server. Absent when there is none.
@@ -681,6 +733,22 @@ export interface Segment {
   type: 'intro' | 'recap' | 'preview' | 'credits';
   start_ms: number;
   end_ms: number;
+}
+
+/**
+ * A ticket's seek bar preview thumbnails: count pictures of width by height
+ * pixels, one every interval_ms from the item's start, on sheets of
+ * tile_width across and tile_height down, in order. The sheets are
+ * GET /api/v1/playback/{id}/trickplay/{n}.jpg.
+ */
+export interface Trickplay {
+  width: number;
+  height: number;
+  tile_width: number;
+  tile_height: number;
+  count: number;
+  interval_ms: number;
+  sheets: number;
 }
 
 /** One of an item's versions, e.g. "2160p HEVC HDR10 · TrueHD 7.1 · 31 Mbps". */
@@ -849,6 +917,8 @@ export interface RecordingSeries {
   keep_last: number;
   recordings: number;
   created_at: string;
+  /** Why the rule records nothing new now, when it can't. */
+  problem?: 'channel_gone' | 'no_guide';
 }
 
 export interface ScheduleRequest {

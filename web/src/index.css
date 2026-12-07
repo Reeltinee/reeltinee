@@ -181,6 +181,12 @@
   .btn-primary {
     @apply bg-action text-action-text;
   }
+  /* Disabled, the action color fades to a muddy tint beside the neutral
+     buttons; a neutral, muted surface reads as "not yet" instead. */
+  .btn-primary:disabled {
+    @apply bg-white/10 text-white/60;
+    opacity: 1;
+  }
   /* The motif's secondary: an outline (the hero's Details). */
   .btn-outline {
     @apply bg-transparent text-white;

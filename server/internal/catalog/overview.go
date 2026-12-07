@@ -64,7 +64,7 @@ v AS MATERIALIZED (
 	SELECT i.source_id, i.view_key, i.item_id, i.year, i.rating, i.added, i.image, i.genres,
 		i.source_id IN (SELECT value FROM json_each(:owned)) AS owned
 	FROM catalog_items i JOIN sc ON sc.source_id = i.source_id AND sc.view_key = i.view_key
-	WHERE i.kind = :kind AND ` + hiddenSQL("sc.pref") + `
+	WHERE i.kind = :kind AND ` + hiddenSQL(a, "sc.pref") + a.restrictAnd("i") + `
 )`
 	rows, err := c.st.R.QueryContext(ctx, visible+`
 SELECT name, n, source_id, view_key, item_id, image FROM (

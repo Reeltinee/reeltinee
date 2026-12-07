@@ -245,7 +245,11 @@ export function PosterCard({ item, href: dest, progress }: { item: Item; href?: 
       title={item.title + (coming ? `\nComing ${coming}` : '') + (scores ? `\n${scores}` : r ? `\n★ ${r}` : '')}
     >
       <Artwork src={item.image} title={item.title} />
-      {coming && <ReleaseBadge label={coming} />}
+      {coming ? (
+        <ReleaseBadge label={coming} />
+      ) : (
+        item.streams && <span class={POSTER_BADGE + 'bg-black/70 text-gray-100'}>Stream</span>
+      )}
       {progress !== undefined && <Progress pct={progress} />}
     </Link>
   );

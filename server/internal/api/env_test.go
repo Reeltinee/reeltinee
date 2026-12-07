@@ -316,6 +316,7 @@ func newEnvWith(t *testing.T, opt func(*Options)) *env {
 	}
 	a := httpapi.New(st, log, "test")
 	authn.Register(a)
+	authn.OnRestricted(svc.Restricted)
 	svc.Register(a, authn)
 	// The agent API too: its routes are in the spec, and agent tests drive it.
 	agentapi.New(agentapi.Options{Store: st, Log: log, Auth: authn, Library: a, Enabled: true}).Register(a, authn)

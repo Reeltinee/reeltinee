@@ -46,6 +46,10 @@ type Preferences struct {
 	StartPage string `json:"start_page"`
 	// NewPlayer is on unless the user switched it off.
 	NewPlayer bool `json:"new_player"`
+	// HomeRows is every Home row once, in the order Home shows them, with
+	// which the person hid. The server resolves what they saved against the
+	// rows it knows, so clients don't each reimplement the merge.
+	HomeRows []HomeRowPref `json:"home_rows"`
 }
 
 // Bounds on preferences.
@@ -56,7 +60,8 @@ const (
 
 func defaultPreferences() Preferences {
 	return Preferences{Subtitles: "off", AutoplayNext: true, SkipSeconds: 10, FavoritesFirst: true,
-		HiddenChannels: []string{}, StartPage: "home", NewPlayer: true}
+		HiddenChannels: []string{}, StartPage: "home", NewPlayer: true,
+		HomeRows: resolveHomeRows(nil)}
 }
 
 // set changes the preference named key to the JSON value raw, or to its
@@ -150,6 +155,15 @@ func (p *Preferences) set(key string, raw json.RawMessage) error {
 		return str(&p.StartPage, `"home", "guide", "movies" or "series"`, oneOf("home", "guide", "movies", "series"))
 	case "new_player":
 		return boolean(&p.NewPlayer)
+	case "home_rows":
+		var in []HomeRowPref
+		if err := json.Unmarshal(raw, &in); err != nil || in == nil {
+			return &userError{"home_rows must be a list of {id, hidden}"}
+		}
+		// Unknown ids and repeats are dropped, not errors: a client from
+		// before or after this server may send rows this one doesn't have.
+		p.HomeRows = resolveHomeRows(in)
+		return nil
 	}
 	return &userError{"unknown preference " + key}
 }
@@ -199,6 +213,9 @@ func (s *Service) preferences(ctx context.Context, q interface {
 			s.log.Debug("stored preference ignored", "user", userID, "key", key, "err", err)
 		}
 	}
+	// A stored list may predate a row added since: resolve it against today's
+	// canonical set, not the one it was written with.
+	p.HomeRows = resolveHomeRows(p.HomeRows)
 	return p, nil
 }
 

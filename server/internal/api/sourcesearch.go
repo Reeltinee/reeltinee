@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -58,14 +57,25 @@ import (
 // results"). Its search goes on in the background for up to
 // lateSearchTimeout, and what it finds is kept for lateSearchKeep. The
 // response says it is incomplete, so the app asks again, and the same
-// search (same source, account, words, kinds and limit) is then answered
+// search (same source, account and words) is then answered
 // from what was kept, or joins the search still under way.
 var sourceSearchTimeout = 2500 * time.Millisecond
 
 const (
-	lateSearchTimeout = 20 * time.Second
+	// lateSearchTimeout covers a source's slowest search: AIOStreams reads
+	// a cold manifest (up to 6 s) and then searches its catalogs (up to
+	// 18 s), one after the other.
+	lateSearchTimeout = 30 * time.Second
 	lateSearchKeep    = 2 * time.Minute
 )
+
+// sourceSearchLimit is how many results each source is asked for, whatever
+// the request's limit and kinds (one more than the API's largest limit, for
+// "more"): a source's search is then one search, which a kind's Show more
+// shares with the first page, rather than one for each limit and kind (a
+// large AIOStreams answer isn't cached, aiostreams/client.go). The results
+// are cut to the request's kinds and limit after.
+const sourceSearchLimit = 101
 
 // lateSearch is one source's search, shared by the requests that ask for
 // it while it runs and for lateSearchKeep after it finished.
@@ -119,13 +129,8 @@ func (l *lateSearches) get(key string, run func(context.Context) ([]source.Item,
 	return e
 }
 
-func lateSearchKey(sourceID, account, q string, kinds []source.ItemKind, limit int) string {
-	ks := make([]string, len(kinds))
-	for i, k := range kinds {
-		ks[i] = string(k)
-	}
-	return strings.Join([]string{sourceID, account, strings.ToLower(strings.Join(strings.Fields(q), " ")),
-		strings.Join(ks, ","), strconv.Itoa(limit)}, "\x00")
+func lateSearchKey(sourceID, account, q string) string {
+	return strings.Join([]string{sourceID, account, strings.ToLower(strings.Join(strings.Fields(q), " "))}, "\x00")
 }
 
 // sourceHits are one source's results.
@@ -139,17 +144,29 @@ type sourceHits struct {
 
 // sourceSearch is the sources' searches for one request, under way.
 type sourceSearch struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	pending int
-	results chan sourceHits
+	ctx    context.Context
+	cancel context.CancelFunc
+	// es are the sources' searches, by order: shared (lateSearches), so
+	// one goes on past the deadline for the next request.
+	es []*lateSearch
 	// late is set once a source missed the deadline: its search goes on,
-	// and the response says it is incomplete.
+	// and the response says it is incomplete. So is a source's partial
+	// answer.
 	late bool
+	// lateKinds are the kinds asked for that a late or partial source
+	// serves: they may have more than were found (searchMore).
+	lateKinds []source.ItemKind
+	// vs and want are the sources asked, by order, and the kinds asked of
+	// them.
+	vs   []visible
+	want []source.ItemKind
+	// waited and hits keep what wait collected, for a second merge.
+	waited bool
+	hits   []sourceHits
 }
 
 // startSourceSearch asks every source of a's that searches, at once.
-func (s *Service) startSourceSearch(ctx context.Context, a *access, q string, kinds []source.ItemKind, limit int) *sourceSearch {
+func (s *Service) startSourceSearch(ctx context.Context, a *access, q string, kinds []source.ItemKind) *sourceSearch {
 	want := []source.ItemKind{source.KindMovie, source.KindSeries}
 	if len(kinds) > 0 {
 		want = slices.DeleteFunc(want, func(k source.ItemKind) bool { return !slices.Contains(kinds, k) })
@@ -163,12 +180,12 @@ func (s *Service) startSourceSearch(ctx context.Context, a *access, q string, ki
 		}
 	}
 	slices.SortFunc(vs, func(x, y visible) int { return cmp.Or(cmp.Compare(x.position, y.position), cmp.Compare(x.id, y.id)) })
-	ss := &sourceSearch{pending: len(vs), results: make(chan sourceHits, len(vs))}
+	ss := &sourceSearch{vs: vs, want: want}
 	ss.ctx, ss.cancel = context.WithTimeout(ctx, sourceSearchTimeout)
-	for i, v := range vs {
+	for _, v := range vs {
 		viewer := v.viewer(a.userID)
-		e := s.late.get(lateSearchKey(v.id, viewer.Account, q, kinds, limit), func(ctx context.Context) ([]source.Item, error) {
-			items, err := v.src.(source.Searcher).Search(ctx, viewer, q, limit)
+		e := s.late.get(lateSearchKey(v.id, viewer.Account, q), func(ctx context.Context) ([]source.Item, error) {
+			items, err := v.src.(source.Searcher).Search(ctx, viewer, q, sourceSearchLimit)
 			switch {
 			case err == nil:
 			case errors.Is(err, source.ErrNoAccount):
@@ -179,52 +196,69 @@ func (s *Service) startSourceSearch(ctx context.Context, a *access, q string, ki
 			}
 			return items, err
 		})
-		go func() {
-			var items []source.Item
-			var partial bool
-			select {
-			case <-e.done:
-				items = slices.Clone(e.items)
-				partial = errors.Is(e.err, source.ErrPartial)
-			case <-ss.ctx.Done():
-				// Late: wait() has stopped listening and marked the search.
-				return
-			}
-			items = slices.DeleteFunc(items, func(it source.Item) bool { return it.ID == "" || !slices.Contains(want, it.Kind) })
-			ss.results <- sourceHits{order: i, v: v, items: items, partial: partial}
-		}()
+		ss.es = append(ss.es, e)
 	}
 	return ss
 }
 
 // wait collects the results that arrive before the searches' deadline,
-// in source order, and ends the searches.
+// in source order, and ends the searches. Asked again, it returns the same.
 func (ss *sourceSearch) wait() []sourceHits {
-	defer ss.cancel()
-	var out []sourceHits
-	for ; ss.pending > 0; ss.pending-- {
-		select {
-		case h := <-ss.results:
-			// A partial answer isn't kept (lateSearches), so asking again asks the source again.
-			ss.late = ss.late || h.partial
-			out = append(out, h)
-		case <-ss.ctx.Done():
-			ss.late = ss.late || ss.pending > 0
-			ss.pending = 0
-			return sortHits(out)
-		}
+	if !ss.waited {
+		ss.hits, ss.waited = ss.collect(), true
 	}
-	return sortHits(out)
+	return ss.hits
 }
 
-func sortHits(hs []sourceHits) []sourceHits {
-	slices.SortFunc(hs, func(a, b sourceHits) int { return cmp.Compare(a.order, b.order) })
-	return hs
+// collect waits for each source's search until the deadline, in source
+// order (they all run at once, so this waits no longer than the slowest).
+// A search that has finished counts, even when the deadline has passed
+// too: a slow index search could otherwise leave a source's answer, in
+// hand, out of the response.
+func (ss *sourceSearch) collect() []sourceHits {
+	defer ss.cancel()
+	var out []sourceHits
+	for i, e := range ss.es {
+		select {
+		case <-e.done:
+		case <-ss.ctx.Done():
+		}
+		select {
+		case <-e.done:
+			h := ss.hitOf(i, e)
+			if h.partial {
+				// A partial answer isn't kept (lateSearches), so asking again asks the source again.
+				ss.markLate(h.v)
+			}
+			out = append(out, h)
+		default:
+			ss.markLate(ss.vs[i])
+		}
+	}
+	return out
+}
+
+// hitOf is source i's finished search e, as results of the kinds asked.
+func (ss *sourceSearch) hitOf(i int, e *lateSearch) sourceHits {
+	items := slices.DeleteFunc(slices.Clone(e.items), func(it source.Item) bool { return it.ID == "" || !slices.Contains(ss.want, it.Kind) })
+	return sourceHits{order: i, v: ss.vs[i], items: items, partial: errors.Is(e.err, source.ErrPartial)}
+}
+
+// markLate marks the search incomplete, for the kinds asked that v serves.
+func (ss *sourceSearch) markLate(v visible) {
+	ss.late = true
+	for _, k := range ss.want {
+		if (k == source.KindMovie && source.Has(v.src, source.Movies) || k == source.KindSeries && source.Has(v.src, source.Series)) &&
+			!slices.Contains(ss.lateKinds, k) {
+			ss.lateKinds = append(ss.lateKinds, k)
+		}
+	}
 }
 
 // mergeSourceSearch appends to the index's results out the sources'
-// results the index doesn't hold, up to limit in all.
-func (s *Service) mergeSourceSearch(ctx context.Context, a *access, ss *sourceSearch, out []Item, limit int) []Item {
+// results of kinds (all the search's if none) the index doesn't hold, up
+// to limit in all.
+func (s *Service) mergeSourceSearch(ctx context.Context, a *access, ss *sourceSearch, out []Item, kinds []source.ItemKind, limit int) []Item {
 	hits := ss.wait()
 	if len(out) >= limit {
 		return out
@@ -242,6 +276,9 @@ func (s *Service) mergeSourceSearch(ctx context.Context, a *access, ss *sourceSe
 	}
 	for _, h := range hits {
 		for _, it := range h.items {
+			if len(kinds) > 0 && !slices.Contains(kinds, it.Kind) {
+				continue
+			}
 			ref := source.Ref{Source: h.v.id, Item: it.ID}.String()
 			if seen[ref] {
 				continue
@@ -270,6 +307,9 @@ func (s *Service) mergeSourceSearch(ctx context.Context, a *access, ss *sourceSe
 			if dup, err := s.cat.HasTitle(ctx, a.catalog, it.Kind, it.Title, it.Year); dup || err != nil {
 				// A title and year the index lists, or the index
 				// couldn't say.
+				continue
+			}
+			if !s.kidsAllowsSource(ctx, a, h.v, it) {
 				continue
 			}
 			out = append(out, s.itemJSON(h.v, it))
@@ -309,7 +349,7 @@ func sameKeys(kind source.ItemKind, title string, year int, ids map[string]strin
 func markOwned(a *access, items []Item) {
 	for i := range items {
 		v, ok := a.sources[items[i].Source.ID]
-		owned := ok && source.IsLibrary(v.src)
+		owned := ok && source.IsLibrary(v.src) && !items[i].Streams
 		items[i].Owned = &owned
 	}
 }

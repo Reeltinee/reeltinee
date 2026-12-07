@@ -17,6 +17,10 @@ type Target struct {
 	// (see ViewKey), each with a representative viewer. Ignored for a
 	// shared source, which has the single view "".
 	Views []View
+	// Every, if set, is how often this source is re-indexed, in place of
+	// SharedEvery or PerUserEvery (an admin's per-source schedule). A
+	// change takes effect from the source's next run.
+	Every time.Duration
 }
 
 // Scheduler re-indexes every target on an interval, a few at a time, and
@@ -134,7 +138,7 @@ func (s *Scheduler) startDue(ctx context.Context, last map[string]time.Time, sem
 		s.mu.Lock()
 		due, known := s.next[id]
 		if !known {
-			due = s.after(t.Source, last[id])
+			due = s.after(t, last[id])
 			s.next[id] = due
 		}
 		if s.running[id] || now.Before(due) {
@@ -162,7 +166,7 @@ func (s *Scheduler) startDue(ctx context.Context, last map[string]time.Time, sem
 				delete(s.again, id)
 				s.next[id] = time.Time{}
 			} else {
-				s.next[id] = s.after(t.Source, s.Catalog.now())
+				s.next[id] = s.after(t, s.Catalog.now())
 			}
 			s.mu.Unlock()
 			<-sem
@@ -173,13 +177,16 @@ func (s *Scheduler) startDue(ctx context.Context, last map[string]time.Time, sem
 
 // after is when a source last indexed at last is next due. A source never
 // indexed is due now.
-func (s *Scheduler) after(src source.Source, last time.Time) time.Time {
+func (s *Scheduler) after(t Target, last time.Time) time.Time {
 	if last.IsZero() {
 		return time.Time{}
 	}
 	every := s.SharedEvery
-	if source.IsLibrary(src) {
+	if source.IsLibrary(t.Source) {
 		every = s.PerUserEvery
+	}
+	if t.Every > 0 {
+		every = t.Every
 	}
 	if s.Jitter > 0 {
 		every += time.Duration((rand.Float64()*2 - 1) * s.Jitter * float64(every))

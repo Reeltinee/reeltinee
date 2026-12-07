@@ -122,6 +122,11 @@ type Item struct {
 	// local copy of the same title is listed before it (see
 	// catalog.Access).
 	Remote bool
+	// ContentRating is the age rating the source gives a film or series
+	// ("PG-13", "TV-MA", "DE-12"), as it writes it; empty when it gives
+	// none. An episode or season without its own may be read as its
+	// series' (see catalog.ContentAge for what the server makes of it).
+	ContentRating string
 }
 
 // Unreleased reports whether it is yet to come out at now: its release
@@ -271,6 +276,10 @@ type Programme struct {
 	// Episode is true when the guide marks the program as an episode of
 	// a series (an XMLTV <episode-num> or <sub-title>).
 	Episode bool
+	// Placeholder is true for a block the lineup made up for a channel
+	// whose guide has nothing (named after the channel): it can't be
+	// recorded or played from an archive, and search doesn't match it.
+	Placeholder bool
 }
 
 // GuideReader returns programs overlapping [from, to).
@@ -506,6 +515,88 @@ type Segment struct {
 // errors too.
 type Segmenter interface {
 	Segments(ctx context.Context, v Viewer, itemID string) ([]Segment, error)
+}
+
+// Trickplay describes the thumbnail sheets a source holds for one version
+// of an item: Count thumbnails of Width by Height pixels, one every
+// Interval, laid out TileWidth across and TileHeight down on each sheet,
+// in order. The last sheet may hold fewer.
+type Trickplay struct {
+	Width, Height         int
+	TileWidth, TileHeight int
+	Count                 int
+	Interval              time.Duration
+}
+
+// Sheets is how many sheets hold the thumbnails; 0 for a description
+// that can't be used.
+func (t Trickplay) Sheets() int {
+	per := t.TileWidth * t.TileHeight
+	if per <= 0 || t.Count <= 0 {
+		return 0
+	}
+	return (t.Count + per - 1) / per
+}
+
+// Trickplayer is implemented by a source that makes preview thumbnails of
+// a video's time line (Jellyfin 10.9+'s trickplay), for a seek bar to show.
+type Trickplayer interface {
+	// Trickplay describes the sheets of each of the item's versions, by
+	// the version ID OpenVersion takes, at one size: a player shows a
+	// small preview. A version without sheets is left out, as is an
+	// item of a server that has none.
+	Trickplay(ctx context.Context, v Viewer, itemID string) (map[string]Trickplay, error)
+	// TrickplaySheet is the request for one sheet (counting from 0) of a
+	// version, at the width Trickplay named: a JPEG. The Header carries
+	// the source's credentials, which never leave the server.
+	TrickplaySheet(itemID, versionID string, width, index int) (url string, h http.Header, err error)
+}
+
+// ExternalSubtitle is a text subtitle a media server keeps beside a
+// version's video file (a downloaded or uploaded .srt, say), which isn't
+// among the streams inside the file. Index is the server's own number for
+// it, what ExternalSubtitleVTT takes; it never equals an embedded stream's.
+type ExternalSubtitle struct {
+	Index    int
+	Language string // ISO 639 code as the server has it, lowercase; may be empty
+	Title    string
+	Format   string // srt, ass, ssa, vtt...
+	Forced   bool
+	Default  bool
+}
+
+// ExternalSubtitler is implemented by a media server whose external
+// subtitle files Reeltinee can serve to a player as WebVTT, as the viewer:
+// versionID names a Version ("" for the first). Reeltinee reads the file
+// itself, so the server's URL and key never reach a client.
+type ExternalSubtitler interface {
+	ExternalSubtitles(ctx context.Context, v Viewer, itemID, versionID string) ([]ExternalSubtitle, error)
+	// ExternalSubtitleVTT returns the subtitle with the given index as
+	// WebVTT, when the version lists it for the viewer, else ErrNotFound.
+	ExternalSubtitleVTT(ctx context.Context, v Viewer, itemID, versionID string, index int) ([]byte, error)
+}
+
+// RemoteSubtitle is a subtitle a media server's subtitle provider offers
+// for an item: ID is the server's own and is what DownloadSubtitle takes.
+type RemoteSubtitle struct {
+	ID        string
+	Name      string
+	Provider  string
+	Format    string
+	Downloads int
+	// HashMatch is true when the provider matched the video file's hash,
+	// the surest sign that the subtitle's timing fits this copy.
+	HashMatch bool
+}
+
+// SubtitleSearcher is implemented by a media server that searches
+// subtitle providers for an item and adds a chosen subtitle to it
+// (Jellyfin with a provider plugin such as OpenSubtitles). Both calls are
+// made as the viewer, whose permissions apply. language is an ISO 639-2
+// or 639-3 code ("eng"). A server with no provider answers an empty list.
+type SubtitleSearcher interface {
+	SearchSubtitles(ctx context.Context, v Viewer, itemID, language string) ([]RemoteSubtitle, error)
+	DownloadSubtitle(ctx context.Context, v Viewer, itemID, subtitleID string) error
 }
 
 // StreamLimiter is implemented by a source that can play only so many

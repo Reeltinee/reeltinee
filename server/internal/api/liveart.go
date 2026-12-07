@@ -251,6 +251,11 @@ func (s *Service) programmeArt(a *access, v visible, p source.Programme) (image,
 	if p.Icon != "" {
 		return s.img.path(v.id, p.Icon), ""
 	}
+	if a.restricted() {
+		// The artwork is that of a film or series the index holds with
+		// the program's title, whatever its rating.
+		return "", ""
+	}
 	for _, c := range s.artCandidates(p) {
 		cv, ok := a.sources[c.key.SourceID]
 		if !ok || cv.scope != c.key.Scope() {

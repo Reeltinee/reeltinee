@@ -46,10 +46,13 @@ prog (source_id, item_id) AS MATERIALIZED (
 
 // hiddenSQL is the condition that row i, whose scope's preference is the
 // SQL expression ipref, has no better copy in the caller's scopes.
-func hiddenSQL(ipref string) string {
+//
+// With a kids profile only the copies the person may see count: a better
+// copy they can't see doesn't hide the one they can.
+func hiddenSQL(a Access, ipref string) string {
 	return `NOT (i.dup = 1 AND EXISTS (
 		SELECT 1 FROM catalog_items o JOIN sc osc ON osc.source_id = o.source_id AND osc.view_key = o.view_key
-		WHERE o.dup = 1 AND o.dedup_key = i.dedup_key AND o.id <> i.id
+		WHERE o.dup = 1 AND o.dedup_key = i.dedup_key AND o.id <> i.id` + a.restrictAnd("o") + `
 		AND (NOT EXISTS (SELECT 1 FROM prog p WHERE p.source_id = o.source_id AND p.item_id = o.item_id),
 				osc.pref, o.remote, o.source_id, o.view_key)
 			< (NOT EXISTS (SELECT 1 FROM prog p WHERE p.source_id = i.source_id AND p.item_id = i.item_id),
@@ -59,7 +62,7 @@ func hiddenSQL(ipref string) string {
 // itemCols are the columns scanEntry reads, in order.
 const itemCols = `i.id, i.source_id, i.view_key, i.item_id, i.kind, i.title, i.sort_title, i.year, i.category,
 	i.number, i.image, i.rating, i.genres, i.added, i.parent_id, i.epg_id, i.tmdb, i.imdb, i.tvdb,
-	i.indexed_at, i.dedup_key, i.dup, i.catchup_days, i.ratings`
+	i.indexed_at, i.dedup_key, i.dup, i.catchup_days, i.ratings, i.remote, i.content_rating`
 
 // scanned is an entry with what the query side needs besides.
 type scanned struct {
@@ -77,7 +80,7 @@ func scanEntry(rows interface{ Scan(...any) error }, extra ...any) (scanned, err
 	var ids [len(providers)]string
 	dest := []any{&e.rowID, &e.Key.SourceID, &e.Key.ViewKey, &e.Key.ItemID, &kind, &e.Title, &e.sortTitle, &e.Year,
 		&e.Category, &e.Number, &e.Image, &e.Rating, &genres, &added, &e.ParentID, &e.EPGID,
-		&ids[0], &ids[1], &ids[2], &indexed, &e.dedupKey, &e.dup, &e.CatchupDays, &ratings}
+		&ids[0], &ids[1], &ids[2], &indexed, &e.dedupKey, &e.dup, &e.CatchupDays, &ratings, &e.Remote, &e.ContentRating}
 	if err := rows.Scan(append(dest, extra...)...); err != nil {
 		return e, err
 	}
@@ -100,7 +103,9 @@ func scanEntry(rows interface{ Scan(...any) error }, extra ...any) (scanned, err
 	return e, nil
 }
 
-// accessArgs are the named arguments accessCTEs needs.
+// accessArgs are the named arguments accessCTEs needs, and the kids
+// profile's when there is one (every query that takes them filters by it:
+// Access.restrictAnd).
 func accessArgs(a Access) []any {
 	scopes := make([][2]string, 0, len(a.Scopes))
 	for _, s := range uniqueScopes(a.Scopes) {
@@ -114,11 +119,11 @@ func accessArgs(a Access) []any {
 	if prefer == nil {
 		prefer = []string{}
 	}
-	return []any{
+	return append([]any{
 		sql.Named("scopes", mustJSON(scopes)),
 		sql.Named("prefer", mustJSON(prefer)),
 		sql.Named("progress", mustJSON(prog)),
-	}
+	}, a.kidsArgs()...)
 }
 
 func mustJSON(v any) string {
@@ -166,7 +171,9 @@ var sorts = map[Sort]sortSpec{
 	SortNumber: {"number", true, false},
 }
 
-// CategoryRef names a category: categories belong to one source.
+// CategoryRef names a category: categories belong to one source. An
+// empty SourceID names the category in every scope: a lineup group,
+// which spans sources.
 type CategoryRef struct {
 	SourceID string
 	ID       string
@@ -188,6 +195,10 @@ type ListOptions struct {
 	YearFrom, YearTo int
 	// MinRating, if set, lists only items rated at least that.
 	MinRating float64
+	// Remote, if set, lists only items whose Remote is *Remote: true for
+	// the streams a media library relays from elsewhere (STRM files),
+	// false for its own files and everything else.
+	Remote *bool
 	// Exclude leaves out these copies and, for a film or series, every
 	// other copy of the same title in the caller's scopes: what the person
 	// has watched, say.
@@ -250,7 +261,7 @@ func (c *Catalog) List(ctx context.Context, kind source.ItemKind, o ListOptions)
 		cur = &cr
 	}
 	scopes := uniqueScopes(o.Scopes)
-	if o.Category != (CategoryRef{}) {
+	if o.Category != (CategoryRef{}) && o.Category.SourceID != "" {
 		var in []Scope
 		for _, s := range scopes {
 			if s.SourceID == o.Category.SourceID {
@@ -319,6 +330,9 @@ func listSQL(kind source.ItemKind, o ListOptions, spec sortSpec, scopes []Scope,
 	if o.MinRating > 0 {
 		args = append(args, sql.Named("minrating", o.MinRating))
 	}
+	if o.Remote != nil {
+		args = append(args, sql.Named("remote", *o.Remote))
+	}
 	var b strings.Builder
 	b.WriteString(accessCTEs)
 	if len(o.Exclude) > 0 {
@@ -355,6 +369,10 @@ func listSQL(kind source.ItemKind, o ListOptions, spec sortSpec, scopes []Scope,
 		if o.MinRating > 0 {
 			b.WriteString(" AND i.rating >= :minrating")
 		}
+		if o.Remote != nil {
+			b.WriteString(" AND i.remote = :remote")
+		}
+		b.WriteString(o.restrictAnd("i"))
 		if len(o.Exclude) > 0 {
 			b.WriteString(" AND " + notExcludedSQL)
 		}
@@ -373,7 +391,7 @@ func listSQL(kind source.ItemKind, o ListOptions, spec sortSpec, scopes []Scope,
 			}
 		}
 		if dedup {
-			b.WriteString("\n\tAND " + hiddenSQL(fmt.Sprintf("(SELECT pref FROM sc WHERE source_id = :%s AND view_key = :%s)", src, view)))
+			b.WriteString("\n\tAND " + hiddenSQL(o.Access, fmt.Sprintf("(SELECT pref FROM sc WHERE source_id = :%s AND view_key = :%s)", src, view)))
 		}
 		fmt.Fprintf(&b, "\n\tORDER BY i.%s %s, i.item_id %s LIMIT :lim)", spec.col, dir, dir)
 	}
@@ -438,6 +456,7 @@ func (c *Catalog) fillAlsoIn(ctx context.Context, a Access, es []scanned) error 
 		FROM json_each(:keys) k
 		CROSS JOIN catalog_items o ON o.dedup_key = k.value AND o.dup = 1
 		CROSS JOIN sc ON sc.source_id = o.source_id AND sc.view_key = o.view_key
+		WHERE true`+a.restrictAnd("o")+`
 		ORDER BY o.dedup_key,
 			NOT EXISTS (SELECT 1 FROM prog p WHERE p.source_id = o.source_id AND p.item_id = o.item_id),
 			sc.pref, o.remote, o.source_id, o.view_key, o.item_id`, args...)
@@ -489,8 +508,10 @@ func (c *Catalog) Get(ctx context.Context, a Access, key ItemKey) (Entry, error)
 	if !allowed {
 		return Entry{}, ErrNotFound
 	}
+	// A forbidden item is as good as missing.
 	row := c.st.R.QueryRowContext(ctx, `SELECT `+itemCols+` FROM catalog_items i
-		WHERE i.source_id = ? AND i.view_key = ? AND i.item_id = ?`, key.SourceID, key.ViewKey, key.ItemID)
+		WHERE i.source_id = :src AND i.view_key = :view AND i.item_id = :item`+a.restrictAnd("i"),
+		append(a.kidsArgs(), sql.Named("src", key.SourceID), sql.Named("view", key.ViewKey), sql.Named("item", key.ItemID))...)
 	e, err := scanEntry(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Entry{}, ErrNotFound
@@ -517,7 +538,7 @@ func (c *Catalog) HasCopy(ctx context.Context, a Access, kind source.ItemKind, i
 	var n int
 	err := c.st.R.QueryRowContext(ctx, accessCTEs+`
 		SELECT EXISTS (SELECT 1 FROM catalog_items i JOIN sc ON sc.source_id = i.source_id AND sc.view_key = i.view_key
-		WHERE i.kind = :kind AND `+copyCond+`)`, args...).Scan(&n)
+		WHERE i.kind = :kind AND `+copyCond+a.restrictAnd("i")+`)`, args...).Scan(&n)
 	return n == 1, err
 }
 
@@ -534,7 +555,7 @@ func (c *Catalog) HasTitle(ctx context.Context, a Access, kind source.ItemKind, 
 	}
 	_, ys, _ := strings.Cut(want, "|")
 	y, _ := strconv.Atoi(ys)
-	rows, err := c.st.R.QueryContext(ctx, hasTitleSQL, append(accessArgs(a), sql.Named("kind", string(kind)),
+	rows, err := c.st.R.QueryContext(ctx, hasTitleSQL+a.restrictAnd("i"), append(accessArgs(a), sql.Named("kind", string(kind)),
 		sql.Named("year", y), sql.Named("inTitle", "%("+ys+")%"))...)
 	if err != nil {
 		return false, err
@@ -579,11 +600,11 @@ func (c *Catalog) Copy(ctx context.Context, a Access, kind source.ItemKind, ids 
 	got, err := c.queryEntries(ctx, accessCTEs+`,
 		m (id, dedup_key, dup) AS MATERIALIZED (
 			SELECT i.id, i.dedup_key, i.dup FROM catalog_items i JOIN sc ON sc.source_id = i.source_id AND sc.view_key = i.view_key
-			WHERE i.kind = :kind AND `+copyCond+`
+			WHERE i.kind = :kind AND `+copyCond+a.restrictAnd("i")+`
 		)
 		SELECT `+itemCols+` FROM catalog_items i JOIN sc isc ON isc.source_id = i.source_id AND isc.view_key = i.view_key
 		WHERE i.kind = :kind AND (i.id IN (SELECT id FROM m) OR (i.dup = 1 AND i.dedup_key IN (SELECT dedup_key FROM m WHERE dup = 1)))
-			AND `+hiddenSQL("isc.pref")+`
+			AND `+hiddenSQL(a, "isc.pref")+a.restrictAnd("i")+`
 		ORDER BY isc.pref, i.remote, i.source_id, i.view_key, i.item_id LIMIT 1`, args)
 	if err != nil {
 		return Entry{}, err
@@ -671,6 +692,12 @@ type Genre struct {
 // scopes, most common first, at most limit of them. A film in several
 // scopes counts once, as List would list it.
 func (c *Catalog) Genres(ctx context.Context, a Access, kind source.ItemKind, limit int) ([]Genre, error) {
+	return c.GenresOf(ctx, a, kind, limit, nil)
+}
+
+// GenresOf is Genres counting only items whose Remote is *remote, when
+// remote isn't nil (see ListOptions.Remote).
+func (c *Catalog) GenresOf(ctx context.Context, a Access, kind source.ItemKind, limit int, remote *bool) ([]Genre, error) {
 	scopes := uniqueScopes(a.Scopes)
 	if len(scopes) == 0 {
 		return nil, nil
@@ -679,9 +706,14 @@ func (c *Catalog) Genres(ctx context.Context, a Access, kind source.ItemKind, li
 	var b strings.Builder
 	b.WriteString(accessCTEs)
 	b.WriteString("\nSELECT g.value, count(*) AS n FROM catalog_items i JOIN sc ON sc.source_id = i.source_id AND sc.view_key = i.view_key,\n\tjson_each(i.genres) g\n\tWHERE i.kind = :kind")
-	if deduped(kind) {
-		b.WriteString(" AND " + hiddenSQL("sc.pref"))
+	if remote != nil {
+		args = append(args, sql.Named("remote", *remote))
+		b.WriteString(" AND i.remote = :remote")
 	}
+	if deduped(kind) {
+		b.WriteString(" AND " + hiddenSQL(a, "sc.pref"))
+	}
+	b.WriteString(a.restrictAnd("i"))
 	b.WriteString("\n\tGROUP BY g.value ORDER BY n DESC, g.value LIMIT :lim")
 	rows, err := c.st.R.QueryContext(ctx, b.String(), args...)
 	if err != nil {

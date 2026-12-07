@@ -8,6 +8,7 @@ import type { Client } from '../api/client';
 import { type Kind, listPath } from '../api/catalog';
 import type { HomeItem, Items, Page, Sort } from '../api/types';
 import { comingLabel, span } from '../lib/format';
+import { guidePlayHref } from '../lib/guide';
 import { useGet } from '../lib/hooks';
 import { Link } from '../lib/router';
 import { BackIcon } from './Icons';
@@ -138,7 +139,8 @@ export function Chip({ href, on, children }: { href: string; on: boolean; childr
  * page of its own), the rest open their page.
  */
 export function cardHref(it: HomeItem): string | undefined {
-  if (it.kind === 'channel' || it.kind === 'episode') return playHref(it.ref);
+  if (it.kind === 'channel') return guidePlayHref(it.ref);
+  if (it.kind === 'episode') return playHref(it.ref);
   if (it.kind === 'recording') return playHref(it.ref, it.position_ms ?? 0);
   return undefined;
 }
@@ -190,7 +192,7 @@ export function PosterShelf({
       {items.map((it) => (
         <li key={it.ref} class={'relative ' + POSTER_W}>
           <PosterCard item={it} href={cardHref(it)} />
-          {badges && it.owned !== undefined && !comingLabel(it) && <OwnedBadge owned={it.owned} />}
+          {badges && it.owned !== undefined && !comingLabel(it) && !it.streams && <OwnedBadge owned={it.owned} />}
         </li>
       ))}
     </Shelf>

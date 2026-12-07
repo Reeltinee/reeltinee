@@ -10,6 +10,11 @@ import (
 	"github.com/reeltinee/reeltinee/internal/source"
 )
 
+// MaxSearch is the most results Search and the channel searches return:
+// the API's 100 and one more, so a search can tell a kind with exactly 100
+// results from one with more.
+const MaxSearch = 101
+
 // maxSearchTerms bounds how many words of a query are matched.
 const maxSearchTerms = 8
 
@@ -35,7 +40,8 @@ func matchQuery(q string) string {
 
 // Search finds items of the given kinds (all indexed kinds if none) whose
 // titles contain every word of query as a word or word prefix. Copies are
-// merged as in List. limit defaults to 20, at most 100.
+// merged as in List. limit defaults to 20, at most MaxSearch: the API's
+// 100, and one more by which a caller tells whether there are more.
 //
 // Up to rankedHits matches are ordered best first (BM25). A broader query
 // lists titles that start with the query, A to Z, then other matches.
@@ -47,7 +53,7 @@ func (c *Catalog) Search(ctx context.Context, query string, a Access, kinds []so
 	if limit <= 0 {
 		limit = 20
 	}
-	limit = min(limit, 100)
+	limit = min(limit, MaxSearch)
 	if len(kinds) == 0 {
 		kinds = []source.ItemKind{source.KindChannel, source.KindMovie, source.KindSeries}
 	}
@@ -97,7 +103,7 @@ FROM hits h
 CROSS JOIN catalog_items i ON i.id = h.id
 CROSS JOIN sc isc ON isc.source_id = i.source_id AND isc.view_key = i.view_key
 WHERE i.kind IN (` + in + `)
-	AND ` + hiddenSQL("isc.pref") + `
+	AND ` + hiddenSQL(a, "isc.pref") + a.restrictAnd("i") + `
 ORDER BY h.rank, i.sort_title, i.source_id, i.view_key, i.item_id
 LIMIT :lim`, args
 }
@@ -134,7 +140,7 @@ CROSS JOIN catalog_items i ON i.id = h.id
 CROSS JOIN sc isc ON isc.source_id = i.source_id AND isc.view_key = i.view_key
 WHERE i.kind IN (`+in+`)
 	AND i.id NOT IN (SELECT value FROM json_each(:seen))
-	AND `+hiddenSQL("isc.pref")+`
+	AND `+hiddenSQL(a, "isc.pref")+a.restrictAnd("i")+`
 ORDER BY i.sort_title, i.source_id, i.view_key, i.item_id
 LIMIT :lim`, args)
 	return append(got, more...), err
@@ -162,8 +168,9 @@ func prefixSearchSQL(a Access, kinds []source.ItemKind, prefix string, limit int
 			fmt.Fprintf(&b, `SELECT * FROM (SELECT %s FROM catalog_items i
 	WHERE i.source_id = :%[2]s AND i.view_key = :%[3]s AND i.kind = :%[4]s AND i.sort_title >= :lo AND i.sort_title < :hi`,
 				itemCols, src, view, kind)
+			b.WriteString(a.restrictAnd("i"))
 			if deduped(k) {
-				b.WriteString("\n\tAND " + hiddenSQL(fmt.Sprintf("(SELECT pref FROM sc WHERE source_id = :%s AND view_key = :%s)", src, view)))
+				b.WriteString("\n\tAND " + hiddenSQL(a, fmt.Sprintf("(SELECT pref FROM sc WHERE source_id = :%s AND view_key = :%s)", src, view)))
 			}
 			b.WriteString("\n\tORDER BY i.sort_title, i.item_id LIMIT :lim)")
 		}
@@ -191,13 +198,13 @@ func (c *Catalog) queryEntries(ctx context.Context, q string, args []any) ([]sca
 }
 
 // ChannelsNumbered lists the caller's channels numbered n, in number
-// order, at most limit (at most 100): a search for "101" finds channel 101
+// order, at most limit (at most MaxSearch): a search for "101" finds channel 101
 // whatever its name. Channels are never merged, so every copy is listed.
 func (c *Catalog) ChannelsNumbered(ctx context.Context, a Access, n float64, limit int) ([]Entry, error) {
 	if n <= 0 {
 		return nil, nil
 	}
-	return c.channelsWhere(ctx, uniqueScopes(a.Scopes), limit, func(int) (string, []any) {
+	return c.channelsWhere(ctx, a, uniqueScopes(a.Scopes), limit, func(int) (string, []any) {
 		return "i.number = :num", []any{sql.Named("num", n)}
 	})
 }
@@ -205,7 +212,7 @@ func (c *Catalog) ChannelsNumbered(ctx context.Context, a Access, n float64, lim
 // ChannelsByEPG lists the caller's channels whose EPG ID, trimmed and
 // lower-cased, is among epgIDs[scope] for their scope (the guide matches
 // channels to programs so), in number order, at most limit (at most
-// 100). Scopes the caller can't read are ignored.
+// MaxSearch). Scopes the caller can't read are ignored.
 func (c *Catalog) ChannelsByEPG(ctx context.Context, a Access, epgIDs map[Scope][]string, limit int) ([]Entry, error) {
 	var scopes []Scope
 	for _, s := range uniqueScopes(a.Scopes) {
@@ -213,7 +220,7 @@ func (c *Catalog) ChannelsByEPG(ctx context.Context, a Access, epgIDs map[Scope]
 			scopes = append(scopes, s)
 		}
 	}
-	return c.channelsWhere(ctx, scopes, limit, func(si int) (string, []any) {
+	return c.channelsWhere(ctx, a, scopes, limit, func(si int) (string, []any) {
 		name := fmt.Sprintf("e%d", si)
 		return "lower(trim(i.epg_id)) IN (SELECT value FROM json_each(:" + name + "))",
 			[]any{sql.Named(name, mustJSON(epgIDs[scopes[si]]))}
@@ -223,15 +230,15 @@ func (c *Catalog) ChannelsByEPG(ctx context.Context, a Access, epgIDs map[Scope]
 // channelsWhere lists the channels in scopes that meet cond, a condition
 // on row i for the si'th scope with its arguments: one scan of the
 // scope's channels by number each, merged.
-func (c *Catalog) channelsWhere(ctx context.Context, scopes []Scope, limit int, cond func(si int) (string, []any)) ([]Entry, error) {
+func (c *Catalog) channelsWhere(ctx context.Context, a Access, scopes []Scope, limit int, cond func(si int) (string, []any)) ([]Entry, error) {
 	if len(scopes) == 0 {
 		return nil, nil
 	}
 	if limit <= 0 {
 		limit = 20
 	}
-	limit = min(limit, 100)
-	args := []any{sql.Named("lim", limit), sql.Named("kind", string(source.KindChannel))}
+	limit = min(limit, MaxSearch)
+	args := append(a.kidsArgs(), sql.Named("lim", limit), sql.Named("kind", string(source.KindChannel)))
 	var b strings.Builder
 	b.WriteString("SELECT * FROM (")
 	for si, s := range scopes {
@@ -243,8 +250,8 @@ func (c *Catalog) channelsWhere(ctx context.Context, scopes []Scope, limit int, 
 			b.WriteString("\nUNION ALL ")
 		}
 		fmt.Fprintf(&b, `SELECT * FROM (SELECT %s FROM catalog_items i INDEXED BY catalog_items_number
-	WHERE i.source_id = :%s AND i.view_key = :%s AND i.kind = :kind AND %s
-	ORDER BY i.number, i.item_id LIMIT :lim)`, itemCols, src, view, where)
+	WHERE i.source_id = :%s AND i.view_key = :%s AND i.kind = :kind AND %s%s
+	ORDER BY i.number, i.item_id LIMIT :lim)`, itemCols, src, view, where, a.restrictAnd("i"))
 	}
 	b.WriteString(")\nORDER BY number, source_id, view_key, item_id LIMIT :lim")
 	got, err := c.queryEntries(ctx, b.String(), args)

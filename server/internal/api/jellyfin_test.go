@@ -332,7 +332,8 @@ func TestJellyfinSearch(t *testing.T) {
 	x.jf.mu.Lock()
 	x.jf.searchDelay = 600 * time.Millisecond
 	x.jf.mu.Unlock()
-	// A limit of its own, so the searches above (kept for a while) don't answer it.
+	// The searches above are kept for a while: forget them, so this one asks.
+	x.svc.late = lateSearches{}
 	slow := func() Items {
 		w := x.do("GET", "/api/v1/search?q=heat&limit=19", x.ann, nil)
 		expect(t, w, http.StatusOK, "")

@@ -48,6 +48,8 @@ type aioFixture struct {
 	slowRelease chan struct{}
 
 	mu sync.Mutex
+	// coldDelay delays the addon's answer to a search for "cold".
+	coldDelay time.Duration
 	// streamReqs are the stream requests the addon answered, by path.
 	streamReqs []string
 }
@@ -117,6 +119,17 @@ func newAIOFixture(t *testing.T) *aioFixture {
 			js(map[string]any{"metas": []any{map[string]any{"id": "tt0903747", "type": "series", "name": "Breaking Bad"}, soonShow}})
 		case "/meta/movie/tmdb:2000001.json":
 			js(map[string]any{"meta": soon})
+		case "/catalog/movie/f00dbabe.tmdb.search/search=cold.json":
+			// A cold TMDB search: it answers, but late.
+			x.mu.Lock()
+			d := x.coldDelay
+			x.mu.Unlock()
+			time.Sleep(d)
+			js(map[string]any{"metas": []any{
+				map[string]any{"id": "tmdb:8000001", "type": "movie", "name": "Cold One", "releaseInfo": "2001"},
+				map[string]any{"id": "tmdb:8000002", "type": "movie", "name": "Cold Two", "releaseInfo": "2002"},
+				map[string]any{"id": "tmdb:8000003", "type": "movie", "name": "Cold Three", "releaseInfo": "2003"},
+			}})
 		case "/catalog/movie/f00dbabe.tmdb.search/search=heat.json":
 			js(map[string]any{"metas": []any{heat, map[string]any{"id": "tt9999991", "type": "movie", "name": "Heat Wave"}}})
 		case "/catalog/movie/f00dbabe.tmdb.search/search=odyssey.json":
@@ -361,6 +374,46 @@ func TestAIOStreamsSearchAndPlay(t *testing.T) {
 		t.Error("the stream's URL was never read")
 	}
 	assertNoAIOURL(t, x.logs.String())
+}
+
+// A cold catalog search that misses the search's deadline makes the
+// answer incomplete, and keeps "more" for the kinds that source serves,
+// on the first page and on a kind's own (Show more): a short list isn't
+// presented as all there is ("man" found 7 films on a cold search, with no
+// "more", and 44 once warm). Asked again once the catalog has answered,
+// the search is complete, with no "more" beyond what was found.
+func TestAIOStreamsColdSearchIncomplete(t *testing.T) {
+	x := newAIOFixture(t)
+	old := sourceSearchTimeout
+	sourceSearchTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { sourceSearchTimeout = old })
+	x.mu.Lock()
+	x.coldDelay = 500 * time.Millisecond
+	x.mu.Unlock()
+	search := func(query string) Items {
+		t.Helper()
+		w := x.do("GET", "/api/v1/search?"+query, x.ann, nil)
+		expect(t, w, http.StatusOK, "")
+		return decode[Items](t, w)
+	}
+	r := search("q=cold&limit=50")
+	if len(r.Items) != 0 || !r.Incomplete || !slices.Equal(r.More, []string{"movie", "series"}) {
+		t.Fatalf("cold search: %v, incomplete %v, more %v", titles(r.Items), r.Incomplete, r.More)
+	}
+	r = search("q=cold&kinds=movie&limit=100")
+	if !r.Incomplete || !slices.Equal(r.More, []string{"movie"}) {
+		t.Fatalf("cold show more: %v, incomplete %v, more %v", titles(r.Items), r.Incomplete, r.More)
+	}
+	// The catalog's search went on, and answers the same search.
+	time.Sleep(time.Second)
+	r = search("q=cold&limit=50")
+	if got := titles(r.Items); !slices.Equal(got, []string{"Cold One", "Cold Two", "Cold Three"}) || r.Incomplete || len(r.More) != 0 {
+		t.Errorf("warm search: %v, incomplete %v, more %v", got, r.Incomplete, r.More)
+	}
+	r = search("q=cold&kinds=movie&limit=100")
+	if len(r.Items) != 3 || r.Incomplete || len(r.More) != 0 {
+		t.Errorf("warm show more: %v, incomplete %v, more %v", titles(r.Items), r.Incomplete, r.More)
+	}
 }
 
 // A streamed search result for a film the library holds is dropped when
