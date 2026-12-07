@@ -79,11 +79,27 @@ func (s *Source) Trickplay(ctx context.Context, v source.Viewer, itemID string) 
 	if err != nil {
 		return nil, err
 	}
-	var d struct {
+	type withTrickplay struct {
 		Trickplay map[string]map[string]trickplayDTO `json:"Trickplay"`
 	}
-	if err := s.c.call(ctx, http.MethodGet, epItem, v, id, url.Values{"fields": {"Trickplay"}}, nil, &d); err != nil {
+	// The item query honors fields=Trickplay; the one-item endpoint
+	// (/Items/{id}) answers without it on some servers (seen on Jellyfin
+	// 12.4), so it is only the fallback.
+	var res struct {
+		Items []withTrickplay `json:"Items"`
+	}
+	q := url.Values{"ids": {id}, "fields": {"Trickplay"}, "enableImages": {"false"}, "enableUserData": {"false"}}
+	if err := s.c.call(ctx, http.MethodGet, epItems, v, "", q, nil, &res); err != nil {
 		return nil, err
+	}
+	var d withTrickplay
+	if len(res.Items) > 0 {
+		d = res.Items[0]
+	}
+	if len(d.Trickplay) == 0 {
+		if err := s.c.call(ctx, http.MethodGet, epItem, v, id, url.Values{"fields": {"Trickplay"}}, nil, &d); err != nil {
+			return nil, err
+		}
 	}
 	var out map[string]source.Trickplay
 	for version, sizes := range d.Trickplay {

@@ -52,7 +52,7 @@ func TestTrickplayJellyfin(t *testing.T) {
 	var got *http.Request
 	s := segmentServer(t, Kind, func(w http.ResponseWriter, r *http.Request) {
 		got = r
-		if r.URL.Path != "/Items/"+episode1 {
+		if r.URL.Path != "/Items" || r.URL.Query().Get("ids") != episode1 {
 			http.NotFound(w, r)
 			return
 		}
@@ -60,10 +60,10 @@ func TestTrickplayJellyfin(t *testing.T) {
 			return map[string]any{"Width": w, "Height": w * 9 / 16, "TileWidth": 10, "TileHeight": 10,
 				"ThumbnailCount": 300, "Interval": 10000, "Bandwidth": 1}
 		}
-		writeJSON(w, map[string]any{"Id": episode1, "Trickplay": map[string]any{
+		writeJSON(w, map[string]any{"Items": []any{map[string]any{"Id": episode1, "Trickplay": map[string]any{
 			episode1: map[string]any{"160": tile(160), "320": tile(320)},
 			trickMS2: map[string]any{"120": tile(120)},
-		}})
+		}}}})
 	})
 	m, err := s.Trickplay(context.Background(), viewer, episode1)
 	if err != nil {
@@ -109,5 +109,27 @@ func TestTrickplayEmby(t *testing.T) {
 	}
 	if _, _, err := s.TrickplaySheet("123", "123", 320, 0); !errors.Is(err, source.ErrNotFound) {
 		t.Errorf("sheet: %v", err)
+	}
+}
+
+// A server whose item query leaves Trickplay out still answers it on the
+// one-item endpoint.
+func TestTrickplayJellyfinItemFallback(t *testing.T) {
+	s := segmentServer(t, Kind, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Items":
+			writeJSON(w, map[string]any{"Items": []any{map[string]any{"Id": episode1}}})
+		case "/Items/" + episode1:
+			writeJSON(w, map[string]any{"Id": episode1, "Trickplay": map[string]any{
+				episode1: map[string]any{"320": map[string]any{"Width": 320, "Height": 180, "TileWidth": 10, "TileHeight": 10,
+					"ThumbnailCount": 100, "Interval": 10000}},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	m, err := s.Trickplay(context.Background(), viewer, episode1)
+	if err != nil || m[episode1].Width != 320 {
+		t.Fatalf("got %v, %v", m, err)
 	}
 }

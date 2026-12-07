@@ -70,6 +70,25 @@ func (s *Service) trickplayOf(r *http.Request, v visible, ref source.Ref, viewer
 		if t, ok := m[version]; ok && version != "" && t.Sheets() > 0 {
 			return &t
 		}
+		// A server that names the version differently from the one
+		// playing: an item with sheets for one version only (each
+		// version may be listed under two spellings of its ID) uses
+		// those.
+		var only *source.Trickplay
+		for _, t := range m {
+			t := t
+			if only != nil && *only != t {
+				only = nil
+				break
+			}
+			only = &t
+		}
+		if only != nil && only.Sheets() > 0 {
+			return only
+		}
+		if len(m) > 0 {
+			s.log.Info("playback: trickplay for other versions only", "item", ref.String(), "version", version, "versions", len(m))
+		}
 		return nil
 	}
 }

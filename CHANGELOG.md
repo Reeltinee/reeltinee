@@ -5,6 +5,13 @@ Reeltinee's releases, newest first. Versions follow
 settings, the API or the database in ways that need attention, and says so here
 under **Upgrading**.
 
+## 1.11.1 (2026-12-07)
+
+- Seek bar previews showed on no title with Jellyfin 12.4: its one-item
+  endpoint answers without trickplay, so the server now asks the item query,
+  which does, and falls back to the item's only set of sheets when the
+  version names differ.
+
 ## 1.11.0 (2026-12-07)
 
 - **Your own Home rows:** each person can reorder and hide the rows on Home
