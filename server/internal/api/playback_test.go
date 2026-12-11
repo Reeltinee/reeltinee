@@ -75,10 +75,30 @@ func (f *fake) ReportProgress(ctx context.Context, v source.Viewer, itemID strin
 		return ctx.Err()
 	}
 	fakeMu.Lock()
+	g := fakeGate
+	if strings.HasPrefix(itemID, "gate") {
+		fakeGate = nil
+	} else {
+		g = nil
+	}
+	fakeMu.Unlock()
+	if g != nil {
+		// The first write to a "gate…" item waits to be let through, as
+		// a slow source's would.
+		close(g.in)
+		<-g.out
+	}
+	fakeMu.Lock()
 	defer fakeMu.Unlock()
 	fakeReports[f.name] = append(fakeReports[f.name], p)
 	return nil
 }
+
+// fakeGate, when set, holds the next progress write to a "gate…" item:
+// in closes when it arrives, and it goes on when out is closed.
+var fakeGate *progressGate
+
+type progressGate struct{ in, out chan struct{} }
 
 func (f *fake) Favorites(_ context.Context, v source.Viewer) ([]string, error) {
 	fakeMu.Lock()
@@ -139,6 +159,9 @@ type upstream struct {
 	body []byte
 	mu   sync.Mutex
 	seen []*http.Request
+	// archive, if set, answers an archive request (fakearchive's
+	// /archive/...) with a body, or a status (body nil).
+	archive func(path string) ([]byte, int)
 }
 
 func newUpstream(t *testing.T) *upstream {
@@ -149,7 +172,17 @@ func newUpstream(t *testing.T) *upstream {
 	u.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u.mu.Lock()
 		u.seen = append(u.seen, r.Clone(context.Background()))
+		archive := u.archive
 		u.mu.Unlock()
+		if archive != nil && strings.HasPrefix(r.URL.Path, "/archive/") {
+			body, status := archive(r.URL.Path)
+			if body == nil {
+				http.Error(w, http.StatusText(status), status)
+				return
+			}
+			http.ServeContent(w, r, "x.ts", time.Time{}, bytes.NewReader(body))
+			return
+		}
 		switch {
 		case r.URL.Path == "/hls/live.m3u8":
 			// A provider's live HLS channel, for passthrough; its segment
@@ -348,7 +381,7 @@ func TestDirectPlay(t *testing.T) {
 	// Signed in instead of signed: the owner only.
 	file := "/api/v1/playback/" + tk.ID + "/file"
 	expect(t, f.get(file, ann, nil), http.StatusOK, "")
-	expect(t, f.get(file, bob, nil), http.StatusNotFound, "not_found")
+	expect(t, f.get(file, bob, nil), http.StatusGone, "ticket_gone")
 	expect(t, f.get(file, "", nil), http.StatusUnauthorized, "")
 	// Only a signed URL is shared with other origins.
 	if w := f.get(file, ann, nil); w.Header().Get("Access-Control-Allow-Origin") != "" {
@@ -374,9 +407,9 @@ func TestDirectPlay(t *testing.T) {
 
 	// Someone else can't control it; the owner can.
 	pos := map[string]any{"position_ms": 1000}
-	expect(t, f.do("POST", "/api/v1/playback/"+tk.ID+"/progress", bob, pos), http.StatusNotFound, "not_found")
-	expect(t, f.do("POST", "/api/v1/playback/"+tk.ID+"/seek", bob, pos), http.StatusNotFound, "not_found")
-	expect(t, f.do("DELETE", "/api/v1/playback/"+tk.ID, bob, nil), http.StatusNotFound, "not_found")
+	expect(t, f.do("POST", "/api/v1/playback/"+tk.ID+"/progress", bob, pos), http.StatusGone, "ticket_gone")
+	expect(t, f.do("POST", "/api/v1/playback/"+tk.ID+"/seek", bob, pos), http.StatusGone, "ticket_gone")
+	expect(t, f.do("DELETE", "/api/v1/playback/"+tk.ID, bob, nil), http.StatusGone, "ticket_gone")
 	if s := decode[SeekResult](t, f.do("POST", "/api/v1/playback/"+tk.ID+"/seek", ann, pos)); s != (SeekResult{}) {
 		t.Errorf("direct seek %+v", s)
 	}
@@ -386,10 +419,19 @@ func TestDirectPlay(t *testing.T) {
 	expect(t, f.get(tk.URL, "", nil), http.StatusNotFound, "not_found")
 	f.exec(`UPDATE users SET disabled = 0 WHERE username = 'ann'`)
 	expect(t, f.get(tk.URL, "", nil), http.StatusOK, "")
+	// A store that can't say is a 503 to try again, not a 404 that ends the play.
+	f.exec(`ALTER TABLE users RENAME TO users_away`)
+	w = f.get(tk.URL, "", nil)
+	f.exec(`ALTER TABLE users_away RENAME TO users`)
+	expect(t, w, http.StatusServiceUnavailable, "unavailable")
+	if w.Header().Get("Retry-After") == "" {
+		t.Error("503 without Retry-After")
+	}
+	expect(t, f.get(tk.URL, "", nil), http.StatusOK, "")
 
 	// Stopping ends the URL.
 	expect(t, f.do("DELETE", "/api/v1/playback/"+tk.ID, ann, nil), http.StatusNoContent, "")
-	expect(t, f.get(tk.URL, "", nil), http.StatusNotFound, "not_found")
+	expect(t, f.get(tk.URL, "", nil), http.StatusGone, "ticket_gone")
 	noUpstreamSecrets(t, "logs", f.logs.String(), f.up)
 }
 
@@ -455,11 +497,11 @@ func TestSessionPlay(t *testing.T) {
 	expect(t, f.get(dir+strings.Replace(seg, "sig=", "sig=x", 1), "", nil), http.StatusNotFound, "not_found")
 	name, _, _ := strings.Cut(seg, "?")
 	expect(t, f.get(dir+name, ann, nil), http.StatusOK, "")
-	expect(t, f.get(dir+name, bob, nil), http.StatusNotFound, "not_found")
-	expect(t, f.get(dir+"master.m3u8", bob, nil), http.StatusNotFound, "not_found")
+	expect(t, f.get(dir+name, bob, nil), http.StatusGone, "ticket_gone")
+	expect(t, f.get(dir+"master.m3u8", bob, nil), http.StatusGone, "ticket_gone")
 
 	// Seek and stop, as the owner only.
-	expect(t, f.do("POST", "/api/v1/playback/"+tk.ID+"/seek", bob, map[string]any{"position_ms": 0}), http.StatusNotFound, "")
+	expect(t, f.do("POST", "/api/v1/playback/"+tk.ID+"/seek", bob, map[string]any{"position_ms": 0}), http.StatusGone, "ticket_gone")
 	s := decode[SeekResult](t, f.do("POST", "/api/v1/playback/"+tk.ID+"/seek", ann, map[string]any{"position_ms": 80000}))
 	if s.OffsetMs != 80000 || !s.Restarted {
 		t.Errorf("seek %+v", s)
@@ -468,7 +510,7 @@ func TestSessionPlay(t *testing.T) {
 	if _, ok := f.mgr.Get(tk.ID); ok {
 		t.Error("session still running")
 	}
-	expect(t, f.get(tk.URL, "", nil), http.StatusNotFound, "not_found")
+	expect(t, f.get(tk.URL, "", nil), http.StatusGone, "ticket_gone")
 	if n := len(f.relay.entries); n != 0 {
 		t.Errorf("%d relay tokens left", n)
 	}
@@ -670,6 +712,58 @@ func TestRelay(t *testing.T) {
 	pol := f.relay.Policy()
 	if source.CheckURL(context.Background(), s.URL, pol) != nil || source.CheckURL(context.Background(), outside.URL, pol) == nil {
 		t.Error("relay policy")
+	}
+}
+
+// A stop's last position is the last write, even when a periodic write
+// to a slow source is still under way: it waits for that write instead
+// of being overtaken by it.
+func TestProgressStopWaitsForPeriodicWrite(t *testing.T) {
+	f := newFixture(t, 0)
+	_, admin := f.user("root", true)
+	annID, ann := f.user("ann", false)
+	perUser := f.playSource(admin, "fakeplayuser", "gated")
+	expect(t, f.do("PUT", "/api/v1/admin/sources/"+perUser+"/accounts/"+annID, admin, map[string]any{"account_id": "jf-ann"}),
+		http.StatusOK, "")
+	before := len(reports("gated"))
+	g := &progressGate{in: make(chan struct{}), out: make(chan struct{})}
+	fakeMu.Lock()
+	fakeGate = g
+	fakeMu.Unlock()
+	t.Cleanup(func() {
+		fakeMu.Lock()
+		fakeGate = nil
+		fakeMu.Unlock()
+	})
+
+	tk := f.play(ann, source.Ref{Source: perUser, Item: "gate1"}, "chrome")
+	periodic := make(chan struct{})
+	go func() {
+		defer close(periodic)
+		f.do("POST", "/api/v1/playback/"+tk.ID+"/progress", ann, map[string]any{"position_ms": 20000, "paused": false})
+	}()
+	select {
+	case <-g.in: // the periodic write is at the source, held
+	case <-time.After(5 * time.Second):
+		t.Fatal("the periodic write never reached the source")
+	}
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		f.do("DELETE", "/api/v1/playback/"+tk.ID, ann, map[string]any{"position_ms": 50000})
+	}()
+	// Give the stop time to overtake the held write, as it did before.
+	select {
+	case <-stopped:
+		t.Error("the stop finished while an earlier write was still under way")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(g.out)
+	<-periodic
+	<-stopped
+	got := reports("gated")[before:]
+	if len(got) != 2 || got[0].At != 20*time.Second || got[1].At != 50*time.Second {
+		t.Errorf("writes %+v, want 20s then the stop's 50s", got)
 	}
 }
 
@@ -921,11 +1015,11 @@ func TestHome(t *testing.T) {
 	fakeMu.Unlock()
 
 	home := decode[Home](t, f.do("GET", "/api/v1/home", ann, nil))
-	if len(home.Rows) != 11 || home.Rows[0].ID != "continue_watching" || home.Rows[1].ID != "up_next" ||
+	if len(home.Rows) != 12 || home.Rows[0].ID != "continue_watching" || home.Rows[1].ID != "up_next" ||
 		home.Rows[2].ID != "recordings" || len(home.Rows[2].Items) != 0 || home.Rows[3].ID != "favorites" ||
 		home.Rows[4].ID != "recently_added" || home.Rows[5].ID != "top_rated" ||
 		home.Rows[6].ID != "on_now" || home.Rows[7].ID != "recent_channels" || home.Rows[8].ID != "start_series" ||
-		home.Rows[9].ID != "new_films" || home.Rows[10].ID != "new_series" {
+		home.Rows[9].ID != "new_films" || home.Rows[10].ID != "new_series" || home.Rows[11].ID != "ready_for_you" {
 		t.Fatalf("rows %+v", home.Rows)
 	}
 	cw := home.Rows[0].Items
@@ -1064,7 +1158,7 @@ func TestAdminSessions(t *testing.T) {
 	if _, ok := f.mgr.Get(tk.ID); ok {
 		t.Error("session still running")
 	}
-	expect(t, f.get(tk.URL, "", nil), http.StatusNotFound, "not_found")
+	expect(t, f.get(tk.URL, "", nil), http.StatusConflict, "ticket_ended")
 	if l := decode[AdminSessions](t, f.do("GET", "/api/v1/admin/sessions", admin, nil)).Sessions; len(l) != 1 {
 		t.Errorf("after stop %+v", l)
 	}

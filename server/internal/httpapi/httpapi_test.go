@@ -9,16 +9,16 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/reeltinee/reeltinee/internal/store"
+	"github.com/reeltinee/reeltinee/internal/store/storetest"
 )
 
 func newServer(t *testing.T) *Server {
 	t.Helper()
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "k.db"))
+	st, err := store.Open(context.Background(), storetest.Path(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,5 +162,44 @@ func TestGzipFlush(t *testing.T) {
 	}
 	if string(body) != `{"ok":true}` {
 		t.Errorf("body %q", body)
+	}
+}
+
+// /readyz follows Ready: 503 draining once the server shuts down, while
+// /healthz (liveness) stays 200.
+func TestReadyz(t *testing.T) {
+	s := newServer(t)
+	if w := do(s, "GET", "/readyz", ""); w.Code != 200 || w.Body.String() != "ok\n" {
+		t.Errorf("no Ready: %d %q", w.Code, w.Body)
+	}
+	ready := true
+	s.Ready = func() bool { return ready }
+	if w := do(s, "GET", "/readyz", ""); w.Code != 200 {
+		t.Errorf("ready: %d %q", w.Code, w.Body)
+	}
+	ready = false
+	if w := do(s, "GET", "/readyz", ""); w.Code != 503 || !strings.Contains(w.Body.String(), `"draining"`) {
+		t.Errorf("draining: %d %q", w.Code, w.Body)
+	}
+	if w := do(s, "GET", "/healthz", ""); w.Code != 200 {
+		t.Errorf("healthz while draining: %d %q", w.Code, w.Body)
+	}
+}
+
+// A database that stops answering fails /readyz on either backend; it fails
+// /healthz (liveness) only on SQLite, where it is the server's own file. A
+// Postgres failover must not restart every server.
+func TestHealthWithDatabaseDown(t *testing.T) {
+	s := newServer(t)
+	s.Store.R.Close()
+	if w := do(s, "GET", "/readyz", ""); w.Code != 503 || !strings.Contains(w.Body.String(), `"unhealthy"`) {
+		t.Errorf("readyz with the database down: %d %q", w.Code, w.Body)
+	}
+	want := 503
+	if storetest.Postgres() {
+		want = 200
+	}
+	if w := do(s, "GET", "/healthz", ""); w.Code != want {
+		t.Errorf("healthz with the database down: %d, want %d", w.Code, want)
 	}
 }

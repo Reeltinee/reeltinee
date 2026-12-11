@@ -1,13 +1,24 @@
 // A person's playback preferences: languages, what happens between
 // episodes, picture quality and the new player. Each change is saved as
 // it is made (lib/prefs.ts); only the quality limit "on this device" stays
-// in this browser.
+// in this browser, and so does the subtitle size and background
+// (lib/subtitleStyle.ts).
 
 import { useState } from 'preact/hooks';
-import type { Preferences } from '../../api/types';
+import type { AutoSkipPref, Preferences } from '../../api/types';
 import { Choice, SECTION, SECTION_TITLE, SELECT, SETTING_CONTROL, SETTING_ROWS, SettingRow, Toggle } from '../../components/ui';
 import { languagesWith } from '../../lib/languages';
 import { deviceMaxHeight, HEIGHTS, savePrefs, setDeviceMaxHeight, subtitleLanguageOf, usePrefs } from '../../lib/prefs';
+import {
+  setSubtitleStyle,
+  SUBTITLE_BACKGROUNDS,
+  SUBTITLE_SIZES,
+  subtitleAttrs,
+  subtitleStyle,
+  type SubtitleBackground,
+  type SubtitleSize,
+  type SubtitleStyle,
+} from '../../lib/subtitleStyle';
 import { PrefsIntro } from './common';
 
 const value = (e: Event) => (e.target as HTMLSelectElement).value;
@@ -20,6 +31,12 @@ export function PlaybackSection() {
     const h = deviceMaxHeight();
     return h === null ? '' : String(h);
   });
+  const [subStyle, setSubStyle] = useState(subtitleStyle);
+  const changeSubStyle = (patch: Partial<SubtitleStyle>) => {
+    const next = { ...subStyle, ...patch };
+    setSubStyle(next);
+    setSubtitleStyle(next);
+  };
 
   return (
     <div id="playback">
@@ -80,6 +97,55 @@ export function PlaybackSection() {
         </div>
       </section>
 
+      <section class={SECTION} aria-labelledby="subtitle-look-title">
+        <h2 id="subtitle-look-title" class={SECTION_TITLE}>
+          How subtitles look
+        </h2>
+        <p class="-mt-1 mb-2 text-[13px] leading-snug text-gray-400">
+          For text subtitles and closed captions, on this browser only, so a TV and a phone can each have their own.
+        </p>
+        <div class={SETTING_ROWS}>
+          <SettingRow id="subtitle-size-label" htmlFor="subtitle-size" label="Subtitle size">
+            <select
+              id="subtitle-size"
+              class={SELECT + ' ' + SETTING_CONTROL}
+              value={subStyle.size}
+              onChange={(e) => changeSubStyle({ size: value(e) as SubtitleSize })}
+            >
+              {SUBTITLE_SIZES.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </SettingRow>
+          <SettingRow id="subtitle-background-label" htmlFor="subtitle-background" label="Subtitle background">
+            <select
+              id="subtitle-background"
+              class={SELECT + ' ' + SETTING_CONTROL}
+              value={subStyle.background}
+              onChange={(e) => changeSubStyle({ background: value(e) as SubtitleBackground })}
+            >
+              {SUBTITLE_BACKGROUNDS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </SettingRow>
+        </div>
+        {/* A sample over a picture-like gradient, so the shadow is seen against light and dark. */}
+        <div
+          data-testid="subtitle-preview"
+          aria-hidden="true"
+          class="mt-3 flex min-h-28 items-end justify-center overflow-hidden rounded-xl bg-gradient-to-br from-sky-200 via-slate-500 to-slate-900 px-4 pb-4"
+        >
+          <p {...subtitleAttrs(subStyle)} class="subtitle px-3 py-1 rounded-lg leading-snug text-center">
+            Sample subtitle: “Meet me at the drive-in.”
+          </p>
+        </div>
+      </section>
+
       <section class={SECTION} aria-labelledby="watching-title">
         <h2 id="watching-title" class={SECTION_TITLE}>
           While watching
@@ -92,6 +158,25 @@ export function PlaybackSection() {
             hint="When an episode ends, the next one starts after a short countdown."
           >
             <Toggle labelledBy="autoplay-label" checked={p.autoplay_next} onChange={(on) => save({ autoplay_next: on })} />
+          </SettingRow>
+          <SettingRow
+            id="auto-skip-label"
+            htmlFor="auto-skip"
+            label="Skip intros automatically"
+            hint="When an episode's intro starts, skip to its end, with Undo to go back. Off, a Skip intro button shows instead."
+          >
+            <select
+              id="auto-skip"
+              class={SELECT + ' ' + SETTING_CONTROL}
+              value={p.auto_skip_intros}
+              onChange={(e) => save({ auto_skip_intros: value(e) as AutoSkipPref })}
+            >
+              <option value="default">
+                {p.auto_skip_intros_default === undefined ? 'Server default' : `Server default (${p.auto_skip_intros_default ? 'on' : 'off'})`}
+              </option>
+              <option value="on">On</option>
+              <option value="off">Off</option>
+            </select>
           </SettingRow>
         </div>
       </section>

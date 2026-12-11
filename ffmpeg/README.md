@@ -1,9 +1,8 @@
 # Reeltinee redistributable FFmpeg
 
 A from-source FFmpeg build that Reeltinee may legally redistribute in a public
-container image. It is the base image of Reeltinee's server image. Only
-`linux/amd64` is built today: the Dockerfile and `build.sh` also handle
-`linux/arm64` (§3), but no arm64 image is built or tested yet.
+container image. It is the base image of Reeltinee's server image, built for `linux/amd64`
+and `linux/arm64` (§3 says what arm64 leaves out).
 
 The build **never** passes `--enable-nonfree`, so none of FFmpeg's
 non-redistributable parts (`libfdk-aac`, CUDA `nvcc`/`libnpp`, the proprietary
@@ -93,7 +92,7 @@ BSD/permissive and stay GPL-compatible).
 
 ### ARM64 differences
 
-No arm64 image is built yet (§6). On `linux/arm64` the build skips QSV
+On `linux/arm64` the build skips QSV
 (`libvpl`), AMF, NVENC/NVDEC/CUVID, the CUDA filters and libplacebo/Vulkan
 (NVIDIA Jetson is out of scope). VAAPI and all software codecs stay.
 
@@ -210,12 +209,13 @@ commented there. Effective set for **amd64** (defaults):
 
 All sources are pinned (§7). The published image is
 `ghcr.io/reeltinee/reeltinee-ffmpeg`, built by `.github/workflows/ffmpeg-image.yml`
-for `linux/amd64` only and tagged `tree-<hash>` by the git tree of `ffmpeg/`, so it
+for `linux/amd64` and `linux/arm64` (each on a runner of its own architecture, then
+joined into one multi-arch tag) and tagged `tree-<hash>` by the git tree of `ffmpeg/`, so it
 is rebuilt only when this directory changes (`latest` is the newest). Each release
 of the server builds it first if that tag doesn't exist yet; the build takes one to
 three hours. The workflow runs `ffmpeg` and `ffprobe` from the pushed image as an
-unprivileged user on a read-only root filesystem, and publishes the image's
-corresponding source beside it (§8). `check.sh` runs inside the build itself.
+unprivileged user on a read-only root filesystem on each architecture, and
+publishes the image's corresponding source beside it (§8), also per architecture. `check.sh` runs inside the build itself.
 
 To build it yourself, from the repository root:
 
@@ -246,10 +246,15 @@ docker buildx build --platform linux/amd64 --build-arg BUILD_LIBVPX=0 ...
 Reeltinee can encode for it. `check.sh` does not catch that; it requires no HEVC
 encoder.
 
-`--platform linux/arm64` is handled by the Dockerfile (under QEMU emulation on
-an amd64 host); the hardware switches resolve from `TARGETARCH` in `build.sh`,
-so the amd64-only parts (CUDA/QSV/AMF/NVENC, libplacebo) are skipped. No such
-image has been built or tested, and Reeltinee's server image is amd64 only.
+`--platform linux/arm64` builds natively on an arm64 host. On an amd64 host the
+builder stage cross-compiles it (Debian's `crossbuild-essential-arm64` and the
+arm64 `-dev` packages, `build.sh`'s `CROSS`), and only the runtime stage's
+package install and `check.sh` run under QEMU, which the host must have
+registered (`docker run --privileged tonistiigi/binfmt --install arm64`).
+Cross-compiling the other way, amd64 on arm64, is not supported (libplacebo,
+CUDA and QSV need a native build). The hardware switches resolve from
+`TARGETARCH` in `build.sh`, so the amd64-only parts (CUDA/QSV/AMF/NVENC,
+libplacebo) are skipped. Reeltinee's server image is built for both.
 
 ### How Reeltinee's server image uses it
 
@@ -359,7 +364,8 @@ exact build: the upstream archives `build.sh` fetched (each checked against
 its pinned sha256, as `SOURCES` names them), the Debian source packages of
 every library FFmpeg links at the versions it was built against
 (`/opt/ffmpeg/DEBIAN_PACKAGES`), `SOURCES` itself and a `SHA256SUMS` of the
-lot. It is not part of the image, and building the image doesn't build it:
+lot. It is not part of the image, and building the image doesn't build it
+(`--platform linux/arm64` for the arm64 build's, which links fewer libraries):
 
 ```bash
 docker buildx build -f ffmpeg/Dockerfile --target source-bundle \
@@ -371,7 +377,9 @@ tar -C ffmpeg-source -czf reeltinee-ffmpeg-source.tar.gz .
 
 `.github/workflows/ffmpeg-image.yml` publishes that bundle beside every FFmpeg
 image it pushes, as the image `ghcr.io/reeltinee/reeltinee-ffmpeg-source` with the
-same `tree-<hash>` tag, and the FFmpeg image's description names it. That keeps
+same `tree-<hash>` tag (multi-arch like the image: each architecture's bundle is
+the source of that architecture's build, so add `--platform linux/arm64` to
+`docker create` below for arm64's), and the FFmpeg image's description names it. That keeps
 the source available as long as the image is, whatever happens to upstream's
 download URLs. To unpack it (the image holds files only and never runs):
 

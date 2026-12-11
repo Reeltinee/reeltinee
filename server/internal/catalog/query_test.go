@@ -164,6 +164,8 @@ func TestSearch(t *testing.T) {
 		movie("2", "The Matrix", 1999),
 		movie("3", "The Matrix Reloaded", 2003),
 		movie("4", "Spider-Man", 2002),
+		movie("5", "Ocean's Eleven", 2001),
+		movie("6", "S.W.A.T.", 2003),
 		{ID: "s1", Kind: source.KindSeries, Title: "Matrix: The Series"},
 		{ID: "c1", Kind: source.KindChannel, Title: "Matrix TV"},
 	}})
@@ -182,6 +184,10 @@ func TestSearch(t *testing.T) {
 		{"spider-m", nil, []string{"x/4"}},
 		{"matrix", []source.ItemKind{source.KindSeries, source.KindChannel}, []string{"x/c1", "x/s1"}},
 		{`"; DROP TABLE x --`, nil, nil},
+		{"ocean eleven", nil, []string{"x/5"}},
+		{"oceans", nil, nil},
+		{"s w a t", nil, []string{"x/6"}},
+		{"ŉ ' :* & !", nil, nil},
 		{"  ", nil, nil},
 	} {
 		got, err := c.Search(ctx, tc.q, a, tc.kinds, 0)
@@ -332,5 +338,33 @@ func TestGenres(t *testing.T) {
 	p, _ = c.Movies(ctx, ListOptions{Access: a, Genre: "Comed"})
 	if len(p.Items) != 0 {
 		t.Errorf("a partial genre name matched %v", ids(p.Items))
+	}
+}
+
+// TestBroadSearchOtherScopes: a query broad across the whole index (here
+// because of a source the caller can't see) still finds the caller's own
+// matches, not only titles that start with it.
+func TestBroadSearchOtherScopes(t *testing.T) {
+	defer func(n int) { rankedHits = n }(rankedHits)
+	rankedHits = 2
+	ctx := context.Background()
+	x, y := xtream("x"), xtream("y")
+	var films []source.Item
+	for i := range 10 {
+		films = append(films, movie(fmt.Sprint(i), fmt.Sprintf("Love Story %d", i), 2000+i))
+	}
+	x.set("", source.Catalog{Items: films})
+	y.set("", source.Catalog{Items: []source.Item{movie("y1", "Big Love", 2006), movie("y2", "Love Actually", 2003), movie("y3", "Crazy Love", 2010)}})
+	c, _ := setup(t, x, y)
+	mustIndex(t, c, x)
+	mustIndex(t, c, y)
+	got, err := c.Search(ctx, "love", Access{Scopes: shared("y")}, nil, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Three matches the caller may see are still broad: the title starting
+	// with the query, then the others A to Z.
+	if want := []string{"y/y2", "y/y1", "y/y3"}; !slices.Equal(ids(got), want) {
+		t.Errorf("got %v, want %v", ids(got), want)
 	}
 }

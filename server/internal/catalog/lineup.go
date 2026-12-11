@@ -278,8 +278,8 @@ func writeSrc(ctx context.Context, tx *sql.Tx, sc Scope, chans []*row, groups []
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_channel_src (source_id, view_key, item_id, title, number,
 				category, image, epg_id, catchup_days, remote, added, year, rating, genres, parent_id, tmdb, imdb, tvdb, ratings)
-			SELECT ?, ?, j.value ->> 0, j.value ->> 1, j.value ->> 2, j.value ->> 3, j.value ->> 4, j.value ->> 5,
-				j.value ->> 6, j.value ->> 7, j.value ->> 8, j.value ->> 9, j.value ->> 10, j.value ->> 11, j.value ->> 12,
+			SELECT ?, ?, j.value ->> 0, j.value ->> 1, CAST(j.value ->> 2 AS DOUBLE PRECISION), j.value ->> 3, j.value ->> 4, j.value ->> 5,
+				CAST(j.value ->> 6 AS BIGINT), CAST(j.value ->> 7 AS BIGINT), CAST(j.value ->> 8 AS BIGINT), CAST(j.value ->> 9 AS BIGINT), CAST(j.value ->> 10 AS DOUBLE PRECISION), j.value ->> 11, j.value ->> 12,
 				j.value ->> 13, j.value ->> 14, j.value ->> 15, j.value ->> 16 FROM json_each(?) j`, sc.SourceID, sc.ViewKey, mustJSON(vals)); err != nil {
 			return err
 		}
@@ -290,7 +290,7 @@ func writeSrc(ctx context.Context, tx *sql.Tx, sc Scope, chans []*row, groups []
 			vals[i] = []any{g.id, g.name, g.position}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_channel_groups (source_id, view_key, category_id, name, position)
-			SELECT ?, ?, j.value ->> 0, j.value ->> 1, j.value ->> 2 FROM json_each(?) j`, sc.SourceID, sc.ViewKey, mustJSON(vals)); err != nil {
+			SELECT ?, ?, j.value ->> 0, j.value ->> 1, CAST(j.value ->> 2 AS BIGINT) FROM json_each(?) j`, sc.SourceID, sc.ViewKey, mustJSON(vals)); err != nil {
 			return err
 		}
 	}
@@ -337,7 +337,7 @@ func channelRow(s srcChannel, r lineup.Result) *row {
 		ids:       s.ids,
 		ratings:   s.ratings,
 	}
-	out.dedupKey = string(out.kind) + ":item:" + out.key.SourceID + "\x00" + out.key.ViewKey + "\x00" + out.key.ItemID
+	out.dedupKey = string(out.kind) + ":item:" + out.key.SourceID + keySep + out.key.ViewKey + keySep + out.key.ItemID
 	out.hash = out.contentHash()
 	return out
 }
@@ -371,8 +371,8 @@ func applyLineup(ctx context.Context, tx *sql.Tx, at int64) (int, error) {
 	// New channels: waiting for review where their source holds new
 	// channels, else reviewed on arrival.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO channel_review (source_id, item_id, first_seen, reviewed_at)
-		SELECT DISTINCT s.source_id, s.item_id, ?1,
-			CASE WHEN COALESCE(d.hold_new, 0) = 1 THEN NULL ELSE ?1 END
+		SELECT DISTINCT s.source_id, s.item_id, CAST(?1 AS BIGINT),
+			CASE WHEN COALESCE(d.hold_new, 0) = 1 THEN NULL ELSE CAST(?1 AS BIGINT) END
 		FROM catalog_channel_src s LEFT JOIN channel_source_defaults d ON d.source_id = s.source_id
 		WHERE true ON CONFLICT DO NOTHING`, at); err != nil {
 		return 0, err
@@ -474,7 +474,7 @@ func applyLineup(ctx context.Context, tx *sql.Tx, at int64) (int, error) {
 		return a.ItemID < b.ItemID
 	})
 	if len(del) > 0 {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_items WHERE id IN (SELECT value FROM json_each(?))`, mustJSON(del)); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_items WHERE id IN (SELECT CAST(value AS BIGINT) FROM json_each(?))`, mustJSON(del)); err != nil {
 			return 0, err
 		}
 	}
@@ -561,7 +561,7 @@ func writeChannelCategories(ctx context.Context, tx *sql.Tx, src []srcChannel, r
 			vals[j] = []any{c.sc.SourceID, c.sc.ViewKey, c.id, c.name, c.position, c.items}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_categories (source_id, view_key, kind, category_id, name, position, items)
-			SELECT j.value ->> 0, j.value ->> 1, 'channel', j.value ->> 2, j.value ->> 3, j.value ->> 4, j.value ->> 5
+			SELECT j.value ->> 0, j.value ->> 1, 'channel', j.value ->> 2, j.value ->> 3, CAST(j.value ->> 4 AS BIGINT), CAST(j.value ->> 5 AS BIGINT)
 			FROM json_each(?) j WHERE EXISTS (SELECT 1 FROM catalog_views v WHERE v.source_id = j.value ->> 0 AND v.view_key = j.value ->> 1)`,
 			mustJSON(vals)); err != nil {
 			return fmt.Errorf("channel categories: %w", err)

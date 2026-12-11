@@ -35,8 +35,8 @@ import (
 // data, not on the page.
 const accessCTEs = `WITH sc (source_id, view_key, pref) AS MATERIALIZED (
 	SELECT s.value ->> 0, s.value ->> 1,
-		COALESCE((SELECT p.key FROM json_each(:prefer) p WHERE p.value = v.source_kind),
-			1000 + CASE WHEN v.per_user THEN 0 ELSE 1 END)
+		COALESCE((SELECT min(p.key) FROM json_each(:prefer) p WHERE p.value = v.source_kind),
+			1000 + CASE WHEN v.per_user = 1 THEN 0 ELSE 1 END)
 	FROM json_each(:scopes) s
 	LEFT JOIN catalog_views v ON v.source_id = s.value ->> 0 AND v.view_key = s.value ->> 1
 ),
@@ -203,7 +203,11 @@ type ListOptions struct {
 	// other copy of the same title in the caller's scopes: what the person
 	// has watched, say.
 	Exclude []source.Ref
-	Sort    Sort
+	// Only, if set, lists only these copies (a collection's items, say),
+	// each still hidden behind a better copy of its title and subject to
+	// everything else here.
+	Only []source.Ref
+	Sort Sort
 	// Cursor is Page.Next from the previous page, or empty for the first.
 	Cursor string
 	// Limit is the page size: default 50, at most 500.
@@ -333,6 +337,9 @@ func listSQL(kind source.ItemKind, o ListOptions, spec sortSpec, scopes []Scope,
 	if o.Remote != nil {
 		args = append(args, sql.Named("remote", *o.Remote))
 	}
+	if len(o.Only) > 0 {
+		args = append(args, sql.Named("only", refsJSON(o.Only)))
+	}
 	var b strings.Builder
 	b.WriteString(accessCTEs)
 	if len(o.Exclude) > 0 {
@@ -371,6 +378,9 @@ func listSQL(kind source.ItemKind, o ListOptions, spec sortSpec, scopes []Scope,
 		}
 		if o.Remote != nil {
 			b.WriteString(" AND i.remote = :remote")
+		}
+		if len(o.Only) > 0 {
+			fmt.Fprintf(&b, " AND i.item_id IN (SELECT o.value ->> 1 FROM json_each(:only) o WHERE o.value ->> 0 = :%s)", src)
 		}
 		b.WriteString(o.restrictAnd("i"))
 		if len(o.Exclude) > 0 {

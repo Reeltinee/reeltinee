@@ -145,7 +145,7 @@ function DvrForm({ initial, client }: { initial: DVRSettingsState; client: Clien
         <p class="text-[13px] leading-snug text-gray-400 mb-2">
           {state.recorders.length
             ? `Records through ${state.recorders.map((r) => r.source.name).join(', ')}. ${state.recordings} recordings, ${bytes(state.bytes)}.`
-            : "No source can record yet: give a Dispatcharr source its DVR API key under Sources."}
+            : "No source can record yet: set REELTINEE_DVR_STORAGE for Reeltinee's own recorder, or give a Dispatcharr source its DVR API key under Sources."}
         </p>
         <AdminError err={failure} />
         {problem && <p class="text-sm text-red-300 mb-2">{problem}</p>}

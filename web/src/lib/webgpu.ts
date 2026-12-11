@@ -72,6 +72,12 @@ export interface EnginePlayer {
   seek?(seconds: number): void;
   currentTime?(): number;
   duration?(): number | null;
+  /**
+   * A live stream's window it can seek in, in seconds of currentTime()'s
+   * time, ending where it joins live; null for a file or before it knows.
+   * Absent from builds before live rewind, which play live at the edge.
+   */
+  liveWindow?(): { start: number; end: number } | null;
 }
 
 /** What reeltinee-webgpu.js exports. */

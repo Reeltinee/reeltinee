@@ -62,6 +62,8 @@ export interface ChannelGuide {
   channel_id?: string;
   method: GuideMethod;
   offset_min: number;
+  /** The matched guide channel's logo, on GET of one channel. */
+  icon?: string;
 }
 
 export interface Airing {
@@ -210,7 +212,7 @@ export interface SourceGroup {
   name: string;
   channels: number;
   shown: number;
-  /** "default", "rule:<id>" or "mixed". */
+  /** What decides its shown count: "source" or "default" (the source's default), "review", "edit", "rule:<id>" or "mixed". */
   decided_by: string;
 }
 
@@ -557,6 +559,11 @@ export async function guideSuggestions(c: Client = api): Promise<GuideSuggestion
 
 export function acceptSuggestions(by: { refs: string[] } | { min_score: number }, c: Client = api): Promise<{ changed: number }> {
   return c.post<{ changed: number }>('/admin/guide/suggestions/accept', by);
+}
+
+/** Turns down each channel's current suggestion; it stays off the list across matcher runs. */
+export function dismissSuggestions(refs: string[], c: Client = api): Promise<{ changed: number }> {
+  return c.post<{ changed: number }>('/admin/guide/suggestions/dismiss', { refs });
 }
 
 export function guideHealth(c: Client = api): Promise<GuideHealth> {

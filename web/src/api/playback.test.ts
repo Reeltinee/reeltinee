@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError, Client } from './client';
-import { getHome, reportPlayerFailure, reportPlayerFallback, reportProgress, seekPlayback, setFavorite, setPlayed, startPlayback, stopPlayback } from './playback';
+import { getHome, reportPlayerFailure, reportPlayerFallback, reportProgress, seekPlayback, setFavorite, setPlayed, setWebVersion, startPlayback, stopPlayback } from './playback';
 import type { Ticket } from './types';
 
 type Call = { url: string; init: RequestInit };
@@ -62,8 +62,21 @@ describe('playback API', () => {
     const c = f.calls[0]!;
     expect(c.url).toBe('/api/v1/playback');
     expect(c.init.method).toBe('POST');
-    expect(JSON.parse(c.init.body as string)).toEqual({ item: 'src:1', start_ms: 60000, profile: 'chrome' });
+    expect(JSON.parse(c.init.body as string)).toEqual({ client: 'web', item: 'src:1', start_ms: 60000, profile: 'chrome' });
     expect(header(c, 'X-Reeltinee-CSRF')).toBe('1');
+  });
+
+  it("says which app asks and the server's version, for the usage counts", async () => {
+    const f = fakeFetch(json(201, TICKET), json(201, TICKET));
+    setWebVersion('1.16.0');
+    try {
+      await startPlayback({ item: 'src:1', start_ms: 0 }, f.client);
+      await startPlayback({ item: 'src:1', start_ms: 0, app_version: '9' }, f.client);
+    } finally {
+      setWebVersion('');
+    }
+    expect(JSON.parse(f.calls[0]!.init.body as string)).toEqual({ client: 'web', app_version: '1.16.0', item: 'src:1', start_ms: 0 });
+    expect(JSON.parse(f.calls[1]!.init.body as string)).toMatchObject({ client: 'web', app_version: '9' });
   });
 
   it('throws the server error for an unplayable item', async () => {

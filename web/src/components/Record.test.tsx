@@ -25,6 +25,7 @@ function setup(opts: { info?: DVRInfo; mark?: ProgrammeRecording; recordable?: b
   const f = routedFetch({
     'POST /api/v1/recordings': opts.post ?? (() => json(201, { recording: { id: 'r1', state: 'scheduled' }, warnings: [] })),
     'DELETE /api/v1/recordings/*': () => noContent(),
+    'POST /api/v1/recordings/*': () => json(200, { id: 'r1', state: 'stopped' }),
     'DELETE /api/v1/recording-series/*': () => noContent(),
   });
   render(
@@ -99,6 +100,54 @@ describe('RecordControls', () => {
     const del = f.calls.find((c) => c.method === 'DELETE');
     expect(del?.url).toContain('/recordings/r9');
     expect(changes[0]).toEqual({ kind: 'airing', channel: 'ch1', start: PROG.start, mark: null });
+  });
+
+  it('stops a recording under way and keeps it, on a server that can', async () => {
+    const { f, changes } = setup({ info: { ...INFO, stop: true }, mark: { id: 'r1', state: 'recording' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Stop recording' }));
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Stopped; what was recorded is kept.'));
+    expect(f.calls.some((c) => c.method === 'POST' && c.url.endsWith('/recordings/r1/stop'))).toBe(true);
+    expect(f.calls.some((c) => c.method === 'DELETE')).toBe(false);
+    expect(changes).toEqual([{ kind: 'airing', channel: 'ch1', start: PROG.start, mark: { id: 'r1', state: 'stopped' } }]);
+  });
+
+  it('says a recording under way was deleted, on a server that can only delete', async () => {
+    const { f } = setup({ mark: { id: 'r1', state: 'recording' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Stop recording' }));
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Stopped and deleted.'));
+    expect(f.calls.some((c) => c.method === 'DELETE')).toBe(true);
+  });
+
+  it("asks for the DVR lists once for the hero's next programmes, and again after a change", async () => {
+    const f = routedFetch({
+      'GET /api/v1/recordings': () => json(200, { recordings: [{ id: 'r9', state: 'scheduled', can_delete: true }] }),
+      'DELETE /api/v1/recordings/*': () => noContent(),
+    });
+    const hero = (start: string) => (
+      <RecordControls
+        key={start}
+        info={INFO}
+        channel="ch1"
+        recordable
+        programme={{ ...PROG, start }}
+        mark={{ id: 'r9', state: 'scheduled' }}
+        now={NOW}
+        onChange={() => {}}
+        client={f.client}
+      />
+    );
+    const gets = () => f.calls.filter((c) => c.method === 'GET' && c.url.includes('/recordings')).length;
+    const { rerender } = render(hero('2026-11-17T20:00:00Z'));
+    await waitFor(() => expect(gets()).toBe(1));
+    rerender(hero('2026-11-17T21:00:00Z'));
+    rerender(hero('2026-11-17T22:00:00Z'));
+    await act(async () => {});
+    expect(gets()).toBe(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel recording' }));
+    await waitFor(() => expect(f.calls.some((c) => c.method === 'DELETE')).toBe(true));
+    await act(async () => {});
+    rerender(hero('2026-11-17T23:00:00Z'));
+    await waitFor(() => expect(gets()).toBe(2));
   });
 
   it('stops a series rule', async () => {

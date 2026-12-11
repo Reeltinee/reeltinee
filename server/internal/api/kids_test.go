@@ -575,3 +575,25 @@ func TestKidsDiscover(t *testing.T) {
 		t.Errorf("lax kid's pick %v", got)
 	}
 }
+
+// The episode after an allowed one is shown only if its own rating is
+// allowed too: its title, overview and image are not the profile's to see.
+func TestKidsNextUpRatedEpisode(t *testing.T) {
+	e := newKidsEnv(t)
+	fakeMu.Lock()
+	fakeEpisodes["bluey"] = []source.Item{
+		{ID: "bluey/s1/e1", Kind: source.KindEpisode, Title: "Pilot", Number: 1, ParentID: "bluey/s1"},
+		{ID: "bluey/s1/e2", Kind: source.KindEpisode, Title: "Second", Number: 2, ParentID: "bluey/s1", ContentRating: "TV-MA"},
+	}
+	fakeMu.Unlock()
+	t.Cleanup(func() { fakeMu.Lock(); delete(fakeEpisodes, "bluey"); fakeMu.Unlock() })
+	w := e.do("GET", "/api/v1/items/"+e.blueyEp1.String()+"/next", e.kid, nil)
+	expect(t, w, http.StatusOK, "")
+	if n := decode[NextEpisode](t, w); n.Item != nil {
+		t.Errorf("kid's next is a TV-MA episode: %+v", n.Item)
+	}
+	w = e.do("GET", "/api/v1/items/"+e.blueyEp1.String()+"/next", e.adult, nil)
+	if n := decode[NextEpisode](t, w); n.Item == nil || n.Item.Ref != e.blueyEp2.String() {
+		t.Errorf("adult's next %+v", n)
+	}
+}

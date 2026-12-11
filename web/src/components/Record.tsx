@@ -6,10 +6,10 @@
 
 import { useState } from 'preact/hooks';
 import { api, type Client, errorMessage } from '../api/client';
-import { deleteRecording, deleteSeries, scheduleRecording } from '../api/dvr';
+import { deleteRecording, deleteSeries, scheduleRecording, stopRecording } from '../api/dvr';
 import type { DVRInfo, Programme, ProgrammeRecording, Recording, RecordingSeries } from '../api/types';
 import { type MarkChange, recordableAt, scheduledBy, sharedDVRConfirmation, stateLabel, upcoming } from '../lib/dvr';
-import { useGet } from '../lib/hooks';
+import { forgetGets, useGet } from '../lib/hooks';
 import { ChoiceDialog } from './ChoiceDialog';
 import { Badge, BTN_SMALL } from './ui';
 
@@ -30,6 +30,15 @@ export function RecordDot({ mark }: { mark: ProgrammeRecording | undefined }) {
       aria-hidden="true"
     />
   );
+}
+
+/** The DVR lists as RecordControls asks them: fresh, but one answer serves the hero's next programmes for 30 s. */
+const DVR_LISTS = { fresh: true, reuseMs: 30_000 };
+
+/** Drops the remembered DVR lists after a schedule or cancel, here or on the Recordings page. */
+export function forgetDVRLists(client: Client = api): void {
+  forgetGets(client, '/recordings');
+  forgetGets(client, '/recording-series');
 }
 
 export function RecordControls({
@@ -60,9 +69,10 @@ export function RecordControls({
   const [note, setNote] = useState<{ text: string; bad: boolean } | null>(null);
   const [shared, setShared] = useState(true);
   const [confirm, setConfirm] = useState<{ title: string; action: string; run: () => void }>();
-  // A guide mark names the recording or rule. The DVR lists carry ownership and permissions.
-  const recs = useGet<{ recordings: Recording[] }>(mark?.id ? '/recordings' : null, undefined, client, { fresh: true });
-  const rules = useGet<{ series: RecordingSeries[] }>(mark?.series ? '/recording-series' : null, undefined, client, { fresh: true });
+  // A guide mark names the recording or rule. The DVR lists carry ownership and permissions:
+  // asked afresh, but shared for a while by the next programmes the hero shows (forgotten at a change, below).
+  const recs = useGet<{ recordings: Recording[] }>(mark?.id ? '/recordings' : null, undefined, client, DVR_LISTS);
+  const rules = useGet<{ series: RecordingSeries[] }>(mark?.series ? '/recording-series' : null, undefined, client, DVR_LISTS);
   const recording = recs.data?.recordings?.find((r) => r.id === mark?.id);
   const rule = rules.data?.series?.find((s) => s.id === mark?.series);
   const target = mark?.series ? rule : recording;
@@ -78,6 +88,7 @@ export function RecordControls({
     } catch (e) {
       setNote({ text: errorMessage(e), bad: true });
     } finally {
+      forgetDVRLists(client);
       setBusy(false);
     }
   };
@@ -96,9 +107,15 @@ export function RecordControls({
     });
   const cancel = (id: string) =>
     run(async () => {
+      if (mark?.state === 'recording' && info?.stop) {
+        // The server stops it and keeps what was recorded.
+        const got = await stopRecording(id, client);
+        onChange({ kind: 'airing', channel, start: programme.start, mark: { id: got.id, state: got.state } });
+        return got.state === 'recording' ? 'Stopping; what was recorded is kept.' : 'Stopped; what was recorded is kept.';
+      }
       await deleteRecording(id, client);
       onChange({ kind: 'airing', channel, start: programme.start, mark: null });
-      return mark?.state === 'recording' ? 'Stopped; what was recorded is kept.' : 'Canceled.';
+      return mark?.state === 'recording' ? 'Stopped and deleted.' : 'Canceled.';
     });
   const stopSeries = (id: string) =>
     run(async () => {

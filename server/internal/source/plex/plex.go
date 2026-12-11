@@ -258,12 +258,20 @@ func (s *Source) Segments(ctx context.Context, _ source.Viewer, itemID string) (
 }
 
 // Detail describes a movie, show, season or episode.
-func (s *Source) Detail(ctx context.Context, _ source.Viewer, itemID string) (source.Detail, error) {
+func (s *Source) Detail(ctx context.Context, v source.Viewer, itemID string) (source.Detail, error) {
 	m, err := s.metadata(ctx, itemID, url.Values{"includeGuids": {"1"}, "includeExtras": {"1"}})
 	if err != nil {
 		return source.Detail{}, err
 	}
-	return s.c.mapDetail(m), nil
+	det := s.c.mapDetail(m)
+	if m.Type == "show" {
+		// childCount counts specials too; the season list says which are
+		// numbered. A nicety: without it the count stands.
+		if seasons, err := s.Seasons(ctx, v, itemID); err == nil {
+			det.SeasonCount = source.NumberedSeasons(seasons)
+		}
+	}
+	return det, nil
 }
 
 // Similar lists the movies or shows Plex finds like itemID: GET

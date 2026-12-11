@@ -580,7 +580,7 @@ func (s *Service) resolveSeed(ctx context.Context, a *access, ref source.Ref) (I
 
 // becauseRows are Home's "Because you watched" rows: up to
 // s.recs.rows of them, each the seed's list, none of whose items is in an
-// earlier row or was played lately. The first likeFills seeds whose own
+// earlier row, was played lately or was finished (watchedRefs). The first likeFills seeds whose own
 // list is not empty are filled from the streaming sources (likeStreamed),
 // within shelfTimeout of the start, as More like this is (likeMix), and
 // each row shows no more streamed items than others.
@@ -633,10 +633,21 @@ func (s *Service) becauseRows(ctx context.Context, a *access) ([]HomeRow, error)
 			seeds = append(seeds, f.it)
 		}
 	}
-	// What was played lately, and every seed, is listed in no row.
+	// What was played lately, what the viewer finished, and every seed, is
+	// listed in no row.
 	played := map[string]bool{}
 	for _, p := range plays {
 		played[p.ref.String()] = true
+		if p.series != "" {
+			played[source.Ref{Source: p.ref.Source, Item: p.series}.String()] = true
+		}
+	}
+	finished, err := s.watchedRefs(ctx, a, false)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range finished {
+		played[r.String()] = true
 	}
 	for r := range seen {
 		played[r] = true

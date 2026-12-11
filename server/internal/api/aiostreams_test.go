@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -154,6 +155,18 @@ func newAIOFixture(t *testing.T) *aioFixture {
 			}})
 		case "/meta/movie/tmdb:1000949.json":
 			js(map[string]any{"meta": heat2})
+		case "/meta/series/tt7777777.json":
+			// A meta whose links and an unknown key point back at the
+			// addon, plainly and query-escaped (for the raw meta view).
+			addon := "http://" + r.Host + aioSecret
+			js(map[string]any{"meta": map[string]any{
+				"id": "tt7777777", "type": "series", "name": "Raw Show", "releaseInfo": "2008-2013", "status": "Ended",
+				"runtime": "47 min", "year": 2008, "big": json.Number("12345678901234567890"),
+				"links":         []any{map[string]any{"name": "AMC", "category": "Networks", "url": "stremio:///discover/" + url.QueryEscape(addon+"/manifest.json") + "/series/x"}},
+				"poster":        addon + "/poster/tt7777777.jpg",
+				"behaviorHints": map[string]any{"configurable": true, "5f1e-uuid-note": "seen at eyJkZWJyaWRLZXkiOiJzZWNyZXQifQ"},
+				"videos":        []any{map[string]any{"id": "tt7777777:1:1", "season": 1, "episode": 1, "title": "Pilot", "released": "2008-01-20T00:00:00.000Z"}},
+			}})
 		case "/stream/movie/tmdb:1000949.json":
 			js(map[string]any{"streams": []map[string]any{{"name": "torrent", "infoHash": "abcdef"}, {"name": "RD 1080p", "url": media}}})
 		default:
@@ -265,7 +278,7 @@ func TestAIOStreamsHome(t *testing.T) {
 	rows := x.home(x.ann)
 	movies, series := "shelf_"+x.aio+"_movie_tmdb_trending", "shelf_"+x.aio+"_series_tmdb_trending"
 	ids := rowIDs(rows)
-	want := []string{"continue_watching", "up_next", "recordings", "favorites", movies, series, "coming_soon", "recently_added", "top_rated", "on_now", "recent_channels", "start_series", "new_films", "new_series"}
+	want := []string{"continue_watching", "up_next", "recordings", "favorites", movies, series, "coming_soon", "recently_added", "top_rated", "on_now", "recent_channels", "start_series", "new_films", "new_series", "ready_for_you"}
 	if !slices.Equal(ids, want) {
 		t.Fatalf("rows %v, want %v", ids, want)
 	}
@@ -306,7 +319,7 @@ func TestAIOStreamsHome(t *testing.T) {
 
 	// The variable unset: Home without the rows, and a warning.
 	t.Setenv(aioEnv, "")
-	if ids := rowIDs(x.home(x.ann)); slices.Contains(ids, movies) || slices.Contains(ids, "coming_soon") || len(ids) != 11 {
+	if ids := rowIDs(x.home(x.ann)); slices.Contains(ids, movies) || slices.Contains(ids, "coming_soon") || len(ids) != 12 {
 		t.Fatalf("rows %v with the addon failing", ids)
 	}
 	if !strings.Contains(x.logs.String(), "home: shelves unavailable") {
@@ -323,7 +336,7 @@ func TestAIOStreamsHome(t *testing.T) {
 	t.Cleanup(func() { shelfTimeout = old })
 	t.Setenv(aioEnv, x.addon.URL+"/slow"+aioSecret+"/manifest.json")
 	ids = rowIDs(x.home(x.ann))
-	if slices.Contains(ids, movies) || len(ids) != 11 {
+	if slices.Contains(ids, movies) || len(ids) != 12 {
 		t.Fatalf("rows %v with a slow addon", ids)
 	}
 	select {
@@ -552,4 +565,75 @@ func TestAIOStreamsUnreleasedFavorite(t *testing.T) {
 	if got := favs(); len(got) != 0 {
 		t.Errorf("favorites %v after DELETE", got)
 	}
+}
+
+// Admins can read the addon's raw meta for one of the source's items, with
+// the manifest URL redacted wherever it shows; no one else can.
+func TestAIOStreamsRawMeta(t *testing.T) {
+	x := newAIOFixture(t)
+	path := func(src string, ref source.Ref) string {
+		return "/api/v1/admin/sources/" + src + "/raw?ref=" + url.QueryEscape(ref.String())
+	}
+	show := source.Ref{Source: x.aio, Item: "series:tt7777777"}
+
+	w := x.do("GET", path(x.aio, show), x.root, nil)
+	expect(t, w, http.StatusOK, "")
+	body := w.Body.String()
+	assertNoAIOURL(t, body)
+	if strings.Contains(body, "eyJkZWJyaWRLZXkiOiJzZWNyZXQifQ") || strings.Contains(body, url.QueryEscape(aioSecret)) {
+		t.Fatalf("raw meta shows the configuration: %s", body)
+	}
+	got := decode[RawMeta](t, w)
+	if got.Ref != show.String() {
+		t.Errorf("ref %q", got.Ref)
+	}
+	var raw struct {
+		Meta map[string]json.RawMessage `json:"meta"`
+	}
+	if err := json.Unmarshal(got.Raw, &raw); err != nil {
+		t.Fatalf("raw %s: %v", got.Raw, err)
+	}
+	m := raw.Meta
+	for k, want := range map[string]string{
+		"releaseInfo": `"2008-2013"`, "status": `"Ended"`, "year": "2008", "big": "12345678901234567890",
+		"poster": `"[redacted]/poster/tt7777777.jpg"`,
+	} {
+		if string(m[k]) != want {
+			t.Errorf("%s = %s, want %s", k, m[k], want)
+		}
+	}
+	for _, want := range []string{`"season":1`, `"category":"Networks"`, `stremio:///discover/[redacted]`, `"[redacted]-note":"seen at [redacted]"`} {
+		if !strings.Contains(string(got.Raw), want) {
+			t.Errorf("raw meta lacks %s: %s", want, got.Raw)
+		}
+	}
+	// An episode's is its series'.
+	ep := source.Ref{Source: x.aio, Item: "episode:tt7777777/tt7777777:1:1"}
+	if w := x.do("GET", path(x.aio, ep), x.root, nil); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Raw Show") {
+		t.Errorf("episode: %d %s", w.Code, w.Body.String())
+	}
+
+	// Admins only.
+	expect(t, x.do("GET", path(x.aio, show), x.ann, nil), http.StatusForbidden, "")
+	expect(t, x.do("GET", path(x.aio, show), "", nil), http.StatusUnauthorized, "")
+
+	// The ref must be the source's own, and the source must have a raw view.
+	expect(t, x.do("GET", "/api/v1/admin/sources/"+x.aio+"/raw?ref=nope!", x.root, nil), http.StatusBadRequest, "bad_request")
+	expect(t, x.do("GET", "/api/v1/admin/sources/"+x.aio+"/raw", x.root, nil), http.StatusBadRequest, "bad_request")
+	expect(t, x.do("GET", path(x.aio, x.heat), x.root, nil), http.StatusBadRequest, "bad_request")
+	expect(t, x.do("GET", path(x.lib, x.heat), x.root, nil), http.StatusBadRequest, "not_supported")
+	expect(t, x.do("GET", path("nosuch", show), x.root, nil), http.StatusNotFound, "")
+	expect(t, x.do("GET", path(x.aio, source.Ref{Source: x.aio, Item: "series:tt0000001"}), x.root, nil), http.StatusNotFound, "")
+	expect(t, x.do("GET", path(x.aio, source.Ref{Source: x.aio, Item: "bogus"}), x.root, nil), http.StatusNotFound, "")
+
+	// The addon unreachable: an error that doesn't show the URL either.
+	t.Setenv(aioEnv, x.addon.URL+"/gone"+aioSecret+"/manifest.json")
+	w = x.do("GET", path(x.aio, show), x.root, nil)
+	expect(t, w, http.StatusNotFound, "")
+	assertNoAIOURL(t, w.Body.String())
+	x.addon.Close()
+	w = x.do("GET", path(x.aio, show), x.root, nil)
+	expect(t, w, http.StatusBadGateway, "source_unavailable")
+	assertNoAIOURL(t, w.Body.String())
+	assertNoAIOURL(t, x.logs.String())
 }

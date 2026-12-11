@@ -32,9 +32,9 @@ var (
 const IsAdminSQL = isAdminSQL
 
 // isAdminSQL is 1 when user u is an admin, by flag or by group.
-const isAdminSQL = `(u.is_admin OR EXISTS (
+const isAdminSQL = `(u.is_admin = 1 OR EXISTS (
 	SELECT 1 FROM group_members gm JOIN groups g ON g.id = gm.group_id
-	WHERE gm.user_id = u.id AND json_extract(g.policy, '$.admin') = 1))`
+	WHERE gm.user_id = u.id AND CAST(json_extract(g.policy, '$.admin') AS INTEGER) = 1))`
 
 // Tokens are what a sign-in hands a device.
 type Tokens struct {

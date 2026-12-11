@@ -5,7 +5,8 @@ import { channelOrder, floorHalfHour, HALF_HOUR, MINUTE, setLastChannel } from '
 import { forgetPrefs } from '../lib/prefs';
 import { json, routedFetch } from '../test/fakes';
 import { givePrefs } from '../test/prefs';
-import { Guide } from './Guide';
+import { AXE_TIMEOUT, expectAccessible } from '../test/axe';
+import { Guide, PHONE_ROW_H, useGuidePages, type GuidePages } from './Guide';
 
 const source = { id: 'src', name: 'Tuner', kind: 'hdhr' };
 const iso = (t: number) => new Date(t).toISOString();
@@ -75,6 +76,13 @@ describe('Guide', () => {
     // Its chips: All, Favorites and the categories.
     await screen.findByRole('button', { name: 'News' });
   });
+
+  it('has no accessibility violations axe can find', async () => {
+    setup([{ channels: [chan(1), chan(2)] }]);
+    await screen.findByText('Channel 1');
+    await screen.findByRole('button', { name: 'News' });
+    await expectAccessible();
+  }, AXE_TIMEOUT);
 
   it('moves with the arrow keys and shows the focused program', async () => {
     const { container } = setup([{ channels: [chan(1), chan(2), chan(3)] }]);
@@ -147,7 +155,7 @@ describe('Guide', () => {
     expect(channelOrder()).toEqual(['src:c1', 'src:c2']);
 
     window.history.replaceState(null, '', '/channels');
-    fireEvent.click(screen.getByRole('rowheader', { name: /Channel 1/ }));
+    fireEvent.click(within(screen.getByRole('rowheader', { name: /Channel 1/ })).getByRole('button'));
     expect(window.location.pathname).toBe('/play/src%3Ac1');
   });
 
@@ -269,10 +277,56 @@ describe('Guide', () => {
     await waitFor(() => expect(document.activeElement).toBe(cell(container, 499, 0)));
   });
 
+  it('watches the grid for size changes even when it comes after a failed first page', async () => {
+    const watched: Element[] = [];
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe(el: Element) {
+          watched.push(el);
+        }
+        disconnect() {}
+      },
+    );
+    let fail = true;
+    const f = routedFetch({
+      'GET /api/v1/categories': () => json(200, { categories: [] }),
+      'GET /api/v1/guide': () => (fail ? json(500, { error: { code: 'internal', message: 'down' } }) : json(200, { from: iso(Date.now()), to: iso(Date.now()), channels: [chan(1)] })),
+    });
+    render(<Guide query={new URLSearchParams()} client={f.client} />);
+    const again = await screen.findByRole('button', { name: 'Try again' });
+    expect(screen.queryByRole('grid')).toBeNull();
+    fail = false;
+    fireEvent.click(again);
+    const grid = await screen.findByRole('grid');
+    expect(watched).toContain(grid);
+    vi.unstubAllGlobals();
+  });
+
   it('comes back to the channel last played', async () => {
     setLastChannel('src:c2');
     const { container } = setup([{ channels: [chan(1), chan(2)] }]);
     await waitFor(() => expect(document.activeElement).toBe(cell(container, 1, 0)));
+  });
+
+  it('comes back to a channel on a later page, asking for the pages it needs', async () => {
+    // Pages of 40, more than the rows on screen ask for as they near the end.
+    const page = (i: number, last = false) => ({ channels: Array.from({ length: 40 }, (_, j) => chan(i * 40 + j + 1)), next: last ? undefined : String(i + 1) });
+    setLastChannel('src:c85');
+    const { container, f } = setup([page(0), page(1), page(2), page(3, true)]);
+    // Three pages of rows take more than waitFor's 1 s on a busy CI runner.
+    await waitFor(() => expect(document.activeElement).toBe(cell(container, 84, 0)), { timeout: 5000 });
+    expect(f.calls.filter((c) => c.url.startsWith('/api/v1/guide')).length).toBe(3);
+  });
+
+  it('gives up looking for a channel to come back to after a few pages', async () => {
+    setLastChannel('src:gone');
+    const pages = Array.from({ length: 30 }, (_, i) => ({ channels: Array.from({ length: 40 }, (_, j) => chan(i * 40 + j + 1)), next: String(i + 1) }));
+    const { f } = setup(pages);
+    const asked = () => f.calls.filter((c) => c.url.startsWith('/api/v1/guide')).length;
+    await waitFor(() => expect(asked()).toBe(11), { timeout: 8000 });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(asked()).toBe(11);
   });
 
   describe('following the clock', () => {
@@ -405,10 +459,7 @@ describe('Guide, preferences', () => {
       'GET /api/v1/categories': () =>
         json(200, { categories: [{ id: 'src:news', kind: 'channel', name: 'News', items: 2, source }] }),
       'GET /api/v1/guide': () => json(200, { from: iso(Date.now()), to: iso(Date.now()), channels }),
-      'GET /api/v1/home': () =>
-        json(200, {
-          rows: [{ id: 'favorites', title: 'Favorites', items: channels.map((c) => c.channel).filter((c) => favorites.includes(c.ref)) }],
-        }),
+      'GET /api/v1/favorites': () => json(200, { items: channels.map((c) => c.channel).filter((c) => favorites.includes(c.ref)) }),
     });
     const r = render(<Guide query={new URLSearchParams(query)} client={f.client} />);
     return { f, ...r };
@@ -440,12 +491,59 @@ describe('Guide, preferences', () => {
     expect(screen.getAllByRole('rowheader')[1]!.textContent).not.toContain('★');
   });
 
+  it("asks for every favorite channel, not Home's row of twenty favorites of any kind", async () => {
+    await givePrefs();
+    const { f } = setupWith([chan(1), chan(2), chan(3)], ['src:c3']);
+    await waitFor(() => expect(rows()[0]).toBe('Channel 3'));
+    expect(f.calls.find((c) => c.url.startsWith('/api/v1/favorites'))!.url).toBe('/api/v1/favorites?kind=channel&limit=500');
+    expect(f.calls.some((c) => c.url.startsWith('/api/v1/home'))).toBe(false);
+  });
+
   it('keeps the channel order, and does not ask for favorites, when they do not come first', async () => {
     await givePrefs({ favorites_first: false });
     const { f } = setupWith([chan(1), chan(2), chan(3)], ['src:c3']);
     await screen.findByText('Channel 3');
     expect(rows()).toEqual(['Channel 1', 'Channel 2', 'Channel 3']);
-    expect(f.calls.some((c) => c.url.startsWith('/api/v1/home'))).toBe(false);
+    expect(f.calls.some((c) => c.url.startsWith('/api/v1/favorites'))).toBe(false);
+  });
+
+  it('opens All channels when the preferred category is hidden or gone', async () => {
+    await givePrefs({ guide_category: 'src:sports', guide_categories: [{ id: 'src:sports', hidden: true }] });
+    const { f } = setupWith([chan(1)]);
+    await screen.findByText('Channel 1');
+    await waitFor(() => {
+      const last = f.calls.filter((c) => c.url.startsWith('/api/v1/guide')).at(-1)!;
+      expect(new URL(last.url, 'http://x').searchParams.get('category')).toBeNull();
+    });
+    expect(screen.getByRole('button', { name: 'All' }).getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('keeps the server\'s category order once the person chose one, and links to the editor', async () => {
+    await givePrefs({ guide_categories: [{ id: 'src:zoo', hidden: false }] });
+    const f = routedFetch({
+      'GET /api/v1/categories': () =>
+        json(200, {
+          categories: [
+            { id: 'src:zoo', kind: 'channel', name: 'Zoo', items: 1, source },
+            { id: 'src:news', kind: 'channel', name: 'News', items: 2, source },
+          ],
+        }),
+      'GET /api/v1/guide': () => json(200, { from: iso(Date.now()), to: iso(Date.now()), channels: [chan(1)] }),
+      'GET /api/v1/home': () => json(200, { rows: [] }),
+    });
+    render(<Guide query={new URLSearchParams()} client={f.client} />);
+    await screen.findByRole('button', { name: 'Zoo' });
+    const chips = within(screen.getByRole('group', { name: 'Filter channels' })).getAllByRole('button').map((b) => b.textContent);
+    expect(chips).toEqual(['All', 'Favorites', 'Zoo', 'News']);
+    fireEvent.click(screen.getByRole('link', { name: 'Edit categories' }));
+    expect(window.location.pathname + window.location.hash).toBe('/settings/live#guide-categories');
+  });
+
+  it('sorts categories by name and has no editor link on a server without the preference', async () => {
+    await givePrefs();
+    setupWith([chan(1)]);
+    await screen.findByRole('button', { name: 'News' });
+    expect(screen.queryByRole('link', { name: 'Edit categories' })).toBeNull();
   });
 
   it('opens on the preferred category, which the address overrides', async () => {
@@ -581,6 +679,8 @@ describe('Guide, the Guide | Recordings segment', () => {
     expect(parts.map((a) => [a.textContent, a.getAttribute('href'), a.getAttribute('aria-current')])).toEqual([
       ['Guide', '/channels', 'page'],
       ['Recordings', '/recordings', null],
+      // Sports is Live TV's third part on a phone (a top-bar tab on a wider screen).
+      ['Sports', '/sports', null],
     ]);
     // The segment sits in the title's line, not in the app's navigation.
     expect(segment.parentElement!.contains(screen.getByRole('heading', { level: 1 }))).toBe(true);
@@ -588,14 +688,17 @@ describe('Guide, the Guide | Recordings segment', () => {
     expect(screen.getAllByRole('link', { name: 'Recordings' })).toEqual([parts[1]]);
   });
 
-  it('leaves the segment out while the DVR is off', async () => {
+  it('leaves Recordings out of the segment while the DVR is off', async () => {
     const f = page(false);
     render(<Guide query={new URLSearchParams()} client={f.client} />);
     await screen.findByText('Channel 1');
     await waitFor(() => expect(f.calls.some((c) => c.url.includes('/dvr'))).toBe(true));
     // Let the DVR's answer land: the segment is also absent before it does.
     await act(() => new Promise((r) => setTimeout(r, 50)));
-    expect(screen.queryByRole('navigation', { name: 'Live TV' })).toBeNull();
+    // Sports is part of Live TV on every screen size: the segment stays, with Guide and Sports.
+    const segment = screen.getByRole('navigation', { name: 'Live TV' });
+    expect(segment.className).not.toContain('hidden');
+    expect(within(segment).getAllByRole('link').map((a) => a.textContent)).toEqual(['Guide', 'Sports']);
     expect(screen.queryByRole('link', { name: 'Recordings' })).toBeNull();
   });
 });
@@ -622,6 +725,22 @@ describe('Guide, on a phone', () => {
     // One chip row: All, Favorites and the categories.
     const chips = () => within(screen.getByRole('group', { name: 'Filter channels' })).getAllByRole('button').map((b) => b.textContent);
     await waitFor(() => expect(chips()).toEqual(['All', 'Favorites', 'News']));
+  });
+
+  it('draws only the rows on screen, and the ones scrolled to', async () => {
+    setup([{ channels: Array.from({ length: 300 }, (_, i) => chan(i + 1)) }]);
+    await screen.findByText('1 Channel 1');
+    const drawn = () => screen.getAllByTestId('channel-row').length;
+    expect(drawn()).toBeLessThan(40);
+    const list = screen.getByTestId('phone-list');
+    list.scrollTop = PHONE_ROW_H * 200;
+    fireEvent.scroll(list);
+    await screen.findByText('201 Channel 201');
+    expect(screen.queryByText('1 Channel 1')).toBeNull();
+    expect(drawn()).toBeLessThan(40);
+    // The list keeps its full height, so the scroll bar stays true.
+    const px = (id: string) => parseFloat(screen.getByTestId(id).style.height);
+    expect(px('rows-above') + drawn() * PHONE_ROW_H + px('rows-below')).toBe(300 * PHONE_ROW_H);
   });
 
   it("plays a channel from its row, and opens the day's grid at it from its chevron", async () => {
@@ -664,5 +783,31 @@ describe('Guide, on a phone', () => {
     vi.setSystemTime(T0 + 1100);
     await waitFor(() => expect(screen.getByTestId('channel-row').textContent).toContain('Show 1b'), { timeout: 3000 });
     expect(screen.getByTestId('channel-row').textContent).toContain('Next');
+  });
+});
+
+describe('useGuidePages', () => {
+  it('asks again for a later page that failed when told to try again', async () => {
+    let failPage1 = true;
+    const f = routedFetch({
+      'GET /api/v1/guide': (c) => {
+        const cursor = new URL(c.url, 'http://x').searchParams.get('cursor');
+        if (cursor === '1' && failPage1) return json(502, { error: { code: 'source_unavailable', message: 'the tuner did not answer' } });
+        return json(200, { from: iso(Date.now()), to: iso(Date.now()), channels: cursor ? [chan(2)] : [chan(1)], next: cursor ? undefined : '1' });
+      },
+    });
+    let pages: GuidePages | undefined;
+    function Probe() {
+      pages = useGuidePages(T0, T0 + 3 * 3600_000, '', f.client);
+      return null;
+    }
+    render(<Probe />);
+    await waitFor(() => expect(pages!.channels).toHaveLength(1));
+    act(() => pages!.loadMore());
+    await waitFor(() => expect(pages!.error).not.toBe(''));
+    failPage1 = false;
+    act(() => pages!.retry());
+    await waitFor(() => expect(pages!.channels.map((c) => c.channel.ref)).toEqual(['src:c1', 'src:c2']));
+    expect(pages!.error).toBe('');
   });
 });

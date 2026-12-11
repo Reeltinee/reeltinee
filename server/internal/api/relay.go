@@ -12,12 +12,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,6 +92,18 @@ type relayEntry struct {
 	pinned bool
 	// sourceID is for logs.
 	sourceID string
+	// live: a channel's stream, handed on from a picture it can be
+	// decoded from (liveTap). tap is the latest read of it; share, set by
+	// Relay.share for a probe, lets the next read take a second reader
+	// after its first. Under Relay.mu.
+	live  bool
+	tap   *liveTap
+	share bool
+	// hold: the stream's first whole-body read is held for the next
+	// (relay_hold.go); held is that read once it has started. Both are
+	// guarded by Relay.mu.
+	hold bool
+	held *heldRead
 }
 
 // NewRelay listens on an ephemeral loopback port and serves the relay
@@ -123,8 +137,17 @@ func (r *Relay) Policy() source.URLPolicy {
 // Close stops serving and drops every token.
 func (r *Relay) Close() error {
 	r.mu.Lock()
+	var held []*heldRead
+	for _, e := range r.entries {
+		if h := takeHeld(e); h != nil {
+			held = append(held, h)
+		}
+	}
 	clear(r.entries)
 	r.mu.Unlock()
+	for _, h := range held {
+		h.close()
+	}
 	return r.srv.Close()
 }
 
@@ -141,17 +164,42 @@ func (r *Relay) add(sourceID string, client *http.Client, s source.Stream) (sour
 		client = pinnedClient(client)
 	}
 	r.mu.Lock()
-	r.entries[token] = &relayEntry{client: client, upstream: u, header: s.Header.Clone(), pinned: s.Remote, sourceID: sourceID}
+	live := s.Live && s.Container != "hls" && !isPlaylistName(u.Path)
+	r.entries[token] = &relayEntry{client: client, upstream: u, header: s.Header.Clone(), pinned: s.Remote, sourceID: sourceID,
+		live: live}
 	r.mu.Unlock()
 	out := s
 	out.URL = r.base + relayPrefix + token + "/0/media" + mediaExt(u.Path)
 	out.Header = nil
 	revoke := func() {
 		r.mu.Lock()
+		e := r.entries[token]
+		h := takeHeld(e)
 		delete(r.entries, token)
+		var t *liveTap
+		if e != nil {
+			t, e.tap = e.tap, nil
+		}
 		r.mu.Unlock()
+		if t != nil {
+			t.close()
+		}
+		if h != nil {
+			h.close()
+		}
 	}
 	return out, token, revoke, nil
+}
+
+// share lets token's next read of its channel take a second reader: the
+// reader after the probe about to run (the ingest) starts where the probe
+// did, with what it read, on the same connection (liveTap).
+func (r *Relay) share(token string) {
+	r.mu.Lock()
+	if e := r.entries[token]; e != nil && e.live {
+		e.share = true
+	}
+	r.mu.Unlock()
 }
 
 // retarget points token at s for the reads that follow, keeping the
@@ -164,13 +212,31 @@ func (r *Relay) retarget(token string, s source.Stream) error {
 		return errors.New("relay: not an http(s) URL")
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	e, ok := r.entries[token]
 	if !ok {
+		r.mu.Unlock()
 		return errors.New("relay: token revoked")
 	}
+	// The same target again (a catch-up session's first run reopens
+	// what was probed) keeps the entry, and the read it holds.
+	if u.String() == e.upstream.String() && sameHeader(s.Header, e.header) {
+		r.mu.Unlock()
+		return nil
+	}
+	// A read held from the old target is of no use to the new one.
+	h := takeHeld(e)
 	r.entries[token] = &relayEntry{client: e.client, upstream: u, header: s.Header.Clone(), pinned: e.pinned, sourceID: e.sourceID}
+	r.mu.Unlock()
+	if h != nil {
+		h.close()
+	}
 	return nil
+}
+
+// sameHeader reports whether a and b hold the same fields and values; nil
+// and empty are the same.
+func sameHeader(a, b http.Header) bool {
+	return maps.EqualFunc(a, b, slices.Equal[[]string])
 }
 
 var extPattern = regexp.MustCompile(`^\.[a-z0-9]{1,5}$`)
@@ -255,19 +321,59 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	} else if ua := e.header.Get("User-Agent"); ua != "" {
 		header.Set("User-Agent", ua)
 	}
+	if target == e.upstream && r.serveHeld(w, req, e, token, header) {
+		return
+	}
 	in := req.Header
 	if isPlaylistName(target.Path) {
 		in = nil
 	}
-	resp, err := fetchUpstream(req.Context(), e.client, req.Method, target.String(), header, in)
+	// A channel's own stream is read once for its first two readers
+	// (liveTap): the second joins the first's read, if it still may.
+	tapping, share := false, false
+	if target == e.upstream && e.live && req.Method == http.MethodGet && tapRange(req.Header.Get("Range")) {
+		r.mu.Lock()
+		t := e.tap
+		r.mu.Unlock()
+		if t != nil {
+			if rd, ok := t.attach(); ok {
+				t.serve(req.Context(), w, rd)
+				return
+			}
+		}
+		r.mu.Lock()
+		tapping, share, e.share = true, e.share, false
+		r.mu.Unlock()
+	}
+	ctx, cancel := req.Context(), context.CancelFunc(func() {})
+	stopEarly := func() bool { return true }
+	if tapping {
+		// The read outlives this request, for the reader after it; until
+		// the provider answers, it ends with the request.
+		ctx, cancel = context.WithCancel(context.Background())
+		stopEarly = context.AfterFunc(req.Context(), cancel)
+		in = nil
+	}
+	resp, err := fetchUpstream(ctx, e.client, req.Method, target.String(), header, in)
+	if !stopEarly() && err == nil {
+		resp.Body.Close()
+		err = req.Context().Err()
+	}
 	if err != nil {
+		cancel()
 		if req.Context().Err() == nil {
 			r.log.Warn("relay: upstream request failed", "source", e.sourceID, "err", redactText(err.Error()))
 		}
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
-	defer resp.Body.Close()
+	owned := true // resp and ctx end with this request, unless a tap took them
+	defer func() {
+		if owned {
+			resp.Body.Close()
+			cancel()
+		}
+	}()
 	body := bufio.NewReader(resp.Body)
 	if resp.StatusCode/100 == 2 && req.Method == http.MethodGet && isPlaylist(resp, body) {
 		if resp.StatusCode == http.StatusPartialContent && !wholeBody(resp.Header.Get("Content-Range")) {
@@ -276,6 +382,32 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		r.servePlaylist(w, token, resp.Request.URL, body)
 		return
+	}
+	if tapping && resp.StatusCode == http.StatusOK && resp.ContentLength < 0 {
+		owned = false
+		t := newLiveTap(resp, struct {
+			io.Reader
+			io.Closer
+		}{body, resp.Body}, cancel, share)
+		r.mu.Lock()
+		revoked := r.entries[token] != e
+		if !revoked {
+			e.tap = t // an earlier one closes as its readers leave
+		}
+		r.mu.Unlock()
+		rd, ok := t.attach()
+		if revoked || !ok {
+			t.close()
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		t.serve(req.Context(), w, rd)
+		return
+	}
+	if tapping {
+		// Not a live stream after all: it ends with this request.
+		stop := context.AfterFunc(req.Context(), cancel)
+		defer stop()
 	}
 	copyMediaHeaders(w.Header(), resp.Header, "")
 	w.WriteHeader(resp.StatusCode)
@@ -348,6 +480,12 @@ func fetchUpstream(ctx context.Context, client *http.Client, method, raw string,
 		}
 	}
 	return client.Do(req)
+}
+
+// tapRange reports whether a request's Range lets it share a live
+// channel's read: none, or the whole stream (FFmpeg asks "bytes=0-").
+func tapRange(v string) bool {
+	return v == "" || v == "bytes=0-"
 }
 
 // mediaHeaders are the response headers passed on from an upstream.

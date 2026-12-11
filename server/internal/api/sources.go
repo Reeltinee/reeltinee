@@ -442,6 +442,14 @@ func (s *Service) deleteSource(w http.ResponseWriter, r *http.Request) {
 		// col is the policy column, qualified: settings.value would
 		// otherwise be shadowed by json_each's own value column.
 		strip := func(table, col string) string {
+			if s.st.Postgres {
+				return fmt.Sprintf(`UPDATE %[1]s SET %[2]s = CAST(jsonb_set(CAST(%[1]s.%[2]s AS jsonb), '{sources}',
+					COALESCE((SELECT jsonb_agg(j.e ORDER BY j.o) FROM jsonb_array_elements(CAST(%[1]s.%[2]s AS jsonb) -> 'sources') WITH ORDINALITY AS j(e, o)
+						WHERE j.e #>> '{}' IS DISTINCT FROM ?1), CAST('[]' AS jsonb))) AS text)
+					WHERE jsonb_typeof(CAST(%[1]s.%[2]s AS jsonb) -> 'sources') = 'array'
+					AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(CAST(%[1]s.%[2]s AS jsonb) -> 'sources') = 'array'
+						THEN CAST(%[1]s.%[2]s AS jsonb) -> 'sources' ELSE CAST('[]' AS jsonb) END) AS j(v) WHERE j.v = ?1)`, table, col)
+			}
 			return fmt.Sprintf(`UPDATE %[1]s SET %[2]s = json_set(%[1]s.%[2]s, '$.sources',
 				json((SELECT json_group_array(j.value) FROM json_each(%[1]s.%[2]s, '$.sources') AS j WHERE j.value <> ?1)))
 				WHERE json_type(%[1]s.%[2]s, '$.sources') = 'array'
@@ -498,14 +506,17 @@ func (s *Service) changed(ctx context.Context, sourceID string, enabled bool) {
 		return
 	}
 	if s.reg.get(sourceID) != nil {
-		s.sched.Trigger(sourceID)
+		s.triggerIndex(sourceID)
 	}
 }
 
+// reload loads the sources after an admin's change, here and on the
+// other servers sharing the database.
 func (s *Service) reload(ctx context.Context) {
 	if err := s.Reload(context.WithoutCancel(ctx)); err != nil {
 		s.log.Error("reloading sources", "err", err)
 	}
+	s.cluster.Wake(wakeConfig, configSources)
 }
 
 func (s *Service) reorderSources(w http.ResponseWriter, r *http.Request) {
@@ -554,7 +565,7 @@ func (s *Service) refreshSource(w http.ResponseWriter, r *http.Request) {
 		httpapi.Error(w, http.StatusConflict, "not_loaded", "the source is disabled or its settings don't load")
 		return
 	}
-	s.sched.Trigger(row.ID)
+	s.triggerIndex(row.ID)
 	w.WriteHeader(http.StatusAccepted)
 }
 

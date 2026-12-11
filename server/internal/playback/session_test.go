@@ -241,6 +241,76 @@ func TestSeekWithinRunKeepsFFmpeg(t *testing.T) {
 	}
 }
 
+// A seek a little ahead of the encoder answers once the run has written
+// the target (plus a second), so the player's next playlist read has it.
+func TestSeekAheadWaitsForTheEncoder(t *testing.T) {
+	tm := newManager(t, "forever", nil, "FAKE_DELAY=150ms")
+	s, err := tm.Start(context.Background(), request(t, "u1", transcodeDecision(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := s.Info().Ready + 5*time.Second
+	res, err := s.Seek(context.Background(), at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Restarted || res.Offset != 0 {
+		t.Errorf("seek: %+v", res)
+	}
+	if in := s.Info(); in.Ready < at+seekReachRoom {
+		t.Errorf("answered with %v written, want ≥ %v", in.Ready, at+seekReachRoom)
+	}
+	if n := len(fakeRuns(t, tm.fake)); n != 1 {
+		t.Errorf("%d runs, want 1", n)
+	}
+}
+
+// An encoder that stops writing doesn't hold the answer past seekReachWait,
+// and the wait doesn't hold up a later seek that restarts the run.
+func TestSeekAheadWaitIsBounded(t *testing.T) {
+	old := seekReachWait
+	seekReachWait = 300 * time.Millisecond
+	t.Cleanup(func() { seekReachWait = old })
+	tm := newManager(t, "stall", nil, "FAKE_SEGMENTS=2")
+	s, err := tm.Start(context.Background(), request(t, "u1", transcodeDecision(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now()
+	res, err := s.Seek(context.Background(), s.Info().Ready+2*time.Second)
+	if err != nil || res.Restarted {
+		t.Fatalf("seek: %+v, %v", res, err)
+	}
+	if d := time.Since(t0); d < 250*time.Millisecond || d > 3*time.Second {
+		t.Errorf("answered after %v, want about %v", d, seekReachWait)
+	}
+
+	seekReachWait = time.Minute
+	first := make(chan time.Duration, 1)
+	go func() {
+		t1 := time.Now()
+		s.Seek(context.Background(), s.Info().Ready+2*time.Second)
+		first <- time.Since(t1)
+	}()
+	time.Sleep(200 * time.Millisecond)
+	t2 := time.Now()
+	res, err = s.Seek(context.Background(), 30*time.Minute)
+	if err != nil || !res.Restarted {
+		t.Fatalf("restart: %+v, %v", res, err)
+	}
+	if d := time.Since(t2); d > 3*time.Second {
+		t.Errorf("restart waited %v behind the first seek", d)
+	}
+	select {
+	case d := <-first:
+		if d > 5*time.Second {
+			t.Errorf("first seek answered after %v", d)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("first seek still waiting after its run was replaced")
+	}
+}
+
 // A seek beyond what is written restarts FFmpeg at the new position and
 // drops the old run's files (ffmpeg_session.seek_transcode).
 func TestSeekRestartsFFmpeg(t *testing.T) {

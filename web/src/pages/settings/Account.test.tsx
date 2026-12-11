@@ -5,7 +5,8 @@ import { ApiError } from '../../api/client';
 import type { Device, Me } from '../../api/types';
 import { SessionContext } from '../../lib/session';
 import { json, noContent, routedFetch } from '../../test/fakes';
-import { AccountSection, newPasswordProblem, passwordError } from './Account';
+import { AccountSection, newPasswordProblem, passwordError, pinError } from './Account';
+import { AXE_TIMEOUT, expectAccessible } from '../../test/axe';
 
 const device = (over: Partial<Device>): Device => ({
   id: 'd1',
@@ -21,9 +22,10 @@ const device = (over: Partial<Device>): Device => ({
 const DEVICES = [device({ id: 'd1', current: true }), device({ id: 'd2', name: 'Living room TV', kind: 'tv', method: 'pairing' })];
 const ME: Me = { id: 'u1', username: 'ann', display_name: 'Ann B', email: '', is_admin: false, groups: ['family'], has_password: true };
 
-function setup(me: Me = ME, password: () => Response = () => noContent()) {
+function setup(me: Me = ME, password: () => Response = () => noContent(), pin: () => Response = () => noContent()) {
   const f = routedFetch({
     'GET /api/v1/me': () => json(200, { ...me, has_password: true }),
+    'PUT /api/v1/me/pin': pin,
     'GET /api/v1/me/devices': () => json(200, { items: DEVICES }),
     'DELETE /api/v1/me/devices/*': () => noContent(),
     'POST /api/v1/me/password': password,
@@ -53,6 +55,53 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe('Settings, Account, TV profile PIN', () => {
+  it('is left out by a server that does not know PINs, and for a kids profile', async () => {
+    setup();
+    await screen.findByRole('list', { name: 'Your devices' });
+    expect(screen.queryByRole('heading', { name: 'TV profile PIN' })).toBeNull();
+    act(() => cleanup());
+    setup({ ...ME, pin_set: false, kids: true });
+    await screen.findByRole('list', { name: 'Your devices' });
+    expect(screen.queryByRole('heading', { name: 'TV profile PIN' })).toBeNull();
+  });
+
+  it('sets a PIN, checking it is 4 digits first', async () => {
+    const { f } = setup({ ...ME, pin_set: false });
+    const input = screen.getByLabelText('PIN') as HTMLInputElement;
+    fireEvent.input(input, { target: { value: '12a' } });
+    expect(input.value).toBe('12');
+    fireEvent.click(screen.getByRole('button', { name: 'Set PIN' }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe('A PIN is 4 digits.'));
+    expect(f.calls.some((c) => c.method === 'PUT')).toBe(false);
+    fireEvent.input(input, { target: { value: '2468' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Set PIN' }));
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('PIN saved'));
+    expect(f.calls.find((c) => c.method === 'PUT')).toMatchObject({ url: '/api/v1/me/pin', body: { pin: '2468' } });
+    // Now there is one to change or turn off.
+    expect(screen.getByRole('button', { name: 'Change PIN' })).toBeTruthy();
+    expect(screen.getByLabelText('New PIN')).toBeTruthy();
+  });
+
+  it('turns a PIN off without the current one', async () => {
+    const { f } = setup({ ...ME, pin_set: true });
+    expect(screen.getByText(/Forgot it\?/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Turn off PIN' }));
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('PIN turned off.'));
+    expect(f.calls.find((c) => c.method === 'PUT')).toMatchObject({ url: '/api/v1/me/pin', body: { pin: null } });
+    expect(screen.queryByRole('button', { name: 'Turn off PIN' })).toBeNull();
+  });
+
+  it('says in plain words why a PIN was refused', async () => {
+    setup({ ...ME, pin_set: false }, undefined, () => json(429, { error: { code: 'rate_limited', message: 'x' } }));
+    fireEvent.input(screen.getByLabelText('PIN'), { target: { value: '2468' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Set PIN' }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Too many tries'));
+    expect(pinError(new ApiError(403, 'kids_no_pin', 'x'))).toContain('kids profile');
+    expect(pinError(new TypeError('offline'))).toContain('could not be reached');
+  });
+});
+
 describe('Settings, Account', () => {
   it('shows who is signed in, and signs out', async () => {
     const { signOut } = setup();
@@ -64,6 +113,12 @@ describe('Settings, Account', () => {
     fireEvent.click(within(facts).getByRole('button', { name: 'Sign out' }));
     expect(signOut).toHaveBeenCalled();
   });
+
+  it('has no accessibility violations axe can find', async () => {
+    setup();
+    await screen.findByText('Living room TV');
+    await expectAccessible();
+  }, AXE_TIMEOUT);
 
   it('has no password form for an account without a password here', async () => {
     setup({ ...ME, has_password: false });

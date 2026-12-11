@@ -144,6 +144,10 @@ type Options struct {
 	// answered at (REELTINEE_DELEGATE_HOSTS); nil answers none.
 	DelegateHost func(*http.Request) bool
 	Now          func() time.Time
+	// Changed, if set, hears that an admin changed the agents setting
+	// here, to tell the other servers sharing the database (which call
+	// ReloadSetting).
+	Changed func()
 }
 
 // Service is the agent API.
@@ -163,6 +167,7 @@ type Service struct {
 	def       bool
 	on        atomic.Bool
 	settingMu sync.Mutex
+	changed   func()
 
 	mu      sync.Mutex
 	windows map[string]*window
@@ -179,7 +184,8 @@ type window struct {
 func New(opts Options) *Service {
 	s := &Service{st: opts.Store, log: opts.Log, auth: opts.Auth, library: opts.Library, env: opts.Env, now: opts.Now,
 		windows: map[string]*window{}, unbound: map[string]bool{}, def: opts.Enabled,
-		delegates: opts.Delegates, baseURL: strings.TrimRight(opts.BaseURL, "/"), delegateHost: opts.DelegateHost}
+		delegates: opts.Delegates, baseURL: strings.TrimRight(opts.BaseURL, "/"), delegateHost: opts.DelegateHost,
+		changed: opts.Changed}
 	s.on.Store(opts.Enabled)
 	if s.log == nil {
 		s.log = slog.New(slog.DiscardHandler)
@@ -260,7 +266,9 @@ func (s *Service) Provision(ctx context.Context) error {
 			}
 		} else {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO agent_tokens (id, name, user_id, hash, can_record, per_minute, source, created_at)
-				VALUES (?, ?, ?, ?, ?, ?, 'env', ?)`, id.New(), t.Name, uid, h, t.Record, DefaultPerMinute, now); err != nil {
+				VALUES (?, ?, ?, ?, ?, ?, 'env', ?) ON CONFLICT (hash) DO NOTHING`, id.New(), t.Name, uid, h, t.Record, DefaultPerMinute, now); err != nil {
+				// DO NOTHING: another server sharing the database, starting at the
+				// same moment, provisioned it first.
 				return err
 			}
 			s.log.Info("agent token provisioned", "agent", t.Name, "user_id", uid, "record", t.Record)

@@ -4,6 +4,7 @@ import { FakeEngine, FakeHls, json, noContent, routedFetch, ticket } from '../te
 import { NEW_PLAYER_FALLBACK } from '../lib/player';
 import { forgetPrefs } from '../lib/prefs';
 import { givePrefs } from '../test/prefs';
+import { AXE_TIMEOUT, expectAccessible } from '../test/axe';
 import type { FileEngineOptions, LiveEngineOptions } from '../lib/webgpu';
 import { detailLine, liveLine, Player, PlayerPage } from './Player';
 
@@ -73,12 +74,16 @@ describe('PlayerPage, watching a live recording from the start', () => {
       'DELETE /api/v1/playback/t1': () => noContent(),
     });
     render(<PlayerPage ref_={channel} start={0} onClose={vi.fn()} onChannelStep={vi.fn()} client={f.client} />);
+    lookups = () => f.calls.filter((c) => c.url.startsWith('/api/v1/recordings')).map((c) => c.url);
     return () => f.calls.filter((c) => c.url === '/api/v1/playback').map((c) => (c.body as { item: string }).item);
   };
+  let lookups: () => string[] = () => [];
 
   it('opens the eligible recording at the beginning, then silently falls back to live on 409', async () => {
     const attempted = tune(409);
     const choice = await screen.findByRole('dialog', { name: 'Watch from the start?' });
+    // What the server has stored: its syncing with the recorder first would hold up the start.
+    expect(lookups()).toEqual(['/api/v1/recordings?state=scheduled&stored=1']);
     expect(attempted()).toEqual([]);
     expect(document.activeElement).toBe(within(choice).getByRole('button', { name: 'Watch live' }));
     fireEvent.click(within(choice).getByRole('button', { name: 'Watch from the start' }));
@@ -102,6 +107,19 @@ describe('Player', () => {
     await waitFor(() => expect(deletes(f)).toHaveLength(1));
     expect(deletes(f)[0]!.keepalive).toBe(true);
   });
+
+  it("gives the video this browser's subtitle style for its text tracks, Medium on a translucent box by default", async () => {
+    const { container } = setup();
+    const v = container.querySelector('video')!;
+    expect(v.getAttribute('data-sub-size')).toBe('medium');
+    expect(v.getAttribute('data-sub-bg')).toBe('translucent');
+  });
+
+  it('has no accessibility violations axe can find in its controls', async () => {
+    setup();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy());
+    await expectAccessible();
+  }, AXE_TIMEOUT);
 
   it('plays HLS tickets through hls.js', async () => {
     const { f, unmount } = setup(ticket({ method: 'remux', url: '/api/v1/playback/t1/master.m3u8?exp=1&sig=s' }));
@@ -217,6 +235,31 @@ describe('Player', () => {
   });
 });
 
+describe('Player, reconnecting', () => {
+  it('keeps a frame up and says it is reconnecting while the server restarts, then plays', async () => {
+    let up = false;
+    const f = routedFetch({
+      'POST /api/v1/playback': () => (up ? json(201, ticket()) : json(503, { error: { code: 'draining', message: 'restarting' } })),
+      'POST /api/v1/playback/t1/progress': () => noContent(),
+      'DELETE /api/v1/playback/t1': () => noContent(),
+    });
+    vi.spyOn(window.HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    render(<Player item="src:m1" title="A Film" startMs={0} onClose={vi.fn()} client={f.client} loadHls={async () => FakeHls.asClass()} />);
+    await screen.findByText('Reconnecting...');
+    expect(screen.getByTestId('reconnect-frame').className).not.toContain('hidden');
+    up = true;
+    const video = document.querySelector('video')!;
+    await waitFor(() => expect(video.getAttribute('src') ?? (video as HTMLVideoElement).src).toContain('/api/v1/playback/t1/file'), { timeout: 8000 });
+    // Still up until the new ticket shows a frame.
+    expect(screen.getByText('Reconnecting...')).toBeTruthy();
+    act(() => {
+      video.dispatchEvent(new Event('loadeddata'));
+    });
+    await waitFor(() => expect(screen.queryByText('Reconnecting...')).toBeNull());
+    expect(screen.getByTestId('reconnect-frame').className).toContain('hidden');
+  }, 15_000);
+});
+
 describe('Player full screen', () => {
   type WebkitVideo = typeof HTMLVideoElement.prototype & {
     webkitSupportsFullscreen?: boolean;
@@ -289,6 +332,12 @@ describe('Player, live', () => {
     );
     return { f, onClose, ...r };
   }
+
+  it('has no accessibility violations axe can find in its live controls', async () => {
+    setupLive(undefined, 30 * 60_000, true);
+    await waitFor(() => expect(screen.getByTestId('player-title').textContent).toContain('The News'));
+    await expectAccessible();
+  }, AXE_TIMEOUT);
 
   it('shows LIVE and what is on, and no film seek bar', async () => {
     const { f, unmount } = setupLive();
@@ -429,6 +478,84 @@ describe('Player, catch-up', () => {
     expect(slider.getAttribute('max')).toBe('3600');
     act(() => unmount());
     await waitFor(() => expect(deletes(f)).toHaveLength(1));
+  });
+});
+
+describe('Player, start over', () => {
+  const start = new Date(Date.now() - 30 * 60_000).toISOString();
+  const stop = new Date(Date.now() + 30 * 60_000).toISOString();
+  const programme = { start, stop, title: 'The Quiz', catchup: true, start_over: true };
+  const t = ticket({
+    method: 'remux',
+    url: '/api/v1/playback/t1/master.m3u8?exp=1&sig=s',
+    duration_ms: 3_600_000,
+    programme,
+    start_over: true,
+    aired_ms: 28 * 60_000,
+  });
+  const catchup = { start, stop, start_over: true };
+
+  function render_(f: ReturnType<typeof routedFetch>) {
+    return render(
+      <Player item="src:c1" title="BBC One" startMs={0} catchup={catchup} onClose={vi.fn()} client={f.client}
+        loadHls={async () => FakeHls.asClass()} />,
+    );
+  }
+
+  it('asks for the program on now with start_over, and Jump to live plays the channel', async () => {
+    window.history.replaceState(null, '', '/play/src%3Ac1?start=0&live=1');
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, t),
+      'POST /api/v1/playback/t1/progress': () => noContent(),
+      'DELETE /api/v1/playback/t1': () => noContent(),
+    });
+    const { unmount } = render_(f);
+    await waitFor(() => expect(screen.getByTestId('player-title').textContent).toBe('The Quiz'));
+    expect(f.calls[0]).toMatchObject({ body: { item: 'src:c1', catchup } });
+    fireEvent.click(await screen.findByTestId('go-live'));
+    await waitFor(() => expect(location.pathname + location.search).toBe('/play/src%3Ac1?start=0&live=1'));
+    await waitFor(() => expect(deletes(f)).toHaveLength(1));
+    act(() => unmount());
+  });
+
+  it('opened from the guide, goes back to the channel with channel up and down', async () => {
+    window.history.replaceState(null, '', '/play/src%3Ac1?start=0&from=guide&start_over=1');
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, t),
+      'POST /api/v1/playback/t1/progress': () => noContent(),
+      'DELETE /api/v1/playback/t1': () => noContent(),
+    });
+    const { unmount } = render_(f);
+    fireEvent.click(await screen.findByTestId('go-live'));
+    await waitFor(() => expect(location.pathname + location.search).toBe('/play/src%3Ac1?start=0&from=guide&live=1'));
+    act(() => unmount());
+  });
+
+  it('goes live when the server says the program has nothing aired to play', async () => {
+    window.history.replaceState(null, '', '/somewhere');
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(409, { error: { code: 'not_aired', message: 'play the channel' } }),
+    });
+    const { unmount } = render_(f);
+    await waitFor(() => expect(location.pathname + location.search).toBe('/play/src%3Ac1?start=0&live=1'));
+    act(() => unmount());
+  });
+
+  it('a seek past what has aired goes live instead of asking the server', async () => {
+    window.history.replaceState(null, '', '/somewhere');
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, t),
+      'POST /api/v1/playback/t1/progress': () => noContent(),
+      'POST /api/v1/playback/t1/seek': () => json(200, { offset_ms: 0, restarted: false }),
+      'DELETE /api/v1/playback/t1': () => noContent(),
+    });
+    const { unmount } = render_(f);
+    const slider = await screen.findByRole('slider', { name: 'Position' });
+    await waitFor(() => expect((slider as HTMLInputElement).disabled).toBe(false));
+    fireEvent.change(slider, { target: { value: '3000' } });
+    await waitFor(() => expect(location.pathname + location.search).toBe('/play/src%3Ac1?start=0&live=1'));
+    expect(f.calls.some((c) => c.url.endsWith('/seek'))).toBe(false);
+    act(() => unmount());
   });
 });
 
@@ -714,6 +841,80 @@ describe('Player, skip intro', () => {
     setup(ticket({ segments: [{ type: 'recap', start_ms: 30_000, end_ms: 60_000 }] }));
     await screen.findByRole('button', { name: 'Pause' });
     expect(screen.queryByRole('button', { name: /Skip/ })).toBeNull();
+  });
+});
+
+describe('Player, auto-skip', () => {
+  const segments = [{ type: 'intro' as const, start_ms: 0, end_ms: 60_000 }];
+  const hls = { method: 'remux' as const, url: '/api/v1/playback/t1/master.m3u8?exp=1&sig=s', segments };
+  const seeks = (f: ReturnType<typeof routedFetch>) => f.calls.filter((c) => c.url.endsWith('/seek')).map((c) => c.body);
+
+  it('skips an intro playback starts in, and Undo goes back to it for good', async () => {
+    const { f } = setup(ticket({ ...hls, auto_skip: ['intro'] }));
+    await waitFor(() => expect(FakeHls.instances).toHaveLength(1));
+    FakeHls.instances[0]!.emit(FakeHls.Events.MANIFEST_PARSED);
+    await waitFor(() => expect(seeks(f)).toEqual([{ position_ms: 60000 }]));
+    // Once the jump has landed (the video's time is there).
+    await screen.findByText('Skipped intro', undefined, { timeout: 3000 });
+    expect(screen.queryByRole('button', { name: 'Skip intro' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+    await waitFor(() => expect(seeks(f)).toEqual([{ position_ms: 60000 }, { position_ms: 0 }]));
+    expect(screen.queryByText('Skipped intro')).toBeNull();
+    // Back in the intro it plays, with the button, and isn't skipped again.
+    await screen.findByRole('button', { name: 'Skip intro' });
+    expect(seeks(f)).toHaveLength(2);
+  });
+
+  // On a conversion the skip fired 0.5 s in, when the playlist held
+  // ~8 s; the notice showed while the jump fell short at 0:08.
+  it('on a conversion, shows the notice only once the jump lands past the intro', async () => {
+    const { f, container } = setup(ticket({ ...hls, method: 'transcode', auto_skip: ['intro'] }));
+    const video = container.querySelector('video')!;
+    const playlist = { edge: 8 };
+    let time = 0;
+    Object.defineProperty(video, 'currentTime', { configurable: true, get: () => time, set: (s: number) => (time = Math.min(s, playlist.edge)) });
+    // A video that plays, as a browser's does.
+    let playing = false;
+    Object.defineProperty(video, 'paused', { configurable: true, get: () => !playing });
+    video.play = () => {
+      if (!playing) {
+        playing = true;
+        video.dispatchEvent(new Event('play'));
+      }
+      return Promise.resolve();
+    };
+    video.pause = () => {
+      if (playing) {
+        playing = false;
+        video.dispatchEvent(new Event('pause'));
+      }
+    };
+    await waitFor(() => expect(FakeHls.instances).toHaveLength(1));
+    const h = FakeHls.instances[0]!;
+    Object.assign(h, { currentLevel: 0, levels: [{ details: playlist }] });
+    void video.play();
+    h.emit(FakeHls.Events.MANIFEST_PARSED);
+    await waitFor(() => expect(seeks(f)).toEqual([{ position_ms: 60000 }]));
+    // Waiting for the run to write 1:00: no jump yet, no notice.
+    await new Promise((r) => setTimeout(r, 1000));
+    expect(time).toBe(0);
+    expect(screen.queryByText('Skipped intro')).toBeNull();
+    // The picture holds behind the spinner; the controls stay as playing.
+    expect(screen.getByTestId('loading-spinner')).toBeTruthy();
+    expect(screen.getByText('Seeking...')).toBeTruthy();
+    expect(video.paused).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Play' })).toBeNull();
+    playlist.edge = 64;
+    await screen.findByText('Skipped intro', undefined, { timeout: 3000 });
+    expect(time).toBe(60);
+    expect(video.paused).toBe(false);
+  });
+
+  it('leaves the intro to the button without auto_skip', async () => {
+    const { f } = setup(ticket(hls));
+    await screen.findByRole('button', { name: 'Skip intro' });
+    expect(seeks(f)).toEqual([]);
+    expect(screen.queryByText('Skipped intro')).toBeNull();
   });
 });
 
@@ -1063,6 +1264,24 @@ describe('Player, new player', () => {
     fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Captions (CC1)' }));
     act(() => engine.captions('<APPLAUSE> &amp; more'));
     expect((await screen.findByTestId('new-player-subtitle')).textContent).toBe('<APPLAUSE> &amp; more');
+  });
+
+  it("draws text subtitles in this browser's subtitle size and background", async () => {
+    localStorage.setItem('reeltinee.newPlayer', 'on');
+    localStorage.setItem('reeltinee.subtitleStyle', JSON.stringify({ size: 'xlarge', background: 'solid' }));
+    const { engine } = setupNew({ captions: true });
+    await waitFor(() => expect(engine.starts).toHaveLength(1));
+    act(() => engine.status('playing'));
+    await openMenu();
+    fireEvent.click(screen.getByRole('menuitem', { name: /Subtitles/ }));
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Captions (CC1)' }));
+    act(() => engine.captions('Hello'));
+    const sub = await screen.findByTestId('new-player-subtitle');
+    expect(sub.classList).toContain('subtitle');
+    expect(sub.getAttribute('data-sub-size')).toBe('xlarge');
+    expect(sub.getAttribute('data-sub-bg')).toBe('solid');
+    // The browser's own player's text tracks (::cue) follow it too.
+    expect(document.querySelector('video')!.getAttribute('data-sub-size')).toBe('xlarge');
   });
 
   it("isn't offered without WebGPU or when its files don't load", async () => {

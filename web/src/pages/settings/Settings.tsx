@@ -1,6 +1,6 @@
 // Settings, after templates/settings.html. Everyone has their own
 // preferences (Playback, Live TV & Home), this device's Appearance and
-// their account; admins also the server, sources, groups and users. Each is its own page, linked by a
+// their account, and About (Send Log); admins also the server, sources, groups and users. Each is its own page, linked by a
 // row of tabs (pills, which scroll sideways on a phone rather than clip).
 
 import { Fragment } from 'preact';
@@ -11,10 +11,12 @@ import { chip, PageTitle } from '../../components/ui';
 import { useGet } from '../../lib/hooks';
 import { Link } from '../../lib/router';
 import { useSession } from '../../lib/session';
+import { AboutSection } from './About';
 import { AccountSection } from './Account';
 import { AgentsSection } from './Agents';
 import { AppearanceSection } from './Appearance';
 import { mergeUsers } from './common';
+import { DownloadsSection } from './Downloads';
 import { DvrSection } from './Dvr';
 import { GroupsSection } from './Groups';
 import { LiveSection } from './Live';
@@ -23,7 +25,7 @@ import { ServerSection } from './Server';
 import { SourcesSection } from './Sources';
 import { UsersSection } from './Users';
 
-export type Tab = 'playback' | 'live' | 'appearance' | 'account' | 'server' | 'dvr' | 'sources' | 'groups' | 'users' | 'agents';
+export type Tab = 'playback' | 'live' | 'appearance' | 'account' | 'server' | 'dvr' | 'downloads' | 'sources' | 'groups' | 'users' | 'agents' | 'about';
 type AdminTab = 'sources' | 'groups' | 'users';
 
 export const TABS: { tab: Tab; href: string; label: string; admin: boolean }[] = [
@@ -31,8 +33,10 @@ export const TABS: { tab: Tab; href: string; label: string; admin: boolean }[] =
   { tab: 'live', href: '/settings/live', label: 'Live TV & Home', admin: false },
   { tab: 'appearance', href: '/settings/appearance', label: 'Appearance', admin: false },
   { tab: 'account', href: '/settings/account', label: 'Account', admin: false },
+  { tab: 'about', href: '/settings/about', label: 'About', admin: false },
   { tab: 'server', href: '/settings/server', label: 'Server', admin: true },
   { tab: 'dvr', href: '/settings/dvr', label: 'DVR', admin: true },
+  { tab: 'downloads', href: '/settings/downloads', label: 'Downloads', admin: true },
   { tab: 'sources', href: '/settings/sources', label: 'Sources', admin: true },
   { tab: 'groups', href: '/settings/groups', label: 'Groups', admin: true },
   { tab: 'users', href: '/settings/users', label: 'Users', admin: true },
@@ -90,7 +94,9 @@ export function Settings({ tab }: { tab: Tab }) {
       {shown === 'account' && <AccountSection />}
       {shown === 'server' && <ServerSection />}
       {shown === 'dvr' && <DvrSection />}
+      {shown === 'downloads' && <DownloadsSection />}
       {shown === 'agents' && <AgentsSection />}
+      {shown === 'about' && <AboutSection />}
       {(shown === 'sources' || shown === 'groups' || shown === 'users') && <AdminPages tab={shown} />}
     </div>
   );

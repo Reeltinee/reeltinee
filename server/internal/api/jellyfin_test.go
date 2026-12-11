@@ -94,6 +94,14 @@ func (f *fakeJF) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case p == "/Items/"+jfGelato:
 		writeJSON(map[string]any{"Id": jfGelato, "Name": "Heat 2", "Type": "Movie", "Overview": "Gelato's.",
 			"RunTimeTicks": int64(130 * 60 * 10_000_000)})
+	case p == "/Items/"+jfHeat:
+		writeJSON(map[string]any{"Id": jfHeat, "Name": "Heat", "Type": "Movie", "ProductionYear": 1995,
+			"RunTimeTicks": int64(100 * 10_000_000)})
+	case p == "/Items/"+jfEpisode:
+		writeJSON(map[string]any{"Id": jfEpisode, "Name": "Heat Wave", "Type": "Episode", "SeriesName": "Heat Show",
+			"ParentIndexNumber": 1, "IndexNumber": 2, "RunTimeTicks": int64(100 * 10_000_000)})
+	case p == "/Items/"+jfEpisode+"/PlaybackInfo":
+		writeJSON(map[string]any{"MediaSources": []map[string]any{{"Id": "ms-ep", "Protocol": "File", "Container": "mkv"}}})
 	case p == "/Items/"+jfHeat+"/PlaybackInfo":
 		writeJSON(map[string]any{"MediaSources": []map[string]any{{"Id": "ms-heat", "Protocol": "File", "Container": "mp4"}}})
 	case p == "/Items/"+jfGelato+"/PlaybackInfo", p == "/Items/"+jfRedirect+"/PlaybackInfo", p == "/Items/"+jfGone+"/PlaybackInfo":

@@ -59,6 +59,7 @@ export interface LimitsForm {
   max_height: number;
   max_height_applies_to: MaxHeightAppliesTo;
   prefer_streamed: boolean;
+  auto_skip_intros: boolean;
   passthrough: boolean;
   /** Comma-separated codes; blank for all. */
   subtitle_languages: string;
@@ -78,6 +79,7 @@ export function limitsForm(s: PlaybackSettings): LimitsForm {
     max_height_applies_to: s.max_height_applies_to,
     // A server that doesn't say: off, the default.
     prefer_streamed: s.prefer_streamed ?? false,
+    auto_skip_intros: s.auto_skip_intros ?? false,
     passthrough: s.passthrough ?? true,
     subtitle_languages: s.subtitle_languages.join(', '),
   };
@@ -126,6 +128,8 @@ export function limitsPatch(f: LimitsForm, state: PlaybackSettingsState, resets:
     patch.max_height_applies_to = f.max_height_applies_to;
   if (!resets.has('prefer_streamed') && f.prefer_streamed !== (state.settings.prefer_streamed ?? false))
     patch.prefer_streamed = f.prefer_streamed;
+  if (!resets.has('auto_skip_intros') && f.auto_skip_intros !== (state.settings.auto_skip_intros ?? false))
+    patch.auto_skip_intros = f.auto_skip_intros;
   if (!resets.has('passthrough') && f.passthrough !== (state.settings.passthrough ?? true)) patch.passthrough = f.passthrough;
   const langs = parseLanguages(f.subtitle_languages) ?? [];
   if (!resets.has('subtitle_languages') && !same(langs, state.settings.subtitle_languages)) patch.subtitle_languages = langs;
@@ -142,6 +146,7 @@ export const APPLIES_TO_WORDS: Record<MaxHeightAppliesTo, string> = {
 export function limitWords(k: LimitKey, s: PlaybackSettings): string {
   if (k === 'subtitle_languages') return s.subtitle_languages.length ? s.subtitle_languages.join(', ') : 'all';
   if (k === 'prefer_streamed') return s.prefer_streamed ? 'on' : 'off';
+  if (k === 'auto_skip_intros') return s.auto_skip_intros ? 'on' : 'off';
   if (k === 'passthrough') return s.passthrough === false ? 'off' : 'on';
   if (k === 'max_height_applies_to') return APPLIES_TO_WORDS[s.max_height_applies_to]?.toLowerCase() ?? s.max_height_applies_to;
   const n = s[k];

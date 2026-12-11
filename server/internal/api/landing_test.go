@@ -162,10 +162,11 @@ func newLandingEnv(t *testing.T) *landingEnv {
 	fakeMu.Lock()
 	fakeColls["landlib/acc-ann"] = []source.Collection{
 		{ID: "wirebox", Title: "Wire box", Items: []source.Item{{ID: "wire", Kind: source.KindSeries, Title: "The Wire"}}},
-		{ID: "heatset", Title: "Heat Collection", Image: "http://192.0.2.1/set.jpg", Items: []source.Item{
-			rated(film("heat", "Heat", 1995, "949"), 0, "http://192.0.2.1/heat.jpg"),
-			{ID: "heat2", Kind: source.KindMovie, Title: "Heat 2", Remote: true, Image: "http://192.0.2.1/heat2.jpg"},
-		}},
+		{ID: "heatset", Title: "Heat Collection", Image: "http://192.0.2.1/set.jpg", Backdrop: "http://192.0.2.1/setwide.jpg",
+			Overview: "Two films about a heist crew.", Items: []source.Item{
+				rated(film("heat", "Heat", 1995, "949"), 0, "http://192.0.2.1/heat.jpg"),
+				{ID: "heat2", Kind: source.KindMovie, Title: "Heat 2", Remote: true, Image: "http://192.0.2.1/heat2.jpg"},
+			}},
 	}
 	fakeMu.Unlock()
 	t.Cleanup(func() {
@@ -298,6 +299,10 @@ func TestCollectionDetail(t *testing.T) {
 	if d.Name != "Heat Collection" || d.Count != 2 || d.OwnedCount != 1 || len(d.Items) != 2 {
 		t.Fatalf("collection %+v", d)
 	}
+	// The hero band's artwork and description.
+	if e.imageOf(d.Backdrop) != "http://192.0.2.1/setwide.jpg" || d.Overview != "Two films about a heist crew." {
+		t.Errorf("hero %q %q", d.Backdrop, d.Overview)
+	}
 	// Heat as the index lists it, with its IPTV copy; Heat 2 as the
 	// source gives it.
 	if h := d.Items[0]; h.Title != "Heat" || h.Year != 1995 || len(h.AlsoIn) != 1 || h.AlsoIn[0].Source.ID != e.iptv {
@@ -315,6 +320,24 @@ func TestCollectionDetail(t *testing.T) {
 	}
 	// Bob has no account on the library.
 	expect(t, e.do("GET", "/api/v1/collections/"+source.Ref{Source: e.lib, Item: "heatset"}.String(), e.bob, nil), http.StatusNotFound, "not_found")
+}
+
+// A backdrop borrowed from a title goes when the title does (a kids
+// profile's cut); the collection's own stays.
+func TestKeepVisibleBackdrop(t *testing.T) {
+	items := []source.Item{{ID: "a"}, {ID: "b"}}
+	own := source.Collection{Backdrop: "own", Items: items[:1]}
+	if keepVisibleBackdrop(own).Backdrop != "own" {
+		t.Error("own backdrop dropped")
+	}
+	borrowed := source.Collection{Backdrop: "b.jpg", BackdropItem: "b", Items: items}
+	if keepVisibleBackdrop(borrowed).Backdrop != "b.jpg" {
+		t.Error("visible title's backdrop dropped")
+	}
+	borrowed.Items = items[:1]
+	if c := keepVisibleBackdrop(borrowed); c.Backdrop != "" || c.BackdropItem != "" {
+		t.Errorf("hidden title's backdrop kept: %+v", c)
+	}
 }
 
 func TestListDecadeAndUnwatched(t *testing.T) {

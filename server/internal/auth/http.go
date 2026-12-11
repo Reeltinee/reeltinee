@@ -33,6 +33,8 @@ func (s *Service) Register(api *httpapi.Server) {
 	api.Handle("POST /api/v1/auth/pair/approve", s.RequireUser(http.HandlerFunc(s.pairApprove)))
 	api.Handle("GET /api/v1/me", s.RequireUser(http.HandlerFunc(s.me)))
 	api.Handle("POST /api/v1/me/password", s.RequireUser(http.HandlerFunc(s.changePassword)))
+	api.Handle("PUT /api/v1/me/pin", s.RequireUser(http.HandlerFunc(s.setPIN)))
+	api.Handle("POST /api/v1/me/pin/verify", s.RequireUser(http.HandlerFunc(s.verifyPIN)))
 	api.Handle("GET /api/v1/me/devices", s.RequireUser(http.HandlerFunc(s.devices)))
 	api.Handle("DELETE /api/v1/me/devices/{id}", s.RequireUser(http.HandlerFunc(s.deleteDevice)))
 }
@@ -317,16 +319,18 @@ func (s *Service) login(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.log.Error("stored password hash unreadable", "user_id", userID, "err", err)
 	}
-	if !ok {
-		s.log.Info("sign-in failed", "addr", addr, "user_id", userID, "reason", "wrong password")
+	// A disabled account answers as a wrong password does, the attempt
+	// spent: a right guess at its password must not show it is right.
+	if !ok || disabled {
+		reason := "wrong password"
+		if ok {
+			reason = "account disabled"
+		}
+		s.log.Info("sign-in failed", "addr", addr, "user_id", userID, "reason", reason)
 		httpapi.Error(w, http.StatusUnauthorized, "invalid_credentials", "wrong username or password")
 		return
 	}
 	refund()
-	if disabled {
-		httpapi.Error(w, http.StatusForbidden, "account_disabled", "this account is disabled")
-		return
-	}
 	// A user linked to the OIDC provider is admitted on its word, password
 	// or not: refused once, only an OIDC sign-in lets them back in.
 	if !revoked.Valid {
@@ -413,7 +417,7 @@ type RefreshRequest struct {
 // empty, the cookie (then requiring the CSRF header). On failure it has
 // written the response.
 func (s *Service) refreshToken(w http.ResponseWriter, r *http.Request) (token string, viaCookie, ok bool) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<16))
+	body, err := io.ReadAll(httpapi.LimitBody(w, r, 1<<16))
 	if err != nil {
 		httpapi.Error(w, http.StatusRequestEntityTooLarge, "too_large", "request body too large")
 		return "", false, false
@@ -542,10 +546,21 @@ type Me struct {
 	// request; this is for apps to leave out what they can't do, such as
 	// the admin pages and scheduling a recording.
 	Kids bool `json:"kids,omitempty"`
+	// Library is "connected" when the person has an account on a
+	// per-person library source (a media server), "not_connected" when
+	// they don't and so see live TV only, absent when the server has no
+	// such source.
+	Library string `json:"library,omitempty"`
+	// NewMember says the person has watched nothing yet: apps offer the
+	// first run (favorite channels, subtitle language) only then.
+	NewMember bool `json:"new_member,omitempty"`
 	// HasPassword says whether the account has a password, which
 	// POST /me/password can change; false for one that only signs in
 	// through the sign-in provider or a paired device (GET /me only).
 	HasPassword *bool `json:"has_password,omitempty"`
+	// PINSet says whether the person has a PIN for switching to them on a
+	// shared TV (PUT /me/pin; GET /me only).
+	PINSet *bool `json:"pin_set,omitempty"`
 	// Session is the session this request was made in (GET /me only).
 	Session *MeSession `json:"session,omitempty"`
 }
@@ -586,11 +601,25 @@ func (s *Service) me(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kids := s.restricted != nil && s.restricted(r.Context(), u.ID, u.IsAdmin)
+	pin, err := s.pinHash(r, u.ID)
+	if err != nil {
+		s.authError(w, err)
+		return
+	}
+	pinSet := pin != ""
+	library := ""
+	if s.library != nil {
+		library = s.library(r.Context(), u.ID)
+	}
+	newMember := s.newMember != nil && s.newMember(r.Context(), u.ID)
 	httpapi.JSON(w, http.StatusOK, Me{
 		ID: u.ID, Username: u.Username, DisplayName: u.DisplayName, Email: u.Email, IsAdmin: u.IsAdmin && !sess.Paired(),
 		Groups:      groups,
 		Kids:        kids,
+		Library:     library,
+		NewMember:   newMember,
 		HasPassword: &hasPassword,
+		PINSet:      &pinSet,
 		Session:     &MeSession{ID: sess.ID, Method: sess.Method, SignedInAt: sess.LastAuthAt.UTC()},
 	})
 }

@@ -234,6 +234,11 @@ func (s *Service) Run(ctx context.Context) {
 		return
 	}
 	s.log.Info("ratings: fetching scores from MDBList", "budget_per_day", s.budget)
+	// Count today's requests from the table again: another server sharing
+	// the database may have fetched since this one last ran.
+	s.mu.Lock()
+	s.day = ""
+	s.mu.Unlock()
 	var queue []Key
 	var planned time.Time
 	for ctx.Err() == nil {

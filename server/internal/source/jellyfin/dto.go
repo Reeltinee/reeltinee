@@ -29,24 +29,41 @@ type itemDTO struct {
 	CommunityRating float64           `json:"CommunityRating"`
 	// CriticRating is the Rotten Tomatoes Tomatometer (0 to 100), which
 	// the server's OMDb metadata fetcher writes.
-	CriticRating            float64           `json:"CriticRating"`
-	Genres                  []string          `json:"Genres"`
+	CriticRating float64  `json:"CriticRating"`
+	Genres       []string `json:"Genres"`
+	// Tags is asked for only when listing collections (see
+	// source.StreamNowTag).
+	Tags                    []string          `json:"Tags"`
 	ImageTags               map[string]string `json:"ImageTags"`
 	BackdropImageTags       []string          `json:"BackdropImageTags"`
 	ParentBackdropItemID    string            `json:"ParentBackdropItemId"`
 	ParentBackdropImageTags []string          `json:"ParentBackdropImageTags"`
-	Overview                string            `json:"Overview"`
-	People                  []personDTO       `json:"People"`
-	RunTimeTicks            int64             `json:"RunTimeTicks"`
-	OriginalLanguage        string            `json:"OriginalLanguage"`
-	IndexNumber             *int              `json:"IndexNumber"`
-	ParentIndexNumber       *int              `json:"ParentIndexNumber"`
-	SeriesName              string            `json:"SeriesName"`
-	PremiereDate            string            `json:"PremiereDate"`
-	ParentID                string            `json:"ParentId"`
-	SeasonID                string            `json:"SeasonId"`
-	SeriesID                string            `json:"SeriesId"`
-	RemoteTrailers          []struct {
+	// ParentLogoItemID and ParentLogoImageTag are an episode's or
+	// season's series logo.
+	ParentLogoItemID   string `json:"ParentLogoItemId"`
+	ParentLogoImageTag string `json:"ParentLogoImageTag"`
+	// Studios are the series' networks or the film's studios.
+	Studios []struct {
+		Name string `json:"Name"`
+	} `json:"Studios"`
+	// ChildCount is a series' season count on a single item's answer.
+	ChildCount int `json:"ChildCount"`
+	// Status is a series' "Continuing" or "Ended"; EndDate is when it
+	// ended.
+	Status            string      `json:"Status"`
+	EndDate           string      `json:"EndDate"`
+	Overview          string      `json:"Overview"`
+	People            []personDTO `json:"People"`
+	RunTimeTicks      int64       `json:"RunTimeTicks"`
+	OriginalLanguage  string      `json:"OriginalLanguage"`
+	IndexNumber       *int        `json:"IndexNumber"`
+	ParentIndexNumber *int        `json:"ParentIndexNumber"`
+	SeriesName        string      `json:"SeriesName"`
+	PremiereDate      string      `json:"PremiereDate"`
+	ParentID          string      `json:"ParentId"`
+	SeasonID          string      `json:"SeasonId"`
+	SeriesID          string      `json:"SeriesId"`
+	RemoteTrailers    []struct {
 		URL string `json:"Url"`
 	} `json:"RemoteTrailers"`
 	// LocalTrailerCount is how many trailer files the server holds for
@@ -65,8 +82,14 @@ type itemDTO struct {
 }
 
 type personDTO struct {
+	ID   string `json:"Id"`
 	Name string `json:"Name"`
 	Type string `json:"Type"` // PersonKind: "Actor", "Director", ...
+	// Role is the character an actor plays; empty when unknown.
+	Role string `json:"Role"`
+	// PrimaryImageTag is the tag of the person's photo, if the server has
+	// one.
+	PrimaryImageTag string `json:"PrimaryImageTag"`
 }
 
 type userDataDTO struct {
@@ -225,9 +248,10 @@ func (st mediaStream) video() *source.VersionVideo {
 }
 
 // remote reports whether Jellyfin plays ms by fetching a URL elsewhere
-// rather than reading a file of its own.
+// rather than reading a file of its own (a STRM file's container is strm).
 func (ms mediaSource) remote() bool {
-	return ms.IsRemote || (ms.Protocol != "" && !strings.EqualFold(ms.Protocol, "File"))
+	return ms.IsRemote || (ms.Protocol != "" && !strings.EqualFold(ms.Protocol, "File")) ||
+		strings.EqualFold(ms.Container, "strm")
 }
 
 // listFields are the ItemFields a catalog needs beyond the defaults.
@@ -338,12 +362,27 @@ func (c *client) mapDetail(d itemDTO) source.Detail {
 		OriginalLanguage: originalLanguage(d.OriginalLanguage),
 	}
 	for _, p := range d.People {
+		var kind string
 		switch p.Type {
 		case "Director":
 			det.Directors = append(det.Directors, p.Name)
+			kind = "director"
 		case "Actor":
 			det.Cast = append(det.Cast, p.Name)
+			kind = "actor"
+		default:
+			continue
 		}
+		person := source.Person{Name: p.Name, Kind: kind}
+		if kind == "actor" {
+			person.Role = p.Role
+		}
+		// The photo is a nicety: a person without a valid ID or tag keeps
+		// none.
+		if id, ok := c.flavor.id(p.ID); ok {
+			person.Image = c.imageURL(id, "Primary", p.PrimaryImageTag, "maxHeight=300&quality=80")
+		}
+		det.People = append(det.People, person)
 	}
 	switch {
 	case len(d.BackdropImageTags) > 0:
@@ -352,6 +391,28 @@ func (c *client) mapDetail(d itemDTO) source.Detail {
 		// An episode or season shows its series' backdrop.
 		if id, ok := c.flavor.id(d.ParentBackdropItemID); ok {
 			det.Backdrop = c.imageURL(id, "Backdrop", d.ParentBackdropImageTags[0], "maxWidth=1920&quality=80")
+		}
+	}
+	switch {
+	case d.ImageTags["Logo"] != "":
+		det.Logo = c.imageURL(d.ID, "Logo", d.ImageTags["Logo"], "maxWidth=800&quality=90")
+	case d.ParentLogoItemID != "" && d.ParentLogoImageTag != "":
+		if id, ok := c.flavor.id(d.ParentLogoItemID); ok {
+			det.Logo = c.imageURL(id, "Logo", d.ParentLogoImageTag, "maxWidth=800&quality=90")
+		}
+	}
+	for _, st := range d.Studios {
+		if n := strings.TrimSpace(st.Name); n != "" {
+			det.Network = n
+			break
+		}
+	}
+	if d.Type == "Series" {
+		det.SeasonCount = max(d.ChildCount, 0)
+		if d.Status == "Ended" {
+			if t := parseTime(d.EndDate); !t.IsZero() {
+				det.EndYear = t.Year()
+			}
 		}
 	}
 	for _, t := range d.RemoteTrailers {

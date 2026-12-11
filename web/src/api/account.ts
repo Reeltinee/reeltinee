@@ -30,3 +30,12 @@ export async function getDevices(c: Client = api, signal?: AbortSignal): Promise
 export function removeDevice(id: string, c: Client = api): Promise<void> {
   return c.delete<void>('/me/devices/' + encodeURIComponent(id));
 }
+
+/**
+ * PUT /me/pin: sets the PIN a shared TV asks for before switching to this
+ * person, or turns it off (null). Signed in here (not on a paired TV), the
+ * current PIN isn't needed: this is where a forgotten one is reset.
+ */
+export function setPin(pin: string | null, c: Client = api): Promise<void> {
+  return c.put<void>('/me/pin', { pin });
+}

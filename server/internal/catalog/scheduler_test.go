@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -104,6 +105,61 @@ func TestSchedulerIntervals(t *testing.T) {
 	eventually(t, "per-user source re-indexed", func() bool { return j.Calls() >= 3 })
 	if n := x.Calls(); n != 1 {
 		t.Errorf("shared source listed %d times, want once (before the scheduler started)", n)
+	}
+	cancel()
+	<-done
+}
+
+func TestSchedulerReschedule(t *testing.T) {
+	x := xtream("x")
+	c, _ := setup(t, x)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// x was indexed just now, before this run of the server: with the
+	// six-hour default it isn't due again.
+	mustIndex(t, c, x)
+	var mu sync.Mutex
+	every := time.Duration(0)
+	sch := &Scheduler{
+		Catalog: c,
+		Targets: func(context.Context) ([]Target, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return []Target{{Source: x, Every: every}}, nil
+		},
+		SharedEvery: 6 * time.Hour,
+		Poll:        5 * time.Millisecond,
+		Jitter:      -1,
+	}
+	done := make(chan error)
+	go func() { done <- sch.Run(ctx) }()
+	time.Sleep(30 * time.Millisecond)
+	if n := x.Calls(); n != 1 {
+		t.Fatalf("listed %d times before any run was due, want once", n)
+	}
+
+	// An admin sets a 20 ms schedule: without Reschedule the source
+	// would wait out the six hours already planned.
+	mu.Lock()
+	every = 20 * time.Millisecond
+	mu.Unlock()
+	time.Sleep(30 * time.Millisecond)
+	if n := x.Calls(); n != 1 {
+		t.Fatalf("listed %d times before Reschedule, want once", n)
+	}
+	sch.Reschedule("x")
+	eventually(t, "runs on the new schedule", func() bool { return x.Calls() >= 3 })
+
+	// Back to the default: the next run is six hours after the last.
+	mu.Lock()
+	every = 0
+	mu.Unlock()
+	sch.Reschedule("x")
+	time.Sleep(30 * time.Millisecond)
+	n := x.Calls()
+	time.Sleep(60 * time.Millisecond)
+	if m := x.Calls(); m > n+1 {
+		t.Errorf("listed %d more times after the schedule went back to six hours", m-n)
 	}
 	cancel()
 	<-done

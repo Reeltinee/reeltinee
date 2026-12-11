@@ -103,6 +103,13 @@ In Traefik's static configuration, set
 ## Checking it
 
 - `curl -sI https://tv.example.com/healthz` answers 200.
+- Behind a load balancer or on Kubernetes, use `/readyz` for readiness. It
+  answers 503 from the moment Reeltinee starts shutting down, so no new
+  viewer is sent to it, and while its database doesn't answer. Keep
+  `/healthz` for liveness. Allow about a minute
+  for shutdown (`terminationGracePeriodSeconds: 75`): it writes everyone's
+  last position and stops FFmpeg. Open plays end at shutdown, and the
+  players start them again where they were once a server answers.
 - **Settings, Server** shows the address you set.
 - Play a live channel for ten minutes: if it stops at a round number of
   seconds, a proxy timeout is cutting it.

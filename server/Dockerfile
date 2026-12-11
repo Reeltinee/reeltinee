@@ -1,9 +1,9 @@
 # The Go server: a static binary, with the web app (web/) built and embedded,
 # on Reeltinee's FFmpeg image (ffmpeg/, built by .github/workflows/ffmpeg-image.yml), which brings
 # ffmpeg and ffprobe on PATH, the VAAPI/QSV drivers and FFmpeg's licenses
-# under /opt/ffmpeg/licenses. That image is amd64 only for now, so this one is
-# too. Built from the repository root, which holds both server/ and web/:
-#   docker buildx build --platform linux/amd64 -f server/Dockerfile .
+# under /opt/ffmpeg/licenses. Both are built for linux/amd64 and linux/arm64.
+# Built from the repository root, which holds both server/ and web/:
+#   docker buildx build --platform linux/amd64,linux/arm64 -f server/Dockerfile .
 # (server/Dockerfile.dockerignore keeps the context to those two, and the
 # license and acknowledgements). The
 # builders run natively and the Go one cross-compiles.
@@ -14,7 +14,7 @@
 # normal player only; WEBGPU_PLAYER=required (as the workflow passes) makes
 # its absence fail the build.
 ARG NODE_IMAGE=docker.io/library/node:26.13.0-trixie-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072
-ARG GO_IMAGE=docker.io/library/golang:1.27.3-trixie@sha256:af1bfc2614ebb1dbd31af514b78740fd678850e76498762b425ecee4c5c6ea80
+ARG GO_IMAGE=docker.io/library/golang:1.27.5-trixie@sha256:523e75d7317f946a01ec5c2be132f9b54a7440a23c82cc1c05410652921e8001
 # The FFmpeg image (ffmpeg/). The published one is ghcr.io/reeltinee/reeltinee-ffmpeg;
 # release builds pass the exact one by digest (--build-arg RUN_IMAGE=...@sha256:...).
 ARG RUN_IMAGE=ghcr.io/reeltinee/reeltinee-ffmpeg:latest

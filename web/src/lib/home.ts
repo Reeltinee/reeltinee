@@ -5,7 +5,8 @@
 // series, Your channels, and New films and New episodes. Times are epoch
 // milliseconds.
 //
-// This browser's recent channels are in localStorage. A newer server also
+// This browser's recent channels are in localStorage, under each person's
+// own key: the next person signing in here doesn't see them. A newer server also
 // sends its own lists in GET /home, after the four rows every server has:
 // recent_channels (the channels this person played, on any device, last
 // first) and on_now (favorites, then their usual channels, then everyone's,
@@ -21,22 +22,27 @@ export const LIVE_IN_ROW = 3;
 /** How many channels Your channels asks about at most. */
 export const YOUR_CHANNELS_MAX = 12;
 
-/** The channels played lately, newest first. */
-export function recentChannels(): string[] {
+/** Where user's recent channels are kept (the browser-wide key, from before they were each person's, without one). */
+const recentKey = (user?: string) => (user ? `${RECENT_KEY}.${user}` : RECENT_KEY);
+
+/** The channels user played lately in this browser, newest first. */
+export function recentChannels(user?: string): string[] {
   try {
-    const v: unknown = JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]');
+    const v: unknown = JSON.parse(localStorage.getItem(recentKey(user)) ?? '[]');
     return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x !== '').slice(0, RECENT_MAX) : [];
   } catch {
     return [];
   }
 }
 
-/** Notes that ref was played live: it goes to the front of the recent channels. */
-export function rememberChannel(ref: string): void {
+/** Notes that user played ref live: it goes to the front of their recent channels. */
+export function rememberChannel(ref: string, user?: string): void {
   if (!ref) return;
-  const next = [ref, ...recentChannels().filter((r) => r !== ref)].slice(0, RECENT_MAX);
+  const next = [ref, ...recentChannels(user).filter((r) => r !== ref)].slice(0, RECENT_MAX);
   try {
-    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+    // The browser-wide list could be anyone's: it goes once a person has their own.
+    if (user) localStorage.removeItem(RECENT_KEY);
+    localStorage.setItem(recentKey(user), JSON.stringify(next));
   } catch {
     // Private mode or full: Home makes do without.
   }
@@ -125,9 +131,34 @@ export function topRatedUnseen(home: Home | undefined): HomeItem[] {
   return (titleRow(home, 'top_rated') ?? []).filter((it) => !cont.has(it.ref));
 }
 
+/** Ready for you: what became ready for the person (a title they asked for, a recording, a new episode). */
+export function readyItems(home: Home | undefined): HomeItem[] {
+  return home?.rows.find((r) => r.id === 'ready_for_you')?.items.filter((it) => it.ready) ?? [];
+}
+
 /** Favorites: the films and series in the server's favorites row (its channels are under Your channels). */
 export function favoriteTitles(home: Home | undefined): HomeItem[] {
   return titleRow(home, 'favorites') ?? [];
+}
+
+/**
+ * Because you watched: the server's because_you_watched, because_you_watched_2
+ * and on rows, in its order, each with its own title. Rows without films or
+ * series are left out (the server already left out what was played).
+ */
+export function becauseRows(home: Home | undefined): { id: string; title: string; items: HomeItem[] }[] {
+  const out: { id: string; title: string; items: HomeItem[] }[] = [];
+  for (const r of home?.rows ?? []) {
+    if (r.id !== 'because_you_watched' && !r.id.startsWith('because_you_watched_')) continue;
+    const items = r.items.filter((it) => it.kind !== 'channel');
+    if (items.length) out.push({ id: r.id, title: r.title || 'Because you watched', items });
+  }
+  return out;
+}
+
+/** Today's pick: the first film or series in the server's todays_pick row, when it sends one. */
+export function todaysPick(home: Home | undefined): HomeItem | undefined {
+  return (titleRow(home, 'todays_pick') ?? [])[0];
 }
 
 /** The program p, if it is on at now. */

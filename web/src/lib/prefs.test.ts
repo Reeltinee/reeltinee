@@ -107,6 +107,30 @@ describe('preferences store', () => {
     expect(prefs().clock).toBe('24');
   });
 
+  it('sends a change only once the one before it has been answered', async () => {
+    let answerFirst: () => void = () => {};
+    const first = new Promise<void>((ok) => (answerFirst = ok));
+    const sent: unknown[] = [];
+    const f = routedFetch({
+      ['GET ' + PATH]: () => json(200, DEFAULTS),
+      ['PATCH ' + PATH]: async (c) => {
+        sent.push(c.body);
+        if (sent.length === 1) await first;
+        return json(200, { ...DEFAULTS, ...(c.body as Partial<Preferences>) });
+      },
+    });
+    await loadPrefs('u1', f.client);
+    const a = savePrefs({ clock: '24' }, f.client);
+    const b = savePrefs({ clock: '12' }, f.client);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sent).toEqual([{ clock: '24' }]);
+    answerFirst();
+    expect(await a).toBe(true);
+    expect(await b).toBe(true);
+    expect(sent).toEqual([{ clock: '24' }, { clock: '12' }]);
+    expect(prefs().clock).toBe('12');
+  });
+
   it('puts a refused change back, and says so', async () => {
     const f = routedFetch({
       ['GET ' + PATH]: () => json(200, { ...DEFAULTS, hidden_channels: ['a'] }),

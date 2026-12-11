@@ -251,14 +251,84 @@ func (s *Source) List(ctx context.Context, v source.Viewer, want []source.ItemKi
 		if err != nil {
 			return source.Catalog{}, err
 		}
+		var streamed map[string]bool
+		if kind == source.KindSeries {
+			if streamed, err = s.streamedSeries(ctx, v, view.ID); err != nil {
+				return source.Catalog{}, err
+			}
+		}
 		cat.Categories = append(cat.Categories, source.Category{ID: view.ID, Kind: kind, Name: view.Name})
 		for _, it := range items {
-			if kinds[it.Type] == kind && !s.stub(it) {
-				cat.Items = append(cat.Items, s.c.mapItem(it, view.ID))
+			if kinds[it.Type] != kind || s.stub(it) {
+				continue
 			}
+			m := s.c.mapItem(it, view.ID)
+			if streamed != nil && !m.Remote {
+				st, ok := streamed[it.ID]
+				if !ok {
+					// A streamed library's series with no episode yet
+					// has nothing to play.
+					continue
+				}
+				m.Remote = st
+			}
+			cat.Items = append(cat.Items, m)
 		}
 	}
 	return cat, nil
+}
+
+// streamedSeries tells, for a TV library whose episodes are streams the
+// server relays (STRM files, as the Discover catalog's are), which of its
+// series stream: a series' own path is its folder, so only its episodes
+// tell. It maps each series with an episode to whether all of them are
+// streams (remoteItem), so a series the household holds even one file of
+// is not one. Missing (virtual) episodes don't count.
+//
+// Listing every episode of every TV library would be costly, so one
+// episode is read first: a library whose first episode is a file is
+// taken for a library of files, and nil is returned, as it is for one
+// with no episode yet. A library mixing files and streams is read as its
+// first episode is.
+func (s *Source) streamedSeries(ctx context.Context, v source.Viewer, viewID string) (map[string]bool, error) {
+	q := url.Values{
+		"parentId":             {viewID},
+		"recursive":            {"true"},
+		"includeItemTypes":     {"Episode"},
+		"excludeLocationTypes": {"Virtual"},
+		"fields":               {"Path"},
+		"sortBy":               {"SortName"},
+		"enableUserData":       {"false"},
+		"enableImages":         {"false"},
+	}
+	var first queryResult
+	fq := url.Values{"limit": {"1"}}
+	for k, vs := range q {
+		fq[k] = vs
+	}
+	if err := s.c.call(ctx, http.MethodGet, epItems, v, "", fq, nil, &first); err != nil {
+		return nil, err
+	}
+	// Missing episodes are asked out, and skipped again here should the
+	// server not take the filter: one has no path, so it would read as a
+	// file.
+	virtual := func(d itemDTO) bool { return strings.EqualFold(d.LocationType, "Virtual") }
+	if len(first.Items) == 0 || first.Items[0].Type != "Episode" || virtual(first.Items[0]) || !remoteItem(first.Items[0]) {
+		return nil, nil
+	}
+	eps, err := s.c.items(ctx, epItems, v, "", q)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	for _, d := range eps {
+		if d.Type != "Episode" || d.SeriesID == "" || virtual(d) {
+			continue
+		}
+		st, seen := out[d.SeriesID]
+		out[d.SeriesID] = remoteItem(d) && (st || !seen)
+	}
+	return out, nil
 }
 
 // item reads one item as the viewer sees it, with their user data.
@@ -291,6 +361,13 @@ func (s *Source) Detail(ctx context.Context, v source.Viewer, itemID string) (so
 		var series itemDTO
 		if err := s.c.call(ctx, http.MethodGet, epItem, v, sid, nil, nil, &series); err == nil {
 			det.OriginalLanguage = originalLanguage(series.OriginalLanguage)
+		}
+	}
+	if d.Type == "Series" {
+		// ChildCount counts specials too; the season list says which are
+		// numbered. A nicety: without it the count stands.
+		if seasons, err := s.Seasons(ctx, v, itemID); err == nil {
+			det.SeasonCount = source.NumberedSeasons(seasons)
 		}
 	}
 	if d.LocalTrailerCount > 0 {
@@ -349,7 +426,7 @@ func (s *Source) Episodes(ctx context.Context, v source.Viewer, seriesID, season
 	if err != nil {
 		return nil, err
 	}
-	q := url.Values{"fields": {listFields + ",ParentId"}, "enableUserData": {"false"}}
+	q := url.Values{"fields": {libraryFields + ",ParentId"}, "enableUserData": {"false"}}
 	if seasonID != "" {
 		ssn, err := s.c.itemID(seasonID)
 		if err != nil {

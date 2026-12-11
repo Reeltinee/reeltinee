@@ -35,6 +35,9 @@ type Channel struct {
 	EPGID  string
 }
 
+// overrideBase numbers the EPG data of Overrides.
+const overrideBase = 1000
+
 // Programme is a guide entry of a channel's EPGID.
 type Programme struct {
 	EPGID       string
@@ -56,9 +59,12 @@ type Recording struct {
 
 // Rule is a series rule.
 type Rule struct {
-	TVGID, Title, Mode string
-	ChannelID          int
+	TVGID, Title, Mode, TitleMode string
+	ChannelID, EPGSourceID        int
 }
+
+// EPGSource is the EPG source every channel's EPG data is on.
+const EPGSource = 3
 
 // Server is the fake.
 type Server struct {
@@ -74,6 +80,10 @@ type Server struct {
 	// (apps/output/views.py), not its guide's tvg_id (EPGID). Renumbering
 	// a channel changes both.
 	Numbered bool
+	// Overrides maps a channel ID to the tvg_id of the EPG data a channel
+	// override points it at: its effective_epg_data_id (overrideBase plus
+	// the channel ID) differs from its epg_data_id.
+	Overrides map[int]string
 
 	mu       sync.Mutex
 	channels []Channel
@@ -85,6 +95,8 @@ type Server struct {
 	requests []string
 	// down answers every API request 503.
 	down bool
+	// evaluateDown answers series-rules/evaluate/ 503, leaving the rule.
+	evaluateDown bool
 	// refuse answers a new recording 400 with this text.
 	refuse string
 }
@@ -170,6 +182,14 @@ func (s *Server) Rules() []Rule {
 	return append([]Rule(nil), s.rules...)
 }
 
+// AddRule adds a rule as Dispatcharr's own UI, or an older Reeltinee,
+// would.
+func (s *Server) AddRule(x Rule) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rules = append(s.rules, x)
+}
+
 // Comskipped are the recordings comskip was asked for.
 func (s *Server) Comskipped() []int {
 	s.mu.Lock()
@@ -213,6 +233,14 @@ func (s *Server) SetDown(down bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.down = down
+}
+
+// FailEvaluate makes series-rules/evaluate/ answer 503, leaving the rules
+// it would evaluate, or work again.
+func (s *Server) FailEvaluate(fail bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.evaluateDown = fail
 }
 
 // Refuse makes the next recordings answer 400 with msg; "" stops it.
@@ -288,6 +316,40 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			out = append(out, map[string]any{"id": c.ID, "uuid": c.UUID, "name": c.Name, "channel_number": c.Number})
 		}
 		writeJSON(w, http.StatusOK, out)
+	case strings.HasPrefix(p, "channels/") && len(parts) == 2 && r.Method == http.MethodGet:
+		// A channel, with its EPG data's ID (the channel's own ID in this
+		// fake), as GET /api/channels/channels/{id}/.
+		id, _ := strconv.Atoi(parts[1])
+		for _, c := range s.channels {
+			if c.ID == id {
+				out := map[string]any{"id": c.ID, "uuid": c.UUID, "name": c.Name, "channel_number": c.Number, "epg_data_id": nil}
+				if c.EPGID != "" {
+					out["epg_data_id"] = c.ID
+					out["effective_epg_data_id"] = c.ID
+				}
+				if _, ok := s.Overrides[c.ID]; ok {
+					out["effective_epg_data_id"] = overrideBase + c.ID
+				}
+				writeJSON(w, http.StatusOK, out)
+				return
+			}
+		}
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "Not found."})
+	case strings.HasPrefix(r.URL.Path, "/api/epg/epgdata/") && r.Method == http.MethodGet:
+		// EPG data, its tvg_id the upstream guide's ID, whatever the
+		// Xtream output sends.
+		id, _ := strconv.Atoi(strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/epg/epgdata/"), "/"))
+		if tvg, ok := s.Overrides[id-overrideBase]; ok && id > overrideBase {
+			writeJSON(w, http.StatusOK, map[string]any{"id": id, "tvg_id": tvg, "epg_source": EPGSource})
+			return
+		}
+		for _, c := range s.channels {
+			if c.ID == id && c.EPGID != "" {
+				writeJSON(w, http.StatusOK, map[string]any{"id": c.ID, "tvg_id": c.EPGID, "name": c.Name, "epg_source": EPGSource})
+				return
+			}
+		}
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "Not found."})
 	case p == "recordings/" && r.Method == http.MethodGet:
 		out := []map[string]any{}
 		for _, id := range s.ids() {
@@ -312,6 +374,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case len(parts) == 3 && parts[2] == "file" && r.Method == http.MethodGet:
 			w.Header().Set("Content-Type", "video/x-matroska")
 			http.ServeContent(w, r, "rec.mkv", time.Unix(0, 0), bytes.NewReader(s.File))
+		case len(parts) == 3 && parts[2] == "stop" && r.Method == http.MethodPost:
+			// As Dispatcharr: a recording already over can't be stopped.
+			switch st, _ := rec.Props["status"].(string); st {
+			case "completed", "interrupted", "failed":
+				writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "Recording is already " + st})
+				return
+			}
+			rec.Props["status"] = "stopped"
+			writeJSON(w, http.StatusOK, map[string]any{"success": true, "status": "stopped"})
 		case len(parts) == 3 && parts[2] == "comskip" && r.Method == http.MethodPost:
 			s.comskip = append(s.comskip, id)
 			writeJSON(w, http.StatusOK, map[string]any{"success": true})
@@ -320,18 +391,40 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case p == "series-rules/" && r.Method == http.MethodPost:
 		var body struct {
-			TVGID     string `json:"tvg_id"`
-			Title     string `json:"title"`
-			Mode      string `json:"mode"`
-			ChannelID int    `json:"channel_id"`
+			TVGID       string `json:"tvg_id"`
+			Title       string `json:"title"`
+			TitleMode   string `json:"title_mode"`
+			Mode        string `json:"mode"`
+			ChannelID   int    `json:"channel_id"`
+			EPGSourceID int    `json:"epg_source_id"`
 		}
 		if json.NewDecoder(r.Body).Decode(&body) != nil || body.TVGID == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "tvg_id is required"})
 			return
 		}
-		s.rules = append(s.rules, Rule{TVGID: body.TVGID, Title: body.Title, Mode: body.Mode, ChannelID: body.ChannelID})
+		s.rules = append(s.rules, Rule{TVGID: body.TVGID, Title: body.Title, TitleMode: body.TitleMode, Mode: body.Mode,
+			ChannelID: body.ChannelID, EPGSourceID: body.EPGSourceID})
 		writeJSON(w, http.StatusOK, map[string]any{"success": true})
+	case p == "series-rules/" && r.Method == http.MethodGet:
+		// As Dispatcharr lists them: {"rules": [...]}, channel_id and
+		// epg_source_id only when set.
+		out := []map[string]any{}
+		for _, x := range s.rules {
+			m := map[string]any{"tvg_id": x.TVGID, "title": x.Title, "title_mode": x.TitleMode, "mode": x.Mode}
+			if x.ChannelID != 0 {
+				m["channel_id"] = x.ChannelID
+			}
+			if x.EPGSourceID != 0 {
+				m["epg_source_id"] = x.EPGSourceID
+			}
+			out = append(out, m)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"rules": out})
 	case p == "series-rules/evaluate/" && r.Method == http.MethodPost:
+		if s.evaluateDown {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"detail": "evaluation failed"})
+			return
+		}
 		s.evaluate()
 		writeJSON(w, http.StatusOK, map[string]any{"success": true})
 	case p == "series-rules/" && r.Method == http.MethodDelete:

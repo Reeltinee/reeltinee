@@ -109,11 +109,11 @@ func TestTrickplaySheets(t *testing.T) {
 
 	// No sign-in, another user's session, a bad or out-of-range index.
 	expect(t, f.do("GET", path+"0.jpg", "", nil), http.StatusUnauthorized, "")
-	expect(t, f.do("GET", path+"0.jpg", bob, nil), http.StatusNotFound, "")
+	expect(t, f.do("GET", path+"0.jpg", bob, nil), http.StatusGone, "ticket_gone")
 	for _, name := range []string{"3.jpg", "-1.jpg", "x.jpg", "1", "1.png"} {
 		expect(t, f.do("GET", path+name, ann, nil), http.StatusNotFound, "")
 	}
-	expect(t, f.do("GET", "/api/v1/playback/nope/trickplay/0.jpg", ann, nil), http.StatusNotFound, "")
+	expect(t, f.do("GET", "/api/v1/playback/nope/trickplay/0.jpg", ann, nil), http.StatusGone, "ticket_gone")
 
 	// An item without sheets, and a source that fails, play without.
 	for _, item := range []string{"broken", "plain"} {

@@ -110,6 +110,7 @@ type metaDTO struct {
 	Name        string     `json:"name"`
 	Poster      string     `json:"poster"`
 	Background  string     `json:"background"`
+	Logo        string     `json:"logo"`
 	ReleaseInfo flexString `json:"releaseInfo"`
 	Year        flexString `json:"year"`
 	// Released is when the film or series came out, an ISO timestamp
@@ -161,7 +162,7 @@ func (m metaDTO) item(kind source.ItemKind) (source.Item, bool) {
 		Kind:        kind,
 		Title:       firstNonEmpty(strings.TrimSpace(m.Name), m.ID),
 		Image:       m.Poster,
-		Genres:      slices.Concat(m.Genres, m.Genre),
+		Genres:      uniqueGenres(m.Genres, m.Genre),
 		ProviderIDs: providerIDs(m.ID, m.IMDbID, string(m.TMDbID)),
 	}
 	if kind == source.KindMovie {
@@ -204,7 +205,7 @@ var minutes = regexp.MustCompile(`^\s*([0-9]+)\s*(m|min|mins|minutes)?\s*$`)
 // detail is the full description of the film or series m is.
 func (m metaDTO) detail(kind source.ItemKind) source.Detail {
 	it, _ := m.item(kind)
-	d := source.Detail{Item: it, Overview: m.Description, Cast: m.Cast, Directors: m.Director, Backdrop: m.Background}
+	d := source.Detail{Item: it, Overview: m.Description, Cast: m.Cast, Directors: m.Director, Backdrop: m.Background, Logo: m.Logo}
 	if sm := minutes.FindStringSubmatch(string(m.Runtime)); sm != nil {
 		n, _ := strconv.Atoi(sm[1])
 		d.Runtime = time.Duration(n) * time.Minute
@@ -215,7 +216,47 @@ func (m metaDTO) detail(kind source.ItemKind) source.Detail {
 			break
 		}
 	}
+	if kind == source.KindSeries {
+		d.SeasonCount = source.NumberedSeasons(m.seasons())
+		d.EndYear = endYear(string(m.ReleaseInfo), it.Year)
+	}
 	return d
+}
+
+// yearSpan is a series' releaseInfo once it has ended: "2008–2013", with an
+// en dash (Cinemeta) or a hyphen (the TMDB addon), or any other dash. A running series is
+// "2018–" or a bare year, and has no end year.
+var yearSpan = regexp.MustCompile(`^[\s\x{a0}]*((?:19|20)[0-9]{2})[\s\x{a0}]*[-\x{2010}-\x{2015}\x{2212}][\s\x{a0}]*((?:19|20)[0-9]{2})[\s\x{a0}]*$`)
+
+// endYear is the year a series ended, from its releaseInfo, or 0. An end
+// before the start (start is the item's year, if known) is no end year.
+func endYear(releaseInfo string, start int) int {
+	sm := yearSpan.FindStringSubmatch(releaseInfo)
+	if sm == nil {
+		return 0
+	}
+	from, _ := strconv.Atoi(sm[1])
+	to, _ := strconv.Atoi(sm[2])
+	if to < from || (start > 0 && to < start) {
+		return 0
+	}
+	return to
+}
+
+// uniqueGenres joins a meta's genres and genre lists (addons send either,
+// AIOStreams often both, with the same names), keeping the first of each
+// name (source.SameGenre: case and "Sci-Fi" spellings aside).
+func uniqueGenres(lists ...[]string) []string {
+	var out []string
+	for _, l := range lists {
+		for _, g := range l {
+			g = strings.TrimSpace(g)
+			if g != "" && !slices.ContainsFunc(out, func(o string) bool { return source.SameGenre(o, g) }) {
+				out = append(out, g)
+			}
+		}
+	}
+	return out
 }
 
 // seasons are the seasons m's videos fall in, in order, the specials

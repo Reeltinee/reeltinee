@@ -3,13 +3,13 @@ package catalog
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
 
 	"github.com/reeltinee/reeltinee/internal/source"
 	"github.com/reeltinee/reeltinee/internal/store"
+	"github.com/reeltinee/reeltinee/internal/store/storetest"
 )
 
 // fakeSource is a source whose catalog tests set per view (by the viewer's
@@ -109,7 +109,7 @@ func jellyfin(id string) *fakeSource {
 func setup(t testing.TB, srcs ...*fakeSource) (*Catalog, *store.Store) {
 	t.Helper()
 	ctx := context.Background()
-	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "reeltinee.db"))
+	st, err := store.Open(ctx, storetest.Path(t))
 	if err != nil {
 		t.Fatal(err)
 	}

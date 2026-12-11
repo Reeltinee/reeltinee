@@ -75,7 +75,7 @@ func (s *Store) Put(ctx context.Context, userID string, ref source.Ref, p source
 			position_ms = excluded.position_ms,
 			duration_ms = excluded.duration_ms,
 			played      = excluded.played,
-			updated_at  = CASE WHEN ? THEN watch_state.updated_at ELSE excluded.updated_at END`,
+			updated_at  = CASE WHEN ? = 1 THEN watch_state.updated_at ELSE excluded.updated_at END`,
 		userID, ref.Source, ref.Item, positionMs, durationMs, played, s.now().Unix(), p.Idle)
 	return err
 }
@@ -234,9 +234,11 @@ func (s *Store) Watched(ctx context.Context, userID string, started bool, limit 
 	if started {
 		cond = `(played = 1 OR position_ms > 0)`
 	}
-	rows, err := s.st.R.QueryContext(ctx, `SELECT source_id, item_id FROM watch_state
-		WHERE (? = '' OR user_id = ?) AND `+cond+`
-		GROUP BY source_id, item_id ORDER BY MAX(updated_at) DESC, source_id, item_id LIMIT ?`, userID, userID, limit)
+	args := []any{limit}
+	if userID != "" {
+		args = []any{userID, limit}
+	}
+	rows, err := s.st.R.QueryContext(ctx, watchedQuery(userID != "", cond), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -250,4 +252,33 @@ func (s *Store) Watched(ctx context.Context, userID string, started bool, limit 
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// watchedQuery is Watched's SQL. One user's list is its own query rather
+// than an "empty or matching user" condition, so it reads only that user's rows through
+// watch_state_continue instead of scanning everyone's (each user has an item
+// at most once, so it needs no GROUP BY).
+func watchedQuery(oneUser bool, cond string) string {
+	if oneUser {
+		return `SELECT source_id, item_id FROM watch_state
+			WHERE user_id = ? AND ` + cond + `
+			ORDER BY updated_at DESC, source_id, item_id LIMIT ?`
+	}
+	return `SELECT source_id, item_id FROM watch_state WHERE ` + cond + `
+		GROUP BY source_id, item_id ORDER BY MAX(updated_at) DESC, source_id, item_id LIMIT ?`
+}
+
+// Updated is when ref's state was last written for userID; ok is false
+// when nothing is stored.
+func (s *Store) Updated(ctx context.Context, userID string, ref source.Ref) (at time.Time, ok bool, err error) {
+	var unix int64
+	err = s.st.R.QueryRowContext(ctx, `SELECT updated_at FROM watch_state WHERE user_id = ? AND source_id = ? AND item_id = ?`,
+		userID, ref.Source, ref.Item).Scan(&unix)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return time.Unix(unix, 0), true, nil
 }

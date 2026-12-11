@@ -2,6 +2,8 @@ package recorder
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +20,7 @@ import (
 	"github.com/reeltinee/reeltinee/internal/objstore/objstoretest"
 	"github.com/reeltinee/reeltinee/internal/source"
 	"github.com/reeltinee/reeltinee/internal/store"
+	"github.com/reeltinee/reeltinee/internal/store/storetest"
 )
 
 // channelTS makes a seconds-long MPEG-TS "channel" (H.264 with a
@@ -80,10 +84,10 @@ type env struct {
 	done chan struct{}
 }
 
-func newEnv(t *testing.T, url string, dir bool) *env {
+func newEnv(t *testing.T, url string, dir bool, opts ...func(*Options)) *env {
 	t.Helper()
 	ctx := context.Background()
-	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "db.sqlite"))
+	st, err := store.Open(ctx, storetest.Path(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +119,11 @@ func newEnv(t *testing.T, url string, dir bool) *env {
 		}
 		return url, func() {}, nil
 	}
-	r, err := New(Options{Store: st, Storage: storage, Prefix: "recordings/", FFmpeg: "ffmpeg", Open: open, SegmentSeconds: 2})
+	o := Options{Store: st, Storage: storage, Prefix: "recordings/", FFmpeg: "ffmpeg", Open: open, SegmentSeconds: 2}
+	for _, f := range opts {
+		f(&o)
+	}
+	r, err := New(o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,6 +276,77 @@ func TestRecordToBucket(t *testing.T) {
 	}
 }
 
+// TestFencedAfterTakeover: a recording whose server lost the lead without
+// noticing (another server took over) writes nothing more once the
+// lease's term has moved on: no segment, no state, no final playlist.
+func TestFencedAfterTakeover(t *testing.T) {
+	if !storetest.Postgres() {
+		t.Skip("needs " + storetest.Env)
+	}
+	ts := channelTS(t, 30)
+	srv, _ := paced(t, ts, 30, 0)
+	var c *store.Cluster
+	e := newEnv(t, srv.URL, false, func(o *Options) {
+		c = store.NewCluster(o.Store, slog.New(slog.DiscardHandler))
+		c.Heartbeat = 200 * time.Millisecond
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { c.Run(ctx); close(done) }()
+		t.Cleanup(func() { cancel(); <-done })
+		deadline := time.Now().Add(10 * time.Second)
+		for !c.Leading() {
+			if time.Now().After(deadline) {
+				t.Fatal("never led")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		o.Term = c.Term
+	})
+	got := schedule(t, e, 20*time.Second)
+	e.waitState(t, got.ID, func(s source.RecordingState) bool { return s == source.RecordingActive }, 5*time.Second)
+	segments := func() int {
+		var n int
+		if err := e.st.R.QueryRow(`SELECT COUNT(*) FROM native_segments WHERE recording_id = ?`, got.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for segments() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("no segment recorded")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	// Another server's takeover, as far as the database is concerned.
+	if _, err := e.st.W.Exec(`UPDATE cluster_lease SET generation = generation + 1, instance = 'other' WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(15 * time.Second)
+	for e.rec.running(got.ID) {
+		if time.Now().After(deadline) {
+			t.Fatal("still recording after another server took the lead")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	n := segments()
+	mirror := string(e.fake.Object("recordings/" + got.ID + "/index.m3u8"))
+	time.Sleep(3 * time.Second)
+	if segments() != n {
+		t.Error("segments listed after the takeover")
+	}
+	var state string
+	if err := e.st.R.QueryRow(`SELECT state FROM native_recordings WHERE id = ?`, got.ID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != string(source.RecordingActive) {
+		t.Errorf("state %q: the old leader settled a recording the new one runs", state)
+	}
+	if strings.Contains(mirror, "#EXT-X-ENDLIST") {
+		t.Error("the old leader ended the recording's playlist")
+	}
+}
+
 func TestStreamBreaksOff(t *testing.T) {
 	ts := channelTS(t, 15)
 	srv, opens := paced(t, ts, 15, 2500*time.Millisecond)
@@ -356,7 +435,7 @@ func TestMissedWhileDown(t *testing.T) {
 		VALUES ('n-old', 'iptv', 'ch1', ?, ?, 'scheduled', ?)`, now.Add(-time.Hour).Unix(), now.Add(-time.Minute).Unix(), now.Unix()); err != nil {
 		t.Fatal(err)
 	}
-	e.rec.startDue(context.Background())
+	e.rec.startDue(context.Background(), store.Term{})
 	list, _ := e.rec.For("iptv").Recordings(context.Background())
 	if len(list) != 1 || list[0].State != source.RecordingFailed {
 		t.Fatalf("%+v", list)
@@ -439,7 +518,7 @@ func TestDeletingIsNotRelaunched(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.rec.launch(context.Background(), x)
+	e.rec.launch(context.Background(), x, store.Term{})
 	e.rec.mu.Lock()
 	n := len(e.rec.runs)
 	delete(e.rec.deleting, got.ID)
@@ -452,7 +531,7 @@ func TestDeletingIsNotRelaunched(t *testing.T) {
 	if _, err := e.st.W.Exec(`UPDATE native_recordings SET state = 'failed', error = 'being deleted' WHERE id = ?`, got.ID); err != nil {
 		t.Fatal(err)
 	}
-	e.rec.startDue(context.Background())
+	e.rec.startDue(context.Background(), store.Term{})
 	e.rec.mu.Lock()
 	n = len(e.rec.runs)
 	e.rec.mu.Unlock()
@@ -463,3 +542,341 @@ func TestDeletingIsNotRelaunched(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestDeletedOnAnotherServer: a server sharing the database that deletes a
+// recording this one runs marks its row and leaves it; this one stops it,
+// deletes its objects, then the row.
+func TestDeletedOnAnotherServer(t *testing.T) {
+	ts := channelTS(t, 15)
+	srv, _ := paced(t, ts, 15, 0)
+	e := newEnv(t, srv.URL, true, shared) // servers share the database
+	got := schedule(t, e, 30*time.Second)
+	e.waitState(t, got.ID, func(s source.RecordingState) bool { return s == source.RecordingActive }, 5*time.Second)
+	folder := filepath.Join(e.dir, "recordings", got.ID)
+	waitFile(t, filepath.Join(folder, "r1-000000.ts"))
+	// The other server, as DeleteRecording does there for a recording it
+	// doesn't run.
+	if _, err := e.st.W.Exec(`UPDATE native_recordings SET state = 'failed', error = 'being deleted' WHERE id = ?`, got.ID); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := e.rec.For("iptv").Recordings(context.Background()); len(list) != 0 {
+		t.Fatalf("a recording being deleted is still listed: %+v", list)
+	}
+	e.rec.Poke()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var n int
+		e.st.R.QueryRow(`SELECT count(*) FROM native_recordings WHERE id = ?`, got.ID).Scan(&n)
+		if n == 0 && !e.rec.running(got.ID) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the recording deleted elsewhere still runs or keeps its row")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if _, err := os.Stat(folder); !os.IsNotExist(err) {
+		t.Errorf("its objects were left: %v", err)
+	}
+}
+
+// TestSourceRemovedKeepsFiles: with one server, removing a source (which
+// takes its recording rows with it) leaves a running recording's files, as
+// it always has.
+func TestSourceRemovedKeepsFiles(t *testing.T) {
+	ts := channelTS(t, 15)
+	srv, _ := paced(t, ts, 15, 0)
+	e := newEnv(t, srv.URL, true)
+	got := schedule(t, e, 30*time.Second)
+	e.waitState(t, got.ID, func(s source.RecordingState) bool { return s == source.RecordingActive }, 5*time.Second)
+	folder := filepath.Join(e.dir, "recordings", got.ID)
+	waitFile(t, filepath.Join(folder, "r1-000000.ts"))
+	if _, err := e.st.W.Exec(`DELETE FROM native_recordings WHERE id = ?`, got.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.rec.Poke()
+	time.Sleep(2 * time.Second)
+	if _, err := os.Stat(filepath.Join(folder, "r1-000000.ts")); err != nil {
+		t.Fatalf("files went with the row: %v", err)
+	}
+}
+
+func waitFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s never written", path)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// TestStopKeeps: stopping a recording in progress ends it at once, keeps
+// its segments and a finished playlist, and settles it "stopped"; a
+// recording that isn't in progress can't be stopped.
+func TestStopKeeps(t *testing.T) {
+	ts := channelTS(t, 15)
+	srv, _ := paced(t, ts, 15, 0)
+	e := newEnv(t, srv.URL, true)
+	got := schedule(t, e, 30*time.Second)
+	e.waitState(t, got.ID, func(s source.RecordingState) bool { return s == source.RecordingActive }, 5*time.Second)
+	folder := filepath.Join(e.dir, "recordings", got.ID)
+	waitFile(t, filepath.Join(folder, "r1-000000.ts"))
+	if err := e.rec.For("iptv").StopRecording(context.Background(), got.ID); err != nil {
+		t.Fatal(err)
+	}
+	if e.rec.running(got.ID) {
+		t.Fatal("still running after stop")
+	}
+	list, _ := e.rec.For("iptv").Recordings(context.Background())
+	if len(list) != 1 || list[0].State != source.RecordingStopped || list[0].Bytes == 0 {
+		t.Fatalf("after stop %+v", list)
+	}
+	pl, err := os.ReadFile(filepath.Join(folder, playlistName))
+	if err != nil || !strings.Contains(string(pl), "#EXT-X-ENDLIST") {
+		t.Fatalf("playlist not finished: %v\n%s", err, pl)
+	}
+	if err := e.rec.For("iptv").StopRecording(context.Background(), got.ID); !errors.Is(err, source.ErrNotRecording) {
+		t.Fatalf("stopping it again: %v", err)
+	}
+	// Nothing starts it again.
+	e.rec.Poke()
+	time.Sleep(time.Second)
+	if e.rec.running(got.ID) {
+		t.Fatal("a stopped recording was started again")
+	}
+}
+
+// TestStopKeepsPartialSegment: stopping lets FFmpeg finish the segment it
+// is writing, so a recording stopped before its first full segment keeps
+// what it has instead of failing with nothing.
+func TestStopKeepsPartialSegment(t *testing.T) {
+	ts := channelTS(t, 15)
+	srv, _ := paced(t, ts, 15, 0)
+	e := newEnv(t, srv.URL, true, func(o *Options) { o.SegmentSeconds = 8 })
+	got := schedule(t, e, 30*time.Second)
+	e.waitState(t, got.ID, func(s source.RecordingState) bool { return s == source.RecordingActive }, 5*time.Second)
+	folder := filepath.Join(e.dir, "recordings", got.ID)
+	waitFile(t, filepath.Join(folder, "r1-000000.ts"))
+	time.Sleep(time.Second)
+	if err := e.rec.For("iptv").StopRecording(context.Background(), got.ID); err != nil {
+		t.Fatal(err)
+	}
+	x := e.waitState(t, got.ID, source.RecordingState.Ended, 20*time.Second)
+	if x.State != source.RecordingStopped || x.Bytes == 0 {
+		t.Fatalf("stopped before a full segment: %+v", x)
+	}
+	segs, err := os.ReadDir(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, f := range segs {
+		found = found || strings.HasSuffix(f.Name(), ".ts")
+	}
+	if !found {
+		t.Fatalf("no segment flushed: %v", segs)
+	}
+	pl, err := os.ReadFile(filepath.Join(folder, playlistName))
+	if err != nil || !strings.Contains(string(pl), "#EXT-X-ENDLIST") {
+		t.Fatalf("playlist not finished: %v\n%s", err, pl)
+	}
+}
+
+// TestStopHonorsContext: waiting for a run to drain gives up when the
+// request's context ends; the stop stays requested.
+func TestStopHonorsContext(t *testing.T) {
+	e := newEnv(t, "http://127.0.0.1:1", true)
+	done := make(chan struct{})
+	canceled := make(chan struct{})
+	rec := &recording{id: "n-x", cancel: sync.OnceFunc(func() { close(canceled) }), done: done}
+	e.rec.mu.Lock()
+	e.rec.runs["n-x"] = rec
+	e.rec.mu.Unlock()
+	t.Cleanup(func() {
+		e.rec.mu.Lock()
+		delete(e.rec.runs, "n-x")
+		e.rec.mu.Unlock()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := e.rec.stopWithin(ctx, "n-x", source.RecordingStopped, false)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("stopWithin: %v", err)
+	}
+	if waited := time.Since(start); waited > 2*time.Second {
+		t.Errorf("stopWithin waited %v", waited)
+	}
+	select {
+	case <-canceled:
+	default:
+		t.Error("the run was not asked to stop")
+	}
+	if !e.rec.stopping("n-x") {
+		t.Error("the stop was not kept")
+	}
+	// Once it has drained, the wait ends clean.
+	close(done)
+	if err := e.rec.stopWithin(context.Background(), "n-x", source.RecordingStopped, false); err != nil {
+		t.Fatalf("stopWithin after drain: %v", err)
+	}
+}
+
+// TestDropDeletedDoesNotWait: another server's delete asks a draining
+// recording to stop and finishes it in the background, so the recorder
+// starts other due recordings meanwhile.
+func TestDropDeletedDoesNotWait(t *testing.T) {
+	e := newEnv(t, "http://127.0.0.1:1", true, shared)
+	e.shutdown() // the delete is finished here by hand, not by Run
+	got := laterRow(t, e)
+	if _, err := e.st.W.Exec(`UPDATE native_recordings SET state = 'failed', error = 'being deleted' WHERE id = ?`,
+		got.ID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	e.rec.mu.Lock()
+	e.rec.runs[got.ID] = &recording{id: got.ID, cancel: func() {}, done: done, endState: source.RecordingStopped}
+	e.rec.mu.Unlock()
+	folder := filepath.Join(e.dir, "recordings", got.ID)
+	if err := os.MkdirAll(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	part := filepath.Join(folder, "r1-000000.ts")
+	if err := os.WriteFile(part, []byte("segment"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	e.rec.dropDeleted(context.Background(), store.Term{})
+	if waited := time.Since(start); waited > time.Second {
+		t.Fatalf("dropDeleted waited %v for the run", waited)
+	}
+	if _, err := os.Stat(part); err != nil {
+		t.Fatalf("its objects went before it stopped writing: %v", err)
+	}
+	// The run has now stopped; the next look finishes the delete.
+	close(done)
+	e.rec.mu.Lock()
+	delete(e.rec.runs, got.ID)
+	e.rec.mu.Unlock()
+	e.rec.dropDeleted(context.Background(), store.Term{})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var n int
+		if err := e.st.R.QueryRow(`SELECT count(*) FROM native_recordings WHERE id = ?`, got.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the deleted recording's row was left")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := os.Stat(folder); !os.IsNotExist(err) {
+		t.Fatalf("its objects were left: %v", err)
+	}
+}
+
+// TestStoppedOnAnotherServer: a stop asked of a server that doesn't run
+// the recording marks its row, and the server that runs it stops it.
+func TestStoppedOnAnotherServer(t *testing.T) {
+	ts := channelTS(t, 15)
+	srv, _ := paced(t, ts, 15, 0)
+	e := newEnv(t, srv.URL, true, shared) // servers share the database
+	got := schedule(t, e, 30*time.Second)
+	e.waitState(t, got.ID, func(s source.RecordingState) bool { return s == source.RecordingActive }, 5*time.Second)
+	waitFile(t, filepath.Join(e.dir, "recordings", got.ID, "r1-000000.ts"))
+	// The other server, as StopRecording does there.
+	if _, err := e.st.W.Exec(`UPDATE native_recordings SET error = ? WHERE id = ?`, stopRequested, got.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.rec.Poke()
+	x := e.waitState(t, got.ID, func(s source.RecordingState) bool { return s.Ended() }, 30*time.Second)
+	if x.State != source.RecordingStopped || x.Bytes == 0 {
+		t.Fatalf("stopped elsewhere: %+v", x)
+	}
+}
+
+// laterRow is a recording scheduled an hour out, which the loop leaves alone.
+func laterRow(t *testing.T, e *env) source.Recording {
+	t.Helper()
+	at := time.Now().Add(time.Hour)
+	got, err := e.rec.For("iptv").Schedule(context.Background(), source.RecordRequest{ChannelID: "ch1", Start: at,
+		Stop: at.Add(time.Hour), Programme: source.Programme{EPGID: "ch1.epg", Title: "News", Start: at}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// A recording settled while a delete is under way (a stop draining on
+// another server) stays marked for the delete.
+func TestFinishLeavesADelete(t *testing.T) {
+	e := newEnv(t, "http://127.0.0.1:1", true)
+	got := laterRow(t, e)
+	if _, err := e.st.W.Exec(`UPDATE native_recordings SET state = 'failed', error = 'being deleted' WHERE id = ?`, got.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.rec.finish(context.Background(), store.Term{}, got.ID, source.RecordingStopped, "")
+	var state, why string
+	if err := e.st.R.QueryRow(`SELECT state, error FROM native_recordings WHERE id = ?`, got.ID).Scan(&state, &why); err != nil {
+		t.Fatal(err)
+	}
+	if state != "failed" || why != "being deleted" {
+		t.Fatalf("settled over a delete: %s %q", state, why)
+	}
+}
+
+// A stop settled with nothing running it ends the stored playlist too.
+func TestFinishStoppedEndsThePlaylist(t *testing.T) {
+	e := newEnv(t, "http://127.0.0.1:1", true)
+	got := laterRow(t, e)
+	if _, err := e.st.W.Exec(`UPDATE native_recordings SET state = 'recording', bytes = 3 WHERE id = ?`, got.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.W.Exec(`INSERT INTO native_segments (recording_id, seq, name, duration_ms, bytes, discontinuity)
+		VALUES (?, 0, 'r1-000000.ts', 6000, 3, 0)`, got.ID); err != nil {
+		t.Fatal(err)
+	}
+	x, err := e.rec.get(context.Background(), "iptv", got.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.rec.finishStopped(context.Background(), store.Term{}, x)
+	body, err := os.ReadFile(filepath.Join(e.dir, "recordings", got.ID, playlistName))
+	if err != nil || !strings.Contains(string(body), "#EXT-X-ENDLIST") {
+		t.Fatalf("playlist %q %v", body, err)
+	}
+	e.waitState(t, got.ID, func(s source.RecordingState) bool { return s == source.RecordingStopped }, time.Second)
+}
+
+// A launch loses to a delete marked on another server after the loop read
+// the row: nothing records it and the mark stays for the delete.
+func TestLaunchLosesToADelete(t *testing.T) {
+	e := newEnv(t, "http://127.0.0.1:1", true)
+	got := laterRow(t, e)
+	x, err := e.rec.get(context.Background(), "iptv", got.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.W.Exec(`UPDATE native_recordings SET state = 'failed', error = 'being deleted' WHERE id = ?`, got.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.rec.launch(context.Background(), x, store.Term{})
+	if e.rec.running(got.ID) {
+		t.Fatal("launched a deleted recording")
+	}
+	var state string
+	if err := e.st.R.QueryRow(`SELECT state FROM native_recordings WHERE id = ?`, got.ID).Scan(&state); err != nil || state != "failed" {
+		t.Fatalf("state %q %v", state, err)
+	}
+}
+
+// shared has the recorder share its database with other servers.
+func shared(o *Options) { o.Changed = func() {} }

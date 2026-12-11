@@ -8,24 +8,50 @@ package api
 // a later release has a place to appear in.
 
 const (
+	homeRowReadyForYou      = "ready_for_you"
 	homeRowContinueWatching = "continue_watching"
 	homeRowUnfinishedSeries = "unfinished_series"
 	homeRowYourChannels     = "your_channels"
+	homeRowSportsNow        = "sports_now"
 	homeRowFavorites        = "favorites"
 	homeRowTopRated         = "top_rated"
 	homeRowNewFilms         = "new_films"
 	homeRowNewEpisodes      = "new_episodes"
+	// homeRowBecause is where Home shows the "Because you watched" rows
+	// (because_you_watched, because_you_watched_2, ...; see recommend.go).
+	// Last by default, below the other shelves (owner, 2026-12-08).
+	homeRowBecause = "because_you_watched"
+	// homeRowTodaysPick is where the web app's Home shows Today's pick, a
+	// wide card at the bottom by default (owner, 2026-12-08).
+	homeRowTodaysPick = "todays_pick"
+	// The Apple TV and iPhone apps' channel and trending rows, after
+	// Continue watching by default (owner, 2026-12-10): the channels
+	// watched last, the favorite channels as logo tiles, and the sources'
+	// trending films and series (Home's trending shelves). Apps that
+	// don't draw them leave them out.
+	homeRowRecentChannels   = "recent_channels"
+	homeRowFavoriteChannels = "favorite_channels"
+	homeRowTrendingMovies   = "trending_movies"
+	homeRowTrendingShows    = "trending_shows"
 )
 
 // defaultHomeRowIDs is the canonical set, in Home's default order.
 var defaultHomeRowIDs = []string{
 	homeRowContinueWatching,
+	homeRowRecentChannels,
+	homeRowFavoriteChannels,
+	homeRowTrendingMovies,
+	homeRowTrendingShows,
+	homeRowReadyForYou,
 	homeRowUnfinishedSeries,
 	homeRowYourChannels,
+	homeRowSportsNow,
 	homeRowFavorites,
 	homeRowTopRated,
 	homeRowNewFilms,
 	homeRowNewEpisodes,
+	homeRowBecause,
+	homeRowTodaysPick,
 }
 
 // HomeRowPref is one of a person's Home rows: its stable id and whether they
@@ -103,6 +129,12 @@ func resolveHomeRows(saved []HomeRowPref) []HomeRowPref {
 		seen[id] = true
 	}
 	return out
+}
+
+// homeRowHidden is whether rows (a resolved list) hide row id.
+func homeRowHidden(rows []HomeRowPref, id string) bool {
+	i := homeRowIndex(rows, id)
+	return i >= 0 && rows[i].Hidden
 }
 
 // homeRowIndex is row id's place in rows.

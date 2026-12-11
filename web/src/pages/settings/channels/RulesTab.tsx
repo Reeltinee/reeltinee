@@ -98,6 +98,7 @@ export function RulesTab({ sources }: { sources: Source[] }) {
       <NamesEditor sources={sources} />
       <SourceGroups
         sources={sources}
+        rules={rules}
         onRule={() => void reloadRules()}
         onErr={setErr}
       />
@@ -890,7 +891,40 @@ export function NamesEditor({ sources }: { sources: Source[] }) {
 
 // The groups each source sends
 
-function SourceGroups({ sources, onRule, onErr }: { sources: Source[]; onRule: () => void; onErr: (e: unknown) => void }) {
+// decidedBy names what decides a source group's shown count: the rule
+// (by its place in the list), the source's default, review, channel edits,
+// or several of these.
+export function decidedBy(by: string, rules: ChannelRule[]): string {
+  if (by.startsWith('rule:')) {
+    const i = rules.findIndex((r) => r.id === by.slice(5));
+    return i < 0 ? 'A deleted rule' : `Rule ${i + 1}`;
+  }
+  switch (by) {
+    case 'source':
+    case 'default':
+      return 'Source default';
+    case 'review':
+      return 'Held for review';
+    case 'edit':
+      return 'Channel edits';
+    case 'mixed':
+      return 'Several';
+    default:
+      return by;
+  }
+}
+
+export function SourceGroups({
+  sources,
+  rules,
+  onRule,
+  onErr,
+}: {
+  sources: Source[];
+  rules: ChannelRule[];
+  onRule: () => void;
+  onErr: (e: unknown) => void;
+}) {
   const [src, setSrc] = useState('');
   const [q, setQ] = useState('');
   const [shown, setShown] = useState('');
@@ -951,6 +985,7 @@ function SourceGroups({ sources, onRule, onErr }: { sources: Source[]; onRule: (
               <th class="py-2 pr-3">Source</th>
               <th class="py-2 pr-3">Channels</th>
               <th class="py-2 pr-3">Shown</th>
+              <th class="py-2 pr-3">Decided by</th>
               <th class="py-2" />
             </tr>
           </thead>
@@ -961,6 +996,7 @@ function SourceGroups({ sources, onRule, onErr }: { sources: Source[]; onRule: (
                 <td class="py-2 pr-3 text-gray-300">{name(g.source)}</td>
                 <td class="py-2 pr-3 tabular-nums">{formatCount(g.channels)}</td>
                 <td class="py-2 pr-3 tabular-nums">{g.shown === 0 ? 'None' : g.shown === g.channels ? 'All' : formatCount(g.shown)}</td>
+                <td class="py-2 pr-3 text-gray-300">{decidedBy(g.decided_by, rules)}</td>
                 <td class="py-2 text-right">
                   <button type="button" class={BTN_SMALL} onClick={() => void rule(g, g.shown === 0)}>
                     {g.shown === 0 ? 'Show with a rule' : 'Hide with a rule'}

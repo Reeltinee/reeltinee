@@ -1,17 +1,18 @@
 // Recordings (/recordings): the DVR's recordings the caller sees. Under
 // way and scheduled first (soonest first), then the finished ones, newest
 // first, each with Play (when there is something to play), Delete when the
-// caller may (theirs, or any for an admin) and how long until the server's
+// caller may (theirs, or any for an admin), Stop for one under way (it keeps
+// what was recorded, on servers that can) and how long until the server's
 // retention deletes it; then the series rules, with Stop. Recording is done
 // from the guide (and the player's now/next).
 
 import { pageTitle } from '../brand/theme';
 import { useEffect, useState } from 'preact/hooks';
 import { api, type Client, errorMessage } from '../api/client';
-import { deleteRecording, deleteSeries, listRecordings, listSeries } from '../api/dvr';
+import { deleteRecording, deleteSeries, listRecordings, listSeries, stopRecording } from '../api/dvr';
 import type { Recording, RecordingSeries } from '../api/types';
 import { ChoiceDialog } from '../components/ChoiceDialog';
-import { useDVR } from '../components/Record';
+import { forgetDVRLists, useDVR } from '../components/Record';
 import { Artwork, Badge, BTN_SMALL, ErrorBox, LINK, LiveTVTabs, NAV, PageTitle, PANEL, playHref } from '../components/ui';
 import { expiresLabel, scheduledBy, sharedDVRConfirmation, stateLabel } from '../lib/dvr';
 import { bytes, day } from '../lib/format';
@@ -21,6 +22,10 @@ import { Link } from '../lib/router';
 
 /** How often the lists are asked for again while the page is open (a recording's state moves on its own). */
 const REFRESH_MS = 60_000;
+
+// How soon a recording asked to stop is looked at again while it still
+// answers "recording".
+const STOP_RECHECK_MS = 3000;
 
 // Why a series rule records nothing new now (RecordingSeries.problem).
 const SERIES_PROBLEMS: Record<NonNullable<RecordingSeries['problem']>, string> = {
@@ -35,6 +40,9 @@ export function Recordings({ client = api }: { client?: Client }) {
   const [confirm, setConfirm] = useState<{ title: string; action: string; run: () => void }>();
   const [error, setError] = useState('');
   const [tick, setTick] = useState(0);
+  // Recordings asked to stop that still answer "recording": another server
+  // stops them within moments.
+  const [stopping, setStopping] = useState<ReadonlySet<string>>(new Set());
   const [now] = useClock(REFRESH_MS);
 
   useEffect(() => {
@@ -51,7 +59,10 @@ export function Recordings({ client = api }: { client?: Client }) {
         setError('');
       })
       .catch((e: unknown) => {
-        if (!ac.signal.aborted) setError(errorMessage(e));
+        if (ac.signal.aborted) return;
+        setError(errorMessage(e));
+        // A stop waiting on the list looks again.
+        setRecs((list) => (list ? [...list] : list));
       });
     return () => ac.abort();
   }, [client, tick, now]);
@@ -59,15 +70,36 @@ export function Recordings({ client = api }: { client?: Client }) {
   const remove = async (r: Recording) => {
     try {
       await deleteRecording(r.id, client);
+      forgetDVRLists(client);
       setRecs((list) => list?.filter((x) => x.id !== r.id) ?? null);
       setTick((t) => t + 1);
     } catch (e) {
       setError(errorMessage(e));
     }
   };
+  useEffect(() => {
+    if (!recs || stopping.size === 0) return;
+    const left = new Set([...stopping].filter((id) => recs.some((x) => x.id === id && x.state === 'recording')));
+    if (left.size !== stopping.size) setStopping(left);
+    if (left.size === 0) return;
+    const t = setTimeout(() => setTick((n) => n + 1), STOP_RECHECK_MS);
+    return () => clearTimeout(t);
+  }, [recs, stopping]);
+  const stopKeep = async (r: Recording) => {
+    setStopping((s) => new Set(s).add(r.id));
+    try {
+      const got = await stopRecording(r.id, client);
+      setRecs((list) => list?.map((x) => (x.id === r.id ? got : x)) ?? null);
+      setTick((t) => t + 1);
+    } catch (e) {
+      setStopping((s) => new Set([...s].filter((id) => id !== r.id)));
+      setError(errorMessage(e));
+    }
+  };
   const stop = async (s: RecordingSeries) => {
     try {
       await deleteSeries(s.id, client);
+      forgetDVRLists(client);
       setSeries((list) => list.filter((x) => x.id !== s.id));
       setTick((t) => t + 1);
     } catch (e) {
@@ -75,8 +107,21 @@ export function Recordings({ client = api }: { client?: Client }) {
     }
   };
 
+  // Stopping keeps what was recorded, so it asks only when it is someone else's.
+  const askStopKeep = (r: Recording) => {
+    if (r.mine) void stopKeep(r);
+    else
+      setConfirm({
+        title: `${r.owner?.username ?? 'Another member'} scheduled this. Stop recording it now? What was recorded is kept.`,
+        action: 'Stop recording',
+        run: () => void stopKeep(r),
+      });
+  };
+
+  // With a server that can stop and keep, Delete on a recording under way
+  // deletes what was recorded too, so it asks like a finished one.
   const askRemove = (r: Recording) => {
-    const upcoming = r.state === 'scheduled' || r.state === 'recording';
+    const upcoming = r.state === 'scheduled' || (r.state === 'recording' && !dvr?.stop);
     const action = upcoming ? 'Cancel' : 'Delete';
     const title = sharedDVRConfirmation(r, action);
     if (title) setConfirm({ title, action: upcoming ? 'Cancel recording' : 'Delete recording', run: () => void remove(r) });
@@ -139,7 +184,7 @@ export function Recordings({ client = api }: { client?: Client }) {
           </h2>
           <ul class="space-y-2">
             {ahead.map((r) => (
-              <RecordingRow key={r.id} r={r} now={now} onDelete={askRemove} />
+              <RecordingRow key={r.id} r={r} now={now} canStop={!!dvr?.stop} stopping={stopping.has(r.id)} onStop={askStopKeep} onDelete={askRemove} />
             ))}
           </ul>
         </section>
@@ -153,7 +198,7 @@ export function Recordings({ client = api }: { client?: Client }) {
           {done.length ? (
             <ul class="space-y-2">
               {done.map((r) => (
-                <RecordingRow key={r.id} r={r} now={now} onDelete={askRemove} />
+                <RecordingRow key={r.id} r={r} now={now} canStop={!!dvr?.stop} stopping={stopping.has(r.id)} onStop={askStopKeep} onDelete={askRemove} />
               ))}
             </ul>
           ) : (
@@ -204,7 +249,22 @@ export function Recordings({ client = api }: { client?: Client }) {
   );
 }
 
-function RecordingRow({ r, now, onDelete }: { r: Recording; now: number; onDelete: (r: Recording) => void }) {
+function RecordingRow({
+  r,
+  now,
+  canStop,
+  stopping = false,
+  onStop,
+  onDelete,
+}: {
+  r: Recording;
+  now: number;
+  canStop: boolean;
+  stopping?: boolean;
+  onStop: (r: Recording) => void;
+  onDelete: (r: Recording) => void;
+}) {
+  const stopKeeps = canStop && r.state === 'recording';
   const upcoming = r.state === 'scheduled' || r.state === 'recording';
   const expires = expiresLabel(r.expires_at, now);
   const line = [
@@ -251,9 +311,14 @@ function RecordingRow({ r, now, onDelete }: { r: Recording; now: number; onDelet
             Play
           </Link>
         )}
+        {r.can_delete && stopKeeps && (
+          <button type="button" class={BTN_SMALL} disabled={stopping} onClick={() => onStop(r)}>
+            {stopping ? 'Stopping…' : 'Stop'}
+          </button>
+        )}
         {r.can_delete && (
           <button type="button" class={BTN_SMALL} onClick={() => onDelete(r)}>
-            {r.state === 'recording' ? 'Stop' : r.state === 'scheduled' ? 'Cancel' : 'Delete'}
+            {r.state === 'recording' ? (stopKeeps ? 'Delete' : 'Stop') : r.state === 'scheduled' ? 'Cancel' : 'Delete'}
           </button>
         )}
       </div>

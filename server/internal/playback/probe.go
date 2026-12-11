@@ -25,18 +25,31 @@ import (
 const (
 	probeSize            = "5000000"
 	probeAnalyzeDuration = "5000000"
-	// A channel arrives no faster than it plays, so its probe waits out
-	// whatever it analyzes, before every first tune: two seconds of a
-	// broadcast name its streams.
-	liveAnalyzeDuration = "2000000"
+	// A channel arrives no faster than it plays, and FFmpeg never ends an
+	// MPEG-TS probe early (the stream may add streams later), so its probe
+	// waits out whatever it analyzes before every first tune. The relay
+	// hands a channel on from a picture that carries its parameter sets
+	// (api's tsJoin), so half a second of it names its streams: the
+	// picture's size, the frame rate, every audio track's format.
+	liveAnalyzeDuration = "500000"
+	// liveAnalyzeLonger is a channel's second probe, when the first left
+	// the picture's size or an audio track's format unknown: a stream the
+	// relay couldn't find such a picture in, or one that isn't MPEG-TS.
+	liveAnalyzeLonger = "2000000"
 )
 
 // captionScanPackets is how many packets (of every stream) a probe
 // decodes to find closed captions in the video: ffprobe reports
 // closed_captions only once its own decoder has met them, and plain
 // -show_streams decodes nothing. About two seconds of a broadcast, read
-// mostly from what the stream probe already buffered.
-const captionScanPackets = 120
+// mostly from what the stream probe already buffered. A channel's probe
+// decodes liveCaptionScanPackets, about half a second: a broadcast that
+// carries captions puts them in every picture (blank ones too), and its
+// first pictures are those the probe read.
+const (
+	captionScanPackets     = 120
+	liveCaptionScanPackets = 30
+)
 
 // FFprobe 8.0 and later print closed_captions only with -analyze_frames
 // (which decodes the -read_intervals packets itself); -count_frames
@@ -84,16 +97,42 @@ func (p *Prober) Probe(ctx context.Context, s source.Stream, redact ...string) (
 	defer release()
 	r := NewRedactor(s, redact...)
 	began := time.Now()
-	m, err := p.run(ctx, s, r, s.Container == "hls")
+	hls := s.Container == "hls"
+	m, err := p.run(ctx, s, r, hls, false)
 	if err != nil && !errors.Is(err, ErrNoVideo) && s.Container != "hls" && looksLikeHLS(s.URL) {
-		m, err = p.run(ctx, s, r, true)
+		hls = true
+		m, err = p.run(ctx, s, r, hls, false)
+	}
+	longer := false
+	if err == nil && s.Live && !m.complete() {
+		longer = true
+		p.logger().Info("probe: the picture or sound unknown, probing the channel longer",
+			"after", time.Since(began).Round(time.Millisecond).String())
+		if m2, err2 := p.run(ctx, s, r, hls, true); err2 == nil {
+			m = m2
+		}
 	}
 	if err == nil {
 		// queued is the wait for a run slot, before ffprobe ran
 		p.logger().Info("probed", "live", s.Live, "took", time.Since(began).Round(time.Millisecond).String(),
-			"queued", began.Sub(asked).Round(time.Millisecond).String())
+			"queued", began.Sub(asked).Round(time.Millisecond).String(), "longer", longer)
 	}
 	return m, err
+}
+
+// complete reports whether a probe found what a channel's start needs:
+// the picture's size, and the format of the sound it plays by default
+// (an audio track the channel lists but never sends mustn't make every
+// probe of it the longer one).
+func (m MediaInfo) complete() bool {
+	if m.Video == nil || m.Video.Width <= 0 || m.Video.Height <= 0 {
+		return false
+	}
+	if i := m.DefaultAudio(); i >= 0 {
+		a, _ := m.AudioByIndex(i)
+		return a.Channels > 0 && a.SampleRate > 0
+	}
+	return true
 }
 
 // acquire waits for a run slot, if MaxRuns limits them.
@@ -110,10 +149,10 @@ func (p *Prober) acquire(ctx context.Context) (func(), error) {
 	}
 }
 
-func (p *Prober) run(ctx context.Context, s source.Stream, r *Redactor, hls bool) (MediaInfo, error) {
+func (p *Prober) run(ctx context.Context, s source.Stream, r *Redactor, hls, longer bool) (MediaInfo, error) {
 	for {
 		analyze := scanCaptions(s) && !p.noAnalyzeFrames.Load()
-		m, stderr, err := p.runOnce(ctx, s, r, hls, analyze)
+		m, stderr, err := p.runOnce(ctx, s, r, hls, analyze, longer)
 		if err != nil && analyze && ctx.Err() == nil && rejectsAnalyzeFrames(stderr) {
 			p.logger().Info("ffprobe has no -analyze_frames; scanning for captions with -count_frames")
 			p.noAnalyzeFrames.Store(true)
@@ -134,7 +173,7 @@ func rejectsAnalyzeFrames(stderr string) bool {
 
 // runOnce runs ffprobe once and returns, as well as what it found, the
 // tail of its stderr.
-func (p *Prober) runOnce(ctx context.Context, s source.Stream, r *Redactor, hls, analyze bool) (MediaInfo, string, error) {
+func (p *Prober) runOnce(ctx context.Context, s source.Stream, r *Redactor, hls, analyze, longer bool) (MediaInfo, string, error) {
 	timeout := p.Timeout
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -142,9 +181,12 @@ func (p *Prober) runOnce(ctx context.Context, s source.Stream, r *Redactor, hls,
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	analyzeFor := probeAnalyzeDuration
-	if s.Live {
-		analyzeFor = liveAnalyzeDuration
+	analyzeFor, scanPackets := probeAnalyzeDuration, captionScanPackets
+	switch {
+	case s.Live && longer:
+		analyzeFor = liveAnalyzeLonger
+	case s.Live:
+		analyzeFor, scanPackets = liveAnalyzeDuration, liveCaptionScanPackets
 	}
 	args := []string{
 		"-v", "error",
@@ -158,7 +200,7 @@ func (p *Prober) runOnce(ctx context.Context, s source.Stream, r *Redactor, hls,
 		if analyze {
 			scan = "-" + analyzeFramesOpt
 		}
-		args = append(args, scan, "-read_intervals", "%+#"+strconv.Itoa(captionScanPackets))
+		args = append(args, scan, "-read_intervals", "%+#"+strconv.Itoa(scanPackets))
 	}
 	args = append(args, inputArgs(s, hls)...)
 	path := orDefault(p.FFprobe, "ffprobe")
@@ -260,7 +302,8 @@ func looksLikeHLS(u string) bool {
 }
 
 // inputArgs are the options before and including -i for reading s:
-// the user agent, other headers, and the HLS demuxer when hls is set.
+// the user agent, other headers, the HLS demuxer when hls is set, and no
+// seeking for a source.Stream.Sequential.
 // Header values never go in a log (Redactor.Args blanks -headers).
 func inputArgs(s source.Stream, hls bool) []string {
 	var args []string
@@ -290,6 +333,11 @@ func inputArgs(s source.Stream, hls bool) []string {
 		// Providers serve segments with odd extensions; FFmpeg 6.1+ refuses
 		// them unless told not to be picky.
 		args = append(args, "-f", "hls", "-extension_picky", "0")
+	} else if s.Sequential && reconnectArgs(s.URL) != nil {
+		// An http(s) URL: one request from the start, no Range, which
+		// the read the relay holds for the next reader answers (api's
+		// heldRead).
+		args = append(args, "-seekable", "0")
 	}
 	return append(args, "-i", s.URL)
 }

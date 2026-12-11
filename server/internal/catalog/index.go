@@ -176,6 +176,11 @@ func (c *Catalog) refresh(ctx context.Context, src source.Source, v View) (items
 
 	c.write.Lock()
 	defer c.write.Unlock()
+	if m, ok := src.(source.ItemMover); ok && len(s.chans) > 0 {
+		if err := c.moveItems(ctx, src, m); err != nil {
+			return 0, 0, err
+		}
+	}
 	if changed, err = c.write1(ctx, &s); err != nil {
 		return 0, 0, err
 	}
@@ -554,7 +559,7 @@ func (c *Catalog) regroup(ctx context.Context, sc Scope, rows []*row, old map[st
 			ms = append(ms, r.member())
 			touched = true
 		} else {
-			r.dedupKey = string(r.kind) + ":item:" + r.key.SourceID + "\x00" + r.key.ViewKey + "\x00" + r.key.ItemID
+			r.dedupKey = string(r.kind) + ":item:" + r.key.SourceID + keySep + r.key.ViewKey + keySep + r.key.ItemID
 		}
 	}
 	for _, o := range old {
@@ -646,6 +651,9 @@ func upsertView(ctx context.Context, tx *sql.Tx, s *slice, done bool) error {
 // part way. Both must be set outside a transaction; the write pool is one
 // connection, so they stick.
 func (c *Catalog) tuneWriter(ctx context.Context) error {
+	if c.st.Postgres {
+		return nil
+	}
 	_, err := c.st.W.ExecContext(ctx, `PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536`)
 	return err
 }
@@ -706,7 +714,7 @@ func applyRows(ctx context.Context, tx *sql.Tx, s *slice, old map[string]stored)
 		ins = append(ins, r)
 	}
 	if len(del) > 0 {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_items WHERE id IN (SELECT value FROM json_each(?))`,
+		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_items WHERE id IN (SELECT CAST(value AS BIGINT) FROM json_each(?))`,
 			mustJSON(del)); err != nil {
 			return 0, err
 		}
@@ -778,8 +786,8 @@ func applyGroups(ctx context.Context, tx *sql.Tx, rs []regrouped) (int, error) {
 	for i, r := range rs {
 		vals[i] = []any{r.id, r.key, b2i(r.dup)}
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE catalog_items SET dedup_key = j.value ->> 1, dup = j.value ->> 2
-		FROM json_each(?) j WHERE catalog_items.id = j.value ->> 0`, mustJSON(vals))
+	_, err := tx.ExecContext(ctx, `UPDATE catalog_items SET dedup_key = j.value ->> 1, dup = CAST(j.value ->> 2 AS BIGINT)
+		FROM json_each(?) j WHERE catalog_items.id = CAST(j.value ->> 0 AS BIGINT)`, mustJSON(vals))
 	return len(rs), err
 }
 
@@ -848,15 +856,16 @@ func Redact(s string) string {
 }
 
 // RedactPath replaces the segments of an escaped URL path that look like
-// credentials with with: the two after Xtream's get, live, movie and series
-// (/live/USER/PASS/1.ts), and long opaque tokens (a segment, less any
+// credentials with with: the two after Xtream's get, live, movie, series and
+// timeshift (/live/USER/PASS/1.ts, /timeshift/USER/PASS/120/<start>/1.ts),
+// and long opaque tokens (a segment, less any
 // extension, of 20 or more of A-Z a-z 0-9 _ -).
 func RedactPath(p, with string) string {
 	segs := strings.Split(p, "/")
 	changed := false
 	for i := 0; i < len(segs); i++ {
 		switch strings.ToLower(segs[i]) {
-		case "get", "live", "movie", "series":
+		case "get", "live", "movie", "series", "timeshift":
 			// USER and PASS, then at least a trailing slash or a file.
 			if i+3 < len(segs) && segs[i+1] != "" && segs[i+2] != "" {
 				segs[i+1], segs[i+2] = with, with

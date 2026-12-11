@@ -1,7 +1,7 @@
 import { cleanup, render, screen, waitFor } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Client } from '../api/client';
-import { clearCache, useCursorList, useGet } from './hooks';
+import { clearCache, clientMemo, useCursorList, useGet } from './hooks';
 
 afterEach(cleanup);
 
@@ -89,6 +89,19 @@ function List({ client }: { client: Client }) {
   return <p>{l.loading ? 'loading' : l.items.map((i) => i.ref).join(',') + (l.done ? ' done' : '')}</p>;
 }
 
+describe('clientMemo', () => {
+  it("is one person's: clearCache drops it, and a map held across sign-out isn't the next person's", () => {
+    const client = {} as Client;
+    const held = clientMemo<string>(client, 'm');
+    held.set('a', '1');
+    expect(clientMemo<string>(client, 'm').get('a')).toBe('1');
+    expect(clientMemo<string>(client, 'other').size).toBe(0);
+    clearCache(client);
+    held.set('b', '2');
+    expect(clientMemo<string>(client, 'm').size).toBe(0);
+  });
+});
+
 describe('useCursorList', () => {
   it('shows the same pages again without asking', async () => {
     const client = fakeClient(() => Promise.resolve({ items: [{ ref: 'a' }, { ref: 'b' }] }));
@@ -98,5 +111,19 @@ describe('useCursorList', () => {
     render(<List client={client} />);
     expect(screen.getByText('a,b done')).toBeTruthy();
     expect(client.get).toHaveBeenCalledTimes(1);
+  });
+
+  it("doesn't keep a page that arrives after sign-out for the next viewer", async () => {
+    let answer: (p: unknown) => void = () => {};
+    const client = fakeClient(() => new Promise((r) => (answer = r)));
+    const first = render(<List client={client} />);
+    first.unmount();
+    clearCache(client);
+    answer({ items: [{ ref: 'theirs' }] });
+    await Promise.resolve();
+    (client.get as ReturnType<typeof vi.fn>).mockImplementation(() => Promise.resolve({ items: [{ ref: 'mine' }] }));
+    render(<List client={client} />);
+    await screen.findByText('mine done');
+    expect(client.get).toHaveBeenCalledTimes(2);
   });
 });

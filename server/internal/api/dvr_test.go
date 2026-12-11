@@ -4,8 +4,10 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -31,7 +33,7 @@ type dvrFixture struct {
 	game              time.Time
 }
 
-func newDVRFixture(t *testing.T) *dvrFixture {
+func newDVRFixture(t *testing.T, opts ...func(*dispatcharrtest.Server)) *dvrFixture {
 	t.Helper()
 	x := &dvrFixture{fixture: newFixture(t, 0), now: time.Now().Truncate(time.Minute)}
 	x.earlier, x.onNow = x.now.Add(-2*time.Hour), x.now.Add(-30*time.Minute)
@@ -47,6 +49,9 @@ func newDVRFixture(t *testing.T) *dvrFixture {
 		{EPGID: "sports.us", Start: x.game, Stop: x.game.Add(time.Hour), Title: "Game"},
 	})
 	t.Cleanup(x.d.Close)
+	for _, o := range opts {
+		o(x.d)
+	}
 	x.rootID, x.root = x.user("root", true)
 	x.annID, x.ann = x.user("ann", false)
 	_, x.bob = x.user("bob", false)
@@ -388,6 +393,43 @@ func TestDVRSync(t *testing.T) {
 	expect(t, w, http.StatusConflict, "recorder_refused")
 }
 
+// Now and next marks what is recording on that channel, and only there.
+func TestDVRNowMarks(t *testing.T) {
+	x := newDVRFixture(t)
+	evening := x.record(x.ann, x.news, x.evening, nil).Recording
+	x.record(x.ann, x.sports, x.game, nil)
+	now := func(ch source.Ref) NowNext {
+		w := x.do("GET", "/api/v1/channels/"+ch.String()+"/now", x.ann, nil)
+		expect(t, w, http.StatusOK, "")
+		return decode[NowNext](t, w)
+	}
+	n := now(x.news)
+	if !n.Recordable || n.Next == nil || n.Next.Recording == nil || n.Next.Recording.ID != evening.ID {
+		t.Fatalf("news: %+v", n.Next)
+	}
+	if n.Now != nil && n.Now.Recording != nil {
+		t.Fatalf("news now marked: %+v", n.Now.Recording)
+	}
+}
+
+// A stale list syncs first; ?stored=1 answers from what is stored, so a
+// player's look for a recording under way never waits on the recorder.
+func TestDVRListStoredSkipsSync(t *testing.T) {
+	x := newDVRFixture(t)
+	a := x.record(x.ann, x.news, x.evening, nil).Recording
+	x.sync()
+	x.d.SetStatus(1, "completed", 10)
+	x.svc.dvr.mu.Lock()
+	x.svc.dvr.last = time.Time{}
+	x.svc.dvr.mu.Unlock()
+	if l := x.list(x.ann, "all&stored=1"); len(l) != 1 || l[0].ID != a.ID || l[0].State != "scheduled" {
+		t.Fatalf("stored: %+v", l)
+	}
+	if l := x.list(x.ann, "all"); len(l) != 1 || l[0].State != "completed" {
+		t.Fatalf("synced: %+v", l)
+	}
+}
+
 // Another user's private recordings and series rules aren't named to a
 // user who doesn't see them: not by an overlap warning, a conflict, or a
 // duplicate series request.
@@ -422,5 +464,58 @@ func TestDVRPrivateNotDisclosed(t *testing.T) {
 	if len(res.Warnings) != 1 || len(res.Warnings[0].Recordings) != 0 ||
 		strings.Contains(res.Warnings[0].Message, "Evening") || !strings.Contains(res.Warnings[0].Message, "1 private recording") {
 		t.Errorf("bob's warning %+v", res.Warnings)
+	}
+}
+
+// Stopping a recording in progress keeps what was recorded: only its owner
+// or an admin may, only while it records, and it then plays as "stopped".
+func TestDVRStopKeeps(t *testing.T) {
+	x := newDVRFixture(t)
+	if info := decode[DVRInfo](t, x.do("GET", "/api/v1/dvr", x.ann, nil)); !info.Stop {
+		t.Fatalf("dvr doesn't offer stop: %+v", info)
+	}
+	r := x.record(x.ann, x.news, x.evening, nil).Recording
+	// Not started yet.
+	expect(t, x.do("POST", "/api/v1/recordings/"+r.ID+"/stop", x.ann, nil), http.StatusConflict, "not_recording")
+	up := x.d.Recordings()[0].ID
+	x.d.SetStatus(up, "recording", 4096)
+	x.sync()
+	expect(t, x.do("POST", "/api/v1/recordings/"+r.ID+"/stop", x.bob, nil), http.StatusForbidden, "")
+	w := x.do("POST", "/api/v1/recordings/"+r.ID+"/stop", x.ann, nil)
+	expect(t, w, http.StatusOK, "")
+	if got := decode[Recording](t, w); got.State != "stopped" || got.Item == "" {
+		t.Fatalf("after stop %+v", got)
+	}
+	if ups := x.d.Recordings(); len(ups) != 1 || ups[0].Props["status"] != "stopped" {
+		t.Fatalf("dispatcharr after stop %+v", ups)
+	}
+	if !slices.Contains(x.d.Requests(), fmt.Sprintf("POST /api/channels/recordings/%d/stop/", up)) {
+		t.Fatalf("no stop sent: %v", x.d.Requests())
+	}
+	if list := x.list(x.ann, "finished"); len(list) != 1 || list[0].ID != r.ID {
+		t.Fatalf("finished %+v", list)
+	}
+	// Over now.
+	expect(t, x.do("POST", "/api/v1/recordings/"+r.ID+"/stop", x.root, nil), http.StatusConflict, "not_recording")
+}
+
+// A series rule sent to Dispatcharr's DVR carries the tvg_id of the EPG data
+// its channel is mapped to, which Dispatcharr can resolve, not the guide ID
+// its Xtream output sends (the channel's number); removing it removes that.
+func TestDVRSeriesNumbered(t *testing.T) {
+	x := newDVRFixture(t, func(d *dispatcharrtest.Server) { d.Numbered = true })
+	res := x.record(x.ann, x.news, x.evening, map[string]any{"series": "all"})
+	if res.Series == nil {
+		t.Fatalf("series %+v", res)
+	}
+	if r := x.d.Rules(); len(r) != 1 || r[0].TVGID != "news.us" || r[0].ChannelID != 7 {
+		t.Fatalf("rules %+v", r)
+	}
+	if ups := x.d.Recordings(); len(ups) != 2 {
+		t.Fatalf("the rule scheduled %d airings: %+v", len(ups), ups)
+	}
+	expect(t, x.do("DELETE", "/api/v1/recording-series/"+res.Series.ID, x.ann, nil), http.StatusNoContent, "")
+	if len(x.d.Rules()) != 0 {
+		t.Fatalf("rule left %+v", x.d.Rules())
 	}
 }

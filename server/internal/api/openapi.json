@@ -42,16 +42,376 @@
     }
   ],
   "paths": {
+    "/api/v1/diagnostics/logs": {
+      "post": {
+        "summary": "Send a log",
+        "tags": [
+          "System"
+        ],
+        "description": "An app's Settings, About, Send Log: its setup and recent log, sent only when the member asks, for an admin to read. The app takes tokens, signed URLs and passwords out first, and the server takes out what still looks like one. The answer's code is shown to the member to quote. A log is at most 512 KiB; a member's newest 20 are kept, each for REELTINEE_LOG_KEEP_DAYS (14 by default). A member sends 3 at once, then one every 10 minutes.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "platform",
+                  "log"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "platform": {
+                    "type": "string",
+                    "enum": [
+                      "web",
+                      "ios",
+                      "tvos",
+                      "android"
+                    ],
+                    "description": "The app sending."
+                  },
+                  "device": {
+                    "type": "string",
+                    "description": "What the app calls the device."
+                  },
+                  "app_version": {
+                    "type": "string",
+                    "description": "The app's version."
+                  },
+                  "note": {
+                    "type": "string",
+                                        "description": "What the member says happened; at most 4000 bytes."
+                  },
+                  "log": {
+                    "type": "string",
+                    "description": "The app's setup and recent log, as text."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Kept.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "code",
+                    "created_at",
+                    "expires_at"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string",
+                      "description": "The short code to quote, XXXX-XXXX.",
+                      "examples": [
+                        "K7QM-4ZTX"
+                      ]
+                    },
+                    "created_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "When it is deleted."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "description": "The log is over 512 KiB."
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/diagnostics/logs": {
+      "get": {
+        "summary": "List sent logs",
+        "description": "Logs members' apps sent, newest first, without their text; at most 200.",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "description": "Only this user's.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "description": "Only the one with this code.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "logs"
+                  ],
+                  "properties": {
+                    "logs": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/SentLog"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/admin/diagnostics/logs/{id}": {
+      "get": {
+        "summary": "Read a sent log",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The log's ID, or its code (any case, with or without the dash).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK, with body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SentLog"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Delete a sent log",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The log's ID, or its code (any case, with or without the dash).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/admin/diagnostics/logs/{id}/download": {
+      "get": {
+        "summary": "Download a sent log",
+        "description": "The log as a text file: who sent it, from which app and device, then the log.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The log's ID, or its code (any case, with or without the dash).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ]
+      }
+    },
     "/healthz": {
       "get": {
         "summary": "Health probe",
         "tags": [
           "System"
         ],
-        "description": "Pings the database. The body is text/plain, not JSON.",
+        "description": "Liveness: pings the database, and stays 200 while the server shuts down (see /readyz). The body is text/plain, not JSON.",
         "responses": {
           "200": {
             "description": "The server and its database are healthy.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string",
+                  "example": "ok\n"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "summary": "Readiness probe",
+        "tags": [
+          "System"
+        ],
+        "description": "Like /healthz, and 503 with the code draining from the moment the server starts shutting down, so no new viewer is sent to it. The body is text/plain, not JSON.",
+        "responses": {
+          "200": {
+            "description": "The server takes new work.",
             "content": {
               "text/plain": {
                 "schema": {
@@ -742,6 +1102,314 @@
           },
           "503": {
             "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+      "/api/v1/me/pin": {
+        "put": {
+          "summary": "Set, change or turn off my TV PIN",
+          "tags": [
+            "Auth"
+          ],
+          "description": "The optional 4-digit PIN a shared TV asks for before switching to the caller (\"Who's watching?\"). pin null turns it off. When a PIN is set, a paired device (a TV) must send current_pin to change or turn it off (403 wrong_pin otherwise, counted against the PIN tries); a session signed in with a password or the provider doesn't, which is how a forgotten PIN is reset. A kids profile can't set one (403 kids_no_pin). pin_set in GET /me says whether one is set.",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PINRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "204": {
+              "description": "Saved."
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "429": {
+              "$ref": "#/components/responses/TooManyRequests"
+            },
+            "500": {
+              "$ref": "#/components/responses/InternalServerError"
+            },
+            "503": {
+              "$ref": "#/components/responses/ServiceUnavailable"
+            }
+          }
+        }
+      },
+      "/api/v1/me/pin/verify": {
+        "post": {
+          "summary": "Check my TV PIN",
+          "tags": [
+            "Auth"
+          ],
+          "description": "204 when pin is the caller's PIN, or they have none; 403 wrong_pin otherwise. Wrong guesses are counted per person: 5, then one every 5 minutes (429 rate_limited with Retry-After). A shared TV calls it with the session of the person it is switching to.",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PINVerifyRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "204": {
+              "description": "The PIN is right, or none is set."
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "429": {
+              "$ref": "#/components/responses/TooManyRequests"
+            },
+            "500": {
+              "$ref": "#/components/responses/InternalServerError"
+            },
+            "503": {
+              "$ref": "#/components/responses/ServiceUnavailable"
+            }
+          }
+        }
+      },
+    "/api/v1/me/notifications": {
+      "get": {
+        "summary": "Ready for you",
+        "tags": [
+          "Library"
+        ],
+        "description": "What became ready for the caller in the last 14 days, not dismissed, newest first: a title they asked for with Keep is in the library (requested), a recording they scheduled finished (recording), or a series they favorited has a new episode (episode). unseen is the badge count; push says the server can send to iPhones (APNs is configured).",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Notifications"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/me/notifications/seen": {
+      "post": {
+        "summary": "Mark ready items seen",
+        "tags": [
+          "Library"
+        ],
+        "description": "Marks every item seen, clearing the badge: apps call it when Home opens.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/me/notifications/{id}": {
+      "delete": {
+        "summary": "Dismiss a ready item",
+        "tags": [
+          "Library"
+        ],
+        "description": "Takes the item off the Ready for you row for good. 404 for an item that isn't the caller's.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/me/push-devices/{token}": {
+      "put": {
+        "summary": "Register an iPhone for push",
+        "tags": [
+          "Library"
+        ],
+        "description": "Registers an iPhone's or iPad's APNs device token for the caller, so new Ready for you items reach it; a token registered by someone else moves to the caller. Register again at each launch: a token not registered for 180 days, or one APNs refuses, is forgotten.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "required": true,
+            "description": "The APNs device token, in hex.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PushDevice"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Forget an iPhone for push",
+        "tags": [
+          "Library"
+        ],
+        "description": "Forgets one of the caller's device tokens: notifications turned off, or signing out. Answers 204 whether or not it was registered.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "required": true,
+            "description": "The APNs device token, in hex.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
           }
         }
       }
@@ -1452,6 +2120,9 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
           }
@@ -1486,6 +2157,15 @@
               ],
               "type": "string"
             }
+          },
+          {
+            "name": "all",
+            "in": "query",
+            "description": "With true, every channel category, each with hidden, in the person's order (for an editor); otherwise the ones they hid are left out.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -1512,7 +2192,7 @@
             "$ref": "#/components/responses/InternalServerError"
           }
         },
-        "description": "Channel categories start with the admins' custom groups (across sources) and favorites lists (their channels in the list's order, under their names in the list), whose source is `{\"id\": \"lineup\"}`; their refs work as `category` in the channel list and the guide."
+        "description": "Channel categories start with the admins' custom groups (across sources) and favorites lists (their channels in the list's order, under their names in the list), whose source is `{\"id\": \"lineup\"}`; their refs work as `category` in the channel list and the guide. Channel categories come in the person's order (preference `guide_categories`, 1.17.1); one their list doesn't name keeps its default place beside its neighbors."
       }
     },
     "/api/v1/genres": {
@@ -2275,7 +2955,7 @@
         "tags": [
           "Library"
         ],
-        "description": "The continue_watching, up_next, recordings, favorites, recently_added, top_rated, on_now, recent_channels, start_series, new_films and new_series rows, in that order, each present even when empty. Between favorites and recently_added come the \"Because you watched\" rows (because_you_watched, because_you_watched_2, ...), up to REELTINEE_RECOMMENDATION_ROWS of them and only those with something in them: films and series like one the viewer played lately (finished or partway, an episode standing for its series), which is the row's because. After them, still before recently_added, come the sources' shelves (shelf_<source id>_<shelf id>, such as AIOStreams's trending catalogs), each titled as its source names it and only those with something in them; a source that is slow or fails is left out, and a shelf's title the viewer can see in the index is shown as the index's copy. on_now is live channels: the viewer's favorite channels, then the ones they watch most, then the ones everyone watches most, else the first channels by number. recent_channels is the channels the viewer watched, most recent first. After recent_channels come start_series, new_films and new_series, each present even when empty. start_series is series to start: series from the viewer's media libraries (from everything when they have none), best rated first, rated ones only, less those they have finished or begun (in their history, continue_watching or up_next). new_films and new_series are recently_added split by kind: the newest films, and the newest series (which the apps call New episodes). top_rated is the best rated films the viewer hasn't started or finished, rated ones only. recordings is the finished recordings the viewer sees, newest first (kind recording), empty while the DVR is off.",
+        "description": "The continue_watching, up_next, recordings, favorites, recently_added, top_rated, on_now, recent_channels, start_series, new_films, new_series and ready_for_you rows (ready_for_you is what became ready for the viewer: see GET /api/v1/me/notifications; each item has ready), in that order, each present even when empty. Between favorites and recently_added come the \"Because you watched\" rows (because_you_watched, because_you_watched_2, ...), up to REELTINEE_RECOMMENDATION_ROWS of them and only those with something in them: films and series like one the viewer played lately (finished or partway, an episode standing for its series), which is the row's because. After them, still before recently_added, come the sources' shelves (shelf_<source id>_<shelf id>, such as AIOStreams's trending catalogs), each titled as its source names it and only those with something in them; a source that is slow or fails is left out, and a shelf's title the viewer can see in the index is shown as the index's copy. on_now is live channels: the viewer's favorite channels, then the ones they watch most, then the ones everyone watches most, else the first channels by number. recent_channels is the channels the viewer watched, most recent first. After recent_channels come start_series, new_films and new_series, each present even when empty. start_series is series to start: series from the viewer's media libraries (from everything when they have none), best rated first, rated ones only, less those they have finished or begun (in their history, continue_watching or up_next). new_films and new_series are recently_added split by kind: the newest films, and the newest series (which the apps call New episodes). top_rated is the best rated films the viewer hasn't started or finished, rated ones only. recordings is the finished recordings the viewer sees, newest first (kind recording), empty while the DVR is off.",
         "security": [
           {
             "bearerAuth": []
@@ -2563,7 +3243,7 @@
         "tags": [
           "Playback"
         ],
-        "description": "Resolves the item, decides direct, remux or transcode, and returns a signed ticket. A channel returns a live HLS ticket; a channel with catchup returns a seekable ticket for that past program (409 not_ended while it is still on; 503 guide_unavailable while the guide loads). A media server's remote item (a plugin's, such as Gelato's) is never direct; one the server redirects to another host, or can't open, is 502 remote_source. A recording made by Reeltinee's own recorder plays while it records; a device that plays it as it is gets a remux ticket whose playlist names the segments in the recorder's storage (presigned object storage URLs, read straight from the bucket), and one that needs it converted gets 409 recording_in_progress until it has finished.",
+        "description": "Resolves the item, decides direct, remux or transcode, and returns a signed ticket. A channel returns a live HLS ticket; a channel with catchup returns a seekable ticket for that past program (409 not_ended while it is still on; 503 guide_unavailable while the guide loads). A media server's remote item (a plugin's, such as Gelato's) is never direct; one the server redirects to another host, or can't open, is 502 remote_source. A recording made by Reeltinee's own recorder plays while it records; a device that plays it as it is gets a remux ticket whose playlist names the segments in the recorder's storage (presigned object storage URLs, read straight from the bucket), and one that needs it converted gets 409 recording_in_progress until it has finished. While the server shuts down it answers 503 draining with Retry-After; a player waits and tries again, as after a 429.",
         "security": [
           {
             "bearerAuth": []
@@ -2632,7 +3312,7 @@
         "tags": [
           "Playback"
         ],
-        "description": "Moves an HLS session; a direct player seeks in the file itself. A live channel is not seekable here.",
+        "description": "Moves an HLS session; a direct player seeks in the file itself. A live channel is not seekable here. When the target is a little ahead of what the session has written, it answers restarted false once the playlist reaches the target plus a second (up to 15 s), so the player's next playlist read has it.",
         "security": [
           {
             "bearerAuth": []
@@ -2694,6 +3374,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/TicketGone"
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
@@ -2769,6 +3452,12 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/TicketGone"
+          },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
           }
@@ -2826,6 +3515,12 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/TicketGone"
           },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
@@ -2888,6 +3583,12 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/TicketGone"
           },
           "502": {
             "$ref": "#/components/responses/BadGateway"
@@ -3016,6 +3717,12 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/TicketGone"
           },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
@@ -3725,6 +4432,77 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/sources/{id}/raw": {
+      "get": {
+        "summary": "Show an item's raw upstream metadata",
+        "tags": [
+          "Admin"
+        ],
+        "description": "The upstream's answer for one of the source's items, as sent, fetched fresh: for AIOStreams, the Stremio meta response ({\"meta\": {...}}; a season's or episode's is its series'). Every trace of the manifest URL (the base URL, its path and its UUID and configuration segments) is replaced by \"[redacted]\". For admins checking which keys the upstream sends; only AIOStreams sources support it.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Source ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ref",
+            "in": "query",
+            "description": "The item's reference; it must be this source's.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RawMeta"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
           }
         }
       }
@@ -5123,6 +5901,495 @@
         }
       }
     },
+    "/api/v1/downloads": {
+      "get": {
+        "summary": "The caller's offline downloads",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "description": "Copies of films and episodes from the caller's own media library, saved for offline on iPhone and iPad, and whether downloads are on and allowed for the caller.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DownloadList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "post": {
+        "summary": "Save a title for offline",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "description": "Queues a converted copy (H.264/AAC HLS, at most 720 or 1080 lines) of a film or episode from the caller's own Jellyfin or Emby library. Live TV, catch-up, recordings, IPTV films, AIOStreams and a library's streamed titles are refused (422 not_downloadable). 403 downloads_off when the server's switch is off, downloads_not_allowed when an admin turned the caller off. Asking again for a title already saved answers it (200), queued again if it failed or the height differs.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDownloadRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Download"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "200": {
+            "description": "Already saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Download"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "too_many_downloads"
+          },
+          "422": {
+            "description": "not_downloadable"
+          },
+          "502": {
+            "description": "source_unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/downloads/sync": {
+      "post": {
+        "summary": "Renew offline downloads and send offline progress",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "description": "The app sends the downloads it holds when it reaches the server. Each is renewed for 30 days, or revoked (the app deletes it): downloads_off, not_allowed, gone, unavailable. A position watched offline is saved unless the title was played since.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DownloadSyncRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DownloadSyncResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/downloads/{id}": {
+      "get": {
+        "summary": "An offline download",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Download ID.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Download"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete an offline download",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Download ID.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "description": "The server forgets it and deletes its copy; the app deletes its own.",
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/downloads/{id}/files/{name}": {
+      "get": {
+        "summary": "A ready copy's playlist or file",
+        "tags": [
+          "Library"
+        ],
+        "security": [],
+        "description": "Signed (exp, sig from Download.playlist_url): no sign-in. index.m3u8 is the copy's VOD playlist, whose files are signed URLs here or presigned URLs of the server's object storage. 404 once the server no longer keeps the copy; 403 downloads_off or downloads_not_allowed.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Download ID.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "index.m3u8, or a file it names.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "exp",
+            "in": "query",
+            "required": true,
+            "description": "Expiry, Unix seconds.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sig",
+            "in": "query",
+            "required": true,
+            "description": "Signature.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The playlist (application/vnd.apple.mpegurl) or the file"
+          },
+          "302": {
+            "description": "The file at its presigned storage URL"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/settings/downloads": {
+      "get": {
+        "summary": "Offline download settings",
+        "tags": [
+          "Admin"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "x-reeltinee-admin": true,
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DownloadSettingsBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "put": {
+        "summary": "Change offline download settings",
+        "tags": [
+          "Admin"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "x-reeltinee-admin": true,
+        "description": "The keys to change (enabled, max_height, keep_days), each with its new value or null for the environment's. enabled is the server's switch: off, every device's copies are revoked at its next sync.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DownloadSettingsBody"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/downloads/users": {
+      "get": {
+        "summary": "Who may save for offline",
+        "tags": [
+          "Admin"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "x-reeltinee-admin": true,
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DownloadUserList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/downloads/users/{id}": {
+      "put": {
+        "summary": "Allow or stop a user saving for offline",
+        "tags": [
+          "Admin"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "x-reeltinee-admin": true,
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "User ID.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DownloadUserRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Saved"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
     "/api/v1/recordings/{id}": {
       "get": {
         "summary": "A recording",
@@ -5213,6 +6480,64 @@
         "responses": {
           "204": {
             "description": "Deleted"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          }
+        }
+      }
+    },
+    "/api/v1/recordings/{id}/stop": {
+      "post": {
+        "summary": "Stop a recording and keep it",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Recording ID.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "description": "Ends a recording in progress now and keeps what was recorded: it becomes stopped (failed if nothing was recorded) and plays like any finished recording. Only whoever recorded it, or an admin. 409 not_recording when it isn't in progress, stop_unsupported when its recorder can't stop early. The answer is the recording as last synced; one run by another server sharing the database stops within moments. Clients offer it when GET /api/v1/dvr has stop.",
+        "responses": {
+          "200": {
+            "description": "The recording",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Recording"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -5559,6 +6884,83 @@
           }
         },
         "description": "What the caller has, by genre, decade and collection, with how many favorites: no recommendations. Genres are every genre, most common first, each with the poster of its best-rated item (one with a poster, owned first); decades are newest first, with every title before 1970 as Older (decade 0) last. Collections are the BoxSets of the caller's per-user sources (Jellyfin, Emby), by name; they are kept 5 minutes per account (1 minute after a failure) and waited for at most 3 seconds, so a slow source's collections can be missing from one answer and there in the next. Genres and decades are kept a minute per user."
+      }
+    },
+    "/api/v1/favorites": {
+      "get": {
+        "summary": "Every favorite, a page at a time",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "movie, series or channel; every kind when absent.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "movie",
+                "series",
+                "channel"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many to a page, 1 to 500 (100 when absent).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The previous page's next.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "description": "The caller's favorites in the order of Home's favorites row (Reeltinee's newest first, then each per-user source's own), all of them rather than the row's twenty. A favorite the caller no longer sees is left out. A cursor that isn't one is a 400 bad_cursor."
       }
     },
     "/api/v1/collections/{ref}": {
@@ -6024,15 +7426,26 @@
         "summary": "Report a problem to Seerr",
         "description": "Reports a problem as the signed-in OIDC member. An episode is reported against its series.",
         "x-reeltinee-build-tag": "seerr",
-        "tags": ["Library"],
-        "security": [{"bearerAuth": []}, {"cookieAuth": []}],
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
         "parameters": [
           {
             "name": "ref",
             "in": "path",
             "description": "Opaque movie, series, or episode ref.",
             "required": true,
-            "schema": {"type": "string"}
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -6041,11 +7454,25 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["type"],
+                "required": [
+                  "type"
+                ],
                 "additionalProperties": false,
                 "properties": {
-                  "type": {"type": "string", "enum": ["video", "audio", "subtitles", "other"]},
-                  "message": {"type": "string", "maxLength": 500, "description": "Optional message, trimmed before validation and submission."}
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "video",
+                      "audio",
+                      "subtitles",
+                      "other"
+                    ]
+                  },
+                  "message": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "description": "Optional message, trimmed before validation and submission."
+                  }
                 }
               }
             }
@@ -6056,25 +7483,61 @@
             "description": "Report sent.",
             "content": {
               "application/json": {
-                "schema": {"type": "object", "required": ["ok"], "properties": {"ok": {"const": true}}}
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    }
+                  }
+                }
               }
             }
           },
-          "400": {"$ref": "#/components/responses/BadRequest"},
-          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "403": {
             "description": "no_seerr_user: the caller has no OIDC identity or Seerr user.",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
           "404": {
             "description": "Title unavailable, or not_in_seerr when the title has no Seerr media.",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
-          "429": {"$ref": "#/components/responses/TooManyRequests"},
-          "500": {"$ref": "#/components/responses/InternalServerError"},
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
           "502": {
             "description": "seerr_unavailable: the proxy or Seerr could not complete the report.",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -8948,6 +10411,58 @@
         }
       }
     },
+    "/api/v1/admin/guide/suggestions/dismiss": {
+      "post": {
+        "summary": "Dismiss suggested guide matches",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Each channel's current suggestion stays off the list across matcher runs; a different guide channel suggested for it later shows again.",
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DismissSuggestionsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelBulkResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
     "/api/v1/admin/guide/health": {
       "get": {
         "summary": "Get the guide's health",
@@ -9232,10 +10747,431 @@
           }
         }
       }
+    },
+    "/api/v1/sports": {
+      "get": {
+        "summary": "Games on my channels",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "description": "The games the guide shows on the caller's channels, on now or starting within ?hours= (1 to 168, default 36): each with every channel of theirs that shows it, best first, and with its score, clock and status when the server's admin has turned a scores source on (off by default). Live games come first, then by start. A game over that no channel still shows is left out. A followed team's game that no channel shows is listed with no channels when a scores source has it. Channels in the caller's hidden_channels are left out. ?live=1 lists only live games; ?sport= one sport. Scores are always sent: clients hide them for a person whose sports_hide_scores is on. ?finals=1 adds finals: the games over in the last 24 hours, most recent first (at most 40), those a channel of the caller's showed (each channel with its past airing, catchup set when it can be played from the start) and followed teams' finished games the scores source knows; a game a channel still shows stays in games.",
+        "parameters": [
+          {
+            "name": "hours",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 168
+            }
+          },
+          {
+            "name": "live",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1",
+                "true"
+              ]
+            }
+          },
+          {
+            "name": "sport",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "football",
+                "basketball",
+                "hockey",
+                "baseball",
+                "soccer",
+                "other"
+              ]
+            }
+          },
+          {
+            "name": "finals",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1",
+                "true"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SportsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/sports/teams": {
+      "get": {
+        "summary": "Teams to follow",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "description": "Teams in the games on the caller's channels over the next week, and in today's and tomorrow's games of the scores source's leagues, by sport and name, followed ones marked; followed teams no game shows are listed too, so they can be unfollowed. Follow by saving sports_teams in the preferences.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SportsTeamsList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/sports/logos/{dir}/{file}": {
+      "get": {
+        "summary": "A team's logo",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "description": "A team logo a SportsTeam's logo names, as a PNG fitting a size by size square (64, 128 or 256; default 128). The server fetches it from the scores source's image CDN, only from that host and its logo path pattern (never a URL from the request), and keeps it in the image cache. 404 with a transparent placeholder PNG and X-Reeltinee-Placeholder: 1 when the logo can't be had; a client then draws the team's abbreviation.",
+        "parameters": [
+          {
+            "name": "dir",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "nfl",
+                "ncaa",
+                "nba",
+                "wnba",
+                "nhl",
+                "mlb",
+                "soccer"
+              ]
+            }
+          },
+          {
+            "name": "file",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{1,40}\\.png$"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "enum": [
+                64,
+                128,
+                256
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The logo",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified (If-None-Match)"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Not an allowed logo, or one that can't be had (a transparent placeholder PNG)",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many image fetches at once; Retry-After says when to ask again"
+          }
+        }
+      }
+    },
+    "/api/v1/sports/stats": {
+      "get": {
+        "summary": "A game's quick stats",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "description": "Up to four quick stats of a game a scores source covers (a SportsGame's event), away then home, read from the source and cached for 30 seconds; none before the game starts. 404 when scores are off or the event's league isn't one the admin picked; 502 when the source can't be read.",
+        "parameters": [
+          {
+            "name": "event",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SportsStats"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/settings/sports": {
+      "get": {
+        "summary": "The sports view's scores source",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SportsSettingsBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "put": {
+        "summary": "Turn a scores source on or off",
+        "tags": [
+          "Admin"
+        ],
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "description": "Saves the whole setting. scores_source is \"\" (off, the default) or \"espn\" (ESPN's public scoreboards: free, no key, unofficial). Turning a source on with no leagues picks the default leagues. In force at once.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SportsSettings"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SportsSettingsBody"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
     }
   },
   "components": {
     "schemas": {
+      "SentLog": {
+        "type": "object",
+        "required": [
+          "id",
+          "code",
+          "user_id",
+          "username",
+          "platform",
+          "device",
+          "app_version",
+          "note",
+          "bytes",
+          "created_at",
+          "expires_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string",
+            "enum": [
+              "web",
+              "ios",
+              "tvos",
+              "android"
+            ]
+          },
+          "device": {
+            "type": "string"
+          },
+          "app_version": {
+            "type": "string"
+          },
+          "user_agent": {
+            "type": "string",
+            "description": "The user agent the log was sent with."
+          },
+          "note": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer",
+            "description": "The stored log's size."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "body": {
+            "type": "string",
+            "description": "The log; only when one log is read."
+          }
+        }
+      },
       "Error": {
         "type": "object",
         "description": "The error shape of every non-2xx JSON response.",
@@ -9372,6 +11308,34 @@
           }
         }
       },
+      "Person": {
+        "type": "object",
+        "description": "Someone in an item's cast or crew: an actor with the character they play, or a director.",
+        "required": [
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "description": "The character an actor plays. Absent when unknown or for a director."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "actor",
+              "director"
+            ]
+          },
+          "image": {
+            "type": "string",
+            "description": "Path of GET /api/v1/images/{ref}: the person's photo. Absent when the source has none."
+          }
+        }
+      },
       "Item": {
         "type": "object",
         "description": "An item in a list or search. Ref, category and parent are opaque refs; image is a path on this server.",
@@ -9471,6 +11435,10 @@
           "streams": {
             "type": "boolean",
             "description": "A film a media library relays from elsewhere rather than holds (a STRM file, such as the Discover catalog's): it plays from a stream that may take a few seconds to start, and Keep in the library asks for a copy (Detail.keep)."
+          },
+          "downloadable": {
+            "type": "boolean",
+            "description": "On item detail and episode lists: a film or episode from the caller's own library they may save for offline (POST /api/v1/downloads), with downloads on and allowed for them."
           }
         }
       },
@@ -9498,6 +11466,13 @@
                   "type": "string"
                 }
               },
+              "people": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Person"
+                },
+                "description": "The cast and directors with their roles and photos, as the media server lists them. Absent for a source that names none; cast and directors remain for older clients."
+              },
               "runtime_seconds": {
                 "format": "int64",
                 "type": "integer"
@@ -9505,6 +11480,22 @@
               "backdrop": {
                 "type": "string",
                 "description": "Path of GET /api/v1/images/{ref}."
+              },
+              "logo": {
+                "type": "string",
+                "description": "Path of GET /api/v1/images/{ref}: the title's logo artwork (a transparent wordmark: Jellyfin's Logo image, Plex's clearLogo, a Stremio meta's logo); from Jellyfin and AIOStreams, a season or episode has its series'. Absent when the source has none: show the title as text."
+              },
+              "network": {
+                "type": "string",
+                "description": "The series' network or the film's studio, as the media server names it (Jellyfin's first Studio, Plex's studio; AIOStreams has none)."
+              },
+              "season_count": {
+                "type": "integer",
+                "description": "A series' number of numbered seasons (specials left out). Absent for other kinds or when the source doesn't say."
+              },
+              "end_year": {
+                "type": "integer",
+                "description": "The year a series ended. Absent while it runs or when the source doesn't say (Plex doesn't; AIOStreams takes it from an ended run's releaseInfo)."
               },
               "trailer": {
                 "type": "string",
@@ -9670,6 +11661,10 @@
           },
           "source": {
             "$ref": "#/components/schemas/SourceBrief"
+          },
+          "hidden": {
+            "type": "boolean",
+            "description": "Whether the person hid this channel category; only with all=true."
           }
         }
       },
@@ -9752,6 +11747,10 @@
           "catchup": {
             "type": "boolean",
             "description": "The program can be played from the channel's archive: it has ended and started within the archive's days."
+          },
+          "start_over": {
+            "type": "boolean",
+            "description": "The program hasn't ended and its start is in the channel's archive: while it is on, it can be played from its start (POST /playback with catchup.start_over). Offer it once it has aired 2.5 minutes (before that, playback is 409 not_aired)."
           },
           "image": {
             "type": "string",
@@ -9899,10 +11898,121 @@
               "season": {
                 "type": "number",
                 "description": "In up_next: the episode's season number."
+              },
+              "ready": {
+                "$ref": "#/components/schemas/ReadyNote",
+                "description": "In ready_for_you: the notification the item comes from."
               }
             }
           }
         ]
+      },
+      "Notification": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "created_at",
+          "seen"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "requested",
+              "recording",
+              "episode"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "description": "What is ready: the film, the recording or the series."
+          },
+          "body": {
+            "type": "string",
+            "description": "Why it's here: \"In the library now\", \"Your recording finished\", \"New episode: S2 E5 · Title\", \"3 new episodes\"."
+          },
+          "ref": {
+            "type": "string",
+            "description": "What to open, when there is something."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "seen": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Notifications": {
+        "type": "object",
+        "required": [
+          "unseen",
+          "items",
+          "push"
+        ],
+        "properties": {
+          "unseen": {
+            "type": "integer"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Notification"
+            }
+          },
+          "push": {
+            "type": "boolean",
+            "description": "The server can send to iPhones (APNs is configured)."
+          }
+        }
+      },
+      "PushDevice": {
+        "type": "object",
+        "required": [
+          "platform"
+        ],
+        "properties": {
+          "platform": {
+            "type": "string",
+            "enum": [
+              "ios"
+            ]
+          },
+          "sandbox": {
+            "type": "boolean",
+            "description": "A development build's token, which only APNs' sandbox accepts."
+          }
+        }
+      },
+      "ReadyNote": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind"
+        ],
+        "description": "On a ready_for_you item: the notification it comes from (DELETE /api/v1/me/notifications/{id} dismisses it) and why it's there.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "requested",
+              "recording",
+              "episode"
+            ]
+          },
+          "body": {
+            "type": "string"
+          }
+        }
       },
       "HomeRow": {
         "type": "object",
@@ -9932,7 +12042,7 @@
       },
       "Home": {
         "type": "object",
-        "description": "The continue_watching, up_next, recordings, favorites, recently_added, top_rated, on_now, recent_channels, start_series, new_films and new_series rows, in that order, with any because_you_watched rows after favorites, then any shelf_ rows from the sources, then coming_soon (titles yet to come out, from the same catalogs, soonest first, up to 20) when it has any, then todays_pick when a theme has enough in it.",
+        "description": "The continue_watching, up_next, recordings, favorites, recently_added, top_rated, on_now, recent_channels, start_series, new_films, new_series and ready_for_you rows, in that order, with any because_you_watched rows after favorites, then any shelf_ rows from the sources, then coming_soon (titles yet to come out, from the same catalogs, soonest first, up to 20) when it has any, then todays_pick when a theme has enough in it.",
         "required": [
           "rows"
         ],
@@ -10009,6 +12119,14 @@
             "type": "boolean",
             "description": "Play the owned copy, never a streamed one the server would prefer to avoid converting it: a player's retry after a ticket with streamed_preferred would not play."
           },
+          "client": {
+            "type": "string",
+            "description": "The app asking: web, ios, tvos, android or android-tv (anything else counts as other). Logged with the ticket and counted, never stored with the person."
+          },
+          "app_version": {
+            "type": "string",
+            "description": "The app's version, logged with the ticket."
+          },
           "audio_language": {
             "type": "string",
             "description": "The viewer's audio language (ISO 639-2, as the ticket's tracks give it): the server prefers a version with a track in it, and plays that track when audio names none."
@@ -10016,6 +12134,12 @@
           "subtitle_language": {
             "type": "string",
             "description": "The viewer's subtitle language: the server prefers a version with a subtitle in it (a text one before a picture-based one), and shows it when subtitle names none."
+          },
+          "next_channels": {
+            "type": "array",
+            "maxItems": 2,
+            "items": {"type": "string"},
+            "description": "On a channel: the channels before and after it in the player's lineup (item refs), where a channel change goes. The server probes those not running or probed lately, one at a time, so a change to them starts without a probe, only with a connection to spare (REELTINEE_LIVE_WARM). Entries past the second are ignored; ignored for anything but a channel."
           },
           "raw": {
             "type": "boolean",
@@ -10029,7 +12153,7 @@
               "max_pixel_rate": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "The most pixels a second (width × height × frame rate) it decodes in time; 0 for no limit."
+                "description": "The most pixels a second (width \u00d7 height \u00d7 frame rate) it decodes in time; 0 for no limit."
               },
               "max_bit_depth": {
                 "type": "integer",
@@ -10319,6 +12443,15 @@
             "type": "boolean",
             "description": "This ticket plays a streamed copy, not the owned file: one the request named, the first streamed copy when every owned version failed on the server and the request named none, or one the server preferred to converting the owned copy (streamed_preferred). A player labels it as streamed. Watch progress is still the owned item's."
           },
+          "start_over": {
+            "type": "boolean",
+            "description": "A catch-up ticket for the program on now (Start over): its timeline is the whole program's, but only aired_ms of it has aired. Count aired_ms on with the player's clock as the end of the seek bar, and switch to the channel on reaching it."
+          },
+          "aired_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "With start_over: how much of the program the archive holds at this answer (the time since its start, less 90 s). A seek or start_ms past it by more than 30 s is 409 not_aired."
+          },
           "passthrough": {
             "type": "boolean",
             "description": "A channel whose provider's HLS is relayed as it is, with no FFmpeg: url is the provider's own playlists and segments under names of the server's, and the ticket has no raw_url (a request with raw never gets one). A player that can't play it asks again with convert, which converts the channel."
@@ -10341,9 +12474,19 @@
             },
             "description": "The stretches of the item a player can offer to skip, in order, in item positions (the player's time 0 is start_offset_ms). Absent when the source knows none (only Jellyfin 10.10+ media segments and Emby's chapter markers say)."
           },
+          "auto_skip": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "intro"
+              ]
+            },
+            "description": "The kinds of segments the player skips by itself for this viewer: intro when their auto_skip_intros preference is on (or default, with the server's auto_skip_intros setting on), the item has an intro, and it isn't a series' first episode (season 1, episode 1). A player skips such a segment when playback plays into it (or starts at its start), never when the viewer seeks into it, once a play, and offers Undo. Absent: none."
+          },
           "trickplay": {
             "$ref": "#/components/schemas/Trickplay",
-            "description": "The preview thumbnails of the version playing, for a seek bar to show on hover. Absent when the source has none (only Jellyfin 10.9+ makes them), and on a streamed copy or a channel."
+            "description": "The preview thumbnails of the version playing, for a seek bar to show on hover. Absent when the source has none (only Jellyfin 10.9+ makes them) and on a channel. A streamed copy shows those of the owned version within 2 seconds of its length, and none when no owned version is that close."
           },
           "raw_url": {
             "type": "string",
@@ -10539,6 +12682,10 @@
           },
           "paused": {
             "type": "boolean"
+          },
+          "server": {
+            "type": "string",
+            "description": "The server holding the play, when servers share a Postgres database; absent with one server."
           }
         }
       },
@@ -10790,6 +12937,24 @@
           },
           "changed": {
             "type": "integer"
+          }
+        }
+      },
+      "RawMeta": {
+        "type": "object",
+        "required": [
+          "ref",
+          "raw"
+        ],
+        "properties": {
+          "ref": {
+            "type": "string",
+            "description": "The item's reference."
+          },
+          "raw": {
+            "type": "object",
+            "description": "The upstream's answer, as sent, with the manifest URL redacted.",
+            "additionalProperties": true
           }
         }
       },
@@ -11335,6 +13500,36 @@
           }
         }
       },
+        "PINRequest": {
+          "type": "object",
+          "properties": {
+            "pin": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[0-9]{4}$",
+              "description": "The new PIN, or null to turn it off."
+            },
+            "current_pin": {
+              "type": "string",
+              "description": "The current PIN; needed from a paired device when one is set."
+            }
+          },
+          "additionalProperties": false
+        },
+        "PINVerifyRequest": {
+          "type": "object",
+          "required": [
+            "pin"
+          ],
+          "properties": {
+            "pin": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
       "Me": {
         "type": "object",
         "required": [
@@ -11370,9 +13565,22 @@
             "type": "boolean",
             "description": "True for a user with a kids profile (see KidsPolicy); absent otherwise. The server enforces the profile itself; this is for apps to leave out what it forbids: the admin pages, scheduling a recording, requests and problem reports."
           },
+          "pin_set": {
+            "type": "boolean",
+            "description": "Whether the caller has a PIN for switching to them on a shared TV (PUT /api/v1/me/pin). GET /me only."
+          },
           "has_password": {
             "type": "boolean",
             "description": "Whether the account has a password, which POST /me/password can change. Only in GET /me."
+          },
+          "library": {
+            "type": "string",
+            "enum": ["connected", "not_connected"],
+            "description": "Whether the person has an account on a per-person library source (a media server); not_connected means they see live TV only. Absent when the server has no such source. Only in GET /me."
+          },
+          "new_member": {
+            "type": "boolean",
+            "description": "The person has watched nothing yet (no live view, no watch state): apps offer the first run only then. Absent otherwise. Only in GET /me."
           },
           "session": {
             "$ref": "#/components/schemas/MeSession"
@@ -11596,6 +13804,10 @@
             "format": "date-time",
             "type": "string",
             "description": "The program's stop, as the guide gives it; checked when given."
+          },
+          "start_over": {
+            "type": "boolean",
+            "description": "Allows the program on now (Start over): the ticket is start_over, its timeline the whole program's, and a start or seek past aired_ms is 409 not_aired. Without it a program still on is 409 not_ended."
           }
         }
       },
@@ -11626,7 +13838,7 @@
           },
           "label": {
             "type": "string",
-            "description": "Describes the version from what the source says of it, e.g. \"2160p HEVC HDR10 · TrueHD 7.1 · 31 Mbps\"; the source's name when it says no more."
+            "description": "Describes the version from what the source says of it, e.g. \"2160p HEVC HDR10 \u00b7 TrueHD 7.1 \u00b7 31 Mbps\"; the source's name when it says no more."
           },
           "selected": {
             "type": "boolean",
@@ -11634,7 +13846,7 @@
           },
           "streamed": {
             "type": "boolean",
-            "description": "A streaming source's copy of the item, found by its exact IMDb or TMDB ID, not a file the viewer owns. Listed after the owned versions; its label begins \"Streamed\" and says only its picture (\"Streamed · 1080p\", or \"Streamed · Copy 2\" when its name says nothing of it), never the stream's own name. The server never chooses one for the device: it plays only when asked for, or when the owned copy fails."
+            "description": "A streaming source's copy of the item, found by its exact IMDb or TMDB ID, not a file the viewer owns. Listed after the owned versions; its label begins \"Streamed\" and says only its picture (\"Streamed \u00b7 1080p\", or \"Streamed \u00b7 Copy 2\" when its name says nothing of it), never the stream's own name. The server never chooses one for the device: it plays only when asked for, or when the owned copy fails."
           }
         }
       },
@@ -11686,6 +13898,10 @@
           "prefer_streamed": {
             "type": "boolean",
             "description": "Prefer a streamed copy to avoid a conversion (REELTINEE_PREFER_STREAMED, default false): when a library film's or episode's owned copy would need its video converted for the device, and a streamed copy found by its exact ID plays without a video conversion at a resolution at least the conversion's, the streamed copy plays instead; the owned conversion plays if it fails. An owned copy that plays as it is (direct, remuxed, or with only its audio converted) always wins. Low data mode's streamed choice follows this setting too. Streamed copies are relayed through the server, so this saves its GPU, not its upload. false: the owned copy always wins."
+          },
+          "auto_skip_intros": {
+            "type": "boolean",
+            "description": "Skip intros automatically (REELTINEE_AUTO_SKIP_INTROS, default false), for everyone whose auto_skip_intros preference is default: players skip an episode's intro (the ticket's auto_skip) and offer Undo, instead of offering a Skip intro button. Intros come from the source's segments (Jellyfin's media segments, which the Intro Skipper plugin fills in)."
           },
           "passthrough": {
             "type": "boolean",
@@ -11761,6 +13977,13 @@
               "null"
             ],
             "description": "Prefer a streamed copy to avoid a conversion (REELTINEE_PREFER_STREAMED); see PlaybackSettings."
+          },
+          "auto_skip_intros": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Skip intros automatically (REELTINEE_AUTO_SKIP_INTROS); see PlaybackSettings."
           },
           "passthrough": {
             "type": [
@@ -11971,12 +14194,13 @@
       },
       "Preferences": {
         "type": "object",
-        "description": "Defaults: subtitles off, autoplay_next true, skip_seconds 10, max_height 0, favorites_first true, start_page home; everything else empty or false.",
+        "description": "Defaults: subtitles off, autoplay_next true, auto_skip_intros default, skip_seconds 10, max_height 0, favorites_first true, start_page home; everything else empty or false.",
         "required": [
           "audio_language",
           "subtitles",
           "subtitle_language",
           "autoplay_next",
+          "auto_skip_intros",
           "skip_seconds",
           "max_height",
           "data_saver",
@@ -11985,7 +14209,10 @@
           "guide_category",
           "clock",
           "start_page",
-          "new_player"
+          "new_player",
+          "sports_teams",
+          "sports_hide_scores",
+          "first_run_done"
         ],
         "properties": {
           "audio_language": {
@@ -12007,6 +14234,20 @@
           },
           "autoplay_next": {
             "type": "boolean"
+          },
+          "auto_skip_intros": {
+            "type": "string",
+            "enum": [
+              "default",
+              "on",
+              "off"
+            ],
+            "description": "Whether players skip intros by themselves (the ticket's auto_skip): default follows the server's auto_skip_intros setting."
+          },
+          "auto_skip_intros_default": {
+            "type": "boolean",
+            "readOnly": true,
+            "description": "The server's auto_skip_intros setting, which default follows. Only in answers: never stored, and a PATCH naming it is refused."
           },
           "skip_seconds": {
             "type": "integer",
@@ -12067,6 +14308,42 @@
           },
           "new_player": {
             "type": "boolean"
+          },
+          "sports_teams": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/FollowedTeam"
+            },
+            "description": "Teams followed in the sports view."
+          },
+          "sports_hide_scores": {
+            "type": "boolean",
+            "description": "The sports view's no-spoiler switch: clients hide scores and stats."
+          },
+          "first_run_done": {
+            "type": "boolean",
+            "description": "The person finished or skipped the first run (favorite channels, subtitle language) on any device. Apps offer it only while it is false and the person has no favorites."
+          },
+          "guide_categories": {
+            "type": "array",
+            "description": "The person's order of the guide's channel categories and which they hid, as last saved; GET /api/v1/categories applies it. Absent before 1.17.1.",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "hidden"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "A channel category's ref from GET /api/v1/categories?kind=channel."
+                },
+                "hidden": {
+                  "type": "boolean"
+                }
+              }
+            }
           }
         }
       },
@@ -12107,6 +14384,19 @@
               "boolean",
               "null"
             ]
+          },
+          "auto_skip_intros": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "default",
+              "on",
+              "off",
+              null
+            ],
+            "description": "Whether players skip intros by themselves; default follows the server's setting."
           },
           "skip_seconds": {
             "type": [
@@ -12198,6 +14488,48 @@
               "boolean",
               "null"
             ]
+          },
+          "sports_teams": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/FollowedTeam"
+            },
+            "description": "Teams followed in the sports view."
+          },
+          "sports_hide_scores": {
+            "type": "boolean",
+            "description": "The sports view's no-spoiler switch: clients hide scores and stats."
+          },
+          "first_run_done": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "guide_categories": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "maxItems": 2000,
+            "description": "The whole list in the person's order; repeats are dropped; null for the default (no order, none hidden). Since 1.17.1.",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "hidden"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "A channel category's ref from GET /api/v1/categories?kind=channel."
+                },
+                "hidden": {
+                  "type": "boolean"
+                }
+              }
+            }
           }
         }
       },
@@ -12543,6 +14875,353 @@
           }
         }
       },
+      "Download": {
+        "type": "object",
+        "required": [
+          "id",
+          "item",
+          "kind",
+          "title",
+          "height",
+          "state",
+          "progress",
+          "created_at",
+          "expires_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "item": {
+            "type": "string",
+            "description": "The title's ref."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "movie",
+              "episode"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "series_title": {
+            "type": "string"
+          },
+          "season": {
+            "type": "integer"
+          },
+          "episode": {
+            "type": "integer"
+          },
+          "height": {
+            "type": "integer",
+            "description": "The copy's picture height (720 or 1080 at most)."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "preparing",
+              "ready",
+              "failed"
+            ]
+          },
+          "progress": {
+            "type": "number",
+            "description": "0 to 1 while preparing."
+          },
+          "error": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "duration_ms": {
+            "type": "integer"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ready_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the device's copy stops playing unless the app syncs before."
+          },
+          "playlist_url": {
+            "type": "string",
+            "description": "Once ready, while the server keeps the copy: the signed HLS playlist."
+          },
+          "url_expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "available_until": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the server deletes its copy."
+          }
+        }
+      },
+      "DownloadList": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "allowed",
+          "max_height",
+          "downloads"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "allowed": {
+            "type": "boolean"
+          },
+          "max_height": {
+            "type": "integer"
+          },
+          "downloads": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Download"
+            }
+          }
+        }
+      },
+      "CreateDownloadRequest": {
+        "type": "object",
+        "required": [
+          "item"
+        ],
+        "properties": {
+          "item": {
+            "type": "string"
+          },
+          "height": {
+            "type": "integer",
+            "enum": [
+              0,
+              720,
+              1080
+            ],
+            "description": "0 for the server's max_height."
+          }
+        }
+      },
+      "DownloadSyncRequest": {
+        "type": "object",
+        "required": [
+          "downloads"
+        ],
+        "properties": {
+          "downloads": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DownloadSyncEntry"
+            }
+          }
+        }
+      },
+      "DownloadSyncEntry": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "position_ms": {
+            "type": "integer"
+          },
+          "played": {
+            "type": "boolean"
+          },
+          "watched_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "DownloadSyncResponse": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "allowed",
+          "renewed",
+          "revoked"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "allowed": {
+            "type": "boolean"
+          },
+          "renewed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Download"
+            }
+          },
+          "revoked": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DownloadRevoked"
+            }
+          }
+        }
+      },
+      "DownloadRevoked": {
+        "type": "object",
+        "required": [
+          "id",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "downloads_off",
+              "not_allowed",
+              "gone",
+              "unavailable"
+            ]
+          }
+        }
+      },
+      "DownloadSettings": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "max_height",
+          "keep_days"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "max_height": {
+            "type": "integer",
+            "enum": [
+              720,
+              1080
+            ]
+          },
+          "keep_days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30
+          }
+        }
+      },
+      "DownloadSettingsBody": {
+        "type": "object",
+        "required": [
+          "settings",
+          "defaults",
+          "overridden",
+          "available",
+          "downloads",
+          "bytes"
+        ],
+        "properties": {
+          "settings": {
+            "$ref": "#/components/schemas/DownloadSettings"
+          },
+          "defaults": {
+            "$ref": "#/components/schemas/DownloadSettings"
+          },
+          "overridden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "storage": {
+            "type": "string",
+            "enum": [
+              "s3",
+              "filesystem"
+            ]
+          },
+          "downloads": {
+            "type": "integer"
+          },
+          "bytes": {
+            "type": "integer"
+          }
+        }
+      },
+      "DownloadUser": {
+        "type": "object",
+        "required": [
+          "id",
+          "username",
+          "display_name",
+          "admin",
+          "may_download",
+          "downloads"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "admin": {
+            "type": "boolean"
+          },
+          "may_download": {
+            "type": "boolean"
+          },
+          "downloads": {
+            "type": "integer"
+          }
+        }
+      },
+      "DownloadUserList": {
+        "type": "object",
+        "required": [
+          "users"
+        ],
+        "properties": {
+          "users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DownloadUser"
+            }
+          }
+        }
+      },
+      "DownloadUserRequest": {
+        "type": "object",
+        "required": [
+          "may_download"
+        ],
+        "properties": {
+          "may_download": {
+            "type": "boolean"
+          }
+        }
+      },
       "DVRUser": {
         "type": "object",
         "required": [
@@ -12609,7 +15288,8 @@
           "padding_after_min",
           "retention_days",
           "quota_recordings",
-          "scheduled"
+          "scheduled",
+          "stop"
         ],
         "properties": {
           "enabled": {
@@ -12652,6 +15332,10 @@
           "scheduled": {
             "type": "integer",
             "description": "The caller's recordings scheduled or recording now."
+          },
+          "stop": {
+            "type": "boolean",
+            "description": "POST /api/v1/recordings/{id}/stop is available: stop a recording in progress and keep it. Without it, DELETE is the only way to stop one, and it deletes what was recorded."
           }
         }
       },
@@ -13152,7 +15836,7 @@
             "items": {
               "$ref": "#/components/schemas/HomeRow"
             },
-            "description": "Shelves of the films and series the caller's media libraries stream rather than hold: stream_top_rated (Top rated to stream), then stream_genre_<n> for the genres with the most of them. Absent for a caller who sees none."
+            "description": "Shelves of the films and series the caller's media libraries stream rather than hold: stream_top_rated (Top rated to stream), then stream_source_<n> for each media server collection tagged reeltinee-stream-now (one per source of the catalog, such as Popular on Netflix, named after it), then stream_genre_<n> for the genres with the most of them. Absent for a caller who sees none."
           }
         }
       },
@@ -13167,6 +15851,14 @@
               "items"
             ],
             "properties": {
+              "backdrop": {
+                "type": "string",
+                "description": "Wide artwork for the page's hero band, an image API path: the collection's own, or else its first listed title's. Absent when there is none, or when it is the artwork of a title the caller can't see."
+              },
+              "overview": {
+                "type": "string",
+                "description": "The collection's description, absent when the source keeps none."
+              },
               "items": {
                 "type": "array",
                 "items": {
@@ -13571,6 +16263,10 @@
               },
               "offset_min": {
                 "type": "integer"
+              },
+              "icon": {
+                "type": "string",
+                "description": "The matched guide channel's logo (an image path), on GET of one channel."
               }
             }
           },
@@ -14247,7 +16943,8 @@
             "type": "integer"
           },
           "decided_by": {
-            "type": "string"
+            "type": "string",
+          "description": "What decides its shown count: source or default (the source's default), review, edit, rule:<id>, or mixed."
           }
         }
       },
@@ -14782,6 +17479,21 @@
         },
         "description": "refs or min_score, not both."
       },
+      "DismissSuggestionsRequest": {
+        "type": "object",
+        "required": [
+          "refs"
+        ],
+        "properties": {
+          "refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "description": "The channels whose current suggestion is dismissed."
+      },
       "HealthIssue": {
         "type": "object",
         "properties": {
@@ -15019,6 +17731,481 @@
         "required": [
           "refs"
         ]
+      },
+      "FollowedTeam": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          },
+          "abbr": {
+            "type": "string",
+            "maxLength": 8
+          },
+          "color": {
+            "type": "string",
+            "pattern": "^(#[0-9a-f]{6})?$"
+          },
+          "sport": {
+            "type": "string",
+            "enum": [
+              "football",
+              "basketball",
+              "hockey",
+              "baseball",
+              "soccer",
+              "other"
+            ]
+          }
+        }
+      },
+      "SportsTeam": {
+        "type": "object",
+        "required": [
+          "name",
+          "abbr"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "short": {
+            "type": "string"
+          },
+          "abbr": {
+            "type": "string"
+          },
+          "color": {
+            "type": "string",
+            "description": "#rrggbb, from the scores source."
+          },
+          "logo": {
+            "type": "string",
+            "description": "The team's logo, GET /api/v1/sports/logos/{dir}/{file}, when the scores source names one."
+          },
+          "score": {
+            "type": "string",
+            "description": "Absent when no source covers the game or it hasn't started."
+          },
+          "winner": {
+            "type": "boolean"
+          },
+          "followed": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SportsChannel": {
+        "type": "object",
+        "required": [
+          "channel",
+          "title",
+          "start",
+          "stop"
+        ],
+        "properties": {
+          "channel": {
+            "$ref": "#/components/schemas/Item"
+          },
+          "title": {
+            "type": "string"
+          },
+          "subtitle": {
+            "type": "string"
+          },
+          "start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "stop": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "live": {
+            "type": "boolean",
+            "description": "The program is on now."
+          },
+          "catchup": {
+            "type": "boolean"
+          },
+          "live_mark": {
+            "type": "boolean",
+            "description": "The guide marks the program live."
+          },
+          "recording": {
+            "$ref": "#/components/schemas/ProgrammeRecording"
+          }
+        }
+      },
+      "SportsGame": {
+        "type": "object",
+        "required": [
+          "id",
+          "sport",
+          "league",
+          "start",
+          "stop",
+          "state",
+          "teams",
+          "channels"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "sport": {
+            "type": "string",
+            "enum": [
+              "football",
+              "basketball",
+              "hockey",
+              "baseball",
+              "soccer",
+              "other"
+            ]
+          },
+          "league": {
+            "type": "string"
+          },
+          "start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "stop": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "pre",
+              "live",
+              "post"
+            ]
+          },
+          "detail": {
+            "type": "string",
+            "description": "The scores source's status, e.g. \"4:12 - 3rd\", \"Final\"."
+          },
+          "clock": {
+            "type": "string"
+          },
+          "period": {
+            "type": "integer"
+          },
+          "home_known": {
+            "type": "boolean",
+            "description": "teams are away, then home."
+          },
+          "teams": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "$ref": "#/components/schemas/SportsTeam"
+            }
+          },
+          "scored": {
+            "type": "boolean",
+            "description": "A scores source covers the game."
+          },
+          "event": {
+            "type": "string",
+            "description": "The game for GET /api/v1/sports/stats."
+          },
+          "followed": {
+            "type": "boolean"
+          },
+          "channels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SportsChannel"
+            }
+          }
+        }
+      },
+      "SportsView": {
+        "type": "object",
+        "required": [
+          "scores_source",
+          "sports",
+          "games"
+        ],
+        "properties": {
+          "scores_source": {
+            "type": "string",
+            "enum": [
+              "",
+              "espn"
+            ]
+          },
+          "scores_error": {
+            "type": "boolean"
+          },
+          "sports": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "football",
+                "basketball",
+                "hockey",
+                "baseball",
+                "soccer",
+                "other"
+              ]
+            }
+          },
+          "games": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SportsGame"
+            }
+          },
+          "finals": {
+            "type": "array",
+            "description": "With ?finals=1 only: games over in the last 24 hours, most recent first.",
+            "items": {
+              "$ref": "#/components/schemas/SportsGame"
+            }
+          },
+          "incomplete": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SportsTeamEntry": {
+        "type": "object",
+        "required": [
+          "name",
+          "abbr",
+          "sport"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "abbr": {
+            "type": "string"
+          },
+          "color": {
+            "type": "string"
+          },
+          "logo": {
+            "type": "string",
+            "description": "As SportsTeam's logo."
+          },
+          "sport": {
+            "type": "string",
+            "enum": [
+              "football",
+              "basketball",
+              "hockey",
+              "baseball",
+              "soccer",
+              "other"
+            ]
+          },
+          "league": {
+            "type": "string"
+          },
+          "followed": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SportsTeamsList": {
+        "type": "object",
+        "required": [
+          "teams"
+        ],
+        "properties": {
+          "teams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SportsTeamEntry"
+            }
+          }
+        }
+      },
+      "SportsStat": {
+        "type": "object",
+        "required": [
+          "label",
+          "away",
+          "home",
+          "away_share"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "away": {
+            "type": "string"
+          },
+          "home": {
+            "type": "string"
+          },
+          "away_share": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
+        }
+      },
+      "SportsStats": {
+        "type": "object",
+        "required": [
+          "event",
+          "stats"
+        ],
+        "properties": {
+          "event": {
+            "type": "string"
+          },
+          "stats": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SportsStat"
+            }
+          }
+        }
+      },
+      "SportsSettings": {
+        "type": "object",
+        "required": [
+          "scores_source"
+        ],
+        "properties": {
+          "scores_source": {
+            "type": "string",
+            "enum": [
+              "",
+              "espn"
+            ]
+          },
+          "leagues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SportsLeague": {
+        "type": "object",
+        "required": [
+          "key",
+          "name",
+          "sport"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "sport": {
+            "type": "string",
+            "enum": [
+              "football",
+              "basketball",
+              "hockey",
+              "baseball",
+              "soccer",
+              "other"
+            ]
+          }
+        }
+      },
+      "ScoresSource": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "note"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          }
+        }
+      },
+      "SportsSettingsBody": {
+        "type": "object",
+        "required": [
+          "settings",
+          "sources",
+          "leagues"
+        ],
+        "properties": {
+          "settings": {
+            "$ref": "#/components/schemas/SportsSettings"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScoresSource"
+            }
+          },
+          "leagues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SportsLeague"
+            }
+          },
+          "error": {
+            "type": "string",
+            "description": "The source's last read failed."
+          },
+          "status": {
+            "type": "array",
+            "description": "How each picked league was last read: from ESPN, or from the league's own feed when ESPN failed.",
+            "items": {
+              "$ref": "#/components/schemas/SportsLeagueStatus"
+            }
+          }
+        }
+      },
+      "SportsLeagueStatus": {
+        "type": "object",
+        "required": [
+          "league"
+        ],
+        "properties": {
+          "league": {
+            "type": "string",
+            "description": "The league's key."
+          },
+          "source": {
+            "type": "string",
+            "description": "Where its scores came from: espn, nhle (NHL's own feed) or mlbam (MLB's own feed). Missing when not read yet."
+          },
+          "source_name": {
+            "type": "string",
+            "description": "The source's name for people."
+          },
+          "read_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "error": {
+            "type": "string",
+            "description": "The last read's failure: ESPN's when the league's own feed took over."
+          }
+        }
       }
     },
     "responses": {
@@ -15074,6 +18261,16 @@
       },
       "Gone": {
         "description": "The resource is no longer available.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "TicketGone": {
+        "description": "The playback session is gone (code ticket_gone): the server restarted, the ticket went idle or ended at shutdown, or it isn't the caller's. A player starts a new play (POST /api/v1/playback) at its position, with backoff, instead of showing an error. A ticket the server ended on purpose (the same user's newer play replaced it, an admin stopped it, the user lost access) is 409 ticket_ended for 6 hours instead, with a message to show: the player stops rather than start again.",
         "content": {
           "application/json": {
             "schema": {

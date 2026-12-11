@@ -78,7 +78,7 @@ func (s *Service) keepTMDBHandler(ask bool) http.HandlerFunc {
 			notFound(w)
 			return
 		}
-		s.keepAnswer(w, r, ask, kind, tmdb)
+		s.keepAnswer(w, r, ask, kind, tmdb, "")
 	}
 }
 
@@ -186,13 +186,21 @@ func (s *Service) keepHandler(ask bool) http.HandlerFunc {
 			notFound(w)
 			return
 		}
-		s.keepAnswer(w, r, ask, kind, tmdb)
+		var title string
+		if ask {
+			if e, err := s.cat.Get(r.Context(), a.catalog, catalogKey(v, ref)); err == nil {
+				title = e.Title
+			}
+		}
+		s.keepAnswer(w, r, ask, kind, tmdb, title)
 	}
 }
 
 // keepAnswer asks Seerr for (ask) or about a title as the signed-in member
-// and answers with its Keep state.
-func (s *Service) keepAnswer(w http.ResponseWriter, r *http.Request, ask bool, kind seerr.Kind, tmdb int) {
+// and answers with its Keep state. A request is remembered, so the member
+// hears when the title is in the library (see notify.go); title names it,
+// when known.
+func (s *Service) keepAnswer(w http.ResponseWriter, r *http.Request, ask bool, kind seerr.Kind, tmdb int, title string) {
 	m, ok, err := s.keepMember(r.Context(), r)
 	if err != nil {
 		s.internalError(w, r, err)
@@ -227,10 +235,137 @@ func (s *Service) keepAnswer(w http.ResponseWriter, r *http.Request, ask bool, k
 	}
 	if ask {
 		s.log.Info("keep: requested", "user", currentUser(r).ID, "kind", kind, "tmdb", tmdb, "state", st.State)
+		if st.State != seerr.Available && st.State != seerr.Blocked {
+			s.rememberKeep(r.Context(), currentUser(r).ID, kind, tmdb, title)
+		}
 	}
 	out := Keep{State: string(st.State)}
 	if !st.Release.IsZero() {
 		out.Release = st.Release.UTC().Format(time.DateOnly)
 	}
 	httpapi.JSON(w, http.StatusOK, out)
+}
+
+// rememberKeep notes a member's request, to check until it is in the
+// library (checkKeeps).
+func (s *Service) rememberKeep(ctx context.Context, userID string, kind seerr.Kind, tmdb int, title string) {
+	now := time.Now().Unix()
+	_, err := s.st.W.ExecContext(ctx, `INSERT INTO keep_requests (user_id, kind, tmdb, title, requested_at, checked_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (user_id, kind, tmdb) DO UPDATE SET title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE keep_requests.title END,
+			requested_at = excluded.requested_at, checked_at = excluded.checked_at, available_at = NULL, ready_at = NULL`,
+		userID, string(kind), tmdb, title, now, now)
+	if err != nil {
+		s.log.Warn("keep: remembering the request", "err", err)
+	}
+}
+
+// keepNoCopy is how long after Seerr says a title is available the check
+// waits for the library's copy to be indexed before telling the member
+// without a link to it.
+const keepNoCopy = 24 * time.Hour
+
+// pendingKeep is a request not yet in the library.
+type pendingKeep struct {
+	userID, kind, title string
+	tmdb                int
+	admin               bool
+	member              seerr.Member
+}
+
+// checkKeeps asks Seerr, as each member, about their requests not yet in
+// the library, and tells them about the ones that are.
+func (s *Service) checkKeeps(ctx context.Context) {
+	if s.seerr == nil {
+		return
+	}
+	now := time.Now()
+	rows, err := s.st.R.QueryContext(ctx, `SELECT k.user_id, k.kind, k.tmdb, k.title, u.is_admin, COALESCE(u.email, ''), u.username,
+			COALESCE((SELECT i.subject FROM identities i WHERE i.user_id = k.user_id ORDER BY i.last_login_at DESC LIMIT 1), '')
+		FROM keep_requests k JOIN users u ON u.id = k.user_id
+		WHERE k.ready_at IS NULL AND k.checked_at < ? ORDER BY k.checked_at LIMIT 200`, now.Add(-keepCheckEvery+time.Minute).Unix())
+	if err != nil {
+		if ctx.Err() == nil {
+			s.log.Warn("ready for you: keep requests", "err", err)
+		}
+		return
+	}
+	var list []pendingKeep
+	for rows.Next() {
+		var p pendingKeep
+		if err := rows.Scan(&p.userID, &p.kind, &p.tmdb, &p.title, &p.admin, &p.member.Email, &p.member.Username, &p.member.Subject); err != nil {
+			rows.Close()
+			s.log.Warn("ready for you: keep requests", "err", err)
+			return
+		}
+		list = append(list, p)
+	}
+	rows.Close()
+	for _, p := range list {
+		if ctx.Err() != nil {
+			return
+		}
+		s.checkKeep(ctx, p, now)
+	}
+}
+
+// checkKeep checks one request.
+func (s *Service) checkKeep(ctx context.Context, p pendingKeep, now time.Time) {
+	checked := func(ready bool) {
+		var readyAt any
+		if ready {
+			readyAt = now.Unix()
+		}
+		if _, err := s.st.W.ExecContext(ctx, `UPDATE keep_requests SET checked_at = ?, ready_at = ? WHERE user_id = ? AND kind = ? AND tmdb = ?`,
+			now.Unix(), readyAt, p.userID, p.kind, p.tmdb); err != nil {
+			s.log.Warn("ready for you: keep request", "err", err)
+		}
+	}
+	if p.member.Subject == "" {
+		checked(false)
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	st, err := s.seerr.Status(cctx, p.member, seerr.Kind(p.kind), p.tmdb)
+	cancel()
+	if err != nil || st.State != seerr.Available {
+		// Unavailable for now: the next round asks again.
+		checked(false)
+		return
+	}
+	kind := source.KindMovie
+	if seerr.Kind(p.kind) == seerr.TV {
+		kind = source.KindSeries
+	}
+	title, ref := p.title, ""
+	if a, err := s.accessFor(ctx, p.userID, p.admin); err == nil {
+		// The library's own file: not the stream it was asked for from.
+		e, err := s.cat.Copy(ctx, a.catalog, kind, source.ProviderIDs{"tmdb": strconv.Itoa(p.tmdb)})
+		if v, ok := a.sources[e.Key.SourceID]; err == nil && ok && source.IsLibrary(v.src) && !e.Remote {
+			ref = e.Key.Ref().String()
+			title = e.Title
+		}
+	}
+	if ref == "" {
+		// Available at Seerr, but the library's copy isn't indexed yet:
+		// wait for it a while, then tell them without a link.
+		if _, err := s.st.W.ExecContext(ctx, `UPDATE keep_requests SET available_at = COALESCE(available_at, ?)
+			WHERE user_id = ? AND kind = ? AND tmdb = ?`, now.Unix(), p.userID, p.kind, p.tmdb); err != nil {
+			s.log.Warn("ready for you: keep request", "err", err)
+		}
+		var since int64
+		_ = s.st.R.QueryRowContext(ctx, `SELECT COALESCE(available_at, 0) FROM keep_requests WHERE user_id = ? AND kind = ? AND tmdb = ?`,
+			p.userID, p.kind, p.tmdb).Scan(&since)
+		if since == 0 || now.Sub(time.Unix(since, 0)) < keepNoCopy || title == "" {
+			checked(false)
+			return
+		}
+	}
+	if _, err := s.notify(ctx, note{userID: p.userID, kind: notifyRequested, dedup: "requested:" + p.kind + ":" + strconv.Itoa(p.tmdb),
+		title: title, body: "In the library now", ref: ref}); err != nil {
+		s.log.Warn("ready for you: keep", "err", err)
+		checked(false)
+		return
+	}
+	checked(true)
 }

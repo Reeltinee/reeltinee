@@ -510,6 +510,19 @@ func (s *Service) OnRestricted(f func(ctx context.Context, userID string, isAdmi
 	s.restricted = f
 }
 
+// OnLibrary sets f to say whether a user's library is connected
+// ("connected", "not_connected" or ""), for GET /api/v1/me. Set it before
+// serving.
+func (s *Service) OnLibrary(f func(ctx context.Context, userID string) string) {
+	s.library = f
+}
+
+// OnNewMember sets f to say whether a user has watched nothing yet, for
+// GET /api/v1/me. Set it before serving.
+func (s *Service) OnNewMember(f func(ctx context.Context, userID string) bool) {
+	s.newMember = f
+}
+
 // signInHookTimeout bounds OnOIDCSignIn's hook.
 const signInHookTimeout = 5 * time.Second
 
@@ -592,7 +605,7 @@ func (s *Service) syncGroups(ctx context.Context, tx *sql.Tx, userID string, gro
 		var q string
 		if have[m.oidcGroup] {
 			in++
-			q = `INSERT OR IGNORE INTO group_members (group_id, user_id) VALUES (?, ?)`
+			q = `INSERT INTO group_members (group_id, user_id) VALUES (?, ?) ON CONFLICT DO NOTHING`
 		} else {
 			q = `DELETE FROM group_members WHERE group_id = ? AND user_id = ?`
 		}

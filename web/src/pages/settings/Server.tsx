@@ -13,6 +13,7 @@ import { ago, bytes, clock, when } from '../../lib/format';
 import { useGet } from '../../lib/hooks';
 import { usePrefs } from '../../lib/prefs';
 import { AdminError } from './common';
+import { SportsScores } from './SportsScores';
 import {
   APPLIES_TO_WORDS,
   CONVERT_HEIGHTS,
@@ -46,6 +47,7 @@ export function ServerSection({ client = api }: { client?: Client }) {
       {server.data && <Overview s={server.data} />}
       <Watching client={client} />
       {server.data && <Limits initial={server.data} streamed={!!server.data.playback?.streamed_sources} client={client} />}
+      <SportsScores client={client} />
     </div>
   );
 }
@@ -369,6 +371,21 @@ function Limits({ initial, streamed, client }: { initial: PlaybackSettingsState;
             </select>,
             'prefer_streamed',
           )}
+        {row(
+          'limit-auto_skip_intros',
+          'Skip intros automatically',
+          "When an episode's intro starts, players skip to its end and offer Undo, instead of showing a Skip intro button. Each person can choose otherwise in their own settings. It needs the intros marked in the library (Jellyfin's Intro Skipper).",
+          <select
+            id="limit-auto_skip_intros"
+            class={SELECT + ' w-full'}
+            value={form.auto_skip_intros ? 'on' : 'off'}
+            onChange={(e) => edit('auto_skip_intros', (e.target as HTMLSelectElement).value === 'on')}
+          >
+            <option value="on">On</option>
+            <option value="off">Off</option>
+          </select>,
+          'auto_skip_intros',
+        )}
         {row(
           'limit-passthrough',
           'Pass channels through',

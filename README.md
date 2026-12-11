@@ -76,8 +76,9 @@ code to approve from a device that is already signed in to Reeltinee.
 
 ## Requirements
 
-- A Linux host on x86-64 (amd64) with Docker or another container runtime.
-  There is no arm64 image yet.
+- A Linux host on x86-64 (amd64) or 64-bit ARM (arm64: a Raspberry Pi 4 or 5
+  on a 64-bit OS, an ARM NAS) with Docker or another container runtime. The
+  image is multi-arch, so the same tag pulls the right one.
 - For transcoding in real time above 1080p, or for several viewers at once, a
   GPU the host exposes to the container. Without one Reeltinee converts on the
   CPU and limits itself to 1080p.
@@ -92,7 +93,7 @@ code to approve from a device that is already signed in to Reeltinee.
 # compose.yaml
 services:
   reeltinee:
-    image: ghcr.io/reeltinee/reeltinee:1.6.0
+    image: ghcr.io/reeltinee/reeltinee:1.18.0
     restart: unless-stopped
     ports:
       - "127.0.0.1:8080:8080"   # this machine only, until it is behind https
@@ -118,8 +119,10 @@ Open <http://localhost:8080>, sign in as the admin, and add your sources under
 A Jellyfin or Emby library shows each person only once their account is linked,
 admins included: see [docs/media-server-accounts.md](docs/media-server-accounts.md).
 A source on the same machine is not `localhost` from inside the container: use
-the host's LAN address, and list private addresses in the source's
-`allow_hosts` (server/README.md, "Sources and access"). If you forget the admin
+the host's LAN address. A private address the source's own URL names is
+reached as it is; list loopback, or other private hosts its streams and
+images come from, in the source's `allow_hosts` (server/README.md, "Sources
+and access"). If you forget the admin
 password, `reeltinee reset-admin` sets a new one ([docs/sign-in.md](docs/sign-in.md)).
 `REELTINEE_ADMIN_USERNAME` and `REELTINEE_ADMIN_PASSWORD` are read only while the
 server has no users; remove them after the first start.
@@ -164,6 +167,16 @@ again. `images/` and other caches under `/data` can be left out. To upgrade, rea
 the database is migrated at startup, and an older Reeltinee will not open a newer
 database, so keep the backup until you are happy.
 
+### SQLite or Postgres
+
+The database is SQLite, a file under `/data`, and that is the right choice for
+a home server: nothing else to run or back up. Reeltinee can also keep it in
+Postgres (`REELTINEE_DATABASE_URL`), the groundwork for running more than one
+server, and `reeltinee db copy` moves an existing database across. Servers
+sharing a Postgres database already share background work and limits; serving
+one play from either of two servers comes later, so run one server for now.
+See [Database](server/README.md#database).
+
 ## Documentation
 
 - [`docs/sign-in.md`](docs/sign-in.md), [`docs/reverse-proxy.md`](docs/reverse-proxy.md),
@@ -181,7 +194,10 @@ database, so keep the backup until you are happy.
 
 ## Known limitations
 
-- amd64 only.
+- On arm64, FFmpeg has VAAPI and the software encoders but none of the
+  NVIDIA, Intel Quick Sync, AMD AMF or libplacebo (Vulkan tone mapping)
+  support; a Raspberry Pi converts on the CPU, so expect one 1080p
+  conversion at a time at most.
 - The Reeltinee engine tone maps HDR10 and HLG to SDR in the page; a 4K HDR
   HEVC film on an iPhone or iPad plays in the browser's player instead. The
   engine does not AirPlay. Its
@@ -189,14 +205,15 @@ database, so keep the backup until you are happy.
   browser that can pop out a stream of its canvas (Safari); Firefox has
   neither, and on iPhone and iPad the window holds its last frame once you
   leave Safari, and never opens from a Home Screen web app.
-- Chrome and Edge get HEVC and HDR films converted even on hardware that could
-  play them.
-- Recording (DVR) works only through Dispatcharr, on a source that has a
-  Dispatcharr DVR key. No downloads for offline viewing. The only native app
-  is [Reeltinee for iPhone and Apple TV](https://github.com/reeltinee/reeltinee-ios);
-  on other TVs and phones, Reeltinee is its web app.
-- One server process with a SQLite database; it is built for a household, not
-  for a service with thousands of users.
+- Chrome and Edge play HEVC and HDR films as they are only where the browser
+  says it can decode them; elsewhere they are converted.
+- Recording (DVR) needs storage for Reeltinee's own recorder
+  (`REELTINEE_DVR_STORAGE`, for Xtream, M3U and HDHomeRun sources) or a
+  Dispatcharr source with its DVR key.
+- Offline downloads are for the iPhone and iPad app only, and only films and
+  episodes from your own Jellyfin or Emby library: never live TV, IPTV or
+  streamed titles.
+- It is built for a household, not for a service with thousands of users.
 
 ## Your sources and the law
 
@@ -239,7 +256,8 @@ Reeltinee is written by AI coding agents (Anthropic's Claude) under its
 maintainer's direction. The maintainer decides what Reeltinee does and how it
 looks and behaves, and uses it at home every day; the agents write the code and
 review each other's changes, and nothing merges until the tests pass in CI (Go
-unit and integration tests and the web app's tests; every public image is
+unit and integration tests, the database ones against both SQLite and Postgres,
+and the web app's tests; every public image is
 also checked to start unprivileged on a read-only root). Bug reports and pull requests are
 read and answered the same way.
 

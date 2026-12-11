@@ -67,6 +67,18 @@ type Options struct {
 	Log    *slog.Logger
 	// SegmentSeconds is each segment's target length; 6 if 0.
 	SegmentSeconds int
+	// Changed, if set, hears that the schedule changed here, for the
+	// server running the recorder, when it is another one sharing the
+	// database, to Poke its own.
+	Changed func()
+	// Term, if set, is the leading server's current term
+	// (store.Cluster.Term). A recording's writes are fenced with the term
+	// its Run began in: once another server has taken the lead, they are
+	// refused and the recording stops here without writing more.
+	Term func() store.Term
+	// Settled, if set, hears that a recording's state was settled here
+	// (finished, stopped or failed), so lists built from it refresh.
+	Settled func()
 }
 
 // Recorder records for every source; For gives one source's
@@ -93,6 +105,9 @@ type Recorder struct {
 	// stopGrace is how long past its stop FFmpeg may run before it is
 	// killed; it stops by itself at the stop time.
 	stopGrace time.Duration
+	changed   func()
+	term      func() store.Term
+	settled   func()
 }
 
 // New makes a Recorder and starts its receiver; Run records.
@@ -108,7 +123,7 @@ func New(o Options) (*Recorder, error) {
 	}
 	r := &Recorder{st: o.Store, storage: o.Storage, prefix: o.Prefix, ffmpeg: o.FFmpeg, open: o.Open, log: o.Log,
 		segLen: time.Duration(o.SegmentSeconds) * time.Second, now: time.Now, runs: map[string]*recording{}, deleting: map[string]bool{},
-		wake: make(chan struct{}, 1), retry: 5 * time.Second, stopGrace: 30 * time.Second}
+		wake: make(chan struct{}, 1), retry: 5 * time.Second, stopGrace: 30 * time.Second, changed: o.Changed, term: o.Term, settled: o.Settled}
 	recv, err := newReceiver(r.log)
 	if err != nil {
 		return nil, err
@@ -130,6 +145,15 @@ func (r *Recorder) Close() error {
 // StorageKind is the storage's kind ("s3", "filesystem").
 func (r *Recorder) StorageKind() string { return r.storage.Kind() }
 
+// currentTerm is the leading server's term now; the zero Term (fencing
+// nothing) without Options.Term.
+func (r *Recorder) currentTerm() store.Term {
+	if r.term == nil {
+		return store.Term{}
+	}
+	return r.term()
+}
+
 // key is the bucket key of a recording's object name.
 func (r *Recorder) key(id, name string) string { return r.prefix + id + "/" + name }
 
@@ -141,6 +165,15 @@ func newID() string {
 }
 
 func (r *Recorder) poke() {
+	r.Poke()
+	if r.changed != nil {
+		r.changed()
+	}
+}
+
+// Poke has Run look at the schedule now: another server sharing the
+// database changed it.
+func (r *Recorder) Poke() {
 	select {
 	case r.wake <- struct{}{}:
 	default:
@@ -258,7 +291,13 @@ func (s *Source) Schedule(ctx context.Context, req source.RecordRequest) (source
 
 // Recordings implements source.Recorder.
 func (s *Source) Recordings(ctx context.Context) ([]source.Recording, error) {
-	rows, err := s.r.rows(ctx, `WHERE source_id = ? ORDER BY start, id`, s.sourceID)
+	where := `WHERE source_id = ?`
+	if s.r.changed != nil {
+		// Servers sharing a database: one being deleted is gone already,
+		// whichever server finishes it (dropDeleted).
+		where += ` AND NOT (state = 'failed' AND error = 'being deleted')`
+	}
+	rows, err := s.r.rows(ctx, where+` ORDER BY start, id`, s.sourceID)
 	if err != nil {
 		return nil, err
 	}
@@ -288,9 +327,27 @@ func (s *Source) DeleteRecording(ctx context.Context, id string) error {
 		delete(s.r.deleting, id)
 		s.r.mu.Unlock()
 	}()
-	if _, err := s.r.st.W.ExecContext(ctx, `UPDATE native_recordings SET state = 'failed', error = 'being deleted'
-		WHERE id = ? AND state IN ('scheduled', 'recording')`, id); err != nil {
-		return err
+	// Marked from what it is now, not when it was read: it may have
+	// started on another server since (or ended).
+	marked := false
+	for _, from := range []source.RecordingState{source.RecordingActive, source.RecordingScheduled} {
+		res, err := s.r.st.W.ExecContext(ctx, `UPDATE native_recordings SET state = 'failed', error = 'being deleted'
+			WHERE id = ? AND state = ?`, id, string(from))
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			x.State, marked = from, true
+			break
+		}
+	}
+	if s.r.changed != nil && marked && x.State == source.RecordingActive && !s.r.running(id) {
+		// Another server sharing the database records it: it stops,
+		// deletes the objects and then the row (dropDeleted), so nothing
+		// it writes on the way out is left. The row, marked, stays until
+		// then; if that server dies first, retention finishes the delete.
+		s.r.poke()
+		return nil
 	}
 	s.r.stop(id, source.RecordingStopped, true)
 	n, err := s.r.storage.DeletePrefix(ctx, s.r.key(id, ""))
@@ -301,6 +358,44 @@ func (s *Source) DeleteRecording(ctx context.Context, id string) error {
 		return err
 	}
 	s.r.log.Info("recorder: deleted", "recording", id, "title", x.Title, "objects", n)
+	return nil
+}
+
+// stopRequested marks a recording's row (its error, while its state is
+// still "recording") when a server that doesn't run it is asked to stop it:
+// the one that runs it stops it at its next look (startDue).
+const stopRequested = "stop requested"
+
+// StopRecording implements source.RecordingStopper: it ends a recording
+// being written now and keeps what was written, as a recording stopped
+// early (failed when nothing was). Run here, it waits until the recording
+// has stopped writing; run on another server sharing the database, it
+// marks the row and wakes that server, which stops it within moments.
+func (s *Source) StopRecording(ctx context.Context, id string) error {
+	x, err := s.r.get(ctx, s.sourceID, id)
+	if err != nil {
+		return err
+	}
+	if x.State != source.RecordingActive {
+		return source.ErrNotRecording
+	}
+	if s.r.running(id) {
+		return s.r.stopWithin(ctx, id, source.RecordingStopped, false)
+	}
+	// Not running here: the row is marked, and the recorder loop (here or on
+	// the server that runs it) ends it at its next look, stopping the run
+	// or settling it with what it has. Settling it here instead could race
+	// a launch of the same row.
+	res, err := s.r.st.W.ExecContext(ctx, `UPDATE native_recordings SET error = ? WHERE id = ? AND state = 'recording'`,
+		stopRequested, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		// It ended between the read and the mark: there is nothing to stop.
+		return source.ErrNotFound
+	}
+	s.r.poke()
 	return nil
 }
 

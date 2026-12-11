@@ -110,7 +110,7 @@ func (s *Service) mcp(w http.ResponseWriter, r *http.Request) {
 		httpapi.Error(w, http.StatusUnsupportedMediaType, "bad_request", "send Content-Type: application/json")
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	body, err := io.ReadAll(httpapi.LimitBody(w, r, 1<<20))
 	if err != nil {
 		httpapi.Error(w, http.StatusRequestEntityTooLarge, "too_large", "request body too large")
 		return

@@ -1,9 +1,14 @@
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { afterEach, describe, expect, it } from 'vitest';
+import { json, routedFetch } from '../test/fakes';
+import { markReadySeen, resetReady } from '../lib/ready';
 import { SessionContext, type Session } from '../lib/session';
 import { fullBleed, Shell } from './Shell';
 
-afterEach(() => act(() => cleanup()));
+afterEach(() => {
+  act(() => cleanup());
+  resetReady();
+});
 
 const session: Session = {
   server: null,
@@ -51,6 +56,14 @@ describe('Shell', () => {
     expect(within(screen.getByRole('main')).queryByRole('navigation')).toBeNull();
   });
 
+  it('keeps Sports inside Live TV on every screen size: no top-bar tab, Live TV current on /sports', () => {
+    renderShell('/sports');
+    const [top, tabs] = screen.getAllByRole('navigation', { name: 'Main' });
+    expect(within(top!).queryByRole('link', { name: 'Sports' })).toBeNull();
+    expect(within(top!).getByRole('link', { name: 'Live TV' }).getAttribute('aria-current')).toBe('page');
+    expect(within(tabs!).getByRole('link', { name: 'Live TV' }).getAttribute('aria-current')).toBe('page');
+  });
+
   it('lays the top bar over a full-bleed page and turns it solid on scrolling', () => {
     renderShell('/');
     const main = screen.getByRole('main');
@@ -59,6 +72,27 @@ describe('Shell', () => {
     main.scrollTop = 200;
     fireEvent.scroll(main);
     expect(bar.className).toContain('bg-ink/95');
+  });
+
+  it('starts the next full-bleed page clear after passing through a page without the overlay', () => {
+    const r = renderShell('/');
+    let main = screen.getByRole('main');
+    main.scrollTop = 200;
+    fireEvent.scroll(main);
+    const wrap = (path: string) => (
+      <SessionContext.Provider value={session}>
+        <Shell path={path}>
+          <p>page</p>
+        </Shell>
+      </SessionContext.Provider>
+    );
+    r.rerender(wrap('/channels'));
+    main = screen.getByRole('main');
+    main.scrollTop = 0;
+    fireEvent.scroll(main);
+    r.rerender(wrap('/library'));
+    const bar = within(screen.getByRole('main')).getByRole('navigation', { name: 'Main' }).closest('header')!;
+    expect(bar.className).toContain('from-ink/70');
   });
 
   it("gives Live TV, Recordings and Settings a phone's header: the wordmark, search and the avatar", () => {
@@ -86,5 +120,47 @@ describe('Shell', () => {
     expect(fullBleed('/series/src:s1')).toBe(true);
     expect(fullBleed('/movies')).toBe(false);
     expect(fullBleed('/channels')).toBe(false);
+  });
+});
+
+describe('Shell, Ready for you badge', () => {
+  function withReady(path: string, unseen: number | null) {
+    const f = routedFetch({
+      'GET /api/v1/me/notifications': () => (unseen === null ? json(404, { error: { code: 'not_found' } }) : json(200, { unseen, items: [], push: false })),
+      'POST /api/v1/me/notifications/seen': () => new Response(null, { status: 204 }),
+    });
+    render(
+      <SessionContext.Provider value={session}>
+        <Shell path={path} client={f.client}>
+          <p>page</p>
+        </Shell>
+      </SessionContext.Provider>,
+    );
+    return f;
+  }
+
+  it('shows the unseen count on the Home tab away from Home, 9+ above nine, and clears when Home marks it seen', async () => {
+    const f = withReady('/channels', 12);
+    const tabs = () => screen.getAllByRole('navigation', { name: 'Main' }).at(-1)!;
+    await waitFor(() => expect(within(tabs()).getByRole('link', { name: 'Home, 12 new for you' }).textContent).toContain('9+'));
+    act(() => markReadySeen(f.client));
+    await waitFor(() => expect(within(tabs()).getByRole('link', { name: 'Home' }).textContent).toBe('Home'));
+    expect(f.calls.some((c) => c.method === 'POST' && c.url === '/api/v1/me/notifications/seen')).toBe(true);
+  });
+
+  it('draws no badge on Home itself, with nothing unseen, or with an older server', async () => {
+    withReady('/', 3);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByRole('link', { name: /new for you/ })).toBeNull();
+    cleanup();
+    resetReady();
+    withReady('/library', 0);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByRole('link', { name: /new for you/ })).toBeNull();
+    cleanup();
+    resetReady();
+    const f = withReady('/library', null);
+    await waitFor(() => expect(f.calls.length).toBe(1));
+    expect(screen.queryByRole('link', { name: /new for you/ })).toBeNull();
   });
 });

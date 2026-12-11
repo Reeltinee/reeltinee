@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { json, routedFetch } from '../../../test/fakes';
-import { NamesEditor, RuleEditor } from './RulesTab';
+import { decidedBy, NamesEditor, RuleEditor, SourceGroups } from './RulesTab';
 import { adminChannel, renderAsAdmin } from './testing';
 
 afterEach(() => {
@@ -84,5 +84,37 @@ describe('the channel names editor', () => {
     });
     expect(await screen.findByText('HARBOR NEWS', { exact: false, selector: 'li' })).toBeTruthy();
     expect(screen.getByText('Saved.')).toBeTruthy();
+  });
+});
+
+describe('the source groups', () => {
+  const rule = (id: string) => ({ id, position: 0, enabled: true, match: { all: [] }, action: { do: 'hide' }, version: 1, matched: 0 }) as never;
+
+  it('says what decides each group', async () => {
+    const r = routedFetch({
+      'GET /api/v1/admin/channel-groups/source': () =>
+        json(200, {
+          groups: [
+            { ref: 's1:a', source: 's1', name: 'Adults', channels: 4, shown: 0, decided_by: 'rule:r2' },
+            { ref: 's1:n', source: 's1', name: 'News', channels: 3, shown: 3, decided_by: 'source' },
+            { ref: 's1:s', source: 's1', name: 'Sports', channels: 5, shown: 2, decided_by: 'mixed' },
+          ],
+        }),
+    });
+    vi.stubGlobal('fetch', r.fetch);
+    renderAsAdmin(<SourceGroups sources={sources} rules={[rule('r1'), rule('r2')]} onRule={() => {}} onErr={() => {}} />);
+    expect(screen.getByRole('columnheader', { name: 'Decided by' })).toBeTruthy();
+    await screen.findByText('Adults', {}, { timeout: 2000 });
+    const row = (name: string) => screen.getByText(name).closest('tr')!.textContent;
+    expect(row('Adults')).toContain('Rule 2');
+    expect(row('News')).toContain('Source default');
+    expect(row('Sports')).toContain('Several');
+  });
+
+  it('names every kind of decider', () => {
+    expect(decidedBy('rule:gone', [rule('r1')])).toBe('A deleted rule');
+    expect(decidedBy('default', [])).toBe('Source default');
+    expect(decidedBy('review', [])).toBe('Held for review');
+    expect(decidedBy('edit', [])).toBe('Channel edits');
   });
 });

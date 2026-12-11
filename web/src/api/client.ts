@@ -73,12 +73,16 @@ export interface ClientOptions {
 
 /** Codes of a 401 that a refresh may cure. */
 const REFRESHABLE = new Set(['invalid_token', 'unauthenticated']);
+/** How soon a timed refresh that couldn't reach the server (or found it failing) is tried again. */
+export const REFRESH_RETRY_MS = 30_000;
 
 export class Client {
   private readonly fetchFn: typeof fetch;
   onUnauthorized: () => void;
   private refreshing: Promise<boolean> | null = null;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The last refresh failed on the way (offline, a 5xx), not because the session is over. */
+  private refreshFailedOnTheWay = false;
 
   constructor(opts: ClientOptions = {}) {
     this.fetchFn = opts.fetch ?? ((input, init) => fetch(input, init));
@@ -175,12 +179,16 @@ export class Client {
     if (!this.refreshing) {
       this.refreshing = this.send('POST', '/auth/refresh', {})
         .then(async (res) => {
+          this.refreshFailedOnTheWay = res.status >= 500;
           if (!res.ok) return false;
           const t = (await res.json()) as TokenResponse;
           this.scheduleRefresh(t.expires_in);
           return true;
         })
-        .catch(() => false)
+        .catch(() => {
+          this.refreshFailedOnTheWay = true;
+          return false;
+        })
         .finally(() => {
           this.refreshing = null;
         });
@@ -196,10 +204,17 @@ export class Client {
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     this.refreshTimer = null;
     if (!(expiresIn > 0)) return;
-    const ms = Math.max(10, expiresIn * 0.8) * 1000;
-    this.refreshTimer = setTimeout(() => {
-      void this.refresh();
+    this.refreshAfter(Math.max(10, expiresIn * 0.8) * 1000);
+  }
+
+  /** A timed refresh in ms; one that fails on the way is tried again every REFRESH_RETRY_MS. */
+  private refreshAfter(ms: number): void {
+    const timer = setTimeout(() => {
+      void this.refresh().then((ok) => {
+        if (!ok && this.refreshFailedOnTheWay && this.refreshTimer === timer) this.refreshAfter(REFRESH_RETRY_MS);
+      });
     }, ms);
+    this.refreshTimer = timer;
   }
 
   stopRefreshing(): void {
@@ -268,7 +283,7 @@ async function parse<T>(res: Response): Promise<T> {
   return body as T;
 }
 
-function deviceName(): string {
+export function deviceName(): string {
   const ua = navigator.userAgent;
   const browser = /Firefox\//.test(ua)
     ? 'Firefox'

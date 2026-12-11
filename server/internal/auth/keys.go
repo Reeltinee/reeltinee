@@ -45,9 +45,25 @@ func LoadOrCreateKey(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseKey(path, b)
+}
+
+// LoadKey reads the server key from path, which must exist: a key every
+// server sharing a database is given (REELTINEE_SECRET_KEY_FILE, a mounted
+// Secret), in the format LoadOrCreateKey writes. A data volume's
+// secret.key can be copied into the Secret as it is.
+func LoadKey(path string) ([]byte, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parseKey(path, b)
+}
+
+func parseKey(path string, b []byte) ([]byte, error) {
 	key, err := hex.DecodeString(strings.TrimSpace(string(b)))
 	if err != nil || len(key) != KeySize {
-		return nil, fmt.Errorf("%s: want %d hex-encoded bytes", path, KeySize)
+		return nil, fmt.Errorf("%s: want %d hex-encoded bytes (64 hex digits)", path, KeySize)
 	}
 	return key, nil
 }

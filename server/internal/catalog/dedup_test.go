@@ -473,6 +473,9 @@ func TestHasTitle(t *testing.T) {
 // HasTitle is a lookup on the per-view year index, not a scan.
 func TestHasTitlePlan(t *testing.T) {
 	c, a := dedupFixture(t)
+	if c.st.Postgres {
+		t.Skip("SQLite's query plan")
+	}
 	rows, err := c.st.R.QueryContext(context.Background(), `EXPLAIN QUERY PLAN `+hasTitleSQL,
 		append(accessArgs(a), sql.Named("kind", "movie"), sql.Named("year", 1999), sql.Named("inTitle", "%(1999)%"))...)
 	if err != nil {

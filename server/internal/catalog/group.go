@@ -107,6 +107,10 @@ type member struct {
 	title string
 }
 
+// keySep separates the parts of an item's own dedup_key. Not NUL, which
+// Postgres text can't hold; db copy turns an older key's NULs into it.
+const keySep = "\x1f"
+
 func (m *member) hasIDs() bool { return m.ids != [len(providers)]string{} }
 
 // natural is a member's own candidate for its group's key.
@@ -119,7 +123,7 @@ func (m *member) natural() string {
 	if m.title != "" {
 		return "title:" + m.title
 	}
-	return "item:" + m.key.SourceID + "\x00" + m.key.ViewKey + "\x00" + m.key.ItemID
+	return "item:" + m.key.SourceID + keySep + m.key.ViewKey + keySep + m.key.ItemID
 }
 
 // assignment is a member's dedup_key and whether its group has company.

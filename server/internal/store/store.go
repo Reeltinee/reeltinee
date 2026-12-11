@@ -1,9 +1,13 @@
-// Package store is Reeltinee's SQLite database.
+// Package store is Reeltinee's database: SQLite by default, or Postgres.
 //
-// One file holds accounts, sessions, sources, the catalog index and watch
-// state. SQLite runs in WAL mode with one writer at a time; readers never
-// wait for it. The schema is a sequence of numbered migrations embedded in
-// the binary, applied in order at startup.
+// One database holds accounts, sessions, sources, the catalog index and
+// watch state. SQLite (one file, the default) runs in WAL mode with one
+// writer at a time; readers never wait for it. Postgres (Open given a
+// postgres:// URL) is for running more than one server. The queries are
+// written once, in the SQL both share; pgrewrite.go translates the rest.
+// Each backend's schema is a sequence of numbered migrations embedded in
+// the binary (migrations/sqlite, migrations/postgres), applied in order at
+// startup; both reach the same version.
 package store
 
 import (
@@ -18,11 +22,16 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
 )
 
-//go:embed migrations/*.sql
+//go:embed migrations/sqlite/*.sql migrations/postgres/*.sql
 var migrations embed.FS
+
+// Migrations is both backends' migrations (migrations/sqlite/*.sql,
+// migrations/postgres/*.sql), for tests and tools.
+var Migrations fs.FS = migrations
 
 // Store is the database, with separate pools for reading and writing.
 type Store struct {
@@ -34,11 +43,38 @@ type Store struct {
 	// Applied names the migrations Open applied, oldest first; empty when
 	// the database was already current.
 	Applied []string
+	// NewerAdditive lists the migration versions the database holds beyond
+	// the newest this server knows, when every one is marked additive
+	// (`-- reeltinee: additive`). The server starts anyway; callers log it.
+	NewerAdditive []int
+	// Postgres is set when the database is Postgres rather than SQLite.
+	Postgres bool
+	// C coordinates with the other servers sharing a Postgres database
+	// (shared play counts, rate limits, wakes): a small pool of its own, so
+	// a long write never holds it up. Nil on SQLite.
+	C *sql.DB
+
+	// pgConfig is the Postgres connection's, for the lease (cluster.go).
+	pgConfig *pgx.ConnConfig
 }
 
-// Open opens (creating if needed) the database at path and applies any
-// migrations it hasn't seen.
-func Open(ctx context.Context, path string) (*Store, error) {
+// IsURL reports whether target names a Postgres database rather than a
+// SQLite file.
+func IsURL(target string) bool {
+	return strings.HasPrefix(target, "postgres://") || strings.HasPrefix(target, "postgresql://")
+}
+
+// Open opens the database and applies any migrations it hasn't seen.
+// target is a postgres:// URL, or else the path of a SQLite file, created
+// if needed.
+func Open(ctx context.Context, target string) (*Store, error) {
+	if IsURL(target) {
+		return openPostgres(ctx, target)
+	}
+	return openSQLite(ctx, target)
+}
+
+func openSQLite(ctx context.Context, path string) (*Store, error) {
 	pragmas := url.Values{}
 	for _, p := range []string{
 		"journal_mode(WAL)",
@@ -67,9 +103,13 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	return s, nil
 }
 
-// Close closes both pools.
+// Close closes the pools.
 func (s *Store) Close() error {
-	return errors.Join(s.R.Close(), s.W.Close())
+	err := errors.Join(s.R.Close(), s.W.Close())
+	if s.C != nil {
+		err = errors.Join(err, s.C.Close())
+	}
+	return err
 }
 
 // Tx runs fn in a write transaction, committing if it returns nil.
@@ -89,10 +129,20 @@ type migration struct {
 	version int
 	name    string
 	sql     string
+	// additive is set by a `-- reeltinee: additive` header line: the
+	// migration only adds things an older server ignores.
+	additive bool
 }
 
-func loadMigrations() ([]migration, error) {
-	entries, err := fs.ReadDir(migrations, "migrations")
+func loadMigrations() ([]migration, error) { return loadMigrationsFor(false) }
+
+// loadMigrationsFor reads one backend's migrations, oldest first.
+func loadMigrationsFor(postgres bool) ([]migration, error) {
+	dir := "migrations/sqlite"
+	if postgres {
+		dir = "migrations/postgres"
+	}
+	entries, err := fs.ReadDir(migrations, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -109,14 +159,29 @@ func loadMigrations() ([]migration, error) {
 			return nil, fmt.Errorf("migrations %s and %s share version %d", prev, name, v)
 		}
 		seen[v] = name
-		body, err := migrations.ReadFile("migrations/" + name)
+		body, err := migrations.ReadFile(dir + "/" + name)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, migration{v, name, string(body)})
+		out = append(out, migration{v, name, string(body), isAdditive(string(body))})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].version < out[j].version })
 	return out, nil
+}
+
+// isAdditive reports whether a migration's leading comment block carries the
+// header line `-- reeltinee: additive`.
+func isAdditive(body string) bool {
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "--") {
+			return false
+		}
+		if strings.TrimSpace(strings.TrimPrefix(line, "--")) == "reeltinee: additive" {
+			return true
+		}
+	}
+	return false
 }
 
 // Version is the highest migration applied.
@@ -127,6 +192,9 @@ func (s *Store) Version(ctx context.Context) (int, error) {
 }
 
 func (s *Store) migrate(ctx context.Context) error {
+	if s.Postgres {
+		return s.migratePostgres(ctx)
+	}
 	all, err := loadMigrations()
 	if err != nil {
 		return err
@@ -138,26 +206,33 @@ func (s *Store) migrate(ctx context.Context) error {
 	) STRICT`); err != nil {
 		return err
 	}
+	// Databases from before migration 18 have no additive column.
+	var hasAdditive int
+	if err := s.W.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('schema_migrations') WHERE name = 'additive'`).Scan(&hasAdditive); err != nil {
+		return err
+	}
+	query := `SELECT version, 0 FROM schema_migrations`
+	if hasAdditive > 0 {
+		query = `SELECT version, additive FROM schema_migrations`
+	}
 	applied := map[int]bool{}
-	rows, err := s.W.QueryContext(ctx, `SELECT version FROM schema_migrations`)
+	additive := map[int]bool{}
+	rows, err := s.W.QueryContext(ctx, query)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
-		var v int
-		if err := rows.Scan(&v); err != nil {
+		var v, add int
+		if err := rows.Scan(&v, &add); err != nil {
 			rows.Close()
 			return err
 		}
 		applied[v] = true
+		additive[v] = add == 1
 	}
 	rows.Close()
-	if latest := all[len(all)-1].version; len(applied) > 0 {
-		for v := range applied {
-			if v > latest {
-				return fmt.Errorf("database is at migration %d, newer than this server (%d); run a newer Reeltinee", v, latest)
-			}
-		}
+	if err := s.checkNewer(all, applied, additive); err != nil {
+		return err
 	}
 	for _, m := range all {
 		if applied[m.version] {
@@ -167,13 +242,41 @@ func (s *Store) migrate(ctx context.Context) error {
 			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
 				return err
 			}
-			_, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, name) VALUES (?, ?)`, m.version, m.name)
+			// The column arrives with migration 18, so look after running it.
+			var has int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('schema_migrations') WHERE name = 'additive'`).Scan(&has); err != nil {
+				return err
+			}
+			if has == 0 {
+				_, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, name) VALUES (?, ?)`, m.version, m.name)
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, name, additive) VALUES (?, ?, ?)`, m.version, m.name, m.additive)
 			return err
 		})
 		if err != nil {
 			return fmt.Errorf("migration %s: %w", m.name, err)
 		}
 		s.Applied = append(s.Applied, m.name)
+	}
+	return nil
+}
+
+// checkNewer sets NewerAdditive to the applied versions past the newest
+// this server knows, or fails if any of them isn't additive.
+func (s *Store) checkNewer(all []migration, applied, additive map[int]bool) error {
+	latest := all[len(all)-1].version
+	for v := range applied {
+		if v > latest {
+			s.NewerAdditive = append(s.NewerAdditive, v)
+		}
+	}
+	sort.Ints(s.NewerAdditive)
+	for _, v := range s.NewerAdditive {
+		if !additive[v] {
+			s.NewerAdditive = nil
+			return fmt.Errorf("database is at migration %d, newer than this server (%d); run a newer Reeltinee", v, latest)
+		}
 	}
 	return nil
 }

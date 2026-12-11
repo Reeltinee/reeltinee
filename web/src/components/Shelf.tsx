@@ -36,7 +36,7 @@ export function Shelf({
   title: string;
   more?: string;
   moreLabel?: string;
-  /** A small label over the title, such as Today's pick's. */
+  /** A small label over the title. */
   eyebrow?: string;
   children: ComponentChildren;
 }) {

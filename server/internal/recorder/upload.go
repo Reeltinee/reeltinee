@@ -26,8 +26,9 @@ type segment struct {
 // uploader uploads one recording's segments in order, across its FFmpeg
 // runs, and lists each in the playlist once it is in the bucket.
 type uploader struct {
-	r  *Recorder
-	id string
+	r   *Recorder
+	id  string
+	rec *recording
 
 	q         chan segment
 	draining  chan struct{}
@@ -49,8 +50,8 @@ type uploader struct {
 	breaks  int
 }
 
-func newUploader(r *Recorder, x row) *uploader {
-	u := &uploader{r: r, id: x.ID, q: make(chan segment, uploadQueue), draining: make(chan struct{}),
+func newUploader(r *Recorder, x row, rec *recording) *uploader {
+	u := &uploader{r: r, id: x.ID, rec: rec, q: make(chan segment, uploadQueue), draining: make(chan struct{}),
 		abandoned: make(chan struct{}), stopped: make(chan struct{}), lens: map[string]time.Duration{},
 		lensCh: make(chan struct{}), total: x.Bytes, dur: x.Duration}
 	// A resumed recording continues after what it has.
@@ -193,6 +194,13 @@ func (u *uploader) length(name string) time.Duration {
 
 // handle uploads one segment and lists it.
 func (u *uploader) handle(s segment) {
+	u.rec.mu.Lock()
+	fenced := u.rec.fenced
+	u.rec.mu.Unlock()
+	if fenced {
+		// Another server records it now: nothing more goes up.
+		return
+	}
 	ctx := u.ctx
 	key := u.r.key(u.id, s.name)
 	var err error
@@ -230,6 +238,9 @@ func (u *uploader) handle(s segment) {
 	seq := u.seq
 	u.mu.Unlock()
 	err = u.r.st.Tx(ctx, func(tx *sql.Tx) error {
+		if err := u.rec.term.Check(ctx, tx); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO native_segments (recording_id, seq, name, duration_ms, bytes, discontinuity)
 			VALUES (?, ?, ?, ?, ?, ?)`, u.id, seq, s.name, d.Milliseconds(), len(s.body), disc); err != nil {
 			return err
@@ -240,7 +251,11 @@ func (u *uploader) handle(s segment) {
 	})
 	if err != nil {
 		// Deleted meanwhile (the row is gone), or the database failed:
-		// the object is left to the delete or the lifecycle rule.
+		// the object is left to the delete or the lifecycle rule. Or
+		// another server leads and records it now: this one stops.
+		if u.r.lost(u.rec, err) {
+			return
+		}
 		u.r.log.Warn("recorder: listing a segment", "recording", u.id, "segment", s.name, "err", err)
 		return
 	}
@@ -259,6 +274,16 @@ func (u *uploader) handle(s segment) {
 // writePlaylist mirrors the recording's playlist to the bucket: segment
 // names relative to it, so the folder plays on its own.
 func (u *uploader) writePlaylist(ctx context.Context, ended bool) {
+	// The leader's playlist only: one that lost the lead leaves it to
+	// the server recording it now.
+	if u.rec.term.Fences() {
+		// Any failure skips this mirror: the next segment's, or the
+		// final one, writes it again.
+		if err := u.r.st.Tx(ctx, func(tx *sql.Tx) error { return u.rec.term.Check(ctx, tx) }); err != nil {
+			u.r.lost(u.rec, err)
+			return
+		}
+	}
 	segs, err := u.r.segments(ctx, u.id)
 	if err != nil || len(segs) == 0 {
 		return

@@ -72,6 +72,7 @@ describe('playback limits form', () => {
       max_height_applies_to: 'conversions',
       subtitle_languages: 'en, es',
       prefer_streamed: true,
+      auto_skip_intros: false,
       passthrough: true,
     });
   });
@@ -89,6 +90,7 @@ describe('playback limits form', () => {
     expect(limitsPatch({ ...f, max_height_applies_to: 'all' }, state, new Set())).toEqual({ max_height_applies_to: 'all' });
     expect(limitsPatch({ ...f, prefer_streamed: false }, state, new Set())).toEqual({ prefer_streamed: false });
     expect(limitsPatch({ ...f, passthrough: false }, state, new Set())).toEqual({ passthrough: false });
+    expect(limitsPatch({ ...f, auto_skip_intros: true }, state, new Set())).toEqual({ auto_skip_intros: true });
     expect(limitsPatch({ ...f, max_transcodes: '2' }, state, new Set(['max_transcodes']))).toEqual({ max_transcodes: null });
     // Typing the default's value keeps it as a value of its own.
     expect(limitsPatch({ ...f, max_transcodes: '2' }, state, new Set())).toEqual({ max_transcodes: 2 });

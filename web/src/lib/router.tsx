@@ -17,6 +17,8 @@ function current(): Location {
 // How far down each page was scrolled, so Back returns to the same place.
 const scrolls = new Map<string, number>();
 let restore: number | null = null;
+// Whether the latest navigation replaced the address (a filter set in place) rather than pushing one or going Back.
+let replaced = false;
 
 function here(): string {
   return window.location.pathname + window.location.search;
@@ -34,13 +36,27 @@ export function takeScroll(): number {
   return top;
 }
 
+/**
+ * Where to scroll after the address went from one path and query to
+ * another: a new page, or a new query pushed (a chip, a filter link) or
+ * gone back to, starts at the top or its remembered place (takeScroll);
+ * the same address, a query replaced in place, or one that names a place
+ * on the page (#match, which the page scrolls to itself) stays put (null).
+ */
+export function scrollAfter(fromPath: string, fromSearch: string, toPath: string, toSearch: string): number | null {
+  if (fromPath === toPath && (fromSearch === toSearch || replaced || window.location.hash)) return null;
+  return takeScroll();
+}
+
 // Registered before any useLocation listener, so the place is known when the page renders.
 window.addEventListener('popstate', () => {
   restore = scrolls.get(here()) ?? null;
+  replaced = false;
 });
 
 export function navigate(to: string, opts: { replace?: boolean } = {}): void {
   restore = null;
+  replaced = !!opts.replace;
   if (opts.replace) window.history.replaceState(null, '', to);
   else window.history.pushState(null, '', to);
   window.dispatchEvent(new Event(EVENT));

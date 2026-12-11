@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +26,7 @@ import (
 	"github.com/reeltinee/reeltinee/internal/id"
 	"github.com/reeltinee/reeltinee/internal/source"
 	"github.com/reeltinee/reeltinee/internal/store"
+	"github.com/reeltinee/reeltinee/internal/store/storetest"
 )
 
 // Test-only adapters: "fake" is shared, "fakeuser" per-user. Their
@@ -83,8 +83,11 @@ var (
 	// fakeBlock makes a source's List signal entered and then wait for
 	// release.
 	fakeBlock = map[string]struct{ entered, release chan struct{} }{}
-	// fakeExtras adds a trailer and local trailers to details, by item ID.
+	// fakeExtras adds people, a trailer and local trailers to details, by
+	// item ID.
 	fakeExtras = map[string]source.Detail{}
+	// fakeEpisodes replaces a series' episodes of season 1, by series ID.
+	fakeEpisodes = map[string][]source.Item{}
 )
 
 func setCatalog(name, account string, c source.Catalog) {
@@ -180,7 +183,8 @@ func (f *fake) Detail(ctx context.Context, v source.Viewer, itemID string) (sour
 			fakeMu.Unlock()
 			return source.Detail{Item: it, Overview: "about " + it.Title, Runtime: 90 * time.Minute,
 				Backdrop: "http://192.0.2.1/backdrop.jpg?token=s3cret",
-				Trailer:  x.Trailer, LocalTrailers: x.LocalTrailers}, nil
+				Logo:     "http://192.0.2.1/logo.png?token=s3cret", Network: "HBO", SeasonCount: 5, EndYear: 2008,
+				People: x.People, Trailer: x.Trailer, LocalTrailers: x.LocalTrailers}, nil
 		}
 	}
 	return source.Detail{}, source.ErrNotFound
@@ -198,6 +202,12 @@ func (f *fake) Episodes(ctx context.Context, v source.Viewer, seriesID, seasonID
 	f.record(v)
 	if seasonID != seriesID+"/s1" {
 		return nil, source.ErrNotFound
+	}
+	fakeMu.Lock()
+	eps, ok := fakeEpisodes[seriesID]
+	fakeMu.Unlock()
+	if ok {
+		return eps, nil
 	}
 	return []source.Item{
 		{ID: seasonID + "/e1", Kind: source.KindEpisode, Title: "Pilot", Number: 1, ParentID: seasonID},
@@ -281,7 +291,7 @@ func newEnv(t *testing.T) *env {
 func newEnvWith(t *testing.T, opt func(*Options)) *env {
 	t.Helper()
 	ctx := context.Background()
-	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "k.db"))
+	st, err := store.Open(ctx, storetest.Path(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,6 +303,7 @@ func newEnvWith(t *testing.T, opt func(*Options)) *env {
 		t.Fatal(err)
 	}
 	logs := &syncBuffer{}
+	storetest.ErrorLogs(t, logs)
 	log := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	key := bytes.Repeat([]byte{7}, auth.KeySize)
 	authn, err := auth.New(st, log, auth.Options{Config: cfg, Key: key})
@@ -317,6 +328,8 @@ func newEnvWith(t *testing.T, opt func(*Options)) *env {
 	a := httpapi.New(st, log, "test")
 	authn.Register(a)
 	authn.OnRestricted(svc.Restricted)
+	authn.OnLibrary(svc.LibraryState)
+	authn.OnNewMember(svc.NewMember)
 	svc.Register(a, authn)
 	// The agent API too: its routes are in the spec, and agent tests drive it.
 	agentapi.New(agentapi.Options{Store: st, Log: log, Auth: authn, Library: a, Enabled: true}).Register(a, authn)

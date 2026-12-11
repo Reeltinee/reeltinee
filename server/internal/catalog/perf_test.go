@@ -163,6 +163,19 @@ func TestLargeCatalog(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"search \"film\", library", func() {
+			// Every IPTV film matches too, ahead of the library's by row:
+			// the caller's own matches are listed past them (the worst
+			// case: about 25 ms on SQLite and 35 to 90 ms on Postgres in the
+			// product pod).
+			got, err := c.Search(ctx, "film", Access{Scopes: []Scope{{"j", "v"}}}, nil, 20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 20 {
+				t.Fatalf("library search found %d", len(got))
+			}
+		}},
 		{"get", func() {
 			if _, err := c.Get(ctx, a, ItemKey{"j", "v", "j3"}); err != nil {
 				t.Fatal(err)

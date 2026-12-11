@@ -89,7 +89,7 @@ func (s *Service) reportIssue(w http.ResponseWriter, r *http.Request) {
 		Type    string          `json:"type"`
 		Message json.RawMessage `json:"message"`
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec := json.NewDecoder(httpapi.LimitBody(w, r, 1<<20))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&req) != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
 		badRequest(w, "invalid problem report")

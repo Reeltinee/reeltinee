@@ -229,6 +229,13 @@ func TestCatchupXtream(t *testing.T) {
 	}
 	args := fakeArgs(t, f.ffmpegDir)[0]
 	in := playbacktest.ArgAfter(args, "-i")
+	// The probe and FFmpeg read the archive once from its start, never
+	// seeking it with more requests (source.Stream.Sequential).
+	for _, a := range [][]string{fakeArgs(t, f.probeDir)[0], args} {
+		if !hasArgs(a, "-seekable", "0", "-i", in) {
+			t.Errorf("archive read without -seekable 0 before -i: %q", a)
+		}
+	}
 	if !strings.HasPrefix(in, f.relay.base+"/relay/") || playbacktest.ArgAfter(args, "-ss") != "30" ||
 		strings.Contains(strings.Join(args, " "), xtreamPass) || strings.Contains(strings.Join(args, " "), "timeshift") {
 		t.Errorf("ffmpeg args %q", args)
@@ -452,5 +459,95 @@ func TestCatchupCopyCaptions(t *testing.T) {
 	tj := f.svc.ticketJSON(&ticket{id: "t1", raw: true, copied: true, session: &playback.Session{}}, vc1, d)
 	if st := tj.Tracks.Subtitles; len(st) != 1 || st[0].Delivery != "none" {
 		t.Errorf("VC-1 copy's captions %+v", st)
+	}
+}
+
+// A program whose archive minute begins with no parameter sets (pictures
+// nothing can decode until its next SPS and PPS, long after) is read from
+// the minute before, its start skipped; and a seek into that minute does
+// the same. An archive the provider has no connection for is "busy", not
+// a failure.
+func TestCatchupMinuteWithoutParamSets(t *testing.T) {
+	f := newFixture(t, 0)
+	_, admin := f.user("root", true)
+	_, ann := f.user("ann", false)
+	src := f.playSource(admin, "fakearchive", "archive")
+	past := time.Now().Add(-3 * time.Hour).Truncate(time.Minute)
+	setCatalog("archive", "", source.Catalog{Items: []source.Item{
+		{ID: "live-1", Kind: source.KindChannel, Title: "One", Number: 1, EPGID: "one.uk", CatchupDays: 2},
+	}})
+	fakeMu.Lock()
+	fakeGuides["archive"] = []source.Programme{{EPGID: "one.uk", Title: "Earlier", Start: past, Stop: past.Add(time.Hour)}}
+	fakeMu.Unlock()
+	f.index()
+	defer f.svc.guides.fetchWG.Wait()
+	channel := source.Ref{Source: src, Item: "live-1"}
+
+	ts := captureTS(t, "h264-a53-captions.ts")
+	broken := repeatTo(withoutParamSets(t, ts), tsJoinScanFor+tsPacket)
+	badMinute := past.Add(10 * time.Minute)
+	bad := func(at time.Time) string { return fmt.Sprintf("/archive/%d/", at.Unix()) }
+	var status int
+	f.up.mu.Lock()
+	f.up.archive = func(p string) ([]byte, int) {
+		// fakearchive asks for <the position's wall-clock time>; the
+		// provider serves from the minute it falls in.
+		var unix int64
+		fmt.Sscanf(p, "/archive/%d/", &unix)
+		switch minute := time.Unix(unix, 0).Truncate(time.Minute); {
+		case status != 0:
+			return nil, status
+		case minute.Equal(past), minute.Equal(badMinute):
+			return broken, 0
+		}
+		return ts, 0
+	}
+	f.up.mu.Unlock()
+	archiveReads := func() []string {
+		var out []string
+		for _, r := range f.up.requests() {
+			if strings.HasPrefix(r.URL.Path, "/archive/") {
+				out = append(out, r.URL.Path)
+			}
+		}
+		return out
+	}
+
+	w := f.do("POST", "/api/v1/playback", ann, map[string]any{"item": channel.String(), "profile": remuxProfile,
+		"catchup": map[string]any{"start": past}})
+	expect(t, w, http.StatusCreated, "")
+	tk := decode[Ticket](t, w)
+	before := fmt.Sprintf("/archive/%d/61.ts", past.Add(-time.Minute).Unix())
+	if got := f.relayUpstreams(); !slices.Equal(got, []string{before}) {
+		t.Errorf("relay reads %v, want the minute before, %s", got, before)
+	}
+	if got := archiveReads(); len(got) != 2 || !strings.HasPrefix(got[0], bad(past)) || got[1] != before {
+		t.Errorf("archive requests %v: want the program's first minute, then the minute before once", got)
+	}
+	if tk.StartOffsetMs != 0 {
+		t.Errorf("start_offset_ms %d: the minute before the program is skipped, not played", tk.StartOffsetMs)
+	}
+	if !strings.Contains(f.logs.String(), `start="no parameter sets"`) || !strings.Contains(f.logs.String(), `minute_before=true`) {
+		t.Errorf("logs don't show the check and the retry:\n%s", f.logs.String())
+	}
+
+	// A seek into another such minute.
+	w = f.do("POST", "/api/v1/playback/"+tk.ID+"/seek", ann, map[string]any{"position_ms": (10*time.Minute + 20*time.Second).Milliseconds()})
+	expect(t, w, http.StatusOK, "")
+	want := bad(badMinute.Add(-time.Minute + 20*time.Second))
+	if got := f.relayUpstreams(); len(got) != 1 || !strings.HasPrefix(got[0], want) {
+		t.Errorf("after the seek the relay reads %v, want the minute before (%s...)\n%s", got, want, f.logs.String())
+	}
+	expect(t, f.do("DELETE", "/api/v1/playback/"+tk.ID, ann, nil), http.StatusNoContent, "")
+
+	f.up.mu.Lock()
+	status = http.StatusServiceUnavailable
+	f.up.mu.Unlock()
+	probes := runs(t, f.probeDir)
+	w = f.do("POST", "/api/v1/playback", ann, map[string]any{"item": channel.String(), "profile": remuxProfile,
+		"catchup": map[string]any{"start": past}})
+	expect(t, w, http.StatusServiceUnavailable, "busy")
+	if runs(t, f.probeDir) != probes {
+		t.Error("probed an archive the provider refused")
 	}
 }

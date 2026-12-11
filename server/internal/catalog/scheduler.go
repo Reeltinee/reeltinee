@@ -18,8 +18,9 @@ type Target struct {
 	// shared source, which has the single view "".
 	Views []View
 	// Every, if set, is how often this source is re-indexed, in place of
-	// SharedEvery or PerUserEvery (an admin's per-source schedule). A
-	// change takes effect from the source's next run.
+	// SharedEvery or PerUserEvery (an admin's per-source schedule). After
+	// a change, Reschedule recomputes the source's due time from its last
+	// run.
 	Every time.Duration
 }
 
@@ -45,6 +46,7 @@ type Scheduler struct {
 
 	mu       sync.Mutex
 	next     map[string]time.Time // when each source is due
+	ran      map[string]time.Time // when each source's last run here ended
 	running  map[string]bool
 	again    map[string]bool // triggered while running
 	wake     chan struct{}
@@ -54,6 +56,7 @@ type Scheduler struct {
 func (s *Scheduler) init() {
 	s.initOnce.Do(func() {
 		s.next = map[string]time.Time{}
+		s.ran = map[string]time.Time{}
 		s.running = map[string]bool{}
 		s.again = map[string]bool{}
 		s.wake = make(chan struct{}, 1)
@@ -93,6 +96,19 @@ func (s *Scheduler) Trigger(sourceID string) {
 	s.poke()
 }
 
+// Reschedule recomputes when sourceID is next due, from its last run and
+// its target's current interval, as when an admin changes its schedule.
+// A source indexing now, or asked for now, keeps its place.
+func (s *Scheduler) Reschedule(sourceID string) {
+	s.init()
+	s.mu.Lock()
+	if due, ok := s.next[sourceID]; ok && !due.IsZero() && !s.running[sourceID] {
+		delete(s.next, sourceID)
+	}
+	s.mu.Unlock()
+	s.poke()
+}
+
 func (s *Scheduler) poke() {
 	select {
 	case s.wake <- struct{}{}:
@@ -105,9 +121,28 @@ func (s *Scheduler) poke() {
 // so a restart doesn't re-index everything.
 func (s *Scheduler) Run(ctx context.Context) error {
 	s.init()
+	// Due times come from the recorded runs at each start: another server
+	// sharing the database may have indexed since this one last ran. A
+	// source asked for now (Trigger) stays due now.
+	s.mu.Lock()
+	for id, due := range s.next {
+		if !due.IsZero() {
+			delete(s.next, id)
+		}
+	}
+	clear(s.ran)
+	s.mu.Unlock()
 	last, err := s.Catalog.lastRuns(ctx)
-	if err != nil {
-		return err
+	for retry := time.Second; err != nil; retry = min(2*retry, time.Minute) {
+		s.Log.Warn("catalog scheduler: reading the last runs; retrying", "error", err, "in", retry)
+		t := time.NewTimer(retry)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil
+		case <-t.C:
+		}
+		last, err = s.Catalog.lastRuns(ctx)
 	}
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -138,7 +173,11 @@ func (s *Scheduler) startDue(ctx context.Context, last map[string]time.Time, sem
 		s.mu.Lock()
 		due, known := s.next[id]
 		if !known {
-			due = s.after(t, last[id])
+			at, ok := s.ran[id]
+			if !ok {
+				at = last[id]
+			}
+			due = s.after(t, at)
 			s.next[id] = due
 		}
 		if s.running[id] || now.Before(due) {
@@ -162,11 +201,12 @@ func (s *Scheduler) startDue(ctx context.Context, last map[string]time.Time, sem
 			}
 			s.mu.Lock()
 			delete(s.running, id)
+			s.ran[id] = s.Catalog.now()
 			if s.again[id] {
 				delete(s.again, id)
 				s.next[id] = time.Time{}
 			} else {
-				s.next[id] = s.after(t, s.Catalog.now())
+				s.next[id] = s.after(t, s.ran[id])
 			}
 			s.mu.Unlock()
 			<-sem

@@ -71,7 +71,7 @@ import { api, type Client } from '../api/client';
 import { listRecordings } from '../api/dvr';
 import { getNowNext } from '../api/guide';
 import { getNextEpisode } from '../api/playback';
-import type { CatchupRequest, Detail, Item, NextEpisode, NowNext, Recording, Segment, Ticket } from '../api/types';
+import type { CatchupRequest, Detail, Item, NextEpisode, NowNext, Programme, Recording, Segment, Ticket } from '../api/types';
 import {
   AirPlayIcon,
   CastIcon,
@@ -93,17 +93,19 @@ import { Badge, BTN_PRIMARY, BTN_SECONDARY, ICON_BTN, ICON_BTN_PRIMARY } from '.
 import { Cast, castSupported, castTarget, type CastStatus } from '../lib/cast';
 import { applyChange, type MarkChange, markOf, NO_CHANGES } from '../lib/dvr';
 import { clock, runtime } from '../lib/format';
-import { timeRange } from '../lib/guide';
+import { canStartOver, livePlayHref, startOverPlayHref, timeRange } from '../lib/guide';
 import { useGet } from '../lib/hooks';
 import { rememberChannel } from '../lib/home';
+import { useSession } from '../lib/session';
 import { lowDataOn, lowDataSetting, type LowDataSetting, onConnectionChange, setLowDataSetting } from '../lib/lowData';
 import { deviceEnv, deviceMaxHeight, playMaxHeight, prefs, savePrefs, setDeviceMaxHeight, subtitleLanguageOf, usePrefs } from '../lib/prefs';
-import { PlaybackController, skippable, upNextAt, type ControllerOptions, type NewPlayerOptions, type PlayerState } from '../lib/player';
+import { autoSkipEntered, PlaybackController, skippable, upNextAt, type ControllerOptions, type NewPlayerOptions, type PlayerState } from '../lib/player';
 import { navigate } from '../lib/router';
 import { loadTrackChoice, preferredAudio, preferredSubtitle, saveTrackChoice, type TrackChoice } from '../lib/tracks';
 import { PictureSubtitle } from '../components/PictureSubtitle';
 import { SubtitleSearch } from '../components/SubtitleSearch';
 import { clampOffset, recalledOffset, rememberOffset } from '../lib/subtitleOffset';
+import { subtitleAttrs, subtitleStyle } from '../lib/subtitleStyle';
 import { samplePicture } from '../lib/pictureCheck';
 import { openDocumentPip, openStreamPip, pipRoute, pipSupport, pipWindowSize, syncStreamVideo, videoPip, engineCanvas, type PipSession } from '../lib/pip';
 import { useWatchIdle, WatchIdle } from '../lib/watchIdle';
@@ -134,6 +136,7 @@ export function PlayerPage({
   start,
   catchup,
   trailer,
+  live = false,
   onClose,
   onChannelStep,
   client = api,
@@ -142,6 +145,8 @@ export function PlayerPage({
   start: number | null;
   catchup?: CatchupRequest;
   trailer?: boolean;
+  /** Straight to the channel, live (back from Start over): no "Watch from the start?". */
+  live?: boolean;
   onClose: () => void;
   onChannelStep?: PlayerProps['onChannelStep'];
   client?: Client;
@@ -154,7 +159,7 @@ export function PlayerPage({
     autoNext = undefined;
     return carried ?? new WatchIdle();
   });
-  const checkDVR = !catchup && !trailer && (!!onChannelStep || d.data?.kind === 'channel' || (!d.loading && !d.data));
+  const checkDVR = !catchup && !trailer && !live && (!!onChannelStep || d.data?.kind === 'channel' || (!d.loading && !d.data));
   const checkingTitle = !catchup && !trailer && !onChannelStep && d.loading;
   const [tune, setTune] = useState<Recording | 'checking' | 'live'>('checking');
   const [fromStart, setFromStart] = useState<Recording>();
@@ -165,7 +170,8 @@ export function PlayerPage({
       ac.abort();
       setTune('live');
     }, DVR_LOOKUP_MS);
-    listRecordings('scheduled', client, ac.signal).then((list) => {
+    // What the server has stored: a sync with the recorders would hold up the start.
+    listRecordings('scheduled', client, ac.signal, true).then((list) => {
       if (!ac.signal.aborted) setTune(recordingFromStart(list, ref_, Date.now()) ?? 'live');
     }).catch(() => {
       if (!ac.signal.aborted) setTune('live');
@@ -246,6 +252,11 @@ export function PlayerPage({
  * Opens the next episode in the player, in place of this one in history
  * (Back still returns to where Play was pressed), from its resume point.
  */
+/** Whether this player opened from the guide (channel up and down), to carry across Start over and back. */
+function fromGuide(): boolean {
+  return new URLSearchParams(window.location.search).get('from') === 'guide';
+}
+
 function openEpisode(ref: string) {
   navigate('/play/' + encodeURIComponent(ref), { replace: true });
 }
@@ -278,6 +289,9 @@ const UP_NEXT_SECONDS = 10;
 const STALL_VERSIONS = 3;
 
 /** What the skip button says in each kind of segment. */
+/** How long the notice after an auto-skip offers Undo. */
+export const UNDO_SKIP_MS = 8000;
+const SKIPPED_LABEL: Record<string, string> = { intro: 'Skipped intro', recap: 'Skipped recap', preview: 'Skipped preview' };
 const SKIP_LABEL = { intro: 'Skip intro', recap: 'Skip recap', preview: 'Skip preview', credits: 'Skip credits' };
 
 // The controls bar's round buttons (they narrow together on a phone held
@@ -463,6 +477,8 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   const video = useRef<HTMLVideoElement>(null);
   /** Where the new player draws, over the video. */
   const surface = useRef<HTMLDivElement>(null);
+  /** The last frame, kept over the picture while the play reconnects (lib/player.ts Reconnecting). */
+  const frame = useRef<HTMLCanvasElement>(null);
   /**
    * The new player's own element inside the surface, made here rather than
    * rendered, so picture in picture can move it to another window and back.
@@ -491,9 +507,19 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   const [, setConnection] = useState(0);
   useEffect(() => onConnectionChange(() => setConnection((n) => n + 1)), []);
   const lowDataNow = lowDataOn(lowDataSet, deviceEnv());
+  /** Subtitle size and background: this browser's (lib/subtitleStyle.ts), on the drawn text and the <video>'s text tracks. */
+  const subAttrs = useMemo(() => subtitleAttrs(subtitleStyle()), []);
   /** The new player loaded and found an adapter: the picker offers it. */
   const [newAvailable, setNewAvailable] = useState(false);
   const ctl = useRef<PlaybackController | null>(null);
+  const startingOver = useRef(false);
+  /** Start over from live: the live ticket ends first (a source with one connection has none left for the archive otherwise). */
+  const startOver = async (p: Programme | null | undefined) => {
+    if (!p || startingOver.current) return;
+    startingOver.current = true;
+    await ctl.current?.stop();
+    navigate(startOverPlayHref(item, p, fromGuide()), { replace: true });
+  };
   const firstChoice = useMemo(() => loadTrackChoice(item), []);
   const choice = useRef<TrackChoice>(firstChoice ?? { subtitle: null });
   const { autoplay_next: autoplay } = usePrefs();
@@ -510,15 +536,21 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     subtitleText: '',
     subtitlePicture: null,
     retryable: true,
+    reconnecting: false,
   });
   const [menuOpen, setMenuOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  // The window's player keys stand down while the search dialog is open, wherever the focus is.
+  const searchOpenRef = useRef(false);
+  searchOpenRef.current = searchOpen;
   /** Subtitle timing in seconds: per playback, and the last one for this item is remembered for the session (lib/subtitleOffset.ts). */
   const [subOffset, setSubOffset] = useState(() => recalledOffset(item));
   const [menuToggle, setMenuToggle] = useState(0);
   /** The last ticket's, so the picker stays put while a new ticket starts. */
   const lastTicket = useRef<Ticket | null>(null);
   if (st.ticket) lastTicket.current = st.ticket;
+  /** The ticket the page shows: while reconnecting, the one lost, so a channel stays a channel. */
+  const shownTicket = st.ticket ?? (st.reconnecting ? lastTicket.current : null);
   const [, setTick] = useState(0);
   const [paused, setPaused] = useState(true);
   const [volume, setVolume] = useState(1);
@@ -546,6 +578,12 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
    */
   const [peek, setPeek] = useState<{ ms: number; x: number; w: number } | null>(null);
   const peekTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (peekTimer.current) clearTimeout(peekTimer.current);
+    },
+    [],
+  );
   /** A pointer is over the seek bar: its place, not the slider's whole seconds, is the preview's. */
   const pointerOnBar = useRef(false);
   /** A live scrubber being dragged: seconds into the live window. */
@@ -557,6 +595,16 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   const [barHeight, setBarHeight] = useState(0);
   /** The segment the skip button would skip now, for the keys. */
   const skipRef = useRef<Segment | null>(null);
+  /**
+   * Auto-skip (ticket.auto_skip): the position last drawn, of which
+   * ticket, the segments skipped (by start), and the one the Undo notice
+   * offers to go back to, for the keys too.
+   */
+  const autoPrev = useRef<{ ticket: string; ms: number } | null>(null);
+  const autoDone = useRef(new Set<number>());
+  const [undoSkip, setUndoSkip] = useState<Segment | null>(null);
+  const undoRef = useRef<Segment | null>(null);
+  undoRef.current = undoSkip;
   /** The next episode, if this is an episode with one. */
   const [next, setNext] = useState<NextEpisode | null>(null);
   /** The next-episode card was dismissed: no card, and the end closes the player. */
@@ -569,7 +617,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   closeRef.current = onClose;
   const stepRef = useRef(onChannelStep);
   stepRef.current = onChannelStep;
-  const live = !!st.ticket?.live;
+  const live = !!shownTicket?.live;
   const [idleTimer] = useState(() => watchIdle ?? new WatchIdle());
   const [watchLeft, keepWatching] = useWatchIdle(idleTimer, !!st.ticket && !trailer, live, pipOpen?.controls?.ownerDocument.defaultView ?? undefined);
   const watchPrompt = watchLeft !== null;
@@ -579,9 +627,10 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   const [recMarks, setRecMarks] = useState(NO_CHANGES);
   const onMark = useCallback((c: MarkChange) => setRecMarks((m) => applyChange(m, c)), []);
   // A channel playing live is one Home's hero and "On now" come back to.
+  const user = useSession().me?.id;
   useEffect(() => {
-    if (live && !catchup) rememberChannel(item);
-  }, [live, catchup, item]);
+    if (live && !catchup) rememberChannel(item, user);
+  }, [live, catchup, item, user]);
   // Once a ticket plays, see whether the new player could run here. The
   // player itself (over a megabyte) is downloaded only when it is wanted.
   const hasTicket = !!st.ticket;
@@ -607,6 +656,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
           audioLanguage: p.audio_language || undefined,
           subtitleLanguage: p.subtitles === 'on' ? subtitleLanguageOf(p) : undefined,
         };
+    let mounted = true;
     const c = new PlaybackController(v, {
       item,
       startMs,
@@ -616,6 +666,10 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
       loadHls,
       onChange: setSt,
       onRecordingInProgress,
+      // A started-over program that reached what has aired: the channel, live
+      // (unless the player closed while the ticket was ending).
+      onLiveEdge: catchup?.start_over ? () => mounted && navigate(livePlayHref(item, fromGuide()), { replace: true }) : undefined,
+      frame: () => frame.current,
       subtitleOffset: recalledOffset(item),
       audio: choice.current.audio,
       subtitle: choice.current.subtitle,
@@ -637,7 +691,17 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
         : {}),
     });
     ctl.current = c;
-    const tick = () => setTick((n) => n + 1);
+    // The clock, the bar and the skip buttons move in whole seconds: the page draws again
+    // when the second changes, not at every timeupdate (four a second, the whole player).
+    let shownSecond = -1;
+    const tick = () => {
+      // Live, the bar shows where the picture is in the window and how far behind it is, which a pause changes too.
+      const w = c.liveWindow();
+      const second = w ? Math.floor(w.at - w.start) * 100_000 + Math.floor(w.end - w.at) : Math.floor(c.positionMs() / 1000);
+      if (second === shownSecond) return;
+      shownSecond = second;
+      setTick((n) => n + 1);
+    };
     const play = () => setPaused(false);
     const pause = () => setPaused(true);
     const saved = savedVolume();
@@ -658,6 +722,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     window.addEventListener('pagehide', gone);
     void c.start();
     return () => {
+      mounted = false;
       window.removeEventListener('pagehide', gone);
       v.removeEventListener('timeupdate', tick);
       v.removeEventListener('play', play);
@@ -774,6 +839,14 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     const ro = new ResizeObserver(() => setBarHeight(el.offsetHeight));
     ro.observe(el);
     return () => ro.disconnect();
+  }, []);
+
+  /** Goes back to the start of the segment auto-skip skipped; it plays from there, not skipped again. */
+  const undo = useCallback(() => {
+    const s = undoRef.current;
+    if (!s) return;
+    setUndoSkip(null);
+    ctl.current?.seekTo(s.start_ms);
   }, []);
 
   /** Skips the segment the player is in: a seek, through the controller, to its end. */
@@ -1016,6 +1089,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.altKey || e.ctrlKey || e.metaKey) return;
+      if (searchOpenRef.current) return;
       const c = ctl.current;
       if (!c) return;
       const onButton = (e.target as HTMLElement | null)?.tagName === 'BUTTON';
@@ -1057,7 +1131,8 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
           if (onButton) return;
           // OK on a remote skips the intro while the button shows (Space
           // still plays and pauses).
-          if (skipRef.current) skip();
+          if (undoRef.current) undo();
+          else if (skipRef.current) skip();
           else if (upNextRef.current) nextRef.current?.();
           // With the stall notice up, OK goes into it (it takes no focus
           // by itself, so watching isn't interrupted).
@@ -1120,7 +1195,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [close, fullscreen, pip, changeVolume, toggleMute, showControls, skip, dismissNext]);
+  }, [close, fullscreen, pip, changeVolume, toggleMute, showControls, skip, undo, dismissNext]);
 
   useEffect(() => {
     box.current?.focus({ preventScroll: true });
@@ -1128,17 +1203,45 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   }, []);
 
   const c = ctl.current;
-  const dur = st.ticket?.duration_ms ?? 0;
+  const dur = shownTicket?.duration_ms ?? 0;
   const pos = drag ?? c?.positionMs() ?? startMs;
   const ready = st.phase === 'ready' || st.phase === 'seeking';
   const fullscreenPossible = hasFullscreen(box.current, video.current);
   const webgpu = st.mode === 'webgpu';
   const pipPossible = !!pipOpen || pipRoute(webgpu, pipSupport(window, video.current)) !== null;
   const pipControls = pipOpen?.controls ?? null;
-  const visible = shown || paused || !ready || menuOpen || searchOpen;
+  // Paused by the viewer: a seek's hold (st.held) pauses the picture
+  // behind the spinner, but the play button, the controls and Up next
+  // treat it as playing.
+  const viewPaused = paused && !st.held;
+  const visible = shown || viewPaused || !ready || menuOpen || searchOpen;
   const at = c?.positionMs() ?? startMs;
   const skipping = ready ? skippable(st.ticket, at) : null;
   skipRef.current = skipping;
+  // Auto-skip: playing into an intro skips it, with a notice that offers
+  // Undo; seeking into one doesn't (autoSkipEntered). The notice waits
+  // until the jump has landed past it: early in a conversion the target
+  // may not be written yet, and a jump that fell short leaves the
+  // intro to the Skip button, with no notice.
+  useEffect(() => {
+    const t = st.ticket;
+    if (!t || st.phase !== 'ready') return;
+    const prev = autoPrev.current?.ticket === t.id ? autoPrev.current.ms : null;
+    autoPrev.current = { ticket: t.id, ms: at };
+    const s = autoSkipEntered(t, prev, at, autoDone.current);
+    if (!s) return;
+    autoDone.current.add(s.start_ms);
+    autoPrev.current = { ticket: t.id, ms: s.end_ms };
+    const c = ctl.current;
+    void c?.seekTo(s.end_ms).then((landed) => {
+      if (landed && ctl.current === c && c.state.ticket?.id === t.id) setUndoSkip(s);
+    });
+  });
+  useEffect(() => {
+    if (!undoSkip) return;
+    const id = setTimeout(() => setUndoSkip(null), UNDO_SKIP_MS);
+    return () => clearTimeout(id);
+  }, [undoSkip]);
   const nextAt = upNextAt(st.ticket);
   const ended = st.phase === 'ended';
   const upNext = (ready || ended) && !!next?.item && !upNextOff && (ended || (nextAt !== null && at >= nextAt)) ? next.item : null;
@@ -1150,10 +1253,10 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
       setUpNextLeft(UP_NEXT_SECONDS);
       return;
     }
-    if (paused || !autoplay) return;
+    if (viewPaused || !autoplay) return;
     const id = setInterval(() => setUpNextLeft((n) => n - 1), 1000);
     return () => clearInterval(id);
-  }, [upNextShown, paused, autoplay]);
+  }, [upNextShown, viewPaused, autoplay]);
   useEffect(() => {
     if (!watchPrompt && upNextShown && autoplay && upNextLeft <= 0) nextRef.current?.(true);
   }, [upNextShown, upNextLeft, autoplay, watchPrompt]);
@@ -1210,6 +1313,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
       )}
       <video
         ref={video}
+        {...subAttrs}
         class={'w-full h-full object-contain bg-black' + (webgpu ? ' invisible' : '')}
         playsInline
         preload="auto"
@@ -1243,7 +1347,10 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
               <PictureSubtitle cue={st.subtitlePicture} class="absolute inset-0 w-full h-full pointer-events-none" />
             )}
             {webgpu && st.subtitleText && (
-              <p class="absolute inset-x-2 bottom-12 mx-auto w-fit px-2 py-0.5 rounded bg-black/70 text-base leading-snug text-center whitespace-pre-line pointer-events-none">
+              <p
+                {...subAttrs}
+                class="subtitle subtitle-small-window absolute inset-x-2 bottom-12 mx-auto w-fit px-2 py-0.5 rounded leading-snug text-center whitespace-pre-line pointer-events-none"
+              >
                 {st.subtitleText}
               </p>
             )}
@@ -1254,9 +1361,9 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
                 e.stopPropagation();
                 c?.togglePlay();
               }}
-              aria-label={paused ? 'Play' : 'Pause'}
+              aria-label={viewPaused ? 'Play' : 'Pause'}
             >
-              {paused ? <PlayIcon class="w-5 h-5" /> : <PauseIcon class="w-5 h-5" />}
+              {viewPaused ? <PlayIcon class="w-5 h-5" /> : <PauseIcon class="w-5 h-5" />}
             </button>
           </div>,
           pipControls,
@@ -1272,7 +1379,8 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
         >
           <p
             data-testid="new-player-subtitle"
-            class="mb-4 px-3 py-1 rounded-lg bg-black/70 text-xl sm:text-2xl leading-snug text-white text-center whitespace-pre-line"
+            {...subAttrs}
+            class="subtitle mb-4 px-3 py-1 rounded-lg leading-snug text-center whitespace-pre-line"
           >
             {st.subtitleText}
           </p>
@@ -1335,10 +1443,21 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
         </div>
       )}
 
-      {(st.phase === 'starting' || st.phase === 'seeking') && (
+      {/* The last frame while the play reconnects by itself after the server lost it. */}
+      <canvas
+        ref={frame}
+        data-testid="reconnect-frame"
+        class={'absolute inset-0 w-full h-full object-contain bg-black pointer-events-none' + (st.reconnecting ? '' : ' hidden')}
+      />
+      {(st.reconnecting || st.phase === 'starting' || st.phase === 'seeking') && (
         <div class="absolute inset-0 flex items-center justify-center pointer-events-none" role="status">
-          <p class={TOAST + ' text-base'}>
-            {st.phase === 'starting' ? 'Starting...' : 'Seeking...'}
+          <p class={TOAST + ' text-base flex items-center gap-2'}>
+            <span
+              data-testid="loading-spinner"
+              aria-hidden="true"
+              class="inline-block w-4 h-4 rounded-full border-2 border-gray-400 border-t-transparent animate-spin motion-reduce:animate-none"
+            />
+            {st.reconnecting ? 'Reconnecting...' : st.phase === 'starting' ? 'Starting...' : 'Seeking...'}
           </p>
         </div>
       )}
@@ -1518,10 +1637,10 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
             class={ICON_BTN_PRIMARY}
             disabled={!ready && st.phase !== 'parked'}
             onClick={() => c?.togglePlay()}
-            aria-label={paused ? 'Play' : 'Pause'}
-            title={paused ? 'Play (Space)' : 'Pause (Space)'}
+            aria-label={viewPaused ? 'Play' : 'Pause'}
+            title={viewPaused ? 'Play (Space)' : 'Pause (Space)'}
           >
-            {paused ? <PlayIcon class="w-5 h-5" /> : <PauseIcon class="w-5 h-5" />}
+            {viewPaused ? <PlayIcon class="w-5 h-5" /> : <PauseIcon class="w-5 h-5" />}
           </button>
           <button
             type="button"
@@ -1555,6 +1674,22 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
           )}
           {live && win && !atEdge && (
             <button type="button" class={TEXT_BTN + ' !h-9 px-3 text-xs'} onClick={() => c?.seekLive(Infinity)} title="Jump to live">
+              Jump to live
+            </button>
+          )}
+          {live && nowNext?.now && canStartOver(nowNext.now, Date.now()) && (
+            <button
+              type="button"
+              class={TEXT_BTN + ' !h-9 px-3 text-xs'}
+              data-testid="start-over"
+              onClick={() => void startOver(nowNext.now)}
+              title="Play this program from its start"
+            >
+              ↺ Start over
+            </button>
+          )}
+          {shownTicket?.start_over && (
+            <button type="button" class={TEXT_BTN + ' !h-9 px-3 text-xs'} data-testid="go-live" onClick={() => void c?.goLive()} title="Back to the channel, live">
               Jump to live
             </button>
           )}
@@ -1798,7 +1933,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
             class={CARD}
           >
             <p class="text-xs uppercase tracking-wide text-gray-400" aria-live="polite">
-              Next episode{paused || !autoplay ? '' : ` in ${upNextLeft} s`}
+              Next episode{viewPaused || !autoplay ? '' : ` in ${upNextLeft} s`}
             </p>
             <p class="font-semibold leading-snug line-clamp-2">{episodeLabel(upNext, next?.season)}</p>
             <div class="flex gap-2">
@@ -1818,7 +1953,26 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
             </div>
           </div>
         )}
-        {skipping && (
+        {undoSkip && (
+          <div
+            role="status"
+            class="pointer-events-auto flex items-center gap-3 h-11 pl-5 pr-1.5 rounded-full bg-ink/90 text-white border border-white/25 shadow-lg shadow-black/40"
+          >
+            <span>{SKIPPED_LABEL[undoSkip.type] ?? 'Skipped'}</span>
+            <button
+              type="button"
+              class="btn h-8 px-4 rounded-full bg-white/15 hover:bg-white/25 text-white"
+              onClick={() => {
+                undo();
+                showControls();
+              }}
+              title="Undo (Enter)"
+            >
+              Undo
+            </button>
+          </div>
+        )}
+        {skipping && !undoSkip && (
           <button
             type="button"
             class="btn pointer-events-auto h-11 px-5 rounded-full bg-ink/90 text-white border border-white/25 shadow-lg shadow-black/40"

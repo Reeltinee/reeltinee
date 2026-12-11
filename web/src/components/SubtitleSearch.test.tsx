@@ -89,4 +89,18 @@ describe('SubtitleSearch', () => {
     expect(seen).not.toHaveBeenCalled();
     window.removeEventListener('keydown', seen);
   });
+
+  it('keeps the focused language list enabled while the first search runs', async () => {
+    let answer: (r: Response) => void = () => {};
+    const f = routedFetch({ 'GET /api/v1/items/f/subtitles/search': () => new Promise<Response>((r) => (answer = r)) });
+    render(<SubtitleSearch itemRef="f" language="eng" client={f.client} onClose={() => {}} />);
+    const select = screen.getByRole('combobox', { name: 'Language' }) as HTMLSelectElement;
+    // A disabled select would drop the focus to the page, where Back closes the player.
+    expect(document.activeElement).toBe(select);
+    expect(select.disabled).toBe(false);
+    expect(select.getAttribute('aria-disabled')).toBe('true');
+    answer(json(200, results));
+    await screen.findByRole('list', { name: 'Subtitle results' });
+    expect(select.getAttribute('aria-disabled')).toBe('false');
+  });
 });

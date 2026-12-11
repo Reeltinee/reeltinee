@@ -119,18 +119,11 @@ function ChannelForm({
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
-  const [guideIcon, setGuideIcon] = useState<string | undefined>();
   const e = ch.effective;
   const s = ch.source_values;
 
   // The logo of the guide channel it's matched to, for "Use the guide's".
-  useEffect(() => {
-    if (!ch.guide.channel_id) return;
-    guideCandidates(ch.ref, ch.guide.channel_id).then(
-      (cs) => setGuideIcon(cs.find((c) => c.channel_id === ch.guide.channel_id && (c.guide_id ?? '') === (ch.guide.guide_id ?? ''))?.icon),
-      () => {},
-    );
-  }, [ch.ref, ch.guide.channel_id]);
+  const guideIcon = ch.guide.icon;
 
   const set = (patch: Draft) => setDraft((d) => ({ ...d, ...patch }));
   const val = <K extends keyof Draft>(k: K, cur: Draft[K], src: Draft[K]): Draft[K] => (k in draft ? (draft[k] === null ? src : draft[k]) : cur);

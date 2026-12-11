@@ -7,18 +7,21 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/reeltinee/reeltinee/internal/source/dispatcharr"
 )
 
 // channel is one entry parsed from an M3U playlist.
 type channel struct {
-	id      string  // stable item ID (unique tvg-id, else a hash of the URL)
-	epgID   string  // tvg-id, falling back to tvg-name
-	tvgID   string  // raw tvg-id
-	tvgName string  // raw tvg-name
-	name    string  // display name after the comma in #EXTINF
-	logo    string  // tvg-logo
-	chno    float64 // tvg-chno
-	group   string  // group-title
+	id       string  // stable item ID (see assignIDs)
+	legacyID string  // the ID before stream IDs: unique tvg-id, else URL hash
+	epgID    string  // tvg-id, falling back to tvg-name
+	tvgID    string  // raw tvg-id
+	tvgName  string  // raw tvg-name
+	name     string  // display name after the comma in #EXTINF
+	logo     string  // tvg-logo
+	chno     float64 // tvg-chno
+	group    string  // group-title
 
 	url       string // stream URL
 	userAgent string
@@ -228,23 +231,94 @@ func parseKodiprop(line string, kodi map[string]string) {
 	kodi[strings.TrimSpace(key)] = strings.Trim(strings.TrimSpace(val), `"`)
 }
 
-// assignIDs gives each channel a stable ID: its tvg-id when the ID is present
-// and unique in the playlist, otherwise a short hash of the stream URL.
+// assignIDs gives each channel an ID that survives what providers change
+// under an unchanged channel: the first of these that no other channel in
+// the playlist shares.
+//
+//   - The stream's own ID in its URL: Dispatcharr's stream uuid
+//     (/proxy/ts/stream/<uuid>) or an Xtream live stream's number
+//     (/live/<user>/<pass>/<id>). A rotated token or password keeps it.
+//   - Its tvg-id. Dispatcharr changes it when the channel's guide changes.
+//   - Its tvg-name (else its display name) and group-title.
+//   - A hash of its stream URL, which a rotated token changes.
+//
+// The candidates of every channel are counted together, so one channel's
+// tvg-id can't take another's stream ID. legacyID is the ID channels had
+// before stream IDs (a unique tvg-id, else the URL hash), from which
+// MovedItems moves what people stored once.
 func assignIDs(chs []channel) {
-	counts := make(map[string]int, len(chs))
-	for _, c := range chs {
+	cands := make([][]string, len(chs))
+	counts := make(map[string]int, 2*len(chs))
+	tvgCounts := make(map[string]int, len(chs))
+	for i, c := range chs {
+		cands[i] = idCandidates(c)
+		for _, k := range cands[i] {
+			counts[k]++
+		}
 		if c.tvgID != "" {
-			counts[c.tvgID]++
+			tvgCounts[c.tvgID]++
 		}
 	}
 	for i := range chs {
 		c := &chs[i]
-		if c.tvgID != "" && counts[c.tvgID] == 1 {
-			c.id = c.tvgID
+		c.id = shortHash(c.url) // the same stream listed twice: both keep it
+		for _, k := range cands[i] {
+			if counts[k] == 1 {
+				c.id = k
+				break
+			}
+		}
+		if c.tvgID != "" && tvgCounts[c.tvgID] == 1 {
+			c.legacyID = c.tvgID
 		} else {
-			c.id = shortHash(c.url)
+			c.legacyID = shortHash(c.url)
 		}
 	}
+}
+
+// idCandidates is a channel's possible IDs, most stable first (see
+// assignIDs). The prefixes keep a stream ID or a name from reading as
+// some other channel's tvg-id or URL hash.
+func idCandidates(c channel) []string {
+	var out []string
+	if n, uuid, ok := dispatcharr.ChannelFromStreamURL(c.url); ok {
+		if uuid != "" {
+			out = append(out, "stream-"+strings.ToLower(uuid))
+		} else {
+			out = append(out, "live-"+strconv.Itoa(n))
+		}
+	}
+	if c.tvgID != "" {
+		out = append(out, c.tvgID)
+	}
+	name := c.tvgName
+	if name == "" && c.name != "Unknown" {
+		name = c.name
+	}
+	if name != "" {
+		out = append(out, "name-"+shortHash(name+"\x00"+c.group))
+	}
+	return append(out, shortHash(c.url))
+}
+
+// movedIDs maps each channel's legacy ID to its ID where they differ: what
+// people stored under the legacy ID belongs to the channel now. A legacy ID
+// two channels shared, or that some channel has as its ID now, maps to
+// nothing.
+func movedIDs(chs []channel) map[string]string {
+	legacy := make(map[string]int, len(chs))
+	current := make(map[string]bool, len(chs))
+	for _, c := range chs {
+		legacy[c.legacyID]++
+		current[c.id] = true
+	}
+	out := make(map[string]string)
+	for _, c := range chs {
+		if c.legacyID != c.id && legacy[c.legacyID] == 1 && !current[c.legacyID] {
+			out[c.legacyID] = c.id
+		}
+	}
+	return out
 }
 
 // replayable reports whether the channel's archive can serve a program

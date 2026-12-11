@@ -129,7 +129,7 @@ func TestPlayExternalSubtitles(t *testing.T) {
 	tk = play("ep", nil)
 	ext = external(tk)
 	base := "/api/v1/playback/" + tk.ID + "/"
-	expect(t, f.do("GET", base+"ext50.vtt", bob, nil), http.StatusNotFound, "not_found")
+	expect(t, f.do("GET", base+"ext50.vtt", bob, nil), http.StatusGone, "ticket_gone")
 	expect(t, f.do("GET", base+"ext50.vtt", ann, nil), http.StatusOK, "")
 	expect(t, f.do("GET", base+"ext99.vtt", ann, nil), http.StatusNotFound, "")
 	expect(t, f.do("GET", base+"ext50.vtt?exp=9&sig=bad", "", nil), http.StatusNotFound, "not_found")

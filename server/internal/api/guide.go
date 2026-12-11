@@ -313,6 +313,9 @@ type Programme struct {
 	Description string    `json:"description,omitempty"`
 	Categories  []string  `json:"categories,omitempty"`
 	Catchup     bool      `json:"catchup,omitempty"`
+	// StartOver: the program is on now and can be played from its start
+	// from the channel's archive (catchup.go's Start over).
+	StartOver bool `json:"start_over,omitempty"`
 	// Placeholder: an admin's stand-in block for a channel with no
 	// guide, named after the channel; it can't be recorded or played back.
 	Placeholder bool `json:"placeholder,omitempty"`
@@ -484,6 +487,15 @@ func (s *Service) guide(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	// Every source's guide fetch starts before any is waited for: two
+	// cold sources take as long as the slower, not both.
+	started := map[string]bool{}
+	for _, e := range p.Items {
+		if v, ok := a.sources[e.Key.SourceID]; ok && !started[v.id] {
+			started[v.id] = true
+			s.ownGuide(r.Context(), v, a.userID, 0)
+		}
+	}
 	for _, e := range p.Items {
 		it, ok := s.entryJSON(a, e)
 		if !ok {
@@ -502,6 +514,7 @@ func (s *Service) guide(w http.ResponseWriter, r *http.Request) {
 			for _, pr := range g.idx.window(e.EPGID, from, to) {
 				pj := s.programmeJSON(a, v, pr)
 				pj.Catchup = catchupOK(days, pr, now)
+				pj.StartOver = startOverOn(days, pr, now)
 				pj.Recording = marks.mark(v, e.Key.ItemID, pr, now)
 				gc.Programmes = append(gc.Programmes, pj)
 			}
@@ -544,21 +557,30 @@ func (s *Service) channelNow(w http.ResponseWriter, r *http.Request) {
 	}
 	out := NowNext{Channel: it, Incomplete: !complete}
 	now := time.Now()
-	marks, err := s.guideMarksFor(r.Context(), a, now, now.Add(guideMaxWindow))
+	marks, err := s.channelMarksFor(r.Context(), a, now, now.Add(guideMaxWindow), v.id, ref.Item)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
 	out.Recordable = e.EPGID != "" && marks.recordable(v)
 	if e.EPGID != "" {
-		for _, pr := range idx.window(e.EPGID, now, now.Add(guideMaxWindow)) {
+		// Only the two kept are built (art, sealed image refs, marks): the window holds a day.
+		days := catchupDays(v, e.Item)
+		build := func(pr source.Programme) *Programme {
 			pj := s.programmeJSON(a, v, pr)
+			pj.StartOver = startOverOn(days, pr, now)
 			pj.Recording = marks.mark(v, ref.Item, pr, now)
+			return &pj
+		}
+		for _, pr := range idx.window(e.EPGID, now, now.Add(guideMaxWindow)) {
+			if out.Next != nil {
+				break
+			}
 			switch {
-			case out.Now == nil && out.Next == nil && !pr.Start.After(now):
-				out.Now = &pj
-			case out.Next == nil && pr.Start.After(now):
-				out.Next = &pj
+			case out.Now == nil && !pr.Start.After(now):
+				out.Now = build(pr)
+			case pr.Start.After(now):
+				out.Next = build(pr)
 			}
 		}
 	}

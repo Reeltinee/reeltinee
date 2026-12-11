@@ -2,13 +2,13 @@ package watch
 
 import (
 	"context"
-	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/reeltinee/reeltinee/internal/source"
 	"github.com/reeltinee/reeltinee/internal/store"
+	"github.com/reeltinee/reeltinee/internal/store/storetest"
 )
 
 // clock is a settable time source for tests.
@@ -20,7 +20,7 @@ func (c *clock) Advance(d time.Duration) { c.now = c.now.Add(d) }
 // newStore opens a temporary database with a user and a source.
 func newStore(t *testing.T) (*store.Store, *clock) {
 	t.Helper()
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "watch.db"))
+	st, err := store.Open(context.Background(), storetest.Path(t))
 	if err != nil {
 		t.Fatal(err)
 	}

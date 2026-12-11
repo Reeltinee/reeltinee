@@ -26,16 +26,40 @@ var rankedHits = 2000
 // matchQuery turns what a person typed into an FTS5 query: every word must
 // appear, each as a word prefix, so results narrow as they type. It returns
 // "" when there is nothing to search for.
-func matchQuery(q string) string {
+func matchQuery(q string, postgres bool) string {
 	words := strings.FieldsFunc(q, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
 	if len(words) > maxSearchTerms {
 		words = words[:maxSearchTerms]
 	}
 	terms := make([]string, len(words))
 	for i, w := range words {
-		terms[i] = `"` + w + `"*`
+		if postgres {
+			// reeltinee_tsquery quotes each word itself.
+			terms[i] = w
+		} else {
+			terms[i] = `"` + w + `"*`
+		}
 	}
 	return strings.Join(terms, " ")
+}
+
+// ftsHits selects the IDs (id) of the items whose titles match the query
+// bound as param (matchQuery's, or on Postgres the tsquery made of it), and with ranked their relevance (rank, best lowest):
+// SQLite's FTS5 table, or Postgres' tsvector one (migrations/postgres).
+func (c *Catalog) ftsHits(param string, ranked bool) string {
+	if c.st.Postgres {
+		// param is a tsquery already (Search makes it), so the planner
+		// sees a constant it can look up in the index.
+		q := `CAST(` + param + ` AS tsquery)`
+		if ranked {
+			return `SELECT id, -ts_rank(tsv, ` + q + `) AS rank FROM catalog_fts WHERE tsv @@ ` + q
+		}
+		return `SELECT id FROM catalog_fts WHERE tsv @@ ` + q
+	}
+	if ranked {
+		return `SELECT rowid AS id, rank FROM catalog_fts WHERE catalog_fts MATCH ` + param
+	}
+	return `SELECT rowid AS id FROM catalog_fts WHERE catalog_fts MATCH ` + param
 }
 
 // Search finds items of the given kinds (all indexed kinds if none) whose
@@ -46,7 +70,7 @@ func matchQuery(q string) string {
 // Up to rankedHits matches are ordered best first (BM25). A broader query
 // lists titles that start with the query, A to Z, then other matches.
 func (c *Catalog) Search(ctx context.Context, query string, a Access, kinds []source.ItemKind, limit int) ([]Entry, error) {
-	match := matchQuery(query)
+	match := matchQuery(query, c.st.Postgres)
 	if match == "" || len(a.Scopes) == 0 {
 		return nil, nil
 	}
@@ -57,18 +81,43 @@ func (c *Catalog) Search(ctx context.Context, query string, a Access, kinds []so
 	if len(kinds) == 0 {
 		kinds = []source.ItemKind{source.KindChannel, source.KindMovie, source.KindSeries}
 	}
+	if c.st.Postgres {
+		// Words to a tsquery: every word, without accents, as a prefix.
+		if err := c.st.R.QueryRowContext(ctx, `SELECT CAST(reeltinee_tsquery(?) AS text)`, match).Scan(&match); err != nil {
+			return nil, err
+		}
+		if match == "" {
+			return nil, nil
+		}
+	}
+	// Only matches the caller may see count: another scope's matches (a big
+	// IPTV catalog they don't have) would otherwise make their query broad,
+	// and broadSearch's cap fill with rows they can't see. The whole index's
+	// count comes first, as it is cheap: a query narrow there is narrow for
+	// the caller too, and is ranked as before. Otherwise the caller's own
+	// matches are listed once (at most 4*rankedHits, by row) and both
+	// branches work from that list.
 	var n int
 	if err := c.st.R.QueryRowContext(ctx, `SELECT count(*) FROM
-		(SELECT rowid FROM catalog_fts WHERE catalog_fts MATCH ? LIMIT ?)`, match, rankedHits+1).Scan(&n); err != nil {
+		(`+c.ftsHits("?", false)+` LIMIT ?) AS m`, match, rankedHits+1).Scan(&n); err != nil {
 		return nil, err
 	}
 	var got []scanned
 	var err error
 	if n <= rankedHits {
-		q, args := rankedSearchSQL(a, kinds, match, limit)
+		q, args := c.rankedSearchSQL(a, kinds, match, limit, nil)
 		got, err = c.queryEntries(ctx, q, args)
 	} else {
-		got, err = c.broadSearch(ctx, query, match, a, kinds, limit)
+		var ids []int64
+		if ids, err = c.scopedHitIDs(ctx, a, kinds, match); err != nil {
+			return nil, err
+		}
+		if len(ids) <= rankedHits {
+			q, args := c.rankedSearchSQL(a, kinds, match, limit, ids)
+			got, err = c.queryEntries(ctx, q, args)
+		} else {
+			got, err = c.broadSearch(ctx, query, ids, a, kinds, limit)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -77,6 +126,39 @@ func (c *Catalog) Search(ctx context.Context, query string, a Access, kinds []so
 		return nil, err
 	}
 	return entries(got), nil
+}
+
+// scopedHitIDs lists the row IDs of match's first 4*rankedHits matches (by
+// row) in the caller's scopes, of kinds, that a kids profile may see. The
+// scopes are spelled out rather than joined from the sc CTE so Postgres'
+// planner sees how few rows they hold (joining sc, it scanned all of
+// catalog_items).
+func (c *Catalog) scopedHitIDs(ctx context.Context, a Access, kinds []source.ItemKind, match string) ([]int64, error) {
+	args := append(a.kidsArgs(), sql.Named("q", match), sql.Named("hits", 4*rankedHits))
+	in, args := kindArgs(kinds, args)
+	var conds []string
+	for i, sc := range uniqueScopes(a.Scopes) {
+		src, view := fmt.Sprintf("hs%d", i), fmt.Sprintf("hv%d", i)
+		args = append(args, sql.Named(src, sc.SourceID), sql.Named(view, sc.ViewKey))
+		conds = append(conds, fmt.Sprintf("(i.source_id = :%s AND i.view_key = :%s)", src, view))
+	}
+	rows, err := c.st.R.QueryContext(ctx, `SELECT f.id FROM (`+c.ftsHits(":q", false)+`) AS f
+	CROSS JOIN catalog_items i ON i.id = f.id
+	WHERE (`+strings.Join(conds, " OR ")+`) AND i.kind IN (`+in+`)`+a.restrictAnd("i")+`
+	ORDER BY f.id LIMIT :hits`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // kindArgs binds kinds as :k0, :k1, ... and returns the placeholder list.
@@ -90,13 +172,22 @@ func kindArgs(kinds []source.ItemKind, args []any) (string, []any) {
 	return strings.Join(marks, ", "), args
 }
 
-// rankedSearchSQL ranks every match.
-func rankedSearchSQL(a Access, kinds []source.ItemKind, match string, limit int) (string, []any) {
+// rankedSearchSQL ranks every match, or with ids only those rows.
+func (c *Catalog) rankedSearchSQL(a Access, kinds []source.ItemKind, match string, limit int, ids []int64) (string, []any) {
 	args := append(accessArgs(a), sql.Named("q", match), sql.Named("lim", limit))
 	in, args := kindArgs(kinds, args)
+	only := ""
+	if ids != nil {
+		col := "rowid"
+		if c.st.Postgres {
+			col = "id"
+		}
+		only = ` AND ` + col + ` IN (SELECT CAST(value AS BIGINT) FROM json_each(:ids))`
+		args = append(args, sql.Named("ids", mustJSON(ids)))
+	}
 	return accessCTEs + `,
 hits (id, rank) AS MATERIALIZED (
-	SELECT rowid, rank FROM catalog_fts WHERE catalog_fts MATCH :q
+	` + c.ftsHits(":q", true) + only + `
 )
 SELECT ` + itemCols + `
 FROM hits h
@@ -110,8 +201,9 @@ LIMIT :lim`, args
 
 // broadSearch answers a query with too many matches to rank: titles that
 // start with it first (an ordered index range per scope and kind), then
-// other matches among the first 4*rankedHits (unranked, so cheap), A to Z.
-func (c *Catalog) broadSearch(ctx context.Context, query, match string, a Access, kinds []source.ItemKind, limit int) ([]scanned, error) {
+// other matches among ids (the first 4*rankedHits the caller may see,
+// scopedHitIDs; unranked, so cheap), A to Z.
+func (c *Catalog) broadSearch(ctx context.Context, query string, ids []int64, a Access, kinds []source.ItemKind, limit int) ([]scanned, error) {
 	var got []scanned
 	if prefix := strings.TrimSpace(sortTitle(query)); prefix != "" {
 		q, args := prefixSearchSQL(a, kinds, prefix, limit)
@@ -127,19 +219,19 @@ func (c *Catalog) broadSearch(ctx context.Context, query, match string, a Access
 	for _, e := range got {
 		seen = append(seen, e.rowID)
 	}
-	args := append(accessArgs(a), sql.Named("q", match), sql.Named("lim", limit-len(got)),
-		sql.Named("hits", 4*rankedHits), sql.Named("seen", mustJSON(seen)))
+	args := append(accessArgs(a), sql.Named("lim", limit-len(got)),
+		sql.Named("ids", mustJSON(ids)), sql.Named("seen", mustJSON(seen)))
 	in, args := kindArgs(kinds, args)
 	more, err := c.queryEntries(ctx, accessCTEs+`,
 hits (id) AS MATERIALIZED (
-	SELECT rowid FROM catalog_fts WHERE catalog_fts MATCH :q ORDER BY rowid LIMIT :hits
+	SELECT CAST(value AS BIGINT) FROM json_each(:ids)
 )
 SELECT `+itemCols+`
 FROM hits h
 CROSS JOIN catalog_items i ON i.id = h.id
 CROSS JOIN sc isc ON isc.source_id = i.source_id AND isc.view_key = i.view_key
 WHERE i.kind IN (`+in+`)
-	AND i.id NOT IN (SELECT value FROM json_each(:seen))
+	AND i.id NOT IN (SELECT CAST(value AS BIGINT) FROM json_each(:seen))
 	AND `+hiddenSQL(a, "isc.pref")+a.restrictAnd("i")+`
 ORDER BY i.sort_title, i.source_id, i.view_key, i.item_id
 LIMIT :lim`, args)
@@ -227,17 +319,42 @@ func (c *Catalog) ChannelsByEPG(ctx context.Context, a Access, epgIDs map[Scope]
 	})
 }
 
+// MaxSportsChannels bounds ChannelsByEPGForSports: the channels showing
+// games over the sports view's window can far outnumber a search's.
+const MaxSportsChannels = 3000
+
+// ChannelsByEPGForSports is ChannelsByEPG for the sports view, which lists
+// every channel showing a game: at most limit, up to MaxSportsChannels.
+func (c *Catalog) ChannelsByEPGForSports(ctx context.Context, a Access, epgIDs map[Scope][]string, limit int) ([]Entry, error) {
+	var scopes []Scope
+	for _, s := range uniqueScopes(a.Scopes) {
+		if len(epgIDs[s]) > 0 {
+			scopes = append(scopes, s)
+		}
+	}
+	return c.channelsWhereUpTo(ctx, a, scopes, limit, MaxSportsChannels, func(si int) (string, []any) {
+		name := fmt.Sprintf("e%d", si)
+		return "lower(trim(i.epg_id)) IN (SELECT value FROM json_each(:" + name + "))",
+			[]any{sql.Named(name, mustJSON(epgIDs[scopes[si]]))}
+	})
+}
+
 // channelsWhere lists the channels in scopes that meet cond, a condition
 // on row i for the si'th scope with its arguments: one scan of the
 // scope's channels by number each, merged.
 func (c *Catalog) channelsWhere(ctx context.Context, a Access, scopes []Scope, limit int, cond func(si int) (string, []any)) ([]Entry, error) {
+	return c.channelsWhereUpTo(ctx, a, scopes, limit, MaxSearch, cond)
+}
+
+// channelsWhereUpTo is channelsWhere with limit capped at most.
+func (c *Catalog) channelsWhereUpTo(ctx context.Context, a Access, scopes []Scope, limit, most int, cond func(si int) (string, []any)) ([]Entry, error) {
 	if len(scopes) == 0 {
 		return nil, nil
 	}
 	if limit <= 0 {
 		limit = 20
 	}
-	limit = min(limit, MaxSearch)
+	limit = min(limit, most)
 	args := append(a.kidsArgs(), sql.Named("lim", limit), sql.Named("kind", string(source.KindChannel)))
 	var b strings.Builder
 	b.WriteString("SELECT * FROM (")

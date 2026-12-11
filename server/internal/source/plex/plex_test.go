@@ -92,6 +92,9 @@ func (f *fakePMS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Write(fixture(f.t, "track.json"))
 	case "/library/metadata/103":
 		w.Write(fixture(f.t, "movie_versions.json"))
+	case "/library/metadata/200":
+		// childCount counts the Specials season show_children.json lists.
+		w.Write([]byte(`{"MediaContainer":{"Metadata":[{"ratingKey":"200","type":"show","title":"The Wire","childCount":2,"studio":"HBO"}]}}`))
 	case "/library/metadata/200/children":
 		w.Write(fixture(f.t, "show_children.json"))
 	case "/library/metadata/210/children", "/library/metadata/200/allLeaves":

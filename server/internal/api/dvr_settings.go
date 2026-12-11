@@ -316,7 +316,7 @@ func (s *Service) putDVRSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A shorter retention applies now, not at the next sweep.
-	s.dvr.poke()
+	s.pokeDVR()
 	httpapi.JSON(w, http.StatusOK, body)
 }
 

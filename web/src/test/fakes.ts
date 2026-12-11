@@ -186,6 +186,8 @@ export class FakeEngine implements Engine {
   times: { s: number }[] = [];
   players: (EnginePlayer & { [K in keyof EnginePlayer]: ReturnType<typeof vi.fn> })[] = [];
   fail: Error | null = null;
+  /** A live player's window (a build with live rewind) when set; undefined leaves liveWindow out, as older builds do. */
+  window: { start: number; end: number } | null | undefined = undefined;
   /** start answers only once it plays: hang keeps it from answering until release. */
   hang = false;
   private waiting: (() => void)[] = [];
@@ -207,6 +209,7 @@ export class FakeEngine implements Engine {
       seek: vi.fn(),
       currentTime: vi.fn(() => at.s),
       duration: vi.fn(() => null),
+      ...(this.window !== undefined && !('fileURL' in o) ? { liveWindow: vi.fn(() => this.window ?? null) } : {}),
     };
     this.players.push(p);
     if (this.hang) await new Promise<void>((r) => this.waiting.push(r));

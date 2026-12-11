@@ -114,6 +114,16 @@ func (m *mixedRecorder) DeleteRecording(ctx context.Context, id string) error {
 	return m.legacy.DeleteRecording(ctx, id)
 }
 
+func (m *mixedRecorder) StopRecording(ctx context.Context, id string) error {
+	if recorder.IsNative(id) {
+		return m.native.StopRecording(ctx, id)
+	}
+	if st, ok := m.legacy.(source.RecordingStopper); ok {
+		return st.StopRecording(ctx, id)
+	}
+	return errNoStop
+}
+
 func (m *mixedRecorder) OpenRecording(ctx context.Context, id string) (source.Stream, error) {
 	if recorder.IsNative(id) {
 		return m.native.OpenRecording(ctx, id)
@@ -169,15 +179,23 @@ func (s *Service) openForRecording(ctx context.Context, sourceID, channelID stri
 	return relayed.URL, revoke, nil
 }
 
-// RunRecorder runs Reeltinee's recorder until ctx ends, if there is one, and
-// then closes it.
+// RunRecorder runs Reeltinee's recorder until ctx ends, if there is one.
+// Only the leading server runs it (see cluster.go), and it may run again on
+// a server that leads again; CloseRecorder closes it at shutdown.
 func (s *Service) RunRecorder(ctx context.Context) {
 	if s.native == nil {
 		return
 	}
 	s.log.Info("DVR: Reeltinee's recorder", "storage", s.native.StorageKind())
 	s.native.Run(ctx)
-	s.native.Close()
+}
+
+// CloseRecorder closes Reeltinee's recorder, once RunRecorder has returned
+// for good.
+func (s *Service) CloseRecorder() {
+	if s.native != nil {
+		s.native.Close()
+	}
 }
 
 // Problems a series rule can have, in RecordingSeries.Problem.
@@ -413,9 +431,9 @@ func (s *Service) playNative(w http.ResponseWriter, r *http.Request, a *access, 
 	}
 	t.ctx, t.cancel = context.WithCancel(context.Background())
 	s.endEvicted(r.Context(), res.commit(t, lim.MaxPerUser))
-	s.log.Info("playback: ticket", "ticket", t.id, "user", t.userID, "source", v.id, "method", "storage",
+	s.log.Info("playback: ticket", append([]any{"ticket", t.id, "user", t.userID, "source", v.id, "method", "storage",
 		"recording", upID, "recording_now", live, "storage", s.native.StorageKind(),
-		"media", mediaSummary(plan.media, plan.decision), "profile", profileSummary(plan.profile))
+		"media", mediaSummary(plan.media, plan.decision), "profile", profileSummary(plan.profile)}, s.countPlay(req, false)...)...)
 	httpapi.JSON(w, http.StatusCreated, s.ticketJSON(t, plan.media, plan.decision))
 	return true
 }

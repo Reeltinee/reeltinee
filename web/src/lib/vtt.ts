@@ -124,6 +124,23 @@ export function pictureCue(text: string): PictureCue | null {
   return c as unknown as PictureCue;
 }
 
+/**
+ * A key that tells a cue read twice (a subtitle file read again from where it
+ * got to) from a new one. A picture cue's key holds a hash of its PNG, not the
+ * PNG, so its megabytes of base64 aren't kept a second time.
+ */
+export function cueKey(c: Cue, picture?: PictureCue | null): string {
+  if (!picture) return `${c.start}|${c.end}|${c.text}`;
+  // FNV-1a over the data URL's characters.
+  let h = 0x811c9dc5;
+  const s = picture.src;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return `${c.start}|${c.end}|p${picture.x},${picture.y},${picture.width}x${picture.height}|${s.length}|${(h >>> 0).toString(36)}`;
+}
+
 const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', nbsp: ' ', lrm: '‎', rlm: '‏' };
 
 /** A cue's text as plain text: its tags (<i>, <c.yellow>, <v Ann>…) dropped and its escapes read. */

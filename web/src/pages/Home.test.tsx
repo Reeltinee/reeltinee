@@ -2,9 +2,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { json, routedFetch } from '../test/fakes';
 import { givePrefs } from '../test/prefs';
+import { AXE_TIMEOUT, expectAccessible } from '../test/axe';
 import { forgetPrefs } from '../lib/prefs';
+import { resetReady } from '../lib/ready';
 import { rememberChannel } from '../lib/home';
-import { artMeasure, HomePage, liveLine, useLiveBackdrop } from './Home';
+import { artMeasure, findBackdrop, HomePage, liveLine, useLiveBackdrop } from './Home';
 import type { LiveCard } from '../lib/home';
 import { readFileSync } from 'node:fs';
 
@@ -55,9 +57,11 @@ const NOW: Record<string, { channel: unknown; now: unknown; next: unknown }> = {
   'src:c3': { channel: channel('src:c3', 'Quiet'), now: null, next: null },
 };
 
-function routes(h: unknown = home()) {
+function routes(h: unknown = home(), sports: unknown = { scores_source: '', sports: [], games: [] }, extra: Parameters<typeof routedFetch>[0] = {}) {
   return routedFetch({
+    ...extra,
     'GET /api/v1/home': () => json(200, h),
+    'GET /api/v1/sports': () => json(200, sports),
     'GET /api/v1/channels/*': (c) => {
       const ref = decodeURIComponent(c.url.split('/channels/')[1]!.split('/now')[0]!);
       return NOW[ref] ? json(200, NOW[ref]) : json(404, { error: 'not found' });
@@ -72,14 +76,31 @@ function routes(h: unknown = home()) {
 const titles = () => screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent);
 
 describe('Home', () => {
+  it('shows Games on now after Your channels when a game is live, a card playing its best channel', async () => {
+    const t = Date.now();
+    const game = {
+      id: 'g1', sport: 'football', league: 'NFL', start: new Date(t - 3600e3).toISOString(), stop: new Date(t + 3600e3).toISOString(),
+      state: 'live', scored: true, detail: '4:12 - 3rd', home_known: true,
+      teams: [{ name: 'Harbor City Gulls', abbr: 'HCG', score: '24', followed: true }, { name: 'Ridgeback Foxes', abbr: 'RBF', score: '17' }],
+      channels: [{ channel: { ref: 'src:c12', kind: 'channel', title: 'Sports One HD', number: 12, source }, title: 'NFL Football', start: new Date(t).toISOString(), stop: new Date(t).toISOString(), live: true }],
+    };
+    const f = routes(home(), { scores_source: 'espn', sports: ['football'], games: [game] });
+    render(<HomePage client={f.client} />);
+    const row = (await screen.findByRole('heading', { level: 2, name: 'Games on now' })).closest('section')!;
+    expect(within(row).getByText('24')).toBeTruthy();
+    expect(within(row).getByText('On 12 Sports One HD')).toBeTruthy();
+    expect(f.calls.find((c) => c.url.includes('/sports'))!.url).toContain('live=1');
+  });
+
   it('opens on Continue Watching: resume in the server order, the next episodes, then live channels, and never says Pick up', async () => {
     rememberChannel('src:c1');
     const f = routes();
     render(<HomePage client={f.client} />);
 
-    const live = await screen.findByRole('link', { name: /^Live · 11 CBS Football/ });
+    // The file's first render: more time while the other files load the machine.
+    const live = await screen.findByRole('link', { name: /^Live · 11 CBS Football/ }, { timeout: 3000 });
     const row = live.closest('section')!;
-    expect(within(row).getByRole('heading', { level: 2 }).textContent).toBe('Continue Watching');
+    expect(within(row).getByRole('heading', { level: 2 }).textContent).toBe('Continue watching');
     const names = within(row).getAllByRole('link').map((a) => a.textContent!.replace(/\s+/g, ' ').trim());
     expect(names[0]).toBe('Resume Film One 1h 45m of 2h 24m');
     expect(names[1]).toMatch(/^Resume Film Four /);
@@ -94,9 +115,17 @@ describe('Home', () => {
     // the stage above the row or in any label a screen reader hears.
     expect(document.body.innerHTML).not.toMatch(/pick\s*up/i);
 
-    expect(titles()[0]).toBe('Continue Watching');
+    expect(titles()[0]).toBe('Continue watching');
     expect(screen.getByRole('link', { name: 'Search' }).getAttribute('href')).toBe('/search');
   });
+
+  it('has no accessibility violations axe can find', async () => {
+    rememberChannel('src:c1');
+    const f = routes(home([{ ref: 'src:m9', kind: 'movie', title: 'Film Nine', source }]));
+    render(<HomePage client={f.client} />);
+    await screen.findByRole('link', { name: /^Live · 11 CBS Football/ }, { timeout: 3000 });
+    await expectAccessible();
+  }, AXE_TIMEOUT);
 
   it('keeps a channel live in Continue Watching under Your channels, and splits an older server\'s Recently added', async () => {
     rememberChannel('src:c1');
@@ -112,14 +141,60 @@ describe('Home', () => {
     ]);
     expect(screen.getAllByRole('link', { name: /^Live · 11 CBS/ })).toHaveLength(2);
     // An older server sends no new_films: Recently added's films are New films.
-    expect(titles()).toEqual(['Continue Watching', 'Unfinished series', 'Your channels', 'New films']);
+    expect(titles()).toEqual(['Continue watching', 'Unfinished series', 'Your channels', 'New films', 'Because you watched Film One']);
 
     const series = screen.getByRole('heading', { level: 2, name: 'Unfinished series' }).closest('section')!;
     expect(within(series).getByRole('link', { name: 'Show One Next: S2 · The Return' }).getAttribute('href')).toBe('/series/src:s1');
 
-    for (const gone of ['On now', 'Up next', 'Recently added', 'Because you watched Film One', 'Trending movies', 'Coming soon', 'Sci-fi thrillers', 'Recordings']) {
+    for (const gone of ['On now', 'Up next', 'Recently added', 'Trending movies', 'Coming soon', 'Sci-fi thrillers', 'Recordings']) {
       expect(screen.queryByRole('heading', { name: gone })).toBeNull();
     }
+  });
+
+  it("shows each channel as it answers, not once the slowest has", async () => {
+    let answerABC: () => void = () => {};
+    const abc = new Promise<void>((ok) => (answerABC = ok));
+    const base = routes(home([channel('src:c1', 'CBS', 11), channel('src:c2', 'ABC', 8)]));
+    const f = routedFetch({
+      'GET /api/v1/channels/src%3Ac2/now': async () => {
+        await abc;
+        return json(200, NOW['src:c2']);
+      },
+      'GET /api/v1/*': (c) => base.fetch(c.url, { method: c.method }),
+    });
+    render(<HomePage client={f.client} />);
+
+    const yours = (await screen.findByRole('link', { name: /^Live · 11 CBS/ })).closest('section')!;
+    expect(within(yours).queryByRole('link', { name: /^Live · 8 ABC/ })).toBeNull();
+    answerABC();
+    await within(yours).findByRole('link', { name: /^Live · 8 ABC/ });
+    expect(within(yours).getAllByRole('link', { name: /^Live/ }).map((a) => a.textContent)).toEqual([
+      expect.stringMatching(/^Live · 11 CBS/),
+      expect.stringMatching(/^Live · 8 ABC/),
+    ]);
+  });
+
+  it("waits for a channel before it in the row, so a card never jumps in ahead of one shown", async () => {
+    let answerCBS: () => void = () => {};
+    const cbs = new Promise<void>((ok) => (answerCBS = ok));
+    const base = routes(home([channel('src:c1', 'CBS', 11), channel('src:c2', 'ABC', 8)]));
+    const f = routedFetch({
+      'GET /api/v1/channels/src%3Ac1/now': async () => {
+        await cbs;
+        return json(200, NOW['src:c1']);
+      },
+      'GET /api/v1/*': (c) => base.fetch(c.url, { method: c.method }),
+    });
+    render(<HomePage client={f.client} />);
+    await waitFor(() => expect(f.calls.some((c) => c.url.includes('src%3Ac2/now'))).toBe(true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByRole('link', { name: /^Live · 8 ABC/ })).toBeNull();
+    answerCBS();
+    const yours = (await screen.findByRole('link', { name: /^Live · 8 ABC/ })).closest('section')!;
+    expect(within(yours).getAllByRole('link', { name: /^Live/ }).map((a) => a.textContent)).toEqual([
+      expect.stringMatching(/^Live · 11 CBS/),
+      expect.stringMatching(/^Live · 8 ABC/),
+    ]);
   });
 
   it('shows the focused or hovered card above the row on a computer, with a 16:9 backdrop only', async () => {
@@ -151,7 +226,7 @@ describe('Home', () => {
   it('leaves out the live cards and Your channels with no channels, and asks about none', async () => {
     const f = routes();
     render(<HomePage client={f.client} />);
-    await screen.findByRole('heading', { name: 'Continue Watching' });
+    await screen.findByRole('heading', { name: 'Continue watching' });
     expect(screen.queryByRole('heading', { name: 'Your channels' })).toBeNull();
     expect(f.calls.some((c) => c.url.includes('/channels/'))).toBe(false);
   });
@@ -329,7 +404,7 @@ describe('Home, owner decisions', () => {
     const headings = screen.getAllByRole('heading').map((h) => h.textContent);
     expect(headings[0]).toBe('Home');
     expect(screen.getByRole('heading', { level: 1 }).classList.contains('sr-only')).toBe(true);
-    expect(headings[1]).toBe('Continue Watching');
+    expect(headings[1]).toBe('Continue watching');
 
     // No carousel: no slides, no slide controls, no stacked inert panels.
     expect(container.querySelector('[aria-roledescription]')).toBeNull();
@@ -350,7 +425,7 @@ describe('Home, owner decisions', () => {
     const { container } = render(<HomePage client={f.client} />);
     await screen.findByRole('link', { name: /^Live · 11 CBS/ });
     const stage = screen.getByTestId('row-backdrop');
-    const row = screen.getByRole('heading', { level: 2, name: 'Continue Watching' }).closest('section')!;
+    const row = screen.getByRole('heading', { level: 2, name: 'Continue watching' }).closest('section')!;
     expect(stage.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     // A phone: no backdrop shows above the row, neither the stage nor any
@@ -381,7 +456,8 @@ describe('Home, owner decisions', () => {
 // The owner's Home ("A + favourites, top rated";
 // labels in American English, 2026-12-01): Continue Watching, Unfinished series
 // then Start a series, Your channels, Favorites, Top rated you haven't
-// seen, New films, New episodes. Never "Because you watched" (2026-11-29).
+// seen, New films, New episodes, then Because you watched (the owner's
+// 2026-12-08 pick; it was left off Home on 2026-11-29).
 function home4899(over: Record<string, unknown[]> = {}) {
   const base = home([channel('src:c3', 'Quiet')]);
   const rows: { id: string; title: string; items: unknown[] }[] = base.rows.filter((r) => r.id !== 'favorites' && r.id !== 'top_rated');
@@ -401,13 +477,13 @@ function home4899(over: Record<string, unknown[]> = {}) {
 }
 
 describe('Home rows (owner)', () => {
-  it('shows the seven rows in the picked order, and none of the others', async () => {
+  it('shows the eight rows in the picked order, and none of the others', async () => {
     const f = routes(home4899());
     render(<HomePage client={f.client} />);
     await screen.findByRole('heading', { level: 2, name: 'New episodes' });
     await screen.findByRole('heading', { level: 2, name: 'Your channels' });
-    expect(titles()).toEqual(['Continue Watching', 'Unfinished series', 'Your channels', 'Favorites', "Top rated you haven't seen", 'New films', 'New episodes']);
-    for (const gone of ['Recently added', 'Because you watched Film One', 'Trending movies', 'Coming soon', 'Sci-fi thrillers', 'On now', 'Recently watched']) {
+    expect(titles()).toEqual(['Continue watching', 'Unfinished series', 'Your channels', 'Favorites', "Top rated you haven't seen", 'New films', 'New episodes', 'Because you watched Film One']);
+    for (const gone of ['Recently added', 'Trending movies', 'Coming soon', 'Sci-fi thrillers', 'On now', 'Recently watched']) {
       expect(screen.queryByRole('heading', { name: gone })).toBeNull();
     }
     // American English labels (owner, 2026-12-01).
@@ -461,6 +537,91 @@ describe('Home rows (owner)', () => {
   });
 });
 
+describe('Home, Because you watched', () => {
+  afterEach(() => forgetPrefs());
+  const row = (id: string, hidden = false) => ({ id, hidden });
+  const film = (n: number) => ({ ref: `src:b${n}`, kind: 'movie', title: `Similar ${n}`, source });
+  const withBecause = () =>
+    ({
+      rows: [
+        ...home4899().rows.filter((r) => r.id !== 'because_you_watched'),
+        { id: 'because_you_watched', title: 'Because you watched Film One', items: [film(1), film(2), film(3), film(4)] },
+        { id: 'because_you_watched_2', title: 'Because you watched Show Two', items: [film(5), film(6), film(7), film(8), channel('src:c9', 'Chan')] },
+      ],
+    });
+
+  it('draws each server row last, in its order, with its own title and posters that open the title', async () => {
+    const f = routes(withBecause());
+    render(<HomePage client={f.client} />);
+    await screen.findByRole('heading', { level: 2, name: 'Because you watched Show Two' });
+    expect(titles().slice(-3)).toEqual(['New episodes', 'Because you watched Film One', 'Because you watched Show Two']);
+    const second = screen.getByRole('heading', { level: 2, name: 'Because you watched Show Two' }).closest('section')!;
+    const links = within(second).getAllByRole('link');
+    expect(links.map((a) => decodeURIComponent(a.getAttribute('href')!))).toContain('/movies/src:b5');
+    expect(second.textContent).not.toMatch(/Chan/);
+  });
+
+  it('follows the account order and can be hidden', async () => {
+    await givePrefs({ home_rows: [row('because_you_watched'), row('favorites'), row('continue_watching'), row('new_films', true)] });
+    const f = routes(withBecause());
+    render(<HomePage client={f.client} />);
+    await screen.findByRole('heading', { level: 2, name: 'Because you watched Film One' });
+    expect(titles().slice(0, 3)).toEqual(['Because you watched Film One', 'Because you watched Show Two', 'Favorites']);
+    cleanup();
+    forgetPrefs();
+    await givePrefs({ home_rows: [row('because_you_watched', true), row('favorites')] });
+    render(<HomePage client={routes(withBecause()).client} />);
+    await screen.findByRole('heading', { level: 2, name: 'Favorites' });
+    expect(screen.queryByRole('heading', { name: /^Because you watched/ })).toBeNull();
+  });
+
+  it('shows nothing when the server sends no such row', async () => {
+    const h = withBecause();
+    h.rows = h.rows.filter((r) => !r.id.startsWith('because_you_watched'));
+    render(<HomePage client={routes(h).client} />);
+    await screen.findByRole('heading', { level: 2, name: 'New episodes' });
+    expect(screen.queryByRole('heading', { name: /^Because you watched/ })).toBeNull();
+  });
+});
+
+describe("Home, Today's pick", () => {
+  it('is a wide card with the backdrop, title, year, a line of the story and Play, without the old heading', async () => {
+    const h = home();
+    const pickRow = h.rows.find((r) => r.id === 'todays_pick')!;
+    pickRow.items = [{ ref: 'src:m7', kind: 'movie', title: 'Film Seven', year: 1999, source }];
+    const f = routedFetch({
+      'GET /api/v1/home': () => json(200, h),
+      'GET /api/v1/items/*': (c) => {
+        const ref = decodeURIComponent(c.url.split('/items/')[1]!);
+        return json(200, { ref, kind: 'movie', title: ref, source, backdrop: '/api/v1/image?u=m7-wide', overview: 'A crew finds a signal.' });
+      },
+      'GET /api/v1/channels/*': () => json(404, { error: 'not found' }),
+    });
+    render(<HomePage client={f.client} />);
+    const card = await screen.findByRole('region', { name: "Today's pick" });
+    expect(within(card).getByRole('link', { name: 'Film Seven' }).getAttribute('href')).toBe('/movies/src:m7');
+    expect(within(card).getByText('1999')).toBeTruthy();
+    await waitFor(() => expect(within(card).getByText('A crew finds a signal.')).toBeTruthy());
+    const play = within(card).getByRole('link', { name: 'Play Film Seven' });
+    expect(play.getAttribute('href')).toBe('/play/src%3Am7');
+    expect(play.textContent).toBe('Play');
+    // The backdrop is decoration: the title already names the card.
+    await waitFor(() => expect(card.querySelector('img')?.getAttribute('src')).toBe('/api/v1/image?u=m7-wide'));
+    expect(card.querySelector('img')!.getAttribute('alt')).toBe('');
+    // No repeated small heading, and no heading of the theme either.
+    expect(document.body.textContent).not.toMatch(/changes daily/i);
+    expect(screen.queryByRole('heading', { name: /today.s pick|Sci-fi thrillers/i })).toBeNull();
+  });
+
+  it('is left out when the server sends no pick', async () => {
+    const h = home();
+    h.rows = h.rows.filter((r) => r.id !== 'todays_pick');
+    render(<HomePage client={routes(h).client} />);
+    await screen.findByRole('heading', { level: 2, name: 'New films' });
+    expect(screen.queryByRole('region', { name: "Today's pick" })).toBeNull();
+  });
+});
+
 describe('Home rows, personal order', () => {
   afterEach(() => forgetPrefs());
   const row = (id: string, hidden = false) => ({ id, hidden });
@@ -473,7 +634,7 @@ describe('Home rows, personal order', () => {
     render(<HomePage client={f.client} />);
     await screen.findByRole('heading', { level: 2, name: 'New episodes' });
     await screen.findByRole('heading', { level: 2, name: 'Your channels' });
-    expect(titles()).toEqual(['New episodes', 'Continue Watching', 'Unfinished series', 'Your channels', "Top rated you haven't seen", 'New films']);
+    expect(titles()).toEqual(['New episodes', 'Continue watching', 'Unfinished series', 'Your channels', "Top rated you haven't seen", 'New films', 'Because you watched Film One']);
   });
 
   it('asks about no channel for a hidden Continue Watching or Your channels', async () => {
@@ -486,7 +647,7 @@ describe('Home rows, personal order', () => {
     await waitFor(() => expect(f.calls.some((c) => c.url === '/api/v1/home')).toBe(true));
     await screen.findByRole('heading', { level: 2, name: 'Unfinished series' });
     expect(f.calls.filter((c) => c.url.includes('/channels/'))).toHaveLength(0);
-    expect(screen.queryByRole('heading', { name: 'Continue Watching' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Continue watching' })).toBeNull();
     expect(screen.queryByRole('heading', { name: 'Your channels' })).toBeNull();
     expect(screen.queryByTestId('row-backdrop')).toBeNull();
   });
@@ -498,5 +659,71 @@ describe('Home rows, personal order', () => {
     await screen.findByText('Every Home row is hidden');
     expect(within(screen.getByText('Every Home row is hidden').parentElement!).getByRole('link', { name: 'Settings' }).getAttribute('href')).toBe('/settings/live');
     expect(screen.queryByText('Nothing to watch yet')).toBeNull();
+  });
+});
+
+describe('findBackdrop', () => {
+  it('shares one search between cards, and asks again after a failure rather than remembering none', async () => {
+    let fail = true;
+    const f = routedFetch({
+      'GET /api/v1/items/*': () => (fail ? json(500, { error: { code: 'internal', message: 'down' } }) : json(200, { ref: 'src:m1', kind: 'movie', title: 'M', source, backdrop: '/api/v1/image?u=wide' })),
+    });
+    const [a, b] = await Promise.all([findBackdrop('src:m1', f.client), findBackdrop('src:m1', f.client)]);
+    expect([a, b]).toEqual([null, null]);
+    expect(f.calls).toHaveLength(1);
+    fail = false;
+    expect(await findBackdrop('src:m1', f.client)).toBe('/api/v1/image?u=wide');
+    expect(f.calls).toHaveLength(2);
+  });
+});
+
+describe('Home, Ready for you', () => {
+  beforeEach(() => resetReady());
+  const ready = (ref: string, kind: string, title: string, id: string, body: string, extra: object = {}) => ({
+    ref,
+    kind,
+    title,
+    source,
+    ready: { id, kind: kind === 'movie' ? 'requested' : kind, body },
+    ...extra,
+  });
+  const withReady = () => {
+    const h = home();
+    h.rows.push({
+      id: 'ready_for_you',
+      title: 'Ready for you',
+      items: [
+        ready('src:m9', 'movie', 'Dune', 'n1', 'In the library now'),
+        ready('src:e9', 'episode', 'The Return', 'n2', 'New episode: S2 E5 · The Return', { series_title: 'Show One' }),
+      ] as never[],
+    });
+    return h;
+  };
+
+  it('shows what is ready after Continue Watching, with why, marks it seen, and dismisses an item', async () => {
+    const f = routes(withReady(), undefined, {
+      'POST /api/v1/me/notifications/seen': () => new Response(null, { status: 204 }),
+      'DELETE /api/v1/me/notifications/*': () => new Response(null, { status: 204 }),
+    });
+    render(<HomePage client={f.client} />);
+    const row = await screen.findByRole('region', { name: 'Ready for you' });
+    await screen.findByRole('heading', { level: 2, name: 'Continue watching' });
+    expect(titles().slice(0, 2)).toEqual(['Continue watching', 'Ready for you']);
+    expect(row.textContent).toContain('In the library now');
+    expect(row.textContent).toContain('Show One');
+    expect(row.textContent).toContain('New episode: S2 E5 · The Return');
+    await waitFor(() => expect(f.calls.some((c) => c.method === 'POST' && c.url === '/api/v1/me/notifications/seen')).toBe(true));
+    fireEvent.click(within(row).getByRole('button', { name: 'Dismiss Dune' }));
+    await waitFor(() => expect(f.calls.some((c) => c.method === 'DELETE' && c.url === '/api/v1/me/notifications/n1')).toBe(true));
+    expect(within(screen.getByRole('region', { name: 'Ready for you' })).queryByText('Dune')).toBeNull();
+  });
+
+  it('leaves the row out when it is hidden or empty', async () => {
+    await givePrefs({ home_rows: [{ id: 'ready_for_you', hidden: true }, { id: 'continue_watching', hidden: false }] });
+    const f = routes(withReady());
+    render(<HomePage client={f.client} />);
+    await screen.findByRole('heading', { name: 'Continue watching' });
+    expect(screen.queryByRole('region', { name: 'Ready for you' })).toBeNull();
+    forgetPrefs();
   });
 });

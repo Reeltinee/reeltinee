@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact
 import { afterEach, describe, expect, it } from 'vitest';
 import { THEME_KEY } from '../../brand/theme';
 import { AppearanceSection } from './Appearance';
+import { AXE_TIMEOUT, expectAccessible } from '../../test/axe';
 
 afterEach(() => {
   act(() => cleanup());
@@ -28,6 +29,11 @@ describe('Appearance', () => {
     expect(document.activeElement).toBe(mcm);
     expect(document.documentElement.dataset.theme).toBe('midCenturyModern');
   });
+
+  it('has no accessibility violations axe can find', async () => {
+    render(<AppearanceSection />);
+    await expectAccessible();
+  }, AXE_TIMEOUT);
 
   it('links the typefaces’ licenses', () => {
     render(<AppearanceSection />);

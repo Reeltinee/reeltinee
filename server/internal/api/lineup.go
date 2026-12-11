@@ -19,6 +19,7 @@ import (
 	"github.com/reeltinee/reeltinee/internal/id"
 	"github.com/reeltinee/reeltinee/internal/lineup"
 	"github.com/reeltinee/reeltinee/internal/source"
+	"github.com/reeltinee/reeltinee/internal/store"
 )
 
 // Channel and guide management: the admin API over the lineup (package
@@ -95,6 +96,9 @@ type AdminChannelGuide struct {
 	ChannelID string `json:"channel_id,omitempty"`
 	Method    string `json:"method"`
 	OffsetMin int    `json:"offset_min"`
+	// Icon is the matched guide channel's logo, on GET of one channel,
+	// for the edit page's "Use the guide's".
+	Icon string `json:"icon,omitempty"`
 }
 
 // AdminChannelBrief names another channel.
@@ -496,12 +500,43 @@ func (s *Service) writeAdminChannel(w http.ResponseWriter, r *http.Request, k li
 		return
 	}
 	ac := s.adminChannel(lc, c)
+	icon, err := s.matchedGuideIcon(r.Context(), c.Source.SourceID, ac.Guide)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	ac.Guide.Icon = icon
 	if a, ok := s.access(w, r); ok {
 		ac.Now, ac.Next = s.nowFor(r.Context(), a, c.Source.Key, c.Result.EPGID, 3)
 	} else {
 		return
 	}
 	httpapi.JSON(w, http.StatusOK, ac)
+}
+
+// matchedGuideIcon is the logo of the guide channel g names: in its guide,
+// or in the source's own guide when g.GuideID is "".
+func (s *Service) matchedGuideIcon(ctx context.Context, sourceID string, g AdminChannelGuide) (string, error) {
+	if g.ChannelID == "" || g.Method == "none" {
+		return "", nil
+	}
+	q := `SELECT c.guide_id, c.icon FROM guide_channels c JOIN guide_sources s ON s.id = c.guide_id
+		WHERE c.channel_id = ? AND s.id = ?`
+	arg := g.GuideID
+	if g.GuideID == "" {
+		q = `SELECT c.guide_id, c.icon FROM guide_channels c JOIN guide_sources s ON s.id = c.guide_id
+			WHERE c.channel_id = ? AND s.source_id = ?`
+		arg = sourceID
+	}
+	var gid, icon string
+	err := s.st.R.QueryRowContext(ctx, q+` LIMIT 1`, g.ChannelID, arg).Scan(&gid, &icon)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return s.guideIcon(gid, icon), nil
 }
 
 func (s *Service) adminChannelGet(w http.ResponseWriter, r *http.Request) {
@@ -1437,10 +1472,19 @@ type ChannelGroupRequest struct {
 }
 
 func (s *Service) channelGroups(ctx context.Context) ([]ChannelGroup, error) {
-	rows, err := s.st.R.QueryContext(ctx, `SELECT g.id, g.kind, g.name, g.position, g.number_from, g.version,
+	// A group's channels are counted in one pass over the catalog for every
+	// group (counts), not a pass per group: no index leads with category, so
+	// each per-group count was a full scan (40 groups over 100,000 channels
+	// took 5 s).
+	rows, err := s.st.R.QueryContext(ctx, `WITH counts (category, n) AS MATERIALIZED (
+			SELECT category, COUNT(DISTINCT item_id || '`+"\x1f"+`' || source_id) FROM catalog_items
+			WHERE kind = 'channel' AND category LIKE 'lineup:%' GROUP BY category
+		)
+		SELECT g.id, g.kind, g.name, g.position, g.number_from, g.version,
 			CASE WHEN g.kind = 'list' THEN (SELECT COUNT(*) FROM channel_list_items l WHERE l.list_id = g.id)
-			ELSE (SELECT COUNT(DISTINCT item_id || char(0) || source_id) FROM catalog_items i WHERE i.kind = 'channel' AND i.category = 'lineup:' || g.id) END
-		FROM channel_groups g ORDER BY g.kind, g.position, g.id`)
+			ELSE COALESCE(c.n, 0) END
+		FROM channel_groups g LEFT JOIN counts c ON c.category = 'lineup:' || g.id
+		ORDER BY g.kind, g.position, g.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -1535,7 +1579,7 @@ func (s *Service) adminGroupCreate(w http.ResponseWriter, r *http.Request) {
 	s.writeGroupJSON(w, r, gid, http.StatusCreated)
 }
 
-func isUnique(err error) bool { return err != nil && strings.Contains(err.Error(), "UNIQUE") }
+func isUnique(err error) bool { return store.IsUnique(err, "") }
 
 func (s *Service) writeGroupJSON(w http.ResponseWriter, r *http.Request, gid string, status int) {
 	gs, err := s.channelGroups(r.Context())
@@ -1928,17 +1972,30 @@ func (s *Service) adminDefaultsPut(w http.ResponseWriter, r *http.Request) {
 	if d.IndexMin != nil {
 		idx = *d.IndexMin
 	}
-	if _, err := s.st.W.ExecContext(r.Context(), `INSERT INTO channel_source_defaults (source_id, unmatched, hold_new, logos, index_min)
-		VALUES (?, ?, ?, ?, ?) ON CONFLICT (source_id) DO UPDATE SET unmatched = excluded.unmatched, hold_new = excluded.hold_new,
-		logos = excluded.logos, index_min = excluded.index_min, version = version + 1`, src, d.Unmatched, d.HoldNew, d.Logos, idx); err != nil {
+	was, err := s.channelDefaults(r.Context(), src)
+	if err != nil {
 		s.internalError(w, r, err)
 		return
+	}
+	if _, err := s.st.W.ExecContext(r.Context(), `INSERT INTO channel_source_defaults (source_id, unmatched, hold_new, logos, index_min)
+		VALUES (?, ?, ?, ?, ?) ON CONFLICT (source_id) DO UPDATE SET unmatched = excluded.unmatched, hold_new = excluded.hold_new,
+		logos = excluded.logos, index_min = excluded.index_min, version = channel_source_defaults.version + 1`, src, d.Unmatched, d.HoldNew, d.Logos, idx); err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	if !equalIntPtr(was.IndexMin, d.IndexMin) {
+		// The new schedule applies now, from the source's last run.
+		s.rescheduleIndex(src)
 	}
 	if err := s.applyLineup(r.Context()); err != nil {
 		s.internalError(w, r, err)
 		return
 	}
 	s.adminDefaults(w, r)
+}
+
+func equalIntPtr(a, b *int) bool {
+	return (a == nil) == (b == nil) && (a == nil || *a == *b)
 }
 
 // recordsSeriesVia is "dispatcharr" when src records series through
@@ -2135,6 +2192,7 @@ func (s *Service) guideChanged() {
 	if s.guideHook != nil {
 		s.guideHook()
 	}
+	s.cluster.Wake(wakeConfig, configLineup)
 }
 
 // userID is the signed-in user's ID.
@@ -2191,6 +2249,7 @@ func (s *Service) registerLineup(admin, change func(string, http.HandlerFunc)) {
 	admin("GET /api/v1/admin/channels/{ref}/guide-candidates", s.adminGuideCandidates)
 	admin("GET /api/v1/admin/guide/suggestions", s.adminSuggestions)
 	change("POST /api/v1/admin/guide/suggestions/accept", s.adminAcceptSuggestions)
+	admin("POST /api/v1/admin/guide/suggestions/dismiss", s.adminDismissSuggestions)
 	admin("GET /api/v1/admin/guide/health", s.adminGuideHealth)
 	admin("GET /api/v1/admin/program-fixes", s.adminProgramFixes)
 	change("PUT /api/v1/admin/program-fixes", s.adminProgramFixesPut)

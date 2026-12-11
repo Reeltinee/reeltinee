@@ -34,6 +34,9 @@ const (
 	gelato1 = "a2000000000000000000000000000002"
 	// trailer1 is movie1's local trailer.
 	trailer1 = "f1000000000000000000000000000001"
+	// person1 and person2 are movie1's director and lead actor.
+	person1 = "e1000000000000000000000000000001"
+	person2 = "e1000000000000000000000000000002"
 	// movie2 is partway played with no play date, as Jellyfin can leave a
 	// resume point.
 	movie2 = "a3000000000000000000000000000003"
@@ -45,6 +48,13 @@ const (
 	gelatoStub1 = "a5000000000000000000000000000005"
 	// gelatoStub2 is a Gelato stub series in the TV library.
 	gelatoStub2 = "a6000000000000000000000000000006"
+	// discoverLib is a TV library of streams (fakeJellyfin.discover):
+	// strmSeries's episodes are all STRM files, mixedSeries holds one file,
+	// and emptySeries has no episode yet.
+	discoverLib = "44444444444444444444444444444444"
+	strmSeries  = "b4000000000000000000000000000001"
+	mixedSeries = "b4000000000000000000000000000002"
+	emptySeries = "b4000000000000000000000000000003"
 	// boxSet1 is a collection with films; boxSet2 an empty one.
 	boxSet1 = "f2000000000000000000000000000001"
 	boxSet2 = "f2000000000000000000000000000002"
@@ -53,8 +63,11 @@ const (
 // fakeJellyfin answers the handful of endpoints the adapter uses and
 // records every request.
 type fakeJellyfin struct {
-	t        *testing.T
-	nMovies  int // movies in the movies library
+	t       *testing.T
+	nMovies int // movies in the movies library
+	// discover adds a TV library of streams (STRM episodes), as the
+	// Discover catalog's.
+	discover bool
 	mu       sync.Mutex
 	reqs     []*http.Request
 	bodies   []string
@@ -84,11 +97,15 @@ func (f *fakeJellyfin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch p := r.URL.Path; {
 	case p == "/UserViews":
-		writeJSON(w, map[string]any{"Items": []map[string]any{
+		views := []map[string]any{
 			{"Id": moviesLib, "Name": "Movies", "CollectionType": "movies"},
 			{"Id": showsLib, "Name": "TV Shows", "CollectionType": "tvshows"},
 			{"Id": musicLib, "Name": "Music", "CollectionType": "music"},
-		}})
+		}
+		if f.discover {
+			views = append(views, map[string]any{"Id": discoverLib, "Name": "Discover Shows", "CollectionType": "tvshows"})
+		}
+		writeJSON(w, map[string]any{"Items": views})
 	case p == "/Items" && q.Has("searchTerm"):
 		if q.Get("recursive") != "true" || q.Get("includeItemTypes") != "Movie,Series,Episode" || q.Get("limit") == "" {
 			f.t.Errorf("search query %v", q)
@@ -134,11 +151,12 @@ func (f *fakeJellyfin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			{"Id": "not-an-id", "Name": "Heat 3", "Type": "Movie"},
 		}, "TotalRecordCount": 6})
 	case p == "/Items" && q.Get("includeItemTypes") == "BoxSet":
-		if q.Get("recursive") != "true" {
+		if q.Get("recursive") != "true" || q.Get("fields") != "Tags,Overview" || q.Get("enableImageTypes") != "Primary,Backdrop" {
 			f.t.Errorf("collections query %v", q)
 		}
 		writeJSON(w, map[string]any{"Items": []map[string]any{
-			{"Id": boxSet1, "Name": "Heat Collection", "Type": "BoxSet", "ImageTags": map[string]string{"Primary": "set"}},
+			{"Id": boxSet1, "Name": "Heat Collection", "Type": "BoxSet", "ImageTags": map[string]string{"Primary": "set"},
+				"Tags": []string{"4K", "Reeltinee-Stream-Now"}, "Overview": "Michael Mann's crime films."},
 			{"Id": boxSet2, "Name": "Empty", "Type": "BoxSet"},
 			{"Id": "not-an-id", "Name": "Bad", "Type": "BoxSet"},
 		}, "TotalRecordCount": 3})
@@ -146,8 +164,8 @@ func (f *fakeJellyfin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"Items": []map[string]any{
 			{"Id": movie1, "Name": "Heat", "Type": "Movie", "ProductionYear": 1995, "ImageTags": map[string]string{"Primary": "p"}},
 			{"Id": gelato1, "Name": "Heat 2", "Type": "Movie", "Path": "https://aio.example/heat2.strm"},
-			{"Id": gelatoStub1, "Name": "Heat 5", "Type": "Movie", "Path": "gelato://movie/tt7777777"},
-			{"Id": series1, "Name": "The Wire", "Type": "Series"},
+			{"Id": gelatoStub1, "Name": "Heat 5", "Type": "Movie", "Path": "gelato://movie/tt7777777", "BackdropImageTags": []string{"stubwide"}},
+			{"Id": series1, "Name": "The Wire", "Type": "Series", "BackdropImageTags": []string{"wirewide"}},
 			{"Id": episode1, "Name": "The Target", "Type": "Episode"},
 		}, "TotalRecordCount": 5})
 	case p == "/Items" && q.Get("parentId") == boxSet2:
@@ -197,6 +215,28 @@ func (f *fakeJellyfin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSON(w, map[string]any{"Items": items, "TotalRecordCount": f.nMovies, "StartIndex": start})
+	case p == "/Items" && q.Get("parentId") == discoverLib && q.Get("includeItemTypes") == "Episode":
+		if q.Get("excludeLocationTypes") != "Virtual" || !strings.Contains(q.Get("fields"), "Path") || q.Get("recursive") != "true" {
+			f.t.Errorf("episodes query %v", q)
+		}
+		eps := []map[string]any{
+			{"Id": "e4000000000000000000000000000001", "Type": "Episode", "SeriesId": strmSeries, "Path": "/discover/shows/A/S01E01.strm"},
+			{"Id": "e4000000000000000000000000000002", "Type": "Episode", "SeriesId": strmSeries, "Path": "/discover/shows/A/S01E02.STRM"},
+			{"Id": "e4000000000000000000000000000003", "Type": "Episode", "SeriesId": mixedSeries, "Path": "/discover/shows/B/S01E01.strm"},
+			{"Id": "e4000000000000000000000000000004", "Type": "Episode", "SeriesId": mixedSeries, "Path": "/discover/shows/B/S01E02.mkv"},
+			// A missing episode the server listed anyway: no path, not a file.
+			{"Id": "e4000000000000000000000000000005", "Type": "Episode", "SeriesId": strmSeries, "LocationType": "Virtual"},
+		}
+		if q.Get("limit") == "1" {
+			eps = eps[:1]
+		}
+		writeJSON(w, map[string]any{"Items": eps, "TotalRecordCount": len(eps)})
+	case p == "/Items" && q.Get("parentId") == discoverLib:
+		writeJSON(w, map[string]any{"Items": []map[string]any{
+			{"Id": strmSeries, "Name": "Streamed", "Type": "Series", "Path": "/discover/shows/A"},
+			{"Id": mixedSeries, "Name": "Mixed", "Type": "Series", "Path": "/discover/shows/B"},
+			{"Id": emptySeries, "Name": "Not yet", "Type": "Series", "Path": "/discover/shows/C"},
+		}, "TotalRecordCount": 3})
 	case p == "/Items" && q.Get("parentId") == showsLib:
 		writeJSON(w, map[string]any{"Items": []map[string]any{
 			{"Id": series1, "Name": "The Wire", "Type": "Series", "ProviderIds": map[string]string{"Tvdb": "79126"}},
@@ -209,9 +249,9 @@ func (f *fakeJellyfin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"RunTimeTicks":      int64(170 * 60 * ticksPerSecond),
 			"BackdropImageTags": []string{"bd"},
 			"People": []map[string]any{
-				{"Name": "Michael Mann", "Type": "Director"},
-				{"Name": "Al Pacino", "Type": "Actor"},
-				{"Name": "Robert De Niro", "Type": "Actor"},
+				{"Id": person1, "Name": "Michael Mann", "Type": "Director", "PrimaryImageTag": "pm"},
+				{"Id": person2, "Name": "Al Pacino", "Type": "Actor", "Role": "Vincent Hanna", "PrimaryImageTag": "pa"},
+				{"Name": "Robert De Niro", "Type": "Actor", "Role": "Neil McCauley", "PrimaryImageTag": "pr"},
 				{"Name": "Someone", "Type": "Producer"},
 			},
 			"RemoteTrailers":    []map[string]any{{"Url": "https://youtube.example/heat"}},
@@ -235,7 +275,8 @@ func (f *fakeJellyfin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case p == "/Items/"+episode1:
 		writeJSON(w, map[string]any{"Id": episode1, "Name": "The Target", "Type": "Episode", "SeriesId": series1, "SeasonId": season1})
 	case p == "/Items/"+series1:
-		writeJSON(w, map[string]any{"Id": series1, "Name": "The Wire", "Type": "Series", "OriginalLanguage": "en"})
+		// ChildCount counts a specials season the season list leaves out.
+		writeJSON(w, map[string]any{"Id": series1, "Name": "The Wire", "Type": "Series", "OriginalLanguage": "en", "ChildCount": 2})
 	case p == "/Items/"+musicLib:
 		writeJSON(w, map[string]any{"Id": musicLib, "Type": "CollectionFolder"})
 	case p == "/Shows/"+series1+"/Seasons":
@@ -504,8 +545,43 @@ func TestListPagingAndMapping(t *testing.T) {
 	// Only the wanted kinds are fetched.
 	f.reqs = nil
 	cat, err = s.List(context.Background(), viewer, []source.ItemKind{source.KindSeries})
-	if err != nil || len(cat.Categories) != 1 || len(f.reqs) != 2 {
+	// One request for the series, one for a first episode (a file).
+	if err != nil || len(cat.Categories) != 1 || len(f.reqs) != 3 {
 		t.Errorf("series only: %v %+v, %d requests", err, cat.Categories, len(f.reqs))
+	}
+}
+
+// A series streams when every episode is a STRM file; in a library of
+// streams, one with no episode yet is left out. A library of files is read
+// no further than its first episode.
+func TestListStreamedSeries(t *testing.T) {
+	s, f, _ := newTest(t)
+	f.discover = true
+	cat, err := s.List(context.Background(), viewer, []source.ItemKind{source.KindSeries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.checkScoped(t)
+	got := map[string]bool{}
+	for _, it := range cat.Items {
+		got[it.ID] = it.Remote
+	}
+	want := map[string]bool{series1: false, strmSeries: true, mixedSeries: false}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("remote %v, want %v", got, want)
+	}
+	var full int
+	for _, r := range f.reqs {
+		q := r.URL.Query()
+		if q.Get("includeItemTypes") == "Episode" && q.Get("limit") != "1" {
+			full++
+			if q.Get("parentId") != discoverLib {
+				t.Errorf("listed every episode of %s", q.Get("parentId"))
+			}
+		}
+	}
+	if full != 1 {
+		t.Errorf("%d full episode listings, want 1", full)
 	}
 }
 
@@ -525,6 +601,17 @@ func TestDetail(t *testing.T) {
 		d.Resume != 90*time.Second || d.Played || d.OriginalLanguage != "en" ||
 		d.Ratings != (source.Ratings{RTCritic: 87}) {
 		t.Errorf("%+v", d)
+	}
+	wantPeople := []source.Person{
+		{Name: "Michael Mann", Kind: "director",
+			Image: s.c.base + "/Items/" + person1 + "/Images/Primary?tag=pm&maxHeight=300&quality=80"},
+		{Name: "Al Pacino", Role: "Vincent Hanna", Kind: "actor",
+			Image: s.c.base + "/Items/" + person2 + "/Images/Primary?tag=pa&maxHeight=300&quality=80"},
+		// A person the server gives no valid ID for keeps no photo.
+		{Name: "Robert De Niro", Role: "Neil McCauley", Kind: "actor"},
+	}
+	if !slices.Equal(d.People, wantPeople) {
+		t.Errorf("people %+v, want %+v", d.People, wantPeople)
 	}
 	// Local trailers are listed, with IDs the server can't have dropped.
 	if len(d.LocalTrailers) != 1 || d.LocalTrailers[0] != (source.Trailer{ID: trailer1, Title: "Heat (trailer)", Duration: 150 * time.Second}) {

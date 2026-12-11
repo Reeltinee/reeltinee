@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { Home, HomeItem, Item, NowNext, Programme } from '../api/types';
 import {
   airing,
+  becauseRows,
   continueCards,
   favoriteChannels,
   favoriteTitles,
@@ -16,6 +17,7 @@ import {
   rowLiveRefs,
   startLine,
   startSeries,
+  todaysPick,
   topRatedUnseen,
   unfinishedSeries,
   yourChannelRefs,
@@ -40,6 +42,15 @@ describe('recent channels', () => {
     for (let i = 0; i < RECENT_MAX + 3; i++) rememberChannel('c' + i);
     expect(recentChannels()).toHaveLength(RECENT_MAX);
     expect(recentChannels()[0]).toBe('c' + (RECENT_MAX + 2));
+  });
+
+  it("keeps each person's apart, and drops the browser-wide list", () => {
+    localStorage.setItem('reeltinee.recentChannels', JSON.stringify(['old']));
+    rememberChannel('a', 'u1');
+    rememberChannel('b', 'u2');
+    expect(recentChannels('u1')).toEqual(['a']);
+    expect(recentChannels('u2')).toEqual(['b']);
+    expect(recentChannels()).toEqual([]);
   });
 
   it('reads nothing from a broken entry', () => {
@@ -197,5 +208,43 @@ describe('Home rows', () => {
   it("Top rated you haven't seen leaves out anything in Continue Watching", () => {
     const h: Home = { rows: [{ id: 'continue_watching', title: '', items: [film('m1')] }, { id: 'top_rated', title: '', items: [film('m1'), film('m2')] }] };
     expect(topRatedUnseen(h).map((it) => it.ref)).toEqual(['m2']);
+  });
+});
+
+describe('becauseRows', () => {
+  const m = (ref: string): HomeItem => ({ ref, kind: 'movie', title: ref, source });
+  const row = (id: string, title: string, items: HomeItem[]) => ({ id, title, items });
+
+  it('lists the Because you watched rows in the server order, with their titles', () => {
+    const home: Home = {
+      rows: [
+        row('favorites', 'Favorites', [m('a')]),
+        row('because_you_watched', 'Because you watched Alien', [m('b'), m('c')]),
+        row('because_you_watched_2', 'Because you watched Heat', [m('d')]),
+        row('because_you_watched_3', '', [m('e')]),
+      ],
+    };
+    expect(becauseRows(home).map((r) => [r.id, r.title, r.items.map((i) => i.ref)])).toEqual([
+      ['because_you_watched', 'Because you watched Alien', ['b', 'c']],
+      ['because_you_watched_2', 'Because you watched Heat', ['d']],
+      ['because_you_watched_3', 'Because you watched', ['e']],
+    ]);
+  });
+
+  it('leaves out channels and rows with nothing left, and is empty when the server sends none', () => {
+    const home: Home = { rows: [row('because_you_watched', 'x', [chan('c1')]), row('because_you_watched_2', 'y', [])] };
+    expect(becauseRows(home)).toEqual([]);
+    expect(becauseRows({ rows: [] })).toEqual([]);
+    expect(becauseRows(undefined)).toEqual([]);
+  });
+});
+
+describe('todaysPick', () => {
+  it('is the first film or series of the todays_pick row, else nothing', () => {
+    const m = (ref: string): HomeItem => ({ ref, kind: 'movie', title: ref, source });
+    expect(todaysPick({ rows: [{ id: 'todays_pick', title: 'Sci-fi', items: [chan('c'), m('a'), m('b')] }] })?.ref).toBe('a');
+    expect(todaysPick({ rows: [{ id: 'todays_pick', title: 'Sci-fi', items: [] }] })).toBeUndefined();
+    expect(todaysPick({ rows: [] })).toBeUndefined();
+    expect(todaysPick(undefined)).toBeUndefined();
   });
 });

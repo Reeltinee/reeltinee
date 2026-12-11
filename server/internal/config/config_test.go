@@ -145,7 +145,7 @@ func TestPlaybackSettings(t *testing.T) {
 		t.Errorf("image cache %q, %d MiB", c.ImageCacheDir, c.ImageCacheMB)
 	}
 	want := Playback{TranscodeDir: "/srv/reeltinee/transcode", CUDACacheDir: "/srv/reeltinee/cuda-cache", FFmpeg: "ffmpeg", FFprobe: "ffprobe", HWAccel: "none",
-		Libplacebo: "auto", MaxSessions: 16, MaxSessionsPerUser: 3, MaxTranscodes: 4, MaxHeight: 1080, MaxHeightAppliesTo: "conversions", Passthrough: true}
+		Libplacebo: "auto", MaxSessions: 16, MaxSessionsPerUser: 3, MaxTranscodes: 4, MaxHeight: 1080, MaxHeightAppliesTo: "conversions", Passthrough: true, LiveWarm: "limited"}
 	if !reflect.DeepEqual(c.Playback, want) {
 		t.Errorf("defaults %+v", c.Playback)
 	}
@@ -153,14 +153,14 @@ func TestPlaybackSettings(t *testing.T) {
 		"REELTINEE_TRANSCODE_DIR": "/scratch", "REELTINEE_FFMPEG": "/opt/ff/ffmpeg", "REELTINEE_FFPROBE": "/opt/ff/ffprobe",
 		"REELTINEE_HWACCEL": "NVENC", "REELTINEE_MAX_SESSIONS": "10", "REELTINEE_MAX_SESSIONS_PER_USER": "2", "REELTINEE_MAX_TRANSCODES": "5",
 		"REELTINEE_LIBPLACEBO": "Host", "REELTINEE_SUBTITLE_LANGUAGES": "EN, es,fr", "REELTINEE_MAX_HEIGHT_APPLIES_TO": "All", "REELTINEE_PREFER_STREAMED": "false",
-		"REELTINEE_PASSTHROUGH": "off", "REELTINEE_LIVE_WINDOW": "30m",
+		"REELTINEE_PASSTHROUGH": "off", "REELTINEE_LIVE_WINDOW": "30m", "REELTINEE_AUTO_SKIP_INTROS": "true", "REELTINEE_LIVE_WARM": "On",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	want = Playback{TranscodeDir: "/scratch", CUDACacheDir: "/data/cuda-cache", FFmpeg: "/opt/ff/ffmpeg", FFprobe: "/opt/ff/ffprobe", HWAccel: "nvenc",
 		Libplacebo: "host", MaxSessions: 10, MaxSessionsPerUser: 2, MaxTranscodes: 5, MaxHeightAppliesTo: "all",
-		SubtitleLanguages: []string{"en", "es", "fr"}, LiveWindow: 30 * time.Minute}
+		SubtitleLanguages: []string{"en", "es", "fr"}, LiveWindow: 30 * time.Minute, AutoSkipIntros: true, LiveWarm: "on"}
 	if !reflect.DeepEqual(c.Playback, want) {
 		t.Errorf("set %+v", c.Playback)
 	}
@@ -188,7 +188,7 @@ func TestPlaybackSettings(t *testing.T) {
 	}
 	for k, v := range map[string]string{"REELTINEE_HWACCEL": "cuda", "REELTINEE_MAX_TRANSCODES": "-1", "REELTINEE_MAX_SESSIONS": "lots", "REELTINEE_MAX_HEIGHT": "tall", "REELTINEE_LIBPLACEBO": "on",
 		"REELTINEE_MAX_HEIGHT_APPLIES_TO": "every_play", "REELTINEE_PREFER_STREAMED": "sometimes", "REELTINEE_PASSTHROUGH": "never",
-		"REELTINEE_LIVE_WINDOW": "2 hours"} {
+		"REELTINEE_LIVE_WINDOW": "2 hours", "REELTINEE_AUTO_SKIP_INTROS": "maybe"} {
 		if _, err := Load(env(map[string]string{k: v})); err == nil || !strings.Contains(err.Error(), k) {
 			t.Errorf("%s=%s: %v", k, v, err)
 		}

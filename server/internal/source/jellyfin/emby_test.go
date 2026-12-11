@@ -261,6 +261,7 @@ func TestEmbyEndpoints(t *testing.T) {
 			"GET " + u + "/Views IncludeExternalContent=false",
 			"GET " + u + "/Items GroupItemsIntoCollections=false parentId=" + eMoviesLib,
 			"GET " + u + "/Items GroupItemsIntoCollections=false parentId=" + eShowsLib,
+			"GET " + u + "/Items GroupItemsIntoCollections=false parentId=" + eShowsLib,
 		}},
 		{"Detail", func() error { _, err := s.Detail(ctx, viewer, eMovie); return err },
 			[]string{"GET " + u + "/Items/" + eMovie}},

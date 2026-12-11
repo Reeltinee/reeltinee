@@ -5,6 +5,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { probeHEAAC } from './AudioSupport';
 import { CAPTION_HISTORY_MICROSECONDS, createCaptionTimeline } from './CaptionTimeline';
+import { createLiveWindow, LIVE_WINDOW_START_GUARD_SECONDS, parseLivePlaylist } from './LiveWindow';
 
 const S = 1_000_000;
 
@@ -104,5 +105,71 @@ describe('webgpu host: HE-AAC probe', () => {
     vi.stubGlobal('EncodedAudioChunk', class {});
     vi.stubGlobal('AudioDecoder', Decoder);
     expect(await probeHEAAC(1000)).toBe(true);
+  });
+});
+
+describe('webgpu host: live window', () => {
+  // A raw playlist as the server's FFmpeg writes it: one-second segments, the last few listed.
+  function playlist(sequence: number, count: number, duration = 1) {
+    const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:1', `#EXT-X-MEDIA-SEQUENCE:${sequence}`];
+    for (let i = 0; i < count; i++) lines.push(`#EXTINF:${duration.toFixed(6)},`, `r1_raw${sequence + i}.ts`);
+    return parseLivePlaylist(lines.join('\n') + '\n');
+  }
+
+  it('reads the sequence, durations and end of a playlist', () => {
+    const p = playlist(40, 3);
+    expect(p).toEqual({ sequence: 40, durations: [1, 1, 1], targetDuration: 1, ended: false });
+    expect(parseLivePlaylist('#EXTM3U\n#EXTINF:2.5,\na.ts\n#EXT-X-ENDLIST\n').ended).toBe(true);
+  });
+
+  it('is nothing before the first read', () => {
+    expect(createLiveWindow().get(0, 6)).toBeNull();
+  });
+
+  it('places the first read at the clock\'s origin and follows the playlist as it slides', () => {
+    const w = createLiveWindow();
+    w.read(playlist(100, 120), 0);
+    expect(w.get(0, 6)).toEqual({ start: LIVE_WINDOW_START_GUARD_SECONDS, end: 114 });
+    // Ten seconds on, ten newer segments and ten older ones gone: the window moves with the clock.
+    w.read(playlist(110, 120), 10_000);
+    expect(w.get(10_000, 6)).toEqual({ start: 10 + LIVE_WINDOW_START_GUARD_SECONDS, end: 124 });
+  });
+
+  it('moves the edge on between reads, for a few target durations', () => {
+    const w = createLiveWindow();
+    w.read(playlist(0, 120), 0);
+    expect(w.get(2_000, 0)!.end).toBe(122);
+    // A playlist that can't be read for a long while: the edge waits for it.
+    expect(w.get(60_000, 0)!.end).toBe(126);
+  });
+
+  it('adds up segments of other lengths', () => {
+    const w = createLiveWindow();
+    w.read(playlist(0, 10, 2), 0);
+    w.read(playlist(2, 10, 2), 4_000);
+    // Segment 2 starts at 4 s; segment 11 ends at 24 s.
+    expect(w.get(4_000, 0)).toEqual({ start: 4 + LIVE_WINDOW_START_GUARD_SECONDS, end: 24 });
+  });
+
+  it('says where each segment starts, and whether any segment of the first read is still listed', () => {
+    const w = createLiveWindow();
+    expect(w.firstReadListed()).toBe(false);
+    w.read(playlist(100, 120), 0);
+    expect(w.startOf(100)).toBe(0);
+    expect(w.startOf(150)).toBe(50);
+    expect(w.startOf(99)).toBeNull();
+    // The window slides: segments of the first read are still listed until the server drops its newest, 219.
+    w.read(playlist(219, 120), 119_000);
+    expect(w.firstReadListed()).toBe(true);
+    expect(w.startOf(300)).toBe(200);
+    w.read(playlist(220, 120), 120_000);
+    expect(w.firstReadListed()).toBe(false);
+  });
+
+  it('ignores a read it can\'t place (a gap longer than the playlist), keeping the last window', () => {
+    const w = createLiveWindow();
+    w.read(playlist(0, 10), 0);
+    w.read(playlist(500, 10), 1_000);
+    expect(w.get(1_000, 0)).toEqual({ start: 8, end: 11 });
   });
 });

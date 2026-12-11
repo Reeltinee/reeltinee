@@ -165,7 +165,7 @@ func TestUserDisable(t *testing.T) {
 	_, other := f.user("bob", false) // another session, a TV's say
 	f.exec(`UPDATE sessions SET user_id = ? WHERE id IN (SELECT session_id FROM access_tokens WHERE hash = ?)`, ann.ID, hashOf(other))
 	f.exec(`INSERT INTO pairings (id, code_hash, secret_hash, status, user_id, approved_at, created_at, expires_at)
-		VALUES ('p1', x'01', x'02', 'approved', ?, 0, 0, ?)`, ann.ID, time.Now().Add(time.Hour).Unix())
+		VALUES ('p1', ?, ?, 'approved', ?, 0, 0, ?)`, []byte{1}, []byte{2}, ann.ID, time.Now().Add(time.Hour).Unix())
 	src := f.playSource(admin, "fakeplay", "films")
 	tk := f.play(tok, source.Ref{Source: src, Item: "m1"}, "chrome")
 	f.drainRecheck()
@@ -190,7 +190,7 @@ func TestUserDisable(t *testing.T) {
 	if f.svc.plays.get(tk.ID) != nil {
 		t.Error("the disabled user's ticket kept")
 	}
-	expect(t, f.login("ann", pw), http.StatusForbidden, "account_disabled")
+	expect(t, f.login("ann", pw), http.StatusUnauthorized, "invalid_credentials")
 
 	// Enabled again, they can sign in.
 	w = f.do("PATCH", "/api/v1/admin/users/"+ann.ID, admin, map[string]any{"disabled": false})
@@ -380,7 +380,7 @@ func TestGroupChangesKeepAnAdmin(t *testing.T) {
 	expect(t, e.do("DELETE", "/api/v1/admin/groups/"+g.ID, root, nil), http.StatusConflict, "last_admin")
 	expect(t, e.do("PATCH", "/api/v1/admin/groups/"+g.ID, root, map[string]any{"policy": map[string]any{"admin": false}}), http.StatusConflict, "last_admin")
 	if e.count(`SELECT count(*) FROM group_members WHERE group_id = ?`, g.ID) != 1 ||
-		e.count(`SELECT count(*) FROM groups WHERE id = ? AND json_extract(policy, '$.admin') = 1`, g.ID) != 1 {
+		e.count(`SELECT count(*) FROM groups WHERE id = ? AND CAST(json_extract(policy, '$.admin') AS INTEGER) = 1`, g.ID) != 1 {
 		t.Fatal("a refused change was kept")
 	}
 	// Renaming the group is fine, and so are missing groups and members.

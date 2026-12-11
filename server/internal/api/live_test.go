@@ -117,7 +117,7 @@ func TestLivePlayback(t *testing.T) {
 		t.Fatalf("master:\n%s", w.Body.String())
 	}
 	expect(t, f.get(dir+video, "", nil), http.StatusOK, "")
-	expect(t, f.get(dir+"master.m3u8", ann, nil), http.StatusNotFound, "not_found")
+	expect(t, f.get(dir+"master.m3u8", ann, nil), http.StatusGone, "ticket_gone")
 	expect(t, f.get(dir+"master.m3u8", bob, nil), http.StatusOK, "")
 
 	// No server seek; progress is taken but never written.
@@ -166,7 +166,7 @@ func TestLivePlayback(t *testing.T) {
 	if _, ok := f.mgr.Get(sess.ID()); !ok {
 		t.Fatal("the channel ended under carol's rung")
 	}
-	expect(t, f.get(b.URL, "", nil), http.StatusNotFound, "not_found")
+	expect(t, f.get(b.URL, "", nil), http.StatusGone, "ticket_gone")
 	expect(t, f.do("DELETE", "/api/v1/playback/"+c.ID, carol, nil), http.StatusNoContent, "")
 	if _, ok := f.mgr.Get(sess.ID()); ok {
 		t.Fatal("the session outlived its viewers")

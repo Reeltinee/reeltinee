@@ -41,7 +41,9 @@ func (s *Service) nextEpisode(w http.ResponseWriter, r *http.Request) {
 		s.sourceError(w, r, v, err)
 		return
 	}
-	if !found {
+	// Rated above the profile, though its series is not: as writeChildren,
+	// it isn't shown.
+	if !found || (a.restricted() && strings.TrimSpace(next.Item.ContentRating) != "" && !a.catalog.Kids.AllowsRating(next.Item.ContentRating)) {
 		httpapi.JSON(w, http.StatusOK, NextEpisode{})
 		return
 	}

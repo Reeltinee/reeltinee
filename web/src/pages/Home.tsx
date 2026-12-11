@@ -1,11 +1,16 @@
-// Home, "what should I watch now?", where the app opens (owner; rows from 2026-12-01): one Continue Watching row of
+// Home, "what should I watch now?", where the app opens (owner; rows from 2026-12-01; Ready for you second from
+// 2026-12-08: what became ready for you, the owner's pick of a badge and a row): one Continue Watching row of
 // 16:9 cards (what you were watching, the next episode of each series, then
 // your channels live now), then Unfinished series (with Start a series
 // after), Your channels, Favorites, Top rated you haven't seen, New films
-// and New episodes. Never "Because you watched" (owner, 2026-11-29). On a computer
+// and New episodes, then Because you watched (a row for each film or series
+// the server picked, last by default: shown since the owner's 2026-12-08 pick,
+// replacing the 2026-11-29 layout that left it off). On a computer
 // the card focused or under the pointer shows its backdrop and title above
 // the row; a phone has the row alone. The full lineup is under Live TV,
-// recordings too, and Coming soon is in the Library. Each person orders and
+// recordings too, and Coming soon is in the Library. Today's pick, the one
+// title the server chooses a day, is a wide card, at the bottom by default
+// (owner, 2026-12-08). Each person orders and
 // hides these rows in Settings (lib/homeRows.ts; the account's home_rows).
 //
 // What's on comes from GET /channels/{ref}/now, a request per channel (a
@@ -18,18 +23,21 @@ import { useEffect, useMemo, useState } from 'preact/hooks';
 import { api, type Client } from '../api/client';
 import { getNowNext } from '../api/guide';
 import type { Detail, Home, HomeItem, Item, NowNext } from '../api/types';
-import { GUTTER, percent, PosterShelf, resumeLine, Shelf, SkeletonShelf } from '../components/Shelf';
+import { cardHref, GUTTER, percent, POSTER_W, PosterShelf, resumeLine, Shelf, SkeletonShelf } from '../components/Shelf';
+import { CloseIcon } from '../components/Icons';
 import { PhoneHeader } from '../components/Shell';
-import { Artwork, ErrorBox, LINK, NAV, playHref, Poster, Progress, tint } from '../components/ui';
+import { Artwork, BTN_PRIMARY, ErrorBox, LINK, NAV, playHref, Poster, PosterCard, Progress, tint, titleHref } from '../components/ui';
 import { guidePlayHref, setLastChannel } from '../lib/guide';
 import { timeOfDay } from '../lib/format';
-import { useClock, useGet } from '../lib/hooks';
+import { clientMemo, useClock, useGet } from '../lib/hooks';
 import {
   continueCards,
+  favoriteChannels,
   favoriteTitles,
   liveCards,
   newTitles,
   progressOf,
+  readyItems,
   recentChannels,
   refreshIn,
   rowLiveRefs,
@@ -38,13 +46,19 @@ import {
   topRatedUnseen,
   unfinishedSeries,
   yourChannelRefs,
+  becauseRows,
+  todaysPick,
   type ContinueCard,
   type LiveCard,
 } from '../lib/home';
-import { homeRowIds, type HomeRowId } from '../lib/homeRows';
+import { homeRowOrder, type HomeRowId } from '../lib/homeRows';
 import { markIntroReady } from '../lib/intro';
-import { usePrefs } from '../lib/prefs';
+import { dismissReady, markReadySeen } from '../lib/ready';
+import { usePrefs, usePrefsStatus } from '../lib/prefs';
+import { useSession } from '../lib/session';
+import { FirstRun, wantsFirstRun } from '../components/FirstRun';
 import { Link } from '../lib/router';
+import { SportsNowShelf } from './Sports';
 import { arrowNav } from '../lib/spatial';
 import { gridHref, LIBRARY } from './Library';
 
@@ -58,13 +72,13 @@ interface NowNexts {
 }
 
 // What's on each channel as last seen (null: it failed), shown at once when Home is opened again.
-const seen = new WeakMap<Client, Map<string, NowNext | null>>();
+const seen = (client: Client) => clientMemo<NowNext | null>(client, 'home.nowNext');
 
 /** What's on each of refs, asked again as programs end. */
 function useNowNexts(refs: string[], client: Client): NowNexts {
   const key = refs.join('\n');
   const cached = (): NowNexts => {
-    const m = seen.get(client);
+    const m = seen(client);
     const nn = new Map<string, NowNext>();
     const settled = new Set<string>();
     for (const r of refs) {
@@ -81,19 +95,28 @@ function useNowNexts(refs: string[], client: Client): NowNexts {
     const ac = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const load = () => {
-      void Promise.allSettled(refs.map((r) => getNowNext(r, client, ac.signal))).then((rs) => {
+      const m = seen(client);
+      if (m.size >= 200) m.clear();
+      // Each channel shows as soon as it answers, not when the slowest has.
+      const asks = refs.map((r) =>
+        getNowNext(r, client, ac.signal)
+          .catch(() => null)
+          .then((d) => {
+            if (ac.signal.aborted) return d;
+            m.set(r, d);
+            setGot((g) => {
+              const nn = new Map(g.nn);
+              if (d) nn.set(r, d);
+              else nn.delete(r);
+              return { nn, settled: new Set(g.settled).add(r) };
+            });
+            return d;
+          }),
+      );
+      void Promise.all(asks).then((ds) => {
         if (ac.signal.aborted) return;
-        let m = seen.get(client);
-        if (!m) seen.set(client, (m = new Map()));
-        if (m.size >= 200) m.clear();
-        const nn = new Map<string, NowNext>();
-        rs.forEach((r, i) => {
-          const d = r.status === 'fulfilled' ? r.value : null;
-          m.set(refs[i]!, d);
-          if (d) nn.set(refs[i]!, d);
-        });
-        setGot({ nn, settled: new Set(refs) });
-        timer = setTimeout(load, nn.size ? refreshIn(nn.values(), Date.now()) : 60_000);
+        const nn = ds.filter((d): d is NowNext => !!d);
+        timer = setTimeout(load, nn.length ? refreshIn(nn, Date.now()) : 60_000);
       });
     };
     load();
@@ -104,6 +127,12 @@ function useNowNexts(refs: string[], client: Client): NowNexts {
     // key stands for refs.
   }, [key, client]);
   return got;
+}
+
+/** refs up to the first that hasn't answered yet. */
+export function answered(refs: string[], settled: ReadonlySet<string>): string[] {
+  const i = refs.findIndex((r) => !settled.has(r));
+  return i < 0 ? refs : refs.slice(0, i);
 }
 
 /** A channel's name as the guide writes it: its number, then its name. */
@@ -238,42 +267,59 @@ function keyboardOnCard(): boolean {
 }
 
 // Titles' backdrops found so far, shown at once when Home is opened again.
-const backdrops = new WeakMap<Client, Map<string, string | null>>();
+const backdrops = (client: Client) => clientMemo<string | null>(client, 'home.backdrops');
 
 /**
  * A title's 16:9 backdrop (never a poster): its own, else its parents'
  * (an episode's season, then the series), from GET /items/{ref}.
  */
 function useBackdrop(ref: string | undefined, client: Client): string | undefined {
-  const cached = () => (ref ? backdrops.get(client)?.get(ref) : undefined);
+  const cached = () => (ref ? backdrops(client).get(ref) : undefined);
   const [got, setGot] = useState<string | null | undefined>(cached);
   useEffect(() => {
     setGot(cached());
     if (!ref || cached() !== undefined) return;
-    const ac = new AbortController();
-    void (async () => {
-      let next: string | undefined = ref;
-      let found: string | null = null;
-      try {
-        for (let i = 0; next && i < 3 && !found; i++) {
-          const d: Detail = await client.get<Detail>('/items/' + encodeURIComponent(next), { signal: ac.signal });
-          found = d.backdrop || null;
-          next = d.parent;
-        }
-      } catch {
-        // The backdrop makes do without: the card's color.
-      }
-      if (ac.signal.aborted) return;
-      let m = backdrops.get(client);
-      if (!m) backdrops.set(client, (m = new Map()));
-      if (m.size >= 100) m.clear();
-      m.set(ref, found);
-      setGot(found);
-    })();
-    return () => ac.abort();
+    let gone = false;
+    void findBackdrop(ref, client).then((found) => {
+      if (!gone) setGot(found);
+    });
+    return () => {
+      gone = true;
+    };
     // ref stands for the item.
   }, [ref, client]);
   return got ?? undefined;
+}
+
+/**
+ * Looks for ref's backdrop: its own, else its parents'. Cards asking for
+ * the same title share one search. A title found to have none is
+ * remembered; one whose search failed is asked about again next time.
+ */
+export function findBackdrop(ref: string, client: Client): Promise<string | null> {
+  const flights = clientMemo<Promise<string | null>>(client, 'home.backdropFlights');
+  const flying = flights.get(ref);
+  if (flying) return flying;
+  const m = backdrops(client);
+  const p = (async () => {
+    let next: string | undefined = ref;
+    let found: string | null = null;
+    try {
+      for (let i = 0; next && i < 3 && !found; i++) {
+        const d: Detail = await client.get<Detail>('/items/' + encodeURIComponent(next));
+        found = d.backdrop || null;
+        next = d.parent;
+      }
+    } catch {
+      // The backdrop makes do without for now (the card's color), and is asked for again later.
+      return null;
+    }
+    if (m.size >= 100) m.clear();
+    m.set(ref, found);
+    return found;
+  })().finally(() => flights.delete(ref));
+  flights.set(ref, p);
+  return p;
 }
 
 /** Wider than tall by this much counts as landscape (a 4:3 frame is 1.33). */
@@ -405,21 +451,112 @@ function StartCard({ item }: { item: HomeItem }) {
   );
 }
 
+/**
+ * A Ready for you card: the poster, why it's here (the server's body: "In the
+ * library now", "Your recording finished", "New episode: S2 E5"), and a button
+ * that takes it off the row.
+ */
+function ReadyCard({ item, onDismiss }: { item: HomeItem; onDismiss: () => void }) {
+  const why = item.ready?.body ?? '';
+  const name = item.kind === 'episode' && item.series_title ? item.series_title : item.title;
+  return (
+    <li class={'relative group ' + POSTER_W}>
+      <PosterCard item={item} href={cardHref(item)} />
+      <button
+        type="button"
+        onClick={onDismiss}
+        aria-label={`Dismiss ${name}`}
+        title="Dismiss"
+        class="absolute top-1.5 right-1.5 flex items-center justify-center w-8 h-8 rounded-full bg-black/70 text-gray-100 sm:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/90"
+      >
+        <CloseIcon class="w-4 h-4" />
+      </button>
+      <span class="block mt-1.5 text-[13px] sm:text-sm font-semibold text-gray-100 truncate">{name}</span>
+      {why && <span class="block text-[11px] sm:text-xs text-accent truncate">{why}</span>}
+    </li>
+  );
+}
+
+/**
+ * Today's pick: the server's one title for the day on a wide card (owner,
+ * 2026-12-08): its backdrop, title, year, a line of its story and Play.
+ * The card says nothing about changing daily; the title opens its page.
+ */
+function TodaysPickCard({ item, client }: { item: HomeItem; client: Client }) {
+  const detail = useGet<Detail>('/items/' + encodeURIComponent(item.ref), undefined, client);
+  const backdrop = detail.data?.backdrop || undefined;
+  const overview = detail.data?.overview?.trim();
+  return (
+    <section aria-label="Today's pick" data-testid="todays-pick" class={GUTTER}>
+      <div class="relative overflow-hidden rounded-2xl min-h-[220px] sm:min-h-[300px] flex items-end" style={{ backgroundColor: tint(item.title, 18) }}>
+        <Artwork src={backdrop} title={item.title} named={false} class="object-cover object-[50%_30%]" />
+        <div class="absolute inset-0 bg-gradient-to-r from-black/80 via-black/40 to-black/5" />
+        <div class="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent" />
+        <div class="relative w-full max-w-[640px] flex flex-col gap-2 p-5 sm:p-8">
+          <p class="text-3xl sm:text-5xl font-bold leading-tight text-white truncate [font-family:var(--font-display)]">
+            <Link {...NAV} href={titleHref(item)} class="hover:underline">
+              {item.title}
+            </Link>
+          </p>
+          {item.year ? <p class="text-sm text-gray-300">{item.year}</p> : null}
+          {overview && <p class="text-[15px] text-gray-200 truncate">{overview}</p>}
+          <div class="mt-1">
+            <Link {...NAV} href={playHref(item.ref)} class={BTN_PRIMARY} aria-label={`Play ${item.title}`}>
+              Play
+            </Link>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/**
+ * A person whose media server account isn't linked sees live TV only: say
+ * so, and who can fix it. The server gives the admin a line in its log at
+ * their sign-in.
+ */
+export function LibraryNotice({ admin }: { admin: boolean }) {
+  return (
+    <div class={GUTTER}>
+      <div role="status" class="rounded-lg border border-white/10 bg-white/5 px-4 py-3 text-sm">
+        <p class="font-semibold mb-1">Your library isn't connected yet</p>
+        <p class="text-gray-300">
+          {admin ? (
+            <>
+              Live TV works now. To see films and series, link your media server account in{' '}
+              <Link href="/settings/sources" class={LINK}>
+                Settings → Sources
+              </Link>
+              .
+            </>
+          ) : (
+            <>Live TV works now. Films and series show up once your server's admin links your account to it.</>
+          )}
+        </p>
+      </div>
+    </div>
+  );
+}
+
 export function HomePage({ client = api }: { client?: Client }) {
   useEffect(() => {
     document.title = pageTitle('Home');
   }, []);
 
   const prefs = usePrefs();
+  const prefsReady = usePrefsStatus().ready;
+  const { me } = useSession();
   // The person's order, less the rows they hid. A hidden row asks for
   // nothing: no channel's schedule is fetched for it.
-  const order = homeRowIds(prefs.home_rows);
+  const order = homeRowOrder(prefs.home_rows);
   const on = (id: HomeRowId) => order.includes(id);
   const showLive = on('continue_watching');
   const showYours = on('your_channels');
   const home = useGet<Home>('/home', undefined, client);
   const [now] = useClock(TICK_MS);
-  const [recent] = useState(recentChannels);
+  const user = me?.id;
+  const [recent] = useState(() => recentChannels(user));
   const homeKnown = !home.loading;
   const liveRefs = useMemo(
     () => (homeKnown && showLive ? rowLiveRefs(home.data, recent, prefs.hidden_channels) : []),
@@ -434,23 +571,44 @@ export function HomePage({ client = api }: { client?: Client }) {
   useEffect(() => {
     if (homeKnown) markIntroReady();
   }, [homeKnown]);
+  // Opening Home is seeing what's ready: the Home tab's badge clears.
+  useEffect(() => {
+    if (homeKnown && !home.error) markReadySeen(client);
+  }, [homeKnown, home.error, client]);
+  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
+  const ready = on('ready_for_you') ? readyItems(home.data).filter((it) => !dismissed.has(it.ready!.id)) : [];
+  const dismiss = (id: string) => {
+    setDismissed((d) => new Set(d).add(id));
+    dismissReady(id, client).catch(() => {});
+  };
 
-  const cards = showLive ? continueCards(home.data, liveRefs, nn, now) : [];
+  // Live cards come in as their channels answer, each once the ones before
+  // it in the row have: a card never jumps in ahead of one already shown.
+  const cards = showLive ? continueCards(home.data, answered(liveRefs, settled), nn, now) : [];
   // A channel live in Continue Watching stays under Your channels too (owner).
-  const yours = liveCards(yourRefs, nn, now);
+  const yours = liveCards(answered(yourRefs, settled), nn, now);
   const yoursLoading = yourRefs.length > 0 && !yours.length && yourRefs.some((r) => !settled.has(r));
   const series = on('unfinished_series') ? unfinishedSeries(home.data) : [];
   const starts = on('unfinished_series') ? startSeries(home.data) : [];
   const favs = on('favorites') ? favoriteTitles(home.data) : [];
   const top = on('top_rated') ? topRatedUnseen(home.data) : [];
   const fresh = on('new_films') || on('new_episodes') ? newTitles(home.data) : { films: [], series: [] };
+  const pick = on('todays_pick') ? todaysPick(home.data) : undefined;
+  const because = on('because_you_watched') ? becauseRows(home.data) : [];
   const [active, setActive] = useState(0);
   const rowViews: Record<HomeRowId, ComponentChildren> = {
+    ready_for_you: ready.length > 0 && (
+      <Shelf id="ready_for_you" title="Ready for you">
+        {ready.map((it) => (
+          <ReadyCard key={it.ready!.id} item={it} onDismiss={() => dismiss(it.ready!.id)} />
+        ))}
+      </Shelf>
+    ),
     continue_watching: home.loading ? (
-      <SkeletonShelf id="continue_watching" title="Continue Watching" wide />
+      <SkeletonShelf id="continue_watching" title="Continue watching" wide />
     ) : (
       cards.length > 0 && (
-        <Shelf id="continue_watching" title="Continue Watching">
+        <Shelf id="continue_watching" title="Continue watching">
           {cards.map((c, i) => (
             <RowCard key={about(c).key} card={c} now={now} onActive={() => setActive(i)} />
           ))}
@@ -478,15 +636,26 @@ export function HomePage({ client = api }: { client?: Client }) {
         </Shelf>
       )
     ),
+    sports_now: <SportsNowShelf client={client} />,
     favorites: <PosterShelf id="favorites" title="Favorites" items={favs} more={LIBRARY + '?favorites=1'} />,
     top_rated: <PosterShelf id="top_rated" title="Top rated you haven't seen" items={top} more={gridHref('movie', { sort: 'rating', unwatched: true })} />,
     new_films: <PosterShelf id="new_films" title="New films" items={fresh.films} more={gridHref('movie', { sort: 'added' })} />,
     new_episodes: <PosterShelf id="new_episodes" title="New episodes" items={fresh.series} more={gridHref('series', { sort: 'added' })} />,
+    because_you_watched: because.map((r) => <PosterShelf key={r.id} id={r.id} title={r.title} items={r.items} badges />),
+    todays_pick: pick ? <TodaysPickCard key={pick.ref} item={pick} client={client} /> : null,
   };
+  // Once offered, the first run stays until it closes itself: saving
+  // first_run_done changes the preferences under it (and back, on a failure).
+  const [firstRunState, setFirstRunState] = useState<'no' | 'open' | 'closed'>('no');
+  const offerFirstRun = homeKnown && !home.error && wantsFirstRun(prefs, prefsReady, me, favoriteChannels(home.data).length);
+  useEffect(() => {
+    if (offerFirstRun) setFirstRunState((s) => (s === 'no' ? 'open' : s));
+  }, [offerFirstRun]);
+  const firstRun = firstRunState === 'open';
   const shown = cards[Math.min(active, cards.length - 1)];
   const allHidden = order.length === 0;
   const empty =
-    !allHidden && homeKnown && !home.error && !yoursLoading && !cards.length && !series.length && !starts.length && !yours.length && !favs.length && !top.length && !fresh.films.length && !fresh.series.length;
+    !allHidden && homeKnown && !home.error && !yoursLoading && !ready.length && !cards.length && !series.length && !starts.length && !yours.length && !favs.length && !top.length && !fresh.films.length && !fresh.series.length && !because.length && !pick;
 
   return (
     <div class="min-w-0 pb-8" onKeyDown={arrowNav}>
@@ -501,6 +670,17 @@ export function HomePage({ client = api }: { client?: Client }) {
           <div class={GUTTER}>
             <ErrorBox retry={home.reload}>{home.error}</ErrorBox>
           </div>
+        )}
+        {me?.library === 'not_connected' && <LibraryNotice admin={me.is_admin} />}
+        {firstRun && (
+          <FirstRun
+            prefs={prefs}
+            client={client}
+            onDone={() => {
+              setFirstRunState('closed');
+              home.reload();
+            }}
+          />
         )}
         {order.map((id) => (
           <Fragment key={id}>{rowViews[id]}</Fragment>

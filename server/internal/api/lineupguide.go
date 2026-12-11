@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -56,11 +57,14 @@ const (
 )
 
 type guideMgr struct {
-	mu     sync.Mutex
-	extra  map[string]*extraGuide // by guide ID
-	own    map[string]ownGuide    // a source's own guide row, by source ID
-	fixes  []compiledFix
-	loaded bool
+	// loading serializes loadGuides, so a slower reload never puts an
+	// older read in place of a newer one.
+	loading sync.Mutex
+	mu      sync.Mutex
+	extra   map[string]*extraGuide // by guide ID
+	own     map[string]ownGuide    // a source's own guide row, by source ID
+	fixes   []compiledFix
+	loaded  bool
 	// gen counts changes that make derived indexes stale: an extra guide
 	// fetched, fixes or offsets changed, the lineup applied.
 	gen     atomic.Uint64
@@ -85,17 +89,19 @@ type extraGuide struct {
 	refresh       time.Duration
 	enabled       bool
 	// Under guideMgr.mu:
-	progs    guideIndex
-	at       time.Time
-	failedAt time.Time
-	failures int
-	loading  bool
-	took     time.Duration
-	bytes    int64
-	nprog    int
-	nchan    int
-	lastErr  string
-	reaches  time.Time
+	// unrecorded: fetched while another server led (see LeadGuides).
+	unrecorded bool
+	progs      guideIndex
+	at         time.Time
+	failedAt   time.Time
+	failures   int
+	loading    bool
+	took       time.Duration
+	bytes      int64
+	nprog      int
+	nchan      int
+	lastErr    string
+	reaches    time.Time
 }
 
 type derivedIdx struct {
@@ -127,6 +133,8 @@ func newGuideMgr() *guideMgr {
 // guides have fetched.
 func (s *Service) loadGuides(ctx context.Context) error {
 	m := s.gm
+	m.loading.Lock()
+	defer m.loading.Unlock()
 	rows, err := s.st.R.QueryContext(ctx, `SELECT id, name, COALESCE(source_id, ''), COALESCE(url, ''), allow_hosts, refresh_min, enabled
 		FROM guide_sources ORDER BY position, id`)
 	if err != nil {
@@ -256,6 +264,10 @@ func fixProgramme(p source.Programme, fixes []compiledFix) source.Programme {
 func (s *Service) ensureOwnGuides(ctx context.Context) error {
 	changed := false
 	for _, l := range s.reg.snapshot() {
+		if !s.leads() {
+			// The leading server adds the rows; the others read them.
+			break
+		}
 		if !source.Has(l.src, source.Guide) {
 			continue
 		}
@@ -338,6 +350,55 @@ func (s *Service) fetchDueGuides(ctx context.Context) {
 	}
 }
 
+// LeadGuides runs while this server leads the others sharing the database
+// (store.Cluster): it gives sources their own guide rows and fetches again
+// the guides it fetched while another led, which that one recorded or not,
+// so their channels are recorded and matched now rather than at their next
+// refresh.
+func (s *Service) LeadGuides(ctx context.Context) {
+	if err := s.ensureOwnGuides(ctx); err != nil && ctx.Err() == nil {
+		s.log.Warn("guide: loading guide sources failed", "err", err)
+	}
+	m := s.gm
+	m.mu.Lock()
+	again := false
+	for _, g := range m.extra {
+		if g.unrecorded {
+			g.at, again = time.Time{}, true
+		}
+	}
+	m.mu.Unlock()
+	if again {
+		select {
+		case m.wake <- struct{}{}:
+		default:
+		}
+	}
+	<-ctx.Done()
+}
+
+// guidesWoken acts on another server's change to the guides: one to fetch
+// again (id), or the guide sources, reloaded.
+func (s *Service) guidesWoken(id string) {
+	if id != "" {
+		s.refreshGuide(id)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := s.loadGuides(ctx); err != nil {
+		s.log.Warn("guide: reloading guide sources another server changed", "err", err)
+		return
+	}
+	select {
+	case s.gm.wake <- struct{}{}:
+	default:
+	}
+	if s.leads() {
+		s.matchSoon()
+	}
+}
+
 // refreshGuide fetches a guide now.
 func (s *Service) refreshGuide(guideID string) bool {
 	m := s.gm
@@ -381,6 +442,20 @@ func (m *guideMgr) ownSnapshot() map[string]ownGuide {
 	return out
 }
 
+// fetchCurrent reports whether g is still the guide with address url and
+// allowed hosts allow, as a fetch that started with them needs to install
+// what it read.
+func (m *guideMgr) fetchCurrent(g *extraGuide, url string, allow []string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.currentLocked(g, url, allow)
+}
+
+// currentLocked is fetchCurrent with m.mu held.
+func (m *guideMgr) currentLocked(g *extraGuide, url string, allow []string) bool {
+	return m.extra[g.id] == g && g.url == url && slices.Equal(g.allow, allow)
+}
+
 // fetchExtra reads one extra guide and installs it.
 func (s *Service) fetchExtra(ctx context.Context, g *extraGuide) {
 	m := s.gm
@@ -411,8 +486,12 @@ func (s *Service) fetchExtra(ctx context.Context, g *extraGuide) {
 			}
 		}
 		idx = newGuideIndex(gd.Programmes, from, to)
-		if werr := s.writeGuideChannels(ctx, g.id, gd.Channels, perChan, lastStop); werr != nil {
-			err = werr
+		// Every server keeps the guide in memory to serve it; the leading
+		// one records the fetch and the guide's channels.
+		if s.leads() && m.fetchCurrent(g, url, allow) {
+			if werr := s.writeGuideChannels(ctx, g.id, gd.Channels, perChan, lastStop); werr != nil {
+				err = werr
+			}
 		}
 	}
 	msg := ""
@@ -420,13 +499,28 @@ func (s *Service) fetchExtra(ctx context.Context, g *extraGuide) {
 		msg = catalog.Redact(err.Error())
 		s.log.Warn("guide: extra guide fetch failed", "guide", g.id, "err", msg)
 	}
-	s.st.W.ExecContext(context.WithoutCancel(ctx), `INSERT INTO guide_runs (guide_id, started, finished, error, bytes, programs, channels)
+	leads := s.leads()
+	if leads {
+		s.st.W.ExecContext(context.WithoutCancel(ctx), `INSERT INTO guide_runs (guide_id, started, finished, error, bytes, programs, channels)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`, g.id, started.Unix(), now.Unix(), msg, n, len(gd.Programmes), len(gd.Channels))
-	s.st.W.ExecContext(context.WithoutCancel(ctx), `DELETE FROM guide_runs WHERE guide_id = ? AND id NOT IN
+		s.st.W.ExecContext(context.WithoutCancel(ctx), `DELETE FROM guide_runs WHERE guide_id = ? AND id NOT IN
 		(SELECT id FROM guide_runs WHERE guide_id = ? ORDER BY id DESC LIMIT 20)`, g.id, g.id)
+	}
 	m.mu.Lock()
 	g.loading = false
+	if !m.currentLocked(g, url, allow) {
+		// The guide's address changed (or it was removed) while this ran:
+		// what the old address said doesn't count, and leaving g.at as
+		// loadGuides reset it has the new address fetched when guides are
+		// next due, not a whole refresh later.
+		m.mu.Unlock()
+		s.log.Info("guide: extra guide changed during its fetch; dropped", "guide", g.id)
+		return
+	}
 	if err == nil {
+		// Fetched but not recorded: a server that leads later fetches it
+		// again to record it (LeadGuides).
+		g.unrecorded = !leads
 		g.progs, g.at, g.failures, g.took, g.bytes = idx, now, 0, took, n
 		g.nprog, g.nchan, g.lastErr, g.reaches = len(gd.Programmes), len(gd.Channels), "", reaches
 		m.gen.Add(1)
@@ -435,17 +529,23 @@ func (s *Service) fetchExtra(ctx context.Context, g *extraGuide) {
 		g.failures++
 	}
 	m.mu.Unlock()
-	if err == nil {
+	if err == nil && leads {
 		s.matchSoon()
 	}
 }
 
 // readXMLTV fetches and parses the XMLTV guide at rawURL through the
-// sources' network guard (a private address is allowed, as for a source's
-// own URL settings), gzip or not, capped at extraGuideMax uncompressed. It
-// returns the guide and how many bytes were read.
+// sources' network guard (a private address only at the address and port
+// rawURL itself points at, as for a source's own reads: its server's
+// redirect can't reach into the LAN), gzip or not, capped at extraGuideMax
+// uncompressed. It returns the guide and how many bytes were read.
 func (s *Service) readXMLTV(ctx context.Context, rawURL string, allow []string) (xmltv.Guide, int64, error) {
 	g := sourceGuard(s.res, allow)
+	own := &sourceNet{res: s.res}
+	if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
+		own.urls = []*url.URL{u}
+	}
+	g.allowPrivate, g.privateOK = false, own.privateOK
 	if err := g.checkURL(ctx, rawURL, false); err != nil {
 		return xmltv.Guide{}, 0, err
 	}
@@ -524,7 +624,8 @@ func (s *Service) writeGuideChannels(ctx context.Context, guideID string, chans 
 		for i := 0; i < len(vals); i += 1000 {
 			b, _ := json.Marshal(vals[i:min(i+1000, len(vals))])
 			if _, err := tx.ExecContext(ctx, `INSERT INTO guide_channels (guide_id, channel_id, names, norm_name, lcn, icon, programs, last_stop)
-				SELECT ?, j.value ->> 0, j.value ->> 1, j.value ->> 2, j.value ->> 3, j.value ->> 4, j.value ->> 5, j.value ->> 6
+				SELECT ?, j.value ->> 0, j.value ->> 1, j.value ->> 2, j.value ->> 3, j.value ->> 4,
+					CAST(j.value ->> 5 AS BIGINT), CAST(j.value ->> 6 AS BIGINT)
 				FROM json_each(?) j`, guideID, string(b)); err != nil {
 				return err
 			}
@@ -663,8 +764,14 @@ func placeholders(name string, d time.Duration, now time.Time) []source.Programm
 
 // ---- Matching ----
 
-// matchSoon runs the matcher in the background.
+// matchSoon runs the matcher in the background, on the leading server: one
+// that doesn't lead wakes it instead, so two servers never rewrite the
+// matches at once.
 func (s *Service) matchSoon() {
+	if !s.leads() {
+		s.cluster.Wake(wakeMatch, "")
+		return
+	}
 	s.gm.matchWG.Add(1)
 	go func() {
 		defer s.gm.matchWG.Done()
@@ -872,6 +979,10 @@ func (s *Service) runMatch(ctx context.Context) error {
 			break
 		}
 	}
+	if !s.leads() {
+		// Leadership moved while this ran: the new leader matches.
+		return nil
+	}
 	err = s.st.Tx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM guide_suggestions`); err != nil {
 			return err
@@ -941,6 +1052,7 @@ func (s *Service) ownCoverage() map[string]map[string]bool {
 func (s *Service) lineupApplied() {
 	s.gm.gen.Add(1)
 	s.matchSoon()
+	s.cluster.Wake(wakeConfig, configLineup)
 }
 
 // ---- Admin API ----
@@ -1248,6 +1360,7 @@ func (s *Service) guidesChanged(ctx context.Context, relineup bool) error {
 	if err := s.loadGuides(ctx); err != nil {
 		return err
 	}
+	s.cluster.Wake(wakeGuides, "")
 	select {
 	case s.gm.wake <- struct{}{}:
 	default:
@@ -1370,6 +1483,7 @@ func (s *Service) adminGuideSourceRefresh(w http.ResponseWriter, r *http.Request
 		notFound(w)
 		return
 	}
+	s.cluster.Wake(wakeGuides, r.PathValue("id"))
 	w.WriteHeader(http.StatusAccepted)
 }
 
@@ -1604,6 +1718,8 @@ func (s *Service) guideSuggestions(ctx context.Context) ([]GuideSuggestion, erro
 		FROM guide_suggestions x JOIN guide_sources g ON g.id = x.guide_id
 		LEFT JOIN guide_channels c ON c.guide_id = x.guide_id AND c.channel_id = x.channel_id
 		WHERE NOT EXISTS (SELECT 1 FROM channel_guides m WHERE m.source_id = x.source_id AND m.item_id = x.item_id)
+		AND NOT EXISTS (SELECT 1 FROM guide_suggestion_dismissals d WHERE d.source_id = x.source_id AND d.item_id = x.item_id
+			AND d.guide_id = x.guide_id AND d.channel_id = x.channel_id)
 		ORDER BY x.score DESC`)
 	if err != nil {
 		return nil, err
@@ -1684,6 +1800,56 @@ func (s *Service) adminAcceptSuggestions(w http.ResponseWriter, r *http.Request)
 	if err == nil && n > 0 {
 		err = s.applyLineup(r.Context())
 	}
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	httpapi.JSON(w, http.StatusOK, BulkResult{Changed: n})
+}
+
+// DismissRequest is POST /admin/guide/suggestions/dismiss: the channels
+// whose current suggestion an admin turned down.
+type DismissRequest struct {
+	Refs []string `json:"refs"`
+}
+
+// adminDismissSuggestions keeps each channel's current suggestion off the
+// list across matcher runs. A different guide channel suggested for it
+// later shows again.
+func (s *Service) adminDismissSuggestions(w http.ResponseWriter, r *http.Request) {
+	var req DismissRequest
+	if !httpapi.DecodeJSON(w, r, &req) {
+		return
+	}
+	if len(req.Refs) == 0 {
+		badRequest(w, "give refs")
+		return
+	}
+	all, err := s.guideSuggestions(r.Context())
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	want := map[string]bool{}
+	for _, ref := range req.Refs {
+		want[ref] = true
+	}
+	by, at := userID(r), time.Now().Unix()
+	n := 0
+	err = s.st.Tx(r.Context(), func(tx *sql.Tx) error {
+		for _, x := range all {
+			if !want[x.Ref] {
+				continue
+			}
+			p, _ := source.ParseRef(x.Ref)
+			if _, err := tx.ExecContext(r.Context(), `INSERT INTO guide_suggestion_dismissals (source_id, item_id, guide_id, channel_id, dismissed_by, dismissed_at)
+				VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, p.Source, p.Item, x.GuideID, x.ChannelID, by, at); err != nil {
+				return err
+			}
+			n++
+		}
+		return nil
+	})
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -1862,6 +2028,7 @@ func (s *Service) adminProgramFixesPut(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	s.cluster.Wake(wakeGuides, "")
 	s.adminProgramFixes(w, r)
 }
 

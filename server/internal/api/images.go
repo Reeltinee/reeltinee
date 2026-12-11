@@ -247,6 +247,17 @@ func fetchImage(ctx context.Context, raw string, g *guard, client *http.Client, 
 	return buf.Bytes(), mt, nil
 }
 
+// guideImages is the guard and client for an extra guide's logos: public
+// addresses only, with no source's credentials. One client serves them all,
+// so its connections are reused rather than a transport made per logo.
+func (s *Service) guideImages() (*guard, *http.Client) {
+	s.guideImgOnce.Do(func() {
+		s.guideImg = &guard{res: s.res, strict: true, maxRedirects: 3, ownHeaders: true}
+		s.guideImgClient = s.guideImg.client()
+	})
+	return s.guideImg, s.guideImgClient
+}
+
 func (s *Service) image(w http.ResponseWriter, r *http.Request) {
 	sourceID, raw, ok := s.img.open(r.PathValue("ref"))
 	if !ok {
@@ -263,8 +274,7 @@ func (s *Service) image(w http.ResponseWriter, r *http.Request) {
 	if sourceID == guideImageSource {
 		// An extra guide's logo: public addresses only, with no source's
 		// credentials.
-		g = &guard{res: s.res, strict: true, maxRedirects: 3, ownHeaders: true}
-		client = g.client()
+		g, client = s.guideImages()
 	} else {
 		v, ok := a.sources[sourceID]
 		if !ok {

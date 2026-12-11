@@ -21,9 +21,12 @@ export function getDVR(c: Client = api, signal?: AbortSignal): Promise<DVRInfo> 
   return c.get<DVRInfo>('/dvr', { signal });
 }
 
-/** GET /recordings: the recordings the caller sees, scheduled ones first; state "scheduled" or "finished" narrows it. */
-export async function listRecordings(state?: 'scheduled' | 'finished', c: Client = api, signal?: AbortSignal): Promise<Recording[]> {
-  const r = await c.get<{ recordings: Recording[] }>('/recordings', { signal, query: { state } });
+/**
+ * GET /recordings: the recordings the caller sees, scheduled ones first; state "scheduled" or "finished" narrows it.
+ * stored asks for what the server has now, without its syncing with the recorders first (a player's quick look).
+ */
+export async function listRecordings(state?: 'scheduled' | 'finished', c: Client = api, signal?: AbortSignal, stored = false): Promise<Recording[]> {
+  const r = await c.get<{ recordings: Recording[] }>('/recordings', { signal, query: { state, stored: stored ? 1 : undefined } });
   return r.recordings ?? [];
 }
 
@@ -35,6 +38,11 @@ export function scheduleRecording(req: ScheduleRequest, c: Client = api): Promis
 /** DELETE /recordings/{id}: cancels a scheduled recording, stops one under way, or deletes a finished one. */
 export function deleteRecording(id: string, c: Client = api): Promise<void> {
   return c.delete<void>('/recordings/' + enc(id));
+}
+
+/** POST /recordings/{id}/stop: ends a recording under way and keeps what was recorded (when DVRInfo.stop). */
+export function stopRecording(id: string, c: Client = api): Promise<Recording> {
+  return c.post<Recording>('/recordings/' + enc(id) + '/stop', {});
 }
 
 /** GET /recording-series: the series rules the caller sees. */

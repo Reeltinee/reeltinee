@@ -49,6 +49,33 @@ func (f *fakeLibVersions) OpenVersion(ctx context.Context, v source.Viewer, item
 	return f.fakeVersions.OpenVersion(ctx, v, itemID, versionID)
 }
 
+// Versions: "recut" is one owned version 10 seconds shorter than its
+// streamed copies (another cut), the rest as fakeVersions.
+func (f *fakeLibVersions) Versions(ctx context.Context, v source.Viewer, itemID string) ([]source.Version, error) {
+	if itemID == "recut" {
+		return []source.Version{{ID: "only", Container: "mp4", Duration: 90 * time.Second}}, nil
+	}
+	return f.fakeVersions.Versions(ctx, v, itemID)
+}
+
+// Trickplay: "single" and "recut" have sheets for their version "only";
+// "martian" has them only for "v1" (a version of another length than its
+// streamed copies), under the spelling "V1".
+func (f *fakeLibVersions) Trickplay(_ context.Context, _ source.Viewer, itemID string) (map[string]source.Trickplay, error) {
+	tp := source.Trickplay{Width: 320, Height: 180, TileWidth: 4, TileHeight: 3, Count: 10, Interval: 10 * time.Second}
+	switch itemID {
+	case "single", "recut":
+		return map[string]source.Trickplay{"only": tp}, nil
+	case "martian":
+		return map[string]source.Trickplay{"V1": tp}, nil
+	}
+	return nil, nil
+}
+
+func (f *fakeLibVersions) TrickplaySheet(itemID, versionID string, width, index int) (string, http.Header, error) {
+	return f.url + "/sheets/" + itemID + "/" + versionID + "/" + fmt.Sprint(index) + ".jpg", nil, nil
+}
+
 func (f *fakeLibVersions) Detail(ctx context.Context, v source.Viewer, itemID string) (source.Detail, error) {
 	d, err := f.fake.Detail(ctx, v, itemID)
 	d.Runtime = 100 * time.Second
@@ -127,6 +154,7 @@ func newStreamedFixture(t *testing.T) *streamedFixture {
 		{ID: "martian", Kind: source.KindMovie, Title: "The Martian", Year: 2015, ProviderIDs: source.ProviderIDs{"imdb": "tt3659388", "tmdb": "286217"}},
 		{ID: "single", Kind: source.KindMovie, Title: "The Martian", Year: 2015, ProviderIDs: source.ProviderIDs{"imdb": "tt3659388"}},
 		{ID: "short-martian", Kind: source.KindMovie, Title: "The Martian", Year: 2015, ProviderIDs: source.ProviderIDs{"imdb": "tt3659388"}},
+		{ID: "recut", Kind: source.KindMovie, Title: "The Martian", Year: 2015, ProviderIDs: source.ProviderIDs{"imdb": "tt3659388"}},
 		{ID: "dead-martian", Kind: source.KindMovie, Title: "The Martian", Year: 2015, ProviderIDs: source.ProviderIDs{"imdb": "tt3659388"}},
 		// The library's The Odyssey (2026): no provider IDs, then
 		// another TMDB record than AIOStreams's. Neither is matched by
@@ -504,4 +532,169 @@ func TestStreamedVersionLabelClean(t *testing.T) {
 	if want := []string{"Streamed · 1080p H.264", "Streamed · Copy 1", "Streamed · Copy 2"}; !slices.Equal(got, want) {
 		t.Errorf("listed labels %v, want %v", got, want)
 	}
+}
+
+// A streamed copy shows the owned version's previews when the two are as
+// long, within trickplayMatch: "single" (its version says
+// no length, so the item's runtime, 100 s, as long as its copies) does;
+// "recut", 10 seconds shorter than its copies, doesn't.
+func TestStreamedTrickplay(t *testing.T) {
+	x := newStreamedFixture(t)
+	tk, _ := x.ticket("single", nil)
+	if tk.Streamed || tk.Trickplay == nil {
+		t.Fatalf("owned: %+v", tk)
+	}
+	st := streamedOnes(tk)
+	if len(st) == 0 {
+		t.Fatalf("no streamed copies: %+v", tk.Versions)
+	}
+	before := len(x.logs.String())
+	tk, _ = x.ticket("single", map[string]any{"version": st[1].ID})
+	want := Trickplay{Width: 320, Height: 180, TileWidth: 4, TileHeight: 3, Count: 10, IntervalMs: 10_000, Sheets: 1}
+	if !tk.Streamed || tk.Trickplay == nil || *tk.Trickplay != want {
+		t.Fatalf("streamed copy of single: streamed %v, trickplay %+v", tk.Streamed, tk.Trickplay)
+	}
+	if !strings.Contains(x.logs.String()[before:], "playback: streamed copy shows the owned version's previews") {
+		t.Errorf("logs:\n%s", x.logs.String()[before:])
+	}
+	// The borrowed sheet comes from the owned item and version, through
+	// the library's source, on the streamed ticket.
+	w := x.do("POST", "/api/v1/playback", x.ann, map[string]any{"item": source.Ref{Source: x.lib, Item: "single"}.String(),
+		"profile": "chrome", "version": st[1].ID})
+	expect(t, w, http.StatusCreated, "")
+	open := decode[Ticket](t, w)
+	x.do("GET", "/api/v1/playback/"+open.ID+"/trickplay/0.jpg", x.ann, nil)
+	asked := false
+	for _, r := range x.up.requests() {
+		asked = asked || r.URL.Path == "/sheets/single/only/0.jpg"
+	}
+	if !asked {
+		t.Error("the borrowed sheet wasn't read from the owned version")
+	}
+	expect(t, x.do("GET", "/api/v1/playback/"+open.ID+"/trickplay/1.jpg", x.ann, nil), http.StatusNotFound, "")
+	expect(t, x.do("DELETE", "/api/v1/playback/"+open.ID, x.ann, nil), http.StatusNoContent, "")
+
+	tk, _ = x.ticket("recut", nil)
+	if tk.Streamed || tk.Trickplay == nil {
+		t.Fatalf("recut owned: %+v", tk)
+	}
+	st = streamedOnes(tk)
+	if len(st) == 0 {
+		t.Fatalf("recut: no streamed copies")
+	}
+	tk, _ = x.ticket("recut", map[string]any{"version": st[1].ID})
+	if !tk.Streamed || tk.Trickplay != nil {
+		t.Fatalf("streamed copy of recut: streamed %v, trickplay %+v", tk.Streamed, tk.Trickplay)
+	}
+
+	// "martian": every owned version is as long as the copies, but the
+	// only sheets are listed under another ID. The owned ticket falls back
+	// to them; a streamed copy, which must match its version, doesn't.
+	tk, _ = x.ticket("martian", nil)
+	if tk.Streamed || tk.Trickplay == nil {
+		t.Fatalf("martian owned: %+v", tk)
+	}
+	st = streamedOnes(tk)
+	tk, _ = x.ticket("martian", map[string]any{"version": st[1].ID})
+	if !tk.Streamed || tk.Trickplay != nil {
+		t.Fatalf("streamed copy of martian: streamed %v, trickplay %+v", tk.Streamed, tk.Trickplay)
+	}
+}
+
+func TestStreamedTrickplayVersion(t *testing.T) {
+	s := time.Second
+	vs := []source.Version{{ID: "a", Duration: 100 * s}, {ID: "b", Duration: 101 * s}, {ID: "c"}, {ID: "d", Duration: 200 * s}}
+	for _, c := range []struct {
+		runtime, copyLen time.Duration
+		want             string
+	}{
+		{0, 101 * s, "b"},
+		{0, 100*s + 400*time.Millisecond, "a"},
+		{0, 103 * s, "b"},
+		{0, 104 * s, ""},
+		{150 * s, 151 * s, "c"},
+		{0, 199 * s, "d"},
+		{0, 0, ""},
+		{0, 300 * s, ""},
+	} {
+		if got := streamedTrickplayVersion(vs, c.runtime, c.copyLen); got != c.want {
+			t.Errorf("runtime %v, copy %v: %q, want %q", c.runtime, c.copyLen, got, c.want)
+		}
+	}
+	// A tie: the version that says its length wins, in either order.
+	tie := []source.Version{{ID: "guess"}, {ID: "said", Duration: 100 * s}}
+	if got := streamedTrickplayVersion(tie, 100*s, 100*s); got != "said" {
+		t.Errorf("tie: %q", got)
+	}
+	if got := streamedTrickplayVersion([]source.Version{tie[1], tie[0]}, 100*s, 100*s); got != "said" {
+		t.Errorf("tie, reversed: %q", got)
+	}
+	if got := streamedTrickplayVersion(nil, 100*s, 100*s); got != "" {
+		t.Errorf("no owned versions: %q", got)
+	}
+}
+
+// A re-ticket (the player starting a play again after a server restart)
+// that names a streamed copy an earlier ticket chose, which no longer
+// opens, is chosen again rather than answered 404: with prefer_streamed,
+// the next streamed copy that plays without a conversion, else the
+// owned copy. The player's own streamed fallback tries the next streamed
+// copy. The viewer's own pick still answers 404 (TestStreamedGoneLeftOut).
+func TestStreamedReticketFallsBack(t *testing.T) {
+	first := func(x *streamedFixture) []MediaVersion {
+		t.Helper()
+		vanishCalls.Store(0)
+		tk, _ := x.ticket("vanish", nil)
+		st := streamedOnes(tk)
+		if len(st) != 2 {
+			t.Fatalf("streamed %+v", st)
+		}
+		return st
+	}
+
+	t.Run("preferred", func(t *testing.T) {
+		x := newStreamedFixture(t)
+		x.preferStreamed(true, 0)
+		x.probes(ownedEncode1080, streamed1080)
+		st := first(x)
+		before := len(x.logs.String())
+		tk, _ := x.ticket("vanish", map[string]any{"version": st[0].ID, "version_auto": true, "start_ms": 41_000,
+			"start_duration_ms": 100_000})
+		if !tk.Streamed || !tk.StreamedPreferred || selectedVersion(tk) != st[1].ID {
+			t.Fatalf("ticket %+v", tk)
+		}
+		if tk.StartMs != 41_000 {
+			t.Errorf("start %v", tk.StartMs)
+		}
+		for _, v := range tk.Versions {
+			if v.ID == st[0].ID {
+				t.Errorf("the copy that failed is still listed: %+v", tk.Versions)
+			}
+		}
+		if logs := x.logsSince(before); !strings.Contains(logs, "the streamed copy an earlier ticket played failed, choosing again") {
+			t.Errorf("logs:\n%s", logs)
+		}
+	})
+
+	t.Run("owned", func(t *testing.T) {
+		x := newStreamedFixture(t)
+		st := first(x)
+		tk, _ := x.ticket("vanish", map[string]any{"version": st[0].ID, "version_auto": true})
+		if tk.Streamed || isStreamedID(selectedVersion(tk)) {
+			t.Fatalf("ticket %+v", tk)
+		}
+	})
+
+	t.Run("player fallback", func(t *testing.T) {
+		x := newStreamedFixture(t)
+		st := first(x)
+		before := len(x.logs.String())
+		tk, _ := x.ticket("vanish", map[string]any{"version": st[0].ID, "version_auto": true, "streamed_fallback": true})
+		if !tk.Streamed || selectedVersion(tk) != st[1].ID {
+			t.Fatalf("ticket %+v", tk)
+		}
+		if logs := x.logsSince(before); !strings.Contains(logs, "the streamed copy the player fell back on failed, trying another") {
+			t.Errorf("logs:\n%s", logs)
+		}
+	})
 }

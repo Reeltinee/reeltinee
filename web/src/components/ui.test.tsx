@@ -1,6 +1,6 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/preact';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ErrorBox, PosterCard, tint } from './ui';
+import { ErrorBox, LiveTVTabs, PosterCard, tint } from './ui';
 
 afterEach(() => act(() => cleanup()));
 
@@ -46,5 +46,24 @@ describe('ErrorBox', () => {
     );
     expect(screen.queryByRole('button')).toBeNull();
     expect(container.querySelectorAll('[role=alert]').length).toBe(1);
+  });
+});
+
+describe('LiveTVTabs', () => {
+  it('shows Sports beside Guide and Recordings on every screen size, even without recordings', () => {
+    const { unmount } = render(<LiveTVTabs at="sports" recordings={false} />);
+    const nav = screen.getByRole('navigation', { name: 'Live TV' });
+    expect(nav.className).not.toContain('hidden');
+    const sports = within(nav).getByRole('link', { name: 'Sports' });
+    expect(sports.getAttribute('href')).toBe('/sports');
+    expect(sports.getAttribute('aria-current')).toBe('page');
+    expect(sports.className).not.toContain('hidden');
+    unmount();
+    render(<LiveTVTabs at="guide" />);
+    expect(within(screen.getByRole('navigation', { name: 'Live TV' })).getAllByRole('link').map((a) => a.textContent)).toEqual([
+      'Guide',
+      'Recordings',
+      'Sports',
+    ]);
   });
 });

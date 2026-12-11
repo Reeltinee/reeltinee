@@ -102,7 +102,7 @@ func (s *Service) setAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	if row.Enabled && s.reg.get(row.ID) != nil {
 		// A new account may be a new view to index.
-		s.sched.Trigger(row.ID)
+		s.triggerIndex(row.ID)
 	}
 	var a Account
 	err := s.st.R.QueryRowContext(ctx, `SELECT u.id, u.username, sa.account_id FROM source_accounts sa JOIN users u ON u.id = sa.user_id
@@ -130,7 +130,7 @@ func (s *Service) deleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	if row.Enabled && s.reg.get(row.ID) != nil {
 		// The account's view goes if no one else uses it.
-		s.sched.Trigger(row.ID)
+		s.triggerIndex(row.ID)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -269,7 +269,7 @@ func (s *Service) setPendingAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	if out.AppliedToUser != "" && row.Enabled && s.reg.get(row.ID) != nil {
 		// A new account may be a new view to index.
-		s.sched.Trigger(row.ID)
+		s.triggerIndex(row.ID)
 	}
 	httpapi.JSON(w, http.StatusOK, out)
 }
@@ -302,7 +302,7 @@ func (s *Service) deletePendingAccount(w http.ResponseWriter, r *http.Request) {
 func (s *Service) AccountsApplied(sourceIDs []string) {
 	for _, sid := range sourceIDs {
 		if s.reg.get(sid) != nil {
-			s.sched.Trigger(sid)
+			s.triggerIndex(sid)
 		}
 	}
 }

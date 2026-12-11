@@ -22,9 +22,6 @@ already released.
 - **A live session that only receives.** When everyone watching a channel
   uses the Reeltinee engine, the server would relay the broadcast and convert
   nothing.
-- **Start over.** Play the program on now from its start, from the
-  provider's catch-up archive, on channels that have one. It depends on the
-  provider serving a program that hasn't ended yet, which is tested first.
 - **Hide and reorder channel categories, and a favorite channels row.**
   Each person can hide categories and put them in their own order, kept with
   their other preferences so every device follows, and Home gets a row of
@@ -46,11 +43,6 @@ already released.
   an option, Reeltinee could try to read several channels over one provider
   connection, since IPTV providers limit how many streams an account opens at
   once. The web first, then the apps.
-- **Sports view.** Scores, filters (league, team, live now) and quick stats
-  beside the channels showing the games: follow teams, see which of your own
-  channels carry a game (matched from the guide, with no outside service), and
-  a no-spoiler switch that hides scores. Scores and stats come from a sports
-  data source the server's admin configures, if any.
 - **Faster channel changes.** Measure how long a channel change takes, set a
   target, and get there: keep the previous or next channel ready, and start
   the picture on the first keyframe.
@@ -107,7 +99,9 @@ Ideas the project hasn't decided on. Nothing here is being built or promised.
 
 ## Not planned
 
-- Downloads for offline viewing.
+- Downloads of anything but films and episodes from the member's own
+  library (live TV, IPTV and streamed titles), and offline downloads outside
+  the iPhone and iPad app for now.
 - Native apps for TVs other than Apple TV, Android TV and Google TV. On those,
   Reeltinee is its web app.
 - Providing channels, playlists or guide data.

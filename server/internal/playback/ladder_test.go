@@ -192,12 +192,8 @@ func TestRungSharesIngest(t *testing.T) {
 		t.Errorf("rung's first run continues a numbering: %q", enc)
 	}
 	// Its encoder gets the channel's feed, on both pipes.
-	deadline := time.Now().Add(3 * time.Second)
-	for len(fakeLines(t, tm.fake, "pipes")) < 2 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if p := fakeLines(t, tm.fake, "pipes"); !slices.Contains(p, "video") || !slices.Contains(p, "audio") {
-		t.Errorf("pipes fed: %q", p)
+	if p := fedPipes(t, tm.fake, rung.dir, "video", "audio"); len(p) != 2 {
+		t.Errorf("rung's pipes fed: %q", p)
 	}
 	if _, err := os.Stat(filepath.Join(rung.dir, MasterPlaylist)); err != nil {
 		t.Errorf("rung master: %v", err)

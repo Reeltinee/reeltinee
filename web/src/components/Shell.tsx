@@ -15,6 +15,8 @@ import type { ComponentChildren, JSX } from 'preact';
 import { useState } from 'preact/hooks';
 import { Link, match, rememberScroll, useLocation } from '../lib/router';
 import { useSession } from '../lib/session';
+import { useReadyCount } from '../lib/ready';
+import type { Client } from '../api/client';
 import { APP_NAME, themeOf, useTheme } from '../brand/theme';
 import { HomeIcon, LiveTVIcon, SearchIcon, SettingsIcon, WatchIcon } from './Icons';
 import { GUTTER, tint } from './ui';
@@ -31,7 +33,8 @@ const inLibrary = (p: string) => p === '/library' || p.startsWith('/movies') || 
 /** The tabs: the top bar's links, and a phone's bottom tab bar. Settings is the avatar. */
 const NAV: NavItem[] = [
   { href: '/', title: 'Home', icon: HomeIcon, active: (p) => p === '/' },
-  { href: '/channels', title: 'Live TV', icon: LiveTVIcon, active: (p) => p === '/channels' || p === '/recordings' },
+  // Sports is part of Live TV on every screen size, beside Guide and Recordings.
+  { href: '/channels', title: 'Live TV', icon: LiveTVIcon, active: (p) => p === '/channels' || p === '/recordings' || p === '/sports' },
   { href: '/library', title: 'Library', icon: WatchIcon, active: inLibrary },
 ];
 
@@ -40,7 +43,7 @@ const inSettings = (p: string) => p.startsWith(SETTINGS) || p === '/pair';
 const SEARCH = '/search';
 
 /** The root screens with no full-bleed picture, which get a phone's header from the shell. */
-const phoneHeader = (p: string) => p === '/channels' || p === '/recordings' || p === SEARCH || inSettings(p);
+const phoneHeader = (p: string) => p === '/channels' || p === '/recordings' || p === '/sports' || p === SEARCH || inSettings(p);
 
 /** The avatar (the user's initial on their tint, else a gear), which opens Settings on every screen size. */
 function AccountLink({ path, small = false }: { path: string; small?: boolean }) {
@@ -69,6 +72,25 @@ function AccountLink({ path, small = false }: { path: string; small?: boolean })
     </Link>
   );
 }
+
+/**
+ * The Home tab's badge: how many things became ready for the person since
+ * they last opened Home (lib/ready.ts). Not drawn on Home itself.
+ */
+function ReadyBadge({ count, class: cls = '' }: { count: number; class?: string }) {
+  if (count <= 0) return null;
+  return (
+    <span
+      class={'inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-accent text-ink text-[11px] font-bold leading-none ' + cls}
+      aria-hidden="true"
+    >
+      {count > 9 ? '9+' : count}
+    </span>
+  );
+}
+
+/** The Home link's name for assistive tech, with the badge's count. */
+const navLabel = (n: NavItem, count: number) => (n.href === '/' && count > 0 ? `${n.title}, ${count} new for you` : undefined);
 
 /** Pages drawn edge to edge, under the top bar: Home, Library and title pages. */
 export function fullBleed(path: string): boolean {
@@ -112,7 +134,7 @@ export function PhoneHeader({ class: cls = '' }: { class?: string }) {
 const SAFE_TOP_BAR =
   'h-[calc(4rem+env(safe-area-inset-top))] pt-[env(safe-area-inset-top)] -mb-[calc(4rem+env(safe-area-inset-top))]';
 
-function TopBar({ path, overlay, solid }: { path: string; overlay: boolean; solid: boolean }) {
+function TopBar({ path, overlay, solid, ready }: { path: string; overlay: boolean; solid: boolean; ready: number }) {
   const searching = path === SEARCH;
   return (
     <header
@@ -133,9 +155,14 @@ function TopBar({ path, overlay, solid }: { path: string; overlay: boolean; soli
               key={n.href}
               href={n.href}
               aria-current={on ? 'page' : undefined}
-              class={'text-[15px] font-semibold py-1.5 border-b-2 ' + (on ? 'text-accent border-accent' : 'text-gray-300 border-transparent hover:text-white')}
+              aria-label={navLabel(n, on ? 0 : ready)}
+              class={
+                'inline-flex items-center gap-1.5 text-[15px] font-semibold py-1.5 border-b-2 ' +
+                (on ? 'text-accent border-accent' : 'text-gray-300 border-transparent hover:text-white')
+              }
             >
               {n.title}
+              {n.href === '/' && !on && <ReadyBadge count={ready} />}
             </Link>
           );
         })}
@@ -155,7 +182,7 @@ function TopBar({ path, overlay, solid }: { path: string; overlay: boolean; soli
   );
 }
 
-function TabBar({ path }: { path: string }) {
+function TabBar({ path, ready }: { path: string; ready: number }) {
   return (
     <nav
       aria-label="Main"
@@ -169,12 +196,16 @@ function TabBar({ path }: { path: string }) {
             key={n.href}
             href={n.href}
             aria-current={on ? 'page' : undefined}
+            aria-label={navLabel(n, on ? 0 : ready)}
             class={
               'flex flex-col items-center justify-center gap-0.5 min-w-16 min-h-11 rounded-lg text-[11px] font-medium ' +
               (on ? 'text-accent' : 'text-gray-400')
             }
           >
-            <Icon class="w-[22px] h-[22px]" />
+            <span class="relative">
+              <Icon class="w-[22px] h-[22px]" />
+              {n.href === '/' && !on && <ReadyBadge count={ready} class="absolute -top-1.5 left-3.5" />}
+            </span>
             {n.title}
           </Link>
         );
@@ -183,9 +214,10 @@ function TabBar({ path }: { path: string }) {
   );
 }
 
-export function Shell({ path, children }: { path: string; children: ComponentChildren }) {
+export function Shell({ path, children, client }: { path: string; children: ComponentChildren; client?: Client }) {
   const bleed = fullBleed(path);
   const [scrolled, setScrolled] = useState(false);
+  const ready = useReadyCount(client);
   return (
     <div
       class={
@@ -196,7 +228,7 @@ export function Shell({ path, children }: { path: string; children: ComponentChi
       <a href="#main" class="skip-link">
         Skip to content
       </a>
-      {!bleed && <TopBar path={path} overlay={false} solid />}
+      {!bleed && <TopBar path={path} overlay={false} solid ready={ready} />}
       {!bleed && phoneHeader(path) && (
         <header class={'sm:hidden flex-shrink-0 pt-3 ' + GUTTER}>
           <PhoneHeader />
@@ -207,7 +239,9 @@ export function Shell({ path, children }: { path: string; children: ComponentChi
         tabIndex={-1}
         onScroll={(e) => {
           rememberScroll(e.currentTarget.scrollTop);
-          if (bleed) setScrolled(e.currentTarget.scrollTop > 24);
+          // Every page's scroll: a page without the overlay can leave the scroll at the top
+          // without another event, and the next full-bleed page must start clear.
+          setScrolled(e.currentTarget.scrollTop > 24);
         }}
         class={'flex-1 min-h-0 min-w-0 overflow-x-hidden overflow-y-auto ' + (bleed ? 'relative' : 'pt-3 pb-4 sm:pt-5 sm:pb-6 ' + GUTTER)}
       >
@@ -221,10 +255,10 @@ export function Shell({ path, children }: { path: string; children: ComponentChi
             }
           />
         )}
-        {bleed && <TopBar path={path} overlay solid={scrolled} />}
+        {bleed && <TopBar path={path} overlay solid={scrolled} ready={ready} />}
         {children}
       </main>
-      <TabBar path={path} />
+      <TabBar path={path} ready={ready} />
     </div>
   );
 }

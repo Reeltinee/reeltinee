@@ -21,8 +21,20 @@ import (
 type Config struct {
 	// Listen is the address the HTTP server listens on.
 	Listen string
+	// MetricsListen is the address the usage metrics (Prometheus text, at
+	// /metrics) are served on: a private port, never the public one. Empty
+	// serves none (REELTINEE_METRICS_LISTEN).
+	MetricsListen string
 	// DataDir holds the database and everything else the server writes.
 	DataDir string
+	// DatabaseURL (REELTINEE_DATABASE_URL), a postgres:// URL, puts the
+	// database in Postgres instead of the SQLite file in DataDir: for
+	// running more than one server. Empty is SQLite.
+	DatabaseURL string
+	// SecretKeyFile (REELTINEE_SECRET_KEY_FILE) holds the server key, 64 hex
+	// digits, for servers sharing a database (a mounted Secret). Empty is
+	// secret.key in DataDir, created on first start.
+	SecretKeyFile string
 	// BaseURL is where people reach the server, e.g. https://tv.example.org.
 	// Sign-in redirects and signed video URLs are built from it.
 	BaseURL *url.URL
@@ -58,6 +70,10 @@ type Config struct {
 	Recommendations    bool
 	RecommendationRows int
 
+	// LogKeepDays is how long a log a member's app sent (Settings, About,
+	// Send Log; api/diagnostics.go) is kept, 1 to 90 days.
+	LogKeepDays int
+
 	// Admin is the first administrator, created at startup only while the
 	// database has no users. Admin.Password is never logged.
 	Admin Admin
@@ -71,6 +87,7 @@ type Config struct {
 	// ratings). Never logged.
 	MDBListAPIKey string
 	DVR           DVR
+	Downloads     Downloads
 
 	// SeerrURL and SeerrTokenFile turn on "Keep in the library" for
 	// streamed films and series: the base URL of the proxy in front of
@@ -78,7 +95,37 @@ type Config struct {
 	// Reeltinee's credential for it (read on each call, never logged). Off
 	// unless both are set (see package seerr).
 	SeerrURL, SeerrTokenFile string
+
+	// APNs sends "Ready for you" items to iPhones and iPads (see
+	// internal/push); off unless the key file, key ID and team ID are set.
+	APNs APNs
 }
+
+// Downloads are the offline downloads' settings a server starts with
+// (REELTINEE_DOWNLOADS_*); an admin can change the first three while the
+// server runs (Settings, Downloads).
+type Downloads struct {
+	// Enabled is the server's switch for saving titles for offline.
+	Enabled bool
+	// MaxHeight is the tallest copy a member may save: 720 or 1080.
+	MaxHeight int
+	// KeepDays is how long a ready copy is kept for devices to fetch.
+	KeepDays int
+	// Path is where copies are kept when the DVR records with Dispatcharr
+	// (otherwise they are kept in the DVR's storage, under downloads/);
+	// DataDir/downloads unless set.
+	Path string
+}
+
+// APNs is Apple Push Notification service token authentication: a .p8
+// signing key from the Apple Developer account (read once at start, never
+// logged), its key ID, the team ID and the app's bundle ID.
+type APNs struct {
+	KeyFile, KeyID, TeamID, Topic string
+}
+
+// On reports whether push is configured.
+func (a APNs) On() bool { return a.KeyFile != "" && a.KeyID != "" && a.TeamID != "" }
 
 // DVR is the recording settings a server starts with (REELTINEE_DVR_*). An
 // admin can change each of them while the server runs (Settings, DVR);
@@ -165,11 +212,21 @@ type Playback struct {
 	// the owned copy would need one: it saves the GPU, not the upload.
 	// Off by default; off, the owned copy always wins.
 	PreferStreamed bool
+	// AutoSkipIntros skips an episode's intro by itself, for everyone who
+	// hasn't chosen otherwise in their own settings. Off
+	// by default: players offer a Skip intro button.
+	AutoSkipIntros bool
 	// Passthrough relays a channel's HLS as the provider serves it, with
 	// no FFmpeg, when the device plays it as it is. On by
 	// default; off (REELTINEE_PASSTHROUGH=off), every channel is read by
 	// FFmpeg, as before passthrough.
 	Passthrough bool
+	// LiveWarm is which channels are probed ahead of a channel change,
+	// when a player names the ones beside the channel it plays
+	// (REELTINEE_LIVE_WARM): LiveWarmLimited (the default), only on a
+	// source that knows its stream limit, with two connections to spare;
+	// LiveWarmOn, on every source; LiveWarmOff, none.
+	LiveWarm string
 	// SubtitleLanguages are the only subtitle languages offered and
 	// converted (ISO 639 codes); all of them if empty.
 	SubtitleLanguages []string
@@ -183,6 +240,13 @@ type Playback struct {
 	// compiled kernels (see startPlayback).
 	CUDACacheDir string
 }
+
+// The values of Playback.LiveWarm (REELTINEE_LIVE_WARM).
+const (
+	LiveWarmOff     = "off"
+	LiveWarmLimited = "limited"
+	LiveWarmOn      = "on"
+)
 
 // The values of Playback.MaxHeightAppliesTo (REELTINEE_MAX_HEIGHT_APPLIES_TO).
 const (
@@ -219,6 +283,15 @@ func (o OIDC) Enabled() bool { return o.Issuer != "" && o.ClientID != "" }
 // DatabasePath is the SQLite file inside DataDir.
 func (c Config) DatabasePath() string { return filepath.Join(c.DataDir, Database) }
 
+// DatabaseTarget is what store.Open opens: DatabaseURL when set, else the
+// SQLite file.
+func (c Config) DatabaseTarget() string {
+	if c.DatabaseURL != "" {
+		return c.DatabaseURL
+	}
+	return c.DatabasePath()
+}
+
 // The bounds of REELTINEE_LIVE_WINDOW: under a minute leaves too few
 // segments for a player joining late, and 6 hours of a channel is tens of
 // gigabytes per session.
@@ -242,10 +315,14 @@ func Load(getenv func(string) string) (Config, error) {
 		return fallback
 	}
 	c := Config{
-		Listen:   get("REELTINEE_LISTEN", ":8080"),
-		DataDir:  get("REELTINEE_DATA_DIR", "/data"),
-		LogLevel: strings.ToLower(get("REELTINEE_LOG_LEVEL", "info")),
-		WebDir:   get("REELTINEE_WEB_DIR", ""),
+		Listen:        get("REELTINEE_LISTEN", ":8080"),
+		MetricsListen: get("REELTINEE_METRICS_LISTEN", ""),
+		DataDir:       get("REELTINEE_DATA_DIR", "/data"),
+		// A secret: never logged.
+		DatabaseURL:   get("REELTINEE_DATABASE_URL", ""),
+		SecretKeyFile: get("REELTINEE_SECRET_KEY_FILE", ""),
+		LogLevel:      strings.ToLower(get("REELTINEE_LOG_LEVEL", "info")),
+		WebDir:        get("REELTINEE_WEB_DIR", ""),
 		OIDC: OIDC{
 			Issuer:       get("REELTINEE_OIDC_ISSUER", ""),
 			ClientID:     get("REELTINEE_OIDC_CLIENT_ID", ""),
@@ -254,6 +331,12 @@ func Load(getenv func(string) string) (Config, error) {
 		MDBListAPIKey:  get("REELTINEE_MDBLIST_API_KEY", ""),
 		SeerrURL:       get("REELTINEE_SEERR_URL", ""),
 		SeerrTokenFile: get("REELTINEE_SEERR_TOKEN_FILE", ""),
+		APNs: APNs{
+			KeyFile: get("REELTINEE_APNS_KEY_FILE", ""),
+			KeyID:   get("REELTINEE_APNS_KEY_ID", ""),
+			TeamID:  get("REELTINEE_APNS_TEAM_ID", ""),
+			Topic:   get("REELTINEE_APNS_TOPIC", "io.github.reeltinee.app"),
+		},
 		Admin: Admin{
 			Username: get("REELTINEE_ADMIN_USERNAME", ""),
 			// Not trimmed: a password may start or end with a space.
@@ -295,6 +378,13 @@ func Load(getenv func(string) string) (Config, error) {
 	if c.RecommendationRows = count("REELTINEE_RECOMMENDATION_ROWS", 1); c.RecommendationRows > 5 {
 		errs = append(errs, fmt.Errorf("REELTINEE_RECOMMENDATION_ROWS: want 0 to 5, got %d", c.RecommendationRows))
 	}
+	if c.LogKeepDays = count("REELTINEE_LOG_KEEP_DAYS", 14); c.LogKeepDays < 1 || c.LogKeepDays > 90 {
+		errs = append(errs, fmt.Errorf("REELTINEE_LOG_KEEP_DAYS: want 1 to 90, got %d", c.LogKeepDays))
+	}
+	if c.DatabaseURL != "" && !strings.HasPrefix(c.DatabaseURL, "postgres://") && !strings.HasPrefix(c.DatabaseURL, "postgresql://") {
+		// The value may hold a password: not repeated.
+		errs = append(errs, errors.New("REELTINEE_DATABASE_URL: want a postgres:// URL"))
+	}
 	c.Playback = Playback{
 		TranscodeDir:       get("REELTINEE_TRANSCODE_DIR", filepath.Join(c.DataDir, "transcode")),
 		CUDACacheDir:       filepath.Join(c.DataDir, "cuda-cache"),
@@ -314,7 +404,9 @@ func Load(getenv func(string) string) (Config, error) {
 	c.Playback.MaxHeight = count("REELTINEE_MAX_HEIGHT", defaultHeight)
 	c.Playback.MaxHeightAppliesTo = strings.ToLower(get("REELTINEE_MAX_HEIGHT_APPLIES_TO", MaxHeightConversions))
 	c.Playback.PreferStreamed = boolean("REELTINEE_PREFER_STREAMED", false)
+	c.Playback.AutoSkipIntros = boolean("REELTINEE_AUTO_SKIP_INTROS", false)
 	c.Playback.Passthrough = boolean("REELTINEE_PASSTHROUGH", true)
+	c.Playback.LiveWarm = strings.ToLower(get("REELTINEE_LIVE_WARM", LiveWarmLimited))
 	if v := get("REELTINEE_LIVE_WINDOW", ""); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil || d < MinLiveWindow || d > MaxLiveWindow {
@@ -336,6 +428,11 @@ func Load(getenv func(string) string) (Config, error) {
 	default:
 		errs = append(errs, fmt.Errorf("REELTINEE_MAX_HEIGHT_APPLIES_TO: want conversions or all, got %q", c.Playback.MaxHeightAppliesTo))
 	}
+	switch c.Playback.LiveWarm {
+	case LiveWarmOff, LiveWarmLimited, LiveWarmOn:
+	default:
+		errs = append(errs, fmt.Errorf("REELTINEE_LIVE_WARM: want off, limited or on, got %q", c.Playback.LiveWarm))
+	}
 	switch c.Playback.Libplacebo {
 	case "auto", "host", "off":
 	default:
@@ -356,6 +453,18 @@ func Load(getenv func(string) string) (Config, error) {
 		QuotaGB:         count("REELTINEE_DVR_QUOTA_GB", 0),
 		Storage:         strings.ToLower(get("REELTINEE_DVR_STORAGE", "dispatcharr")),
 		Path:            get("REELTINEE_DVR_PATH", ""),
+	}
+	c.Downloads = Downloads{
+		Enabled:   boolean("REELTINEE_DOWNLOADS_ENABLED", true),
+		MaxHeight: count("REELTINEE_DOWNLOADS_MAX_HEIGHT", 1080),
+		KeepDays:  count("REELTINEE_DOWNLOADS_KEEP_DAYS", 7),
+		Path:      get("REELTINEE_DOWNLOADS_PATH", filepath.Join(c.DataDir, "downloads")),
+	}
+	if c.Downloads.MaxHeight != 720 && c.Downloads.MaxHeight != 1080 {
+		errs = append(errs, fmt.Errorf("REELTINEE_DOWNLOADS_MAX_HEIGHT: want 720 or 1080, got %d", c.Downloads.MaxHeight))
+	}
+	if c.Downloads.KeepDays < 1 || c.Downloads.KeepDays > 30 {
+		errs = append(errs, fmt.Errorf("REELTINEE_DOWNLOADS_KEEP_DAYS: want 1 to 30, got %d", c.Downloads.KeepDays))
 	}
 	switch c.DVR.Storage {
 	case "dispatcharr":

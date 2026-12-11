@@ -206,6 +206,10 @@ func (d *DirStorage) Serve(w http.ResponseWriter, r *http.Request, key string) {
 		w.Header().Set("Content-Type", "video/mp2t")
 	case ".m3u8":
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	case ".m4s":
+		w.Header().Set("Content-Type", "video/iso.segment")
+	case ".mp4":
+		w.Header().Set("Content-Type", "video/mp4")
 	}
 	http.ServeContent(w, r, "", st.ModTime(), f)
 }

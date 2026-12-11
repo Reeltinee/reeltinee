@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/reeltinee/reeltinee/internal/source"
 )
@@ -16,6 +17,12 @@ import (
 // another user already holds is never given out a second time. Called by
 // auth (OnOIDCSignIn); failures are logged and wait for the next sign-in.
 func (s *Service) BindLinkedAccounts(ctx context.Context, userID, issuer, subject string) {
+	// The check gets its own short budget: a slow linker may have spent ctx's.
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		s.checkLibrary(cctx, userID)
+	}()
 	for _, l := range s.reg.snapshot() {
 		linker, ok := l.src.(source.SubjectLinker)
 		if !ok || l.src.Identity() != source.PerUser {
@@ -46,6 +53,6 @@ func (s *Service) BindLinkedAccounts(ctx context.Context, userID, issuer, subjec
 			continue
 		}
 		s.log.Info("linked source account bound at sign-in", "source_id", l.id, "user_id", userID)
-		s.sched.Trigger(l.id)
+		s.triggerIndex(l.id)
 	}
 }

@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AudioTrack, DeviceProfile, MediaVersion, SubtitleTrack, Ticket } from '../api/types';
+import { ApiError } from '../api/client';
 import { FakeEngine, FakeHls, FakeVideo, FakeVTTCue, json, noContent, routedFetch, ticket } from '../test/fakes';
 import {
+  autoSkipEntered,
   browserProfile,
   CONVERT_FALLBACK,
   fallbackCode,
@@ -17,6 +19,14 @@ import {
   patchHlsCaptionTracks,
   PlaybackController,
   RETRY_BACKOFF_MS,
+  RECONNECT_DELAYS_MS,
+  RECONNECT_GAVE_UP,
+  RECONNECT_LIMIT_MS,
+  lostKind,
+  reconnectRetries,
+  REACH_POLL_MS,
+  REACH_RELOAD_MS,
+  REACH_WAIT_MS,
   skippable,
   STALL_GRACE_MS,
   STREAMED_FALLBACK,
@@ -109,7 +119,7 @@ describe('PlaybackController, direct', () => {
     const v = new FakeVideo();
     const c = new PlaybackController(v.asVideo(), { item: 'src:t1', startMs: 0, trailer: true, client: f.client, profile: 'chrome' });
     await c.start();
-    expect(f.calls[0]!.body).toEqual({ item: 'src:t1', start_ms: 0, profile: 'chrome', trailer: true });
+    expect(f.calls[0]!.body).toEqual({ client: 'web', item: 'src:t1', start_ms: 0, profile: 'chrome', trailer: true });
     await c.stop(true);
   });
 
@@ -122,7 +132,7 @@ describe('PlaybackController, direct', () => {
     const v = new FakeVideo();
     const c = new PlaybackController(v.asVideo(), { item: 'src:m1', startMs: 30_000, client: f.client, profile: 'chrome' });
     await c.start();
-    expect(f.calls[0]!.body).toEqual({ item: 'src:m1', start_ms: 30000, profile: 'chrome' });
+    expect(f.calls[0]!.body).toEqual({ client: 'web', item: 'src:m1', start_ms: 30000, profile: 'chrome' });
     expect(c.state.phase).toBe('ready');
     expect(c.state.mode).toBe('direct');
     expect(v.src).toBe('/api/v1/playback/t1/file?exp=9&sig=s');
@@ -209,11 +219,13 @@ describe('PlaybackController, direct', () => {
     expect(c.state.phase).toBe('closed');
   });
 
-  it('starts again where it was when the server ended the ticket', async () => {
+  it('starts again where it was by itself when the server lost the ticket', async () => {
     let n = 0;
     const f = routedFetch({
       'POST /api/v1/playback': () => json(201, ticket({ id: 't' + ++n })),
+      // An older server says 404; a newer one 410 ticket_gone (the reconnect tests).
       'POST /api/v1/playback/t1/progress': () => json(404, { error: { code: 'not_found', message: 'no such playback session' } }),
+      'POST /api/v1/playback/t2/progress': () => noContent(),
       'DELETE /api/v1/playback/*': () => noContent(),
     });
     const v = new FakeVideo();
@@ -221,15 +233,20 @@ describe('PlaybackController, direct', () => {
     await c.start();
     v.currentTime = 120;
     await vi.advanceTimersByTimeAsync(10_000);
-    expect(c.state.phase).toBe('error');
-    expect(c.state.ticket).toBeNull();
-
-    await c.retry();
+    // The first new ticket is asked for at once (RECONNECT_DELAYS_MS[0]).
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.waitFor(() => expect(c.state.ticket?.id).toBe('t2'));
     const posts = f.calls.filter((x) => x.method === 'POST' && x.url === '/api/v1/playback');
     expect(posts).toHaveLength(2);
     expect(posts[1]!.body).toMatchObject({ start_ms: 120000 });
     expect(c.state.ticket?.id).toBe('t2');
     expect(c.state.phase).toBe('ready');
+    expect(c.state.reconnecting).toBe(true);
+    // The server has it no more: nothing to end.
+    expect(f.calls.some((x) => x.method === 'DELETE' && x.url.endsWith('/t1'))).toBe(false);
+    v.fire('playing');
+    expect(c.state.reconnecting).toBe(false);
+    await c.stop();
   });
 
   it('says why a ticket was refused', async () => {
@@ -303,6 +320,326 @@ describe('PlaybackController, HLS', () => {
     await c.stop();
     expect(hls.destroy).toHaveBeenCalled();
     expect(f.calls.at(-1)).toMatchObject({ method: 'DELETE', body: { position_ms: 310000 } });
+  });
+
+  // Early in a conversion the playlist holds ~8 s. A jump to 0:19
+  // that the server answers without a restart (its run will reach it in a
+  // few segments) went to the browser at once, which clamped it to 0:08.
+  describe('a seek the run has not written yet', () => {
+    const fresh = ticket({ method: 'transcode', url: HLS_URL, start_offset_ms: 0 });
+    /** A video whose jumps stop at the playlist's end, as a browser's do, and hls.js's playlist reaching edge seconds. */
+    function setupGrowing() {
+      const f = routedFetch({
+        'POST /api/v1/playback': () => json(201, fresh),
+        'POST /api/v1/playback/t1/seek': () => json(200, { offset_ms: 0, restarted: false }),
+        'DELETE /api/v1/playback/t1': () => noContent(),
+      });
+      const v = new FakeVideo();
+      const playlist = { edge: 8 };
+      let time = 0;
+      Object.defineProperty(v, 'currentTime', {
+        get: () => time,
+        set: (s: number) => {
+          time = Math.min(s, playlist.edge);
+        },
+      });
+      const c = new PlaybackController(v.asVideo(), { item: 'src:e2', startMs: 0, client: f.client, profile: 'chrome', loadHls: async () => FakeHls.asClass() });
+      return { f, v, c, playlist };
+    }
+    async function started(g: ReturnType<typeof setupGrowing>) {
+      await g.c.start();
+      const hls = FakeHls.instances[0]!;
+      Object.assign(hls, { currentLevel: 0, levels: [{ details: g.playlist }] });
+      hls.emit(FakeHls.Events.MANIFEST_PARSED);
+      g.v.currentTime = 0.5;
+      return hls;
+    }
+
+    it('waits for the playlist to reach it, then lands there', async () => {
+      const g = setupGrowing();
+      const hls = await started(g);
+      let landed: boolean | null = null;
+      void g.c.seekTo(19_000).then((ok) => (landed = ok));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(g.f.calls.filter((x) => x.url.endsWith('/seek'))).toHaveLength(1);
+      // Not a jump the browser would clamp to 0:08: still seeking, loading on.
+      expect(g.c.state.phase).toBe('seeking');
+      expect(g.v.currentTime).toBe(0.5);
+      expect(g.c.positionMs()).toBe(19_000);
+      expect(hls.startLoad).toHaveBeenLastCalledWith(0.5);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(landed).toBeNull();
+      // The run writes on; once the playlist has the target, the jump goes.
+      g.playlist.edge = 16;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(g.c.state.phase).toBe('seeking');
+      g.playlist.edge = 24;
+      await vi.advanceTimersByTimeAsync(REACH_POLL_MS);
+      expect(g.c.state.phase).toBe('ready');
+      expect(g.v.currentTime).toBe(19);
+      await vi.advanceTimersByTimeAsync(REACH_POLL_MS * 3);
+      expect(landed).toBe(true);
+      await g.c.stop();
+    });
+
+    // The picture used to play on, with its sound, under "Seeking..." until
+    // the jump: an auto-skip played the intro's first seconds.
+    it('holds the picture while it waits, and plays on once it lands', async () => {
+      const g = setupGrowing();
+      const hls = await started(g);
+      void g.v.play();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(g.v.paused).toBe(false);
+      void g.c.seekTo(19_000);
+      // From the seek on, not only once the server has answered.
+      expect(g.v.paused).toBe(true);
+      expect(g.c.state.held).toBe(true);
+      // Not reported as the viewer's pause.
+      expect(g.f.calls.filter((x) => x.url.endsWith('/progress'))).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(g.c.state.phase).toBe('seeking');
+      expect(g.v.paused).toBe(true);
+      // The playlist is read again sooner than hls.js would (every 4 s).
+      const reads = hls.startLoad.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(REACH_RELOAD_MS + REACH_POLL_MS);
+      expect(hls.startLoad.mock.calls.length).toBeGreaterThan(reads);
+      g.playlist.edge = 24;
+      await vi.advanceTimersByTimeAsync(REACH_POLL_MS);
+      expect(g.c.state.phase).toBe('ready');
+      expect(g.v.currentTime).toBe(19);
+      expect(g.v.paused).toBe(false);
+      expect(g.c.state.held).toBe(false);
+      await g.c.stop();
+    });
+
+    // An auto-skip seeks as the ticket comes, before hls.js has read the
+    // playlist and the video has started: the hold used to wait for the
+    // video to play, so the intro played with its sound until the server
+    // answered (0.7-1.4 s on production, the whole wait here).
+    it('holds from a seek made before the video has started', async () => {
+      const g = setupGrowing();
+      await g.c.start();
+      const hls = FakeHls.instances[0]!;
+      Object.assign(hls, { currentLevel: 0, levels: [{ details: g.playlist }] });
+      expect(g.v.paused).toBe(true);
+      void g.c.seekTo(19_000);
+      expect(g.c.state.phase).toBe('seeking');
+      expect(g.c.state.held).toBe(true);
+      // The playlist comes: it loads, but doesn't play the intro.
+      hls.emit(FakeHls.Events.MANIFEST_PARSED);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(g.v.play).not.toHaveBeenCalled();
+      expect(g.v.paused).toBe(true);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(g.v.paused).toBe(true);
+      g.playlist.edge = 24;
+      await vi.advanceTimersByTimeAsync(REACH_POLL_MS);
+      expect(g.c.state.phase).toBe('ready');
+      expect(g.v.currentTime).toBe(19);
+      expect(g.v.paused).toBe(false);
+      expect(g.c.state.held).toBe(false);
+      await g.c.stop();
+    });
+
+    // hls.js's interstitials controller played the video itself on a
+    // playlist update just after the hold paused it (1 run in 4 in a real
+    // browser): it's off, and a play from elsewhere during the hold pauses again.
+    it('holds against a play from elsewhere during the wait', async () => {
+      const g = setupGrowing();
+      const hls = await started(g);
+      expect(hls.config).toMatchObject({ enableInterstitialPlayback: false });
+      void g.v.play();
+      await vi.advanceTimersByTimeAsync(0);
+      void g.c.seekTo(19_000);
+      expect(g.v.paused).toBe(true);
+      void g.v.play();
+      expect(g.v.paused).toBe(true);
+      expect(g.c.state.held).toBe(true);
+      await vi.advanceTimersByTimeAsync(400);
+      g.playlist.edge = 24;
+      await vi.advanceTimersByTimeAsync(REACH_POLL_MS);
+      expect(g.v.currentTime).toBe(19);
+      expect(g.v.paused).toBe(false);
+      expect(g.c.state.held).toBe(false);
+      await g.c.stop();
+    });
+
+    it('stays paused after the jump when the viewer pauses during the hold', async () => {
+      const g = setupGrowing();
+      await started(g);
+      void g.v.play();
+      await vi.advanceTimersByTimeAsync(0);
+      void g.c.seekTo(19_000);
+      expect(g.c.state.held).toBe(true);
+      g.v.play.mockClear();
+      g.c.togglePlay();
+      expect(g.c.state.held).toBe(false);
+      await vi.advanceTimersByTimeAsync(400);
+      g.playlist.edge = 24;
+      await vi.advanceTimersByTimeAsync(REACH_POLL_MS);
+      expect(g.c.state.phase).toBe('ready');
+      expect(g.v.currentTime).toBe(19);
+      expect(g.v.paused).toBe(true);
+      expect(g.v.play).not.toHaveBeenCalled();
+      await g.c.stop();
+    });
+
+    it('leaves a video the viewer paused paused', async () => {
+      const g = setupGrowing();
+      await started(g);
+      g.v.pause();
+      g.v.play.mockClear();
+      void g.c.seekTo(19_000);
+      expect(g.c.state.held).toBe(false);
+      await vi.advanceTimersByTimeAsync(400);
+      g.playlist.edge = 24;
+      await vi.advanceTimersByTimeAsync(REACH_POLL_MS);
+      expect(g.v.currentTime).toBe(19);
+      expect(g.v.paused).toBe(true);
+      expect(g.v.play).not.toHaveBeenCalled();
+      await g.c.stop();
+    });
+
+    it('says the jump fell short when the playlist never gets there', async () => {
+      const g = setupGrowing();
+      await started(g);
+      let landed: boolean | null = null;
+      void g.c.seekTo(19_000).then((ok) => (landed = ok));
+      await vi.advanceTimersByTimeAsync(400 + REACH_WAIT_MS + REACH_POLL_MS);
+      // It jumps after REACH_WAIT_MS, as before, and the browser clamps it.
+      expect(g.c.state.phase).toBe('ready');
+      expect(g.v.currentTime).toBe(8);
+      await vi.advanceTimersByTimeAsync(REACH_POLL_MS * 3);
+      expect(landed).toBe(false);
+      await g.c.stop();
+    });
+
+    it('a newer seek takes the place of the waiting one', async () => {
+      const g = setupGrowing();
+      await started(g);
+      let first: boolean | null = null;
+      void g.c.seekTo(19_000).then((ok) => (first = ok));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(g.c.state.phase).toBe('seeking');
+      void g.c.seekTo(4000);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(first).toBe(false);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(g.c.state.phase).toBe('ready');
+      expect(g.v.currentTime).toBe(4);
+      // The first's wait is over: no late jump to 0:19.
+      g.playlist.edge = 30;
+      await vi.advanceTimersByTimeAsync(REACH_POLL_MS * 4);
+      expect(g.v.currentTime).toBe(4);
+      await g.c.stop();
+    });
+  });
+
+  it('a seek answering after a newer seek leaves the newer one to go out', async () => {
+    const answers: ((r: Response) => void)[] = [];
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, hlsTicket),
+      'POST /api/v1/playback/t1/seek': () => new Promise<Response>((resolve) => answers.push(resolve)),
+      'DELETE /api/v1/playback/t1': () => noContent(),
+    });
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), { item: 'src:m1', startMs: 60_000, client: f.client, profile: 'chrome', loadHls: async () => FakeHls.asClass() });
+    await c.start();
+    FakeHls.instances[0]!.emit(FakeHls.Events.MANIFEST_PARSED);
+    c.seekTo(100_000);
+    await vi.advanceTimersByTimeAsync(400);
+    // The first seek is out; the viewer seeks again before it answers.
+    c.seekTo(200_000);
+    answers[0]!(json(200, { offset_ms: 58_000, restarted: false }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.positionMs()).toBe(200_000);
+    await vi.advanceTimersByTimeAsync(400);
+    const sk = f.calls.filter((x) => x.url.endsWith('/seek'));
+    expect(sk.map((x) => x.body)).toEqual([{ position_ms: 100000 }, { position_ms: 200000 }]);
+    answers[1]!(json(200, { offset_ms: 58_000, restarted: false }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(v.currentTime).toBe(142);
+    expect(c.state.phase).toBe('ready');
+    await c.stop();
+  });
+
+  it('loads nothing from the old run while a seek is out', async () => {
+    let answer: (r: Response) => void = () => {};
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, hlsTicket),
+      'POST /api/v1/playback/t1/seek': () => new Promise<Response>((resolve) => (answer = resolve)),
+      'DELETE /api/v1/playback/t1': () => noContent(),
+    });
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), { item: 'src:m1', startMs: 60_000, client: f.client, profile: 'chrome', loadHls: async () => FakeHls.asClass() });
+    await c.start();
+    const hls = FakeHls.instances[0]!;
+    hls.emit(FakeHls.Events.MANIFEST_PARSED);
+    c.seekTo(70_000);
+    await vi.advanceTimersByTimeAsync(400);
+    // The server may delete the run before it answers: hls.js stops first.
+    expect(hls.stopLoad).toHaveBeenCalledTimes(1);
+    answer(json(200, { offset_ms: 58_000, restarted: false }));
+    await vi.advanceTimersByTimeAsync(0);
+    // The same run: loading goes on from the new place, no reload.
+    expect(hls.startLoad).toHaveBeenLastCalledWith(12);
+    expect(v.currentTime).toBe(12);
+    expect(hls.loadSource).toHaveBeenCalledTimes(1);
+    await c.stop();
+  });
+
+  it('reloads after two quick seeks when the first restarted the run', async () => {
+    const answers: ((r: Response) => void)[] = [];
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, hlsTicket),
+      'POST /api/v1/playback/t1/seek': () => new Promise<Response>((resolve) => answers.push(resolve)),
+      'DELETE /api/v1/playback/t1': () => noContent(),
+    });
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), { item: 'src:m1', startMs: 60_000, client: f.client, profile: 'chrome', loadHls: async () => FakeHls.asClass() });
+    await c.start();
+    const hls = FakeHls.instances[0]!;
+    hls.emit(FakeHls.Events.MANIFEST_PARSED);
+    c.seekTo(30_000);
+    await vi.advanceTimersByTimeAsync(400);
+    c.seekTo(20_000);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(f.calls.filter((x) => x.url.endsWith('/seek'))).toHaveLength(2);
+    // The first restarted FFmpeg at 30 s; its answer is for a seek since replaced.
+    answers[0]!(json(200, { offset_ms: 30_000, restarted: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(hls.loadSource).toHaveBeenCalledTimes(1);
+    // The second, before it, restarted again.
+    answers[1]!(json(200, { offset_ms: 20_000, restarted: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(hls.loadSource).toHaveBeenCalledTimes(2);
+    hls.emit(FakeHls.Events.MANIFEST_PARSED);
+    expect(hls.startLoad).toHaveBeenLastCalledWith(0);
+
+    // Again, with the second inside the first's new run: the server says
+    // restarted: false, but hls.js still has the run before, which is gone.
+    c.seekTo(200_000);
+    await vi.advanceTimersByTimeAsync(400);
+    c.seekTo(210_000);
+    await vi.advanceTimersByTimeAsync(400);
+    answers[2]!(json(200, { offset_ms: 200_000, restarted: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    answers[3]!(json(200, { offset_ms: 200_000, restarted: false }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(hls.loadSource).toHaveBeenCalledTimes(3);
+    hls.emit(FakeHls.Events.MANIFEST_PARSED);
+    expect(hls.startLoad).toHaveBeenLastCalledWith(10);
+    v.currentTime = 10;
+    expect(c.positionMs()).toBe(210_000);
+
+    // A later seek in the same run doesn't reload.
+    c.seekTo(215_000);
+    await vi.advanceTimersByTimeAsync(400);
+    answers[4]!(json(200, { offset_ms: 200_000, restarted: false }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(hls.loadSource).toHaveBeenCalledTimes(3);
+    expect(v.currentTime).toBe(15);
+    await c.stop();
   });
 
   it('takes a new ticket from the target when a seek fails', async () => {
@@ -504,11 +841,13 @@ describe('PlaybackController, live', () => {
     expect(v.load).toHaveBeenCalled();
   });
 
-  it('stops hls.js loading when the server ends a live session', async () => {
+  it('stops hls.js loading and joins again at the live edge when the server lost the session', async () => {
+    let n = 0;
     const f = routedFetch({
-      'POST /api/v1/playback': () => json(201, liveTicket),
-      'POST /api/v1/playback/t1/progress': () => json(404, { error: { code: 'not_found', message: 'no such playback session' } }),
-      'DELETE /api/v1/playback/t1': () => noContent(),
+      'POST /api/v1/playback': () => json(201, { ...liveTicket, id: 't' + ++n }),
+      'POST /api/v1/playback/t1/progress': () => json(410, { error: { code: 'ticket_gone', message: 'gone' } }),
+      'POST /api/v1/playback/t2/progress': () => noContent(),
+      'DELETE /api/v1/playback/*': () => noContent(),
     });
     const v = new FakeVideo();
     const c = new PlaybackController(v.asVideo(), {
@@ -521,9 +860,14 @@ describe('PlaybackController, live', () => {
     await c.start();
     const hls = FakeHls.instances[0]!;
     await vi.advanceTimersByTimeAsync(10_000);
-    expect(c.state.phase).toBe('error');
     expect(hls.stopLoad).toHaveBeenCalled();
     expect(hls.destroy).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.waitFor(() => expect(c.state.ticket?.id).toBe('t2'));
+    expect(FakeHls.instances).toHaveLength(2);
+    const posts = f.calls.filter((x) => x.method === 'POST' && x.url === '/api/v1/playback');
+    expect(posts[1]!.body).toMatchObject({ start_ms: 0 });
+    await c.stop();
   });
 
   it("shows the server's reason when every tuner is busy, and tries again", async () => {
@@ -596,7 +940,7 @@ describe('PlaybackController, tracks', () => {
     c.setAudio(2);
     await vi.advanceTimersByTimeAsync(0);
     expect(f.calls.find((x) => x.method === 'DELETE')).toMatchObject({ url: '/api/v1/playback/t1', body: { position_ms: 40000 } });
-    expect(posts(f)[1]!.body).toEqual({ item: 'src:m1', start_ms: 40000, start_duration_ms: 600000, profile: 'chrome', audio: 2 });
+    expect(posts(f)[1]!.body).toEqual({ client: 'web', item: 'src:m1', start_ms: 40000, start_duration_ms: 600000, profile: 'chrome', audio: 2 });
     expect(c.state.ticket!.id).toBe('t2');
     expect(c.state.phase).toBe('ready');
     await c.stop();
@@ -606,8 +950,35 @@ describe('PlaybackController, tracks', () => {
     const f = server([ticket()]);
     const c = new PlaybackController(new FakeVideo().asVideo(), { item: 'src:m1', startMs: 0, client: f.client, profile: 'chrome', audio: 2, subtitle: 3 });
     await c.start();
-    expect(posts(f)[0]!.body).toEqual({ item: 'src:m1', start_ms: 0, profile: 'chrome', audio: 2, subtitle: 3 });
+    expect(posts(f)[0]!.body).toEqual({ client: 'web', item: 'src:m1', start_ms: 0, profile: 'chrome', audio: 2, subtitle: 3 });
     expect(c.state.subtitle).toBe(3);
+    await c.stop();
+  });
+
+  it('reads a downloaded subtitle file once, not again while it plays', async () => {
+    const t = ticket({
+      method: 'remux',
+      url: HLS_URL,
+      tracks: { audio, subtitles: [sub({ index: 7, label: 'English', language: 'eng', delivery: 'webvtt', external: true, url: vtt('t1'), selected: true })] },
+    });
+    const f = server([t], { t1: ['WEBVTT\n\n00:01.000 --> 00:02.000\nOne\n\n'] });
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), {
+      item: 'src:m1',
+      startMs: 0,
+      client: f.client,
+      profile: 'chrome',
+      loadHls: async () => FakeHls.asClass(),
+      subtitleRefreshMs: 5000,
+    });
+    await c.start();
+    c.setSubtitle(7);
+    await vi.advanceTimersByTimeAsync(0);
+    const gets = () => f.calls.filter((x) => x.method === 'GET').length;
+    expect(gets()).toBe(1);
+    expect(v.textTracks[0]!.cues.map((x) => x.text)).toEqual(['One']);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(gets()).toBe(1);
     await c.stop();
   });
 
@@ -717,7 +1088,7 @@ describe('PlaybackController, tracks', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(f.calls.find((x) => x.method === 'DELETE')).toMatchObject({ url: '/api/v1/playback/t1', body: undefined });
       expect(endedFirst).toBe(true);
-      expect(posts(f)[1]!.body).toEqual({ item: 'src:c1', start_ms: 0, profile: 'chrome', audio: 2 });
+      expect(posts(f)[1]!.body).toEqual({ client: 'web', item: 'src:c1', start_ms: 0, profile: 'chrome', audio: 2 });
       expect(c.state.ticket!.id).toBe('t2');
       const hls = FakeHls.instances.at(-1)!;
       hls.emit(FakeHls.Events.MANIFEST_PARSED);
@@ -746,7 +1117,7 @@ describe('PlaybackController, tracks', () => {
 
       c.setSubtitle(5);
       await vi.advanceTimersByTimeAsync(0);
-      expect(posts(f)[1]!.body).toEqual({ item: 'src:c1', start_ms: 0, profile: 'chrome', subtitle: 5 });
+      expect(posts(f)[1]!.body).toEqual({ client: 'web', item: 'src:c1', start_ms: 0, profile: 'chrome', subtitle: 5 });
       expect(c.state.ticket!.id).toBe('t2');
       await c.stop();
     });
@@ -795,7 +1166,7 @@ describe('PlaybackController, versions', () => {
     const v = new FakeVideo();
     const c = new PlaybackController(v.asVideo(), { item: 'src:m1', startMs: 0, client: f.client, profile: 'chrome', loadHls: async () => FakeHls.asClass() });
     await c.start();
-    expect(posts(f)[0]!.body).toEqual({ item: 'src:m1', start_ms: 0, profile: 'chrome' });
+    expect(posts(f)[0]!.body).toEqual({ client: 'web', item: 'src:m1', start_ms: 0, profile: 'chrome' });
 
     // Another audio track: the indexes are the version's, so it is named,
     // as the server's choice.
@@ -803,6 +1174,7 @@ describe('PlaybackController, versions', () => {
     c.setAudio(2);
     await vi.advanceTimersByTimeAsync(0);
     expect(posts(f)[1]!.body).toEqual({
+      client: 'web',
       item: 'src:m1', start_ms: 30000, start_duration_ms: 600000, profile: 'chrome', audio: 2, version: 'v8', version_auto: true, audio_language: 'fre',
     });
     expect(c.choice()).toEqual({ audio: 2, subtitle: null, version: 'v8', audioLanguage: 'fre' });
@@ -844,6 +1216,7 @@ describe('PlaybackController, versions', () => {
     });
     await c.start();
     expect(posts(f)[0]!.body).toEqual({
+      client: 'web',
       item: 'src:m1', start_ms: 0, profile: 'chrome', audio: 2, subtitle: 3, version: 'v8', audio_language: 'fre', subtitle_language: 'spa',
     });
     v.currentTime = 50;
@@ -851,6 +1224,7 @@ describe('PlaybackController, versions', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(f.calls.find((x) => x.method === 'DELETE')).toMatchObject({ url: '/api/v1/playback/t1', body: { position_ms: 50000 } });
     expect(posts(f)[1]!.body).toEqual({
+      client: 'web',
       item: 'src:m1', start_ms: 50000, start_duration_ms: 600000, profile: 'chrome', version: 'v0', audio_language: 'eng', subtitle_language: 'spa',
     });
     expect(c.state.ticket!.id).toBe('t2');
@@ -949,18 +1323,20 @@ describe('PlaybackController, versions', () => {
     const f = server([hls('t1', 'v0'), hls('t2', 'v8'), converted, { ...converted, id: 't4' }]);
     const { v, c } = safari(f, 'src:refused');
     await c.start();
-    expect(posts(f)[0]!.body).toEqual({ item: 'src:refused', start_ms: 60000, profile: 'safari' });
+    expect(posts(f)[0]!.body).toEqual({ client: 'web', item: 'src:refused', start_ms: 60000, profile: 'safari' });
 
     await refuse(v, c, 't2');
     expect(c.state.notice).toBe(VERSION_FALLBACK);
     // No version, so no stream indexes: the audio goes on as its language.
     expect(posts(f)[1]!.body).toEqual({
+      client: 'web',
       item: 'src:refused', start_ms: 60000, start_duration_ms: 600000, profile: 'safari', exclude_versions: ['v0'], audio_language: 'eng',
     });
 
     // The second retry waits a little.
     await refuse(v, c, 't3', RETRY_BACKOFF_MS);
     expect(posts(f)[2]!.body).toEqual({
+      client: 'web',
       item: 'src:refused', start_ms: 60000, start_duration_ms: 600000, profile: 'safari', exclude_versions: ['v0', 'v8'], audio_language: 'eng',
     });
     // A version it refused came back: the server converted it.
@@ -1044,13 +1420,31 @@ describe('PlaybackController, device profile', () => {
     const measure = vi.fn(async () => measuredProfile);
     const c = new PlaybackController(new FakeVideo().asVideo(), { item: 'x', startMs: 0, client: f.client, measure });
     await c.start();
-    expect(f.calls[0]!.body).toEqual({ item: 'x', start_ms: 0, profile: measuredProfile });
+    expect(f.calls[0]!.body).toEqual({ client: 'web', item: 'x', start_ms: 0, profile: measuredProfile });
     await c.stop();
 
     const given = new PlaybackController(new FakeVideo().asVideo(), { item: 'x', startMs: 0, client: f.client, measure, profile: 'chrome' });
     await given.start();
     expect(f.calls.filter((x) => x.method === 'POST' && x.url === '/api/v1/playback')[1]!.body).toMatchObject({ profile: 'chrome' });
     expect(measure).toHaveBeenCalledTimes(1);
+  });
+
+  it('measures the profile while the new player loads, not after it', async () => {
+    const f = routedFetch({ 'POST /api/v1/playback': () => json(201, ticket()), 'DELETE /api/v1/playback/*': () => noContent() });
+    let loaded!: (e: null) => void;
+    const measure = vi.fn(async () => measuredProfile);
+    const c = new PlaybackController(new FakeVideo().asVideo(), {
+      item: 'x', startMs: 0, client: f.client, measure,
+      newPlayer: { wanted: true, surface: () => document.createElement('div'), load: () => new Promise<null>((r) => (loaded = r)) },
+    });
+    const started = c.start();
+    await Promise.resolve();
+    // Asked before the engine has answered.
+    expect(measure).toHaveBeenCalledTimes(1);
+    loaded(null);
+    await started;
+    expect(f.calls[0]!.body).toMatchObject({ profile: measuredProfile });
+    await c.stop();
   });
 
   it("sends the built-in profile's name when measuring fails or there is nothing to measure with", async () => {
@@ -1257,6 +1651,7 @@ describe('PlaybackController, streamed copies', () => {
     expect(c.state.notice).toBe(STREAMED_FALLBACK);
     expect(c.state.ticket!.streamed).toBe(true);
     expect(posts(f)[2]!.body).toEqual({
+      client: 'web',
       item: 'src:owned-fails', start_ms: 60000, start_duration_ms: 600000, profile: 'safari', version: S1, version_auto: true, streamed_fallback: true, audio_language: 'eng',
     });
     // The fallback's version is not kept as the item's choice.
@@ -1429,6 +1824,66 @@ describe('PlaybackController, preferred streamed copies', () => {
     await c.stop();
   });
 
+  it('keeps reconnecting when the preferred copy no longer opens after a restart, then lets the server choose again', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const answers: (() => Response)[] = [
+      () => json(201, hls('t1', S1, { streamed: true, streamed_preferred: true })),
+      // The server restarted: the remembered streamed copy is no longer listed, then its source times out.
+      () => json(404, { error: { code: 'not_found', message: 'the stream is no longer listed' } }),
+      () => json(502, { error: { code: 'source_unavailable', message: 'the source did not answer' } }),
+      () => json(500, { error: { code: 'internal', message: 'internal error' } }),
+      () => json(201, hls('t2', 'own', { method: 'transcode' })),
+    ];
+    const f = routedFetch({
+      'POST /api/v1/playback': () => answers.shift()!(),
+      'POST /api/v1/playback/t1/progress': () => json(410, { error: { code: 'ticket_gone', message: 'gone' } }),
+      'POST /api/v1/playback/*': () => noContent(),
+      'POST /api/v1/player-reports': () => noContent(),
+      'DELETE /api/v1/playback/*': () => noContent(),
+    });
+    const c = chrome(f, 'src:preferred-reconnect');
+    await c.start();
+    FakeHls.instances.at(-1)!.emit(FakeHls.Events.MANIFEST_PARSED);
+    // Asked again on the schedule: 0, 3, 5 and 10 seconds.
+    await vi.advanceTimersByTimeAsync(40_000);
+    await vi.waitFor(() => expect(c.state.ticket?.id).toBe('t2'));
+    const p = posts(f);
+    expect(p).toHaveLength(5);
+    // The first reconnect asks for the copy it was playing; after it failed, the server chooses.
+    expect(p[1]!.body).toMatchObject({ version: S1, version_auto: true });
+    for (const later of p.slice(2)) {
+      expect(later.body).not.toHaveProperty('version');
+      expect(later.body).not.toHaveProperty('audio');
+    }
+    expect(c.state.phase).toBe('ready');
+    vi.restoreAllMocks();
+    await c.stop();
+  });
+
+  it('stops reconnecting at once on a refusal', async () => {
+    const answers: (() => Response)[] = [
+      () => json(201, hls('t1', S1, { streamed: true, streamed_preferred: true })),
+      () => json(403, { error: { code: 'forbidden', message: 'not allowed' } }),
+    ];
+    const f = routedFetch({
+      'POST /api/v1/playback': () => answers.shift()?.() ?? json(403, { error: { code: 'forbidden', message: 'not allowed' } }),
+      'POST /api/v1/playback/t1/progress': () => json(410, { error: { code: 'ticket_gone', message: 'gone' } }),
+      'POST /api/v1/playback/*': () => noContent(),
+      'POST /api/v1/player-reports': () => noContent(),
+      'DELETE /api/v1/playback/*': () => noContent(),
+    });
+    const c = chrome(f, 'src:preferred-refused-reconnect');
+    await c.start();
+    FakeHls.instances.at(-1)!.emit(FakeHls.Events.MANIFEST_PARSED);
+    await vi.advanceTimersByTimeAsync(60_000);
+    // The refusal ends reconnecting; what follows is the failed start's own
+    // fallback on the other streamed copy, once, not a schedule.
+    expect(posts(f).length).toBeLessThanOrEqual(3);
+    expect(c.state.phase).toBe('error');
+    expect(c.state.reconnecting).toBe(false);
+    await c.stop();
+  });
+
   it('keeps a preferred copy across a track switch, with no fallback notice', async () => {
     const f = server([hls('t1', S1, { streamed: true, streamed_preferred: true }), hls('t2', S1, { streamed: true })]);
     const c = chrome(f, 'src:preferred-tracks');
@@ -1465,12 +1920,13 @@ describe('PlaybackController, low data mode', () => {
     });
     await c.start();
     expect(f.calls[0]!.body).toEqual({
+      client: 'web',
       item: 'x', start_ms: 0, low_data: true, max_height: 720, profile: { ...measured, max_height: 720, max_bitrate: 4_000_000 },
     });
     expect(c.state.lowData).toBe(true);
     on = false;
     await c.retry();
-    expect(f.calls.filter((x) => x.method === 'POST')[1]!.body).toEqual({ item: 'x', start_ms: 0, max_height: 1080, profile: measured });
+    expect(f.calls.filter((x) => x.method === 'POST')[1]!.body).toEqual({ client: 'web', item: 'x', start_ms: 0, max_height: 1080, profile: measured });
     expect(c.state.lowData).toBe(false);
     await c.stop();
   });
@@ -1479,7 +1935,7 @@ describe('PlaybackController, low data mode', () => {
     const f = routedFetch({ 'POST /api/v1/playback': () => json(201, ticket()), 'DELETE /api/v1/playback/*': () => noContent() });
     const c = new PlaybackController(new FakeVideo().asVideo(), { item: 'x', startMs: 0, client: f.client, profile: 'safari', maxHeight: 480, lowData: true });
     await c.start();
-    expect(f.calls[0]!.body).toEqual({ item: 'x', start_ms: 0, profile: 'safari', low_data: true, max_height: 480 });
+    expect(f.calls[0]!.body).toEqual({ client: 'web', item: 'x', start_ms: 0, profile: 'safari', low_data: true, max_height: 480 });
     await c.stop();
   });
 });
@@ -1883,6 +2339,24 @@ describe('PlaybackController, catch-up in the engine', () => {
     await c.stop();
   });
 
+  it('switches to the browser\'s player and back with the setting: a new catch-up ticket at the position each time', async () => {
+    const { c, f, engine } = await catchupOn(600_000);
+    await playFor(engine, 2000);
+    const at = c.positionMs();
+    c.setNewPlayer(false);
+    await vi.waitFor(() => expect(tickets(f)).toHaveLength(2));
+    expect(tickets(f)[1]).toMatchObject({ catchup: CATCHUP });
+    expect(tickets(f)[1]).not.toHaveProperty('raw');
+    expect(tickets(f)[1]!.start_ms).toBeGreaterThanOrEqual(at - 1000);
+    expect(f.calls.some((x) => x.method === 'DELETE' && x.url.startsWith('/api/v1/playback/t1'))).toBe(true);
+    await vi.waitFor(() => expect(c.state.mode).toBe('hls.js'));
+    c.setNewPlayer(true);
+    await vi.waitFor(() => expect(tickets(f)).toHaveLength(3));
+    expect(tickets(f)[2]).toMatchObject({ catchup: CATCHUP, raw: true });
+    await vi.waitFor(() => expect(engine.players).toHaveLength(2));
+    await c.stop();
+  });
+
   it('goes on in a new copy when the playlist ends before the program does', async () => {
     const { f, engine } = await catchupOn(600_000);
     await playFor(engine, 2000);
@@ -1947,5 +2421,321 @@ describe('PlaybackController, a passed-through channel', () => {
     FakeHls.instances[FakeHls.instances.length - 1]!.emit(FakeHls.Events.ERROR, { fatal: true, type: 'networkError', details: 'fragLoadError' });
     await vi.waitFor(() => expect(c.state.phase).toBe('error'));
     expect(posts(f)).toHaveLength(2);
+  });
+});
+
+describe('PlaybackController, reconnecting', () => {
+  // No jitter, for exact waits.
+  beforeEach(() => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+  const gone = () => json(410, { error: { code: 'ticket_gone', message: 'this playback session has ended; start it again' } });
+  const draining = () => json(503, { error: { code: 'draining', message: 'the server is restarting; try again in a few seconds' } });
+  const hlsTicket = (id: string) => ticket({ id, method: 'transcode', url: '/api/v1/playback/' + id + '/master.m3u8?exp=9&sig=s', start_offset_ms: 0 });
+
+  it('ignores a seek that answers after its ticket was lost', async () => {
+    let n = 0;
+    let answer: (r: Response) => void = () => {};
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, hlsTicket('t' + ++n)),
+      'POST /api/v1/playback/t1/seek': () => new Promise<Response>((resolve) => (answer = resolve)),
+      'POST /api/v1/playback/t1/progress': () => gone(),
+      'POST /api/v1/playback/t2/progress': () => noContent(),
+      'DELETE /api/v1/playback/*': () => noContent(),
+    });
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), { item: 'src:m1', startMs: 0, client: f.client, profile: 'chrome', loadHls: async () => FakeHls.asClass() });
+    await c.start();
+    FakeHls.instances[0]!.emit(FakeHls.Events.MANIFEST_PARSED);
+    c.seekTo(60_000);
+    await vi.advanceTimersByTimeAsync(400);
+    // The seek is out; meanwhile the playlist says the ticket is gone.
+    FakeHls.instances[0]!.emit(FakeHls.Events.ERROR, { type: 'networkError', details: 'levelLoadError', fatal: true, response: { code: 410 } });
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.waitFor(() => expect(c.state.ticket?.id).toBe('t2'));
+    answer(json(500, { error: { code: 'internal', message: 'internal error' } }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.state.ticket?.id).toBe('t2');
+    expect(c.state.phase).toBe('ready');
+    expect(f.calls.filter((x) => x.method === 'POST' && x.url === '/api/v1/playback')).toHaveLength(2);
+    await c.stop();
+  });
+
+  it('reads what a failed request says', () => {
+    expect(lostKind(new ApiError(410, 'ticket_gone', ''))).toBe('gone');
+    expect(lostKind(new ApiError(404, 'not_found', ''))).toBe('gone');
+    expect(lostKind(new ApiError(409, 'ticket_ended', ''))).toBe('ended');
+    expect(lostKind(new ApiError(409, 'not_seekable', ''))).toBe('other');
+    expect(lostKind(new ApiError(503, 'draining', ''))).toBe('away');
+    expect(lostKind(new ApiError(429, 'rate_limited', ''))).toBe('away');
+    expect(lostKind(new ApiError(502, 'http_502', ''))).toBe('away');
+    // The server's own 503s and 502s are answers, not a server away.
+    expect(lostKind(new ApiError(503, 'busy', ''))).toBe('other');
+    expect(lostKind(new ApiError(502, 'playback_failed', ''))).toBe('other');
+    expect(lostKind(new TypeError('Failed to fetch'))).toBe('away');
+    expect(lostKind(new ApiError(403, 'forbidden', ''))).toBe('other');
+  });
+
+  it('asks again, while reconnecting, after a server failure but not a refusal', () => {
+    expect(reconnectRetries(new ApiError(404, 'not_found', ''))).toBe(true);
+    expect(reconnectRetries(new ApiError(404, 'source_not_found', ''))).toBe(true);
+    expect(reconnectRetries(new ApiError(502, 'source_unavailable', ''))).toBe(true);
+    expect(reconnectRetries(new ApiError(500, 'internal', ''))).toBe(true);
+    expect(reconnectRetries(new ApiError(503, 'draining', ''))).toBe(true);
+    expect(reconnectRetries(new TypeError('Failed to fetch'))).toBe(true);
+    expect(reconnectRetries(new ApiError(503, 'busy', ''))).toBe(false);
+    expect(reconnectRetries(new ApiError(403, 'forbidden', ''))).toBe(false);
+    expect(reconnectRetries(new ApiError(409, 'ticket_ended', ''))).toBe(false);
+    expect(reconnectRetries(new ApiError(415, 'unplayable', ''))).toBe(false);
+    expect(reconnectRetries(new ApiError(400, 'bad_request', ''))).toBe(false);
+  });
+
+  it('waits out a server that is restarting, with growing waits, and stops after the limit', async () => {
+    const f = routedFetch({
+      'POST /api/v1/playback': () => draining(),
+      'DELETE /api/v1/playback/*': () => noContent(),
+    });
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), { item: 'src:m1', startMs: 5000, client: f.client, profile: 'chrome' });
+    await c.start();
+    expect(c.state.phase).toBe('starting');
+    expect(c.state.reconnecting).toBe(true);
+    const posts = () => f.calls.filter((x) => x.method === 'POST' && x.url === '/api/v1/playback');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(posts()).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(RECONNECT_DELAYS_MS[1]! - 1);
+    expect(posts()).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(posts()).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(RECONNECT_DELAYS_MS[2]!);
+    expect(posts()).toHaveLength(4);
+    expect(posts().every((x) => (x.body as { start_ms: number }).start_ms === 5000)).toBe(true);
+    await vi.advanceTimersByTimeAsync(RECONNECT_LIMIT_MS);
+    expect(c.state.phase).toBe('error');
+    expect(c.state.error).toBe(RECONNECT_GAVE_UP);
+    expect(c.state.reconnecting).toBe(false);
+    expect(c.state.retryable).toBe(true);
+    const n = posts().length;
+    // Every 30 seconds at most after the schedule's start, not a request storm.
+    expect(n).toBeLessThan(20);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(posts()).toHaveLength(n);
+    await c.stop();
+  });
+
+  it('spreads the waits by up to a fifth', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.99);
+    const f = routedFetch({
+      'POST /api/v1/playback': () => draining(),
+      'DELETE /api/v1/playback/*': () => noContent(),
+    });
+    const c = new PlaybackController(new FakeVideo().asVideo(), { item: 'src:m1', startMs: 0, client: f.client, profile: 'chrome' });
+    await c.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const posts = () => f.calls.filter((x) => x.method === 'POST' && x.url === '/api/v1/playback').length;
+    expect(posts()).toBe(2);
+    await vi.advanceTimersByTimeAsync(RECONNECT_DELAYS_MS[1]!);
+    expect(posts()).toBe(2);
+    await vi.advanceTimersByTimeAsync(RECONNECT_DELAYS_MS[1]! * 0.2);
+    expect(posts()).toBe(3);
+    await c.stop();
+  });
+
+  it('plays once the server is back', async () => {
+    let up = false;
+    const f = routedFetch({
+      'POST /api/v1/playback': () => (up ? json(201, ticket()) : json(502, { error: { code: 'http_502', message: 'bad gateway' } })),
+      'DELETE /api/v1/playback/*': () => noContent(),
+    });
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), { item: 'src:m1', startMs: 0, client: f.client, profile: 'chrome' });
+    await c.start();
+    await vi.advanceTimersByTimeAsync(0);
+    up = true;
+    await vi.advanceTimersByTimeAsync(RECONNECT_DELAYS_MS[1]!);
+    expect(c.state.phase).toBe('ready');
+    expect(c.state.ticket?.id).toBe('t1');
+    v.fire('loadeddata');
+    expect(c.state.reconnecting).toBe(false);
+    await c.stop();
+  });
+
+  it("shows the server's words for a ticket it ended on purpose, and doesn't start again", async () => {
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, ticket()),
+      'POST /api/v1/playback/t1/progress': () => json(409, { error: { code: 'ticket_ended', message: 'an admin stopped this play' } }),
+      'DELETE /api/v1/playback/*': () => noContent(),
+    });
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), { item: 'src:m1', startMs: 0, client: f.client, profile: 'chrome' });
+    await c.start();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(c.state.phase).toBe('error');
+    expect(c.state.error).toBe('An admin stopped this play.');
+    expect(c.state.reconnecting).toBe(false);
+    expect(f.calls.filter((x) => x.method === 'POST' && x.url === '/api/v1/playback')).toHaveLength(1);
+    expect(f.calls.some((x) => x.method === 'DELETE')).toBe(false);
+    await c.stop();
+  });
+
+  it('parks a paused play the server lost', async () => {
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, ticket()),
+      'POST /api/v1/playback/t1/progress': () => gone(),
+      'DELETE /api/v1/playback/*': () => noContent(),
+    });
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), { item: 'src:m1', startMs: 0, client: f.client, profile: 'chrome' });
+    await c.start();
+    v.currentTime = 50;
+    v.pause();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(c.state.phase).toBe('parked');
+    expect(f.calls.filter((x) => x.method === 'POST' && x.url === '/api/v1/playback')).toHaveLength(1);
+    c.togglePlay();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.calls.filter((x) => x.method === 'POST' && x.url === '/api/v1/playback').at(-1)!.body).toMatchObject({ start_ms: 50000 });
+    await c.stop();
+  });
+
+  it("asks the server about hls.js's network error once it played: gone is reconnected, served is the error", async () => {
+    let n = 0;
+    let t1 = gone;
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, hlsTicket('t' + ++n)),
+      'POST /api/v1/playback/t1/progress': () => t1(),
+      'POST /api/v1/playback/t2/progress': () => noContent(),
+      'POST /api/v1/player-reports': () => noContent(),
+      'DELETE /api/v1/playback/*': () => noContent(),
+    });
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), { item: 'src:m1', startMs: 0, client: f.client, profile: 'chrome', loadHls: async () => FakeHls.asClass() });
+    await c.start();
+    FakeHls.instances[0]!.emit(FakeHls.Events.MANIFEST_PARSED);
+    v.fire('playing');
+    v.currentTime = 30;
+    FakeHls.instances[0]!.emit(FakeHls.Events.ERROR, { type: 'networkError', details: 'fragLoadError', fatal: true, response: { code: 0 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.state.ticket?.id).toBe('t2');
+    expect(f.calls.filter((x) => x.method === 'POST' && x.url === '/api/v1/playback')[1]!.body).toMatchObject({ start_ms: 30000 });
+
+    // Still served: hls.js's failure is the error it was.
+    t1 = () => noContent();
+    n = 0;
+    const v2 = new FakeVideo();
+    const c2 = new PlaybackController(v2.asVideo(), { item: 'src:m2', startMs: 0, client: f.client, profile: 'chrome', loadHls: async () => FakeHls.asClass() });
+    await c2.start();
+    v2.fire('playing');
+    FakeHls.instances.at(-1)!.emit(FakeHls.Events.ERROR, { type: 'networkError', details: 'fragLoadError', fatal: true, response: { code: 500 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c2.state.phase).toBe('error');
+    expect(c2.state.error).toContain('fragLoadError');
+    await c.stop();
+    await c2.stop();
+  });
+
+  it("reconnects at once on a playlist's 410, before any frame, and never asks about a 403", async () => {
+    let n = 0;
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, hlsTicket('t' + ++n)),
+      'POST /api/v1/playback/t1/progress': () => gone(),
+      'POST /api/v1/player-reports': () => noContent(),
+      'DELETE /api/v1/playback/*': () => noContent(),
+    });
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), { item: 'src:m1', startMs: 0, client: f.client, profile: 'chrome', loadHls: async () => FakeHls.asClass() });
+    await c.start();
+    FakeHls.instances[0]!.emit(FakeHls.Events.ERROR, { type: 'networkError', details: 'manifestLoadError', fatal: true, response: { code: 410 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.state.ticket?.id).toBe('t2');
+    expect(c.state.reconnecting).toBe(true);
+    v.fire('playing');
+    const before = f.calls.length;
+    FakeHls.instances.at(-1)!.emit(FakeHls.Events.ERROR, { type: 'networkError', details: 'fragLoadError', fatal: true, response: { code: 403 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.state.phase).toBe('error');
+    expect(f.calls.slice(before).some((x) => x.url.endsWith('/progress'))).toBe(false);
+    await c.stop();
+  });
+
+  it("asks about the video's network error once a direct play played", async () => {
+    let n = 0;
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, ticket({ id: 't' + ++n })),
+      'POST /api/v1/playback/t1/progress': () => gone(),
+      'DELETE /api/v1/playback/*': () => noContent(),
+    });
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), { item: 'src:m1', startMs: 0, client: f.client, profile: 'chrome' });
+    await c.start();
+    v.fire('playing');
+    v.currentTime = 70;
+    (v as unknown as { error: { code: number } }).error = { code: 2 };
+    v.fire('error');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.state.ticket?.id).toBe('t2');
+    expect(f.calls.filter((x) => x.method === 'POST' && x.url === '/api/v1/playback')[1]!.body).toMatchObject({ start_ms: 70000 });
+    await c.stop();
+  });
+
+  it('reconnects a picture waiting on a server that stopped answering, ending the old ticket', async () => {
+    let n = 0;
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(201, ticket({ id: 't' + ++n })),
+      'POST /api/v1/playback/t1/progress': () => {
+        throw new TypeError('Failed to fetch');
+      },
+      'DELETE /api/v1/playback/*': () => noContent(),
+    });
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), { item: 'src:m1', startMs: 0, client: f.client, profile: 'chrome' });
+    await c.start();
+    v.fire('playing');
+    // Still playing from its buffer: a missed report is nothing yet.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(c.state.ticket?.id).toBe('t1');
+    v.readyState = 2;
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.waitFor(() => expect(c.state.ticket?.id).toBe('t2'));
+    expect(f.calls.some((x) => x.method === 'DELETE' && x.url.endsWith('/t1'))).toBe(true);
+    await c.stop();
+  });
+});
+
+describe('autoSkipEntered', () => {
+  const intro = { type: 'intro' as const, start_ms: 10_000, end_ms: 40_000 };
+  const recap = { type: 'recap' as const, start_ms: 0, end_ms: 9_000 };
+  const t = ticket({ segments: [recap, intro], auto_skip: ['intro'] });
+  const none = new Set<number>();
+
+  it('skips an intro played into, not one seeked into', () => {
+    expect(autoSkipEntered(t, 9_000, 10_000, none)).toBe(intro);
+    expect(autoSkipEntered(t, 8_000, 11_000, none)).toBe(intro);
+    // A jump of more than a few seconds is a seek.
+    expect(autoSkipEntered(t, 2_000, 12_000, none)).toBeNull();
+    // Already inside, or seeking back into it.
+    expect(autoSkipEntered(t, 11_000, 12_000, none)).toBeNull();
+    expect(autoSkipEntered(t, 50_000, 20_000, none)).toBeNull();
+    // Its last second isn't worth a skip.
+    expect(autoSkipEntered(t, 38_500, 39_500, none)).toBeNull();
+  });
+
+  it('skips one a play starts at the start of, not one it resumes inside', () => {
+    expect(autoSkipEntered(t, null, 10_000, none)).toBe(intro);
+    expect(autoSkipEntered(t, null, 11_000, none)).toBe(intro);
+    expect(autoSkipEntered(t, null, 25_000, none)).toBeNull();
+  });
+
+  it('skips only the kinds the ticket says, each once, and nothing live', () => {
+    // The recap is a segment, but not one to skip.
+    expect(autoSkipEntered(t, null, 0, none)).toBeNull();
+    expect(autoSkipEntered(t, 9_000, 10_000, new Set([10_000]))).toBeNull();
+    expect(autoSkipEntered(ticket({ segments: [intro] }), 9_000, 10_000, none)).toBeNull();
+    expect(autoSkipEntered(ticket({ segments: [intro], auto_skip: ['intro'], live: true }), 9_000, 10_000, none)).toBeNull();
+    expect(autoSkipEntered(null, 9_000, 10_000, none)).toBeNull();
   });
 });

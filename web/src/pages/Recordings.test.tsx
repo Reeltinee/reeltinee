@@ -56,12 +56,32 @@ const SERIES: RecordingSeries = {
   created_at: '2026-11-10T00:00:00Z',
 };
 
-function setup(recs: Recording[], rules: RecordingSeries[] = [SERIES]) {
+// elsewhere: a stop answers "recording" (another server runs it), and the
+// recording shows stopped from the second list after it.
+function setup(recs: Recording[], rules: RecordingSeries[] = [SERIES], info: DVRInfo = INFO, elsewhere = false) {
   let list = recs;
   let series = rules;
+  let pending = '';
+  let lists = 0;
   const f = routedFetch({
-    'GET /api/v1/dvr': () => json(200, INFO),
-    'GET /api/v1/recordings': () => json(200, { recordings: list }),
+    'GET /api/v1/dvr': () => json(200, info),
+    'POST /api/v1/recordings/*': (c) => {
+      const id = c.url.split('/recordings/')[1]!.split('/')[0]!;
+      if (elsewhere) {
+        pending = id;
+        lists = 0;
+        return json(200, list.find((r) => r.id === id));
+      }
+      list = list.map((r) => (r.id === id ? { ...r, state: 'stopped', item: 'cmVj' } : r));
+      return json(200, list.find((r) => r.id === id));
+    },
+    'GET /api/v1/recordings': () => {
+      if (pending && ++lists >= 2) {
+        list = list.map((r) => (r.id === pending ? { ...r, state: 'stopped', item: 'cmVj' } : r));
+        pending = '';
+      }
+      return json(200, { recordings: list });
+    },
     'GET /api/v1/recording-series': () => json(200, { series }),
     'DELETE /api/v1/recordings/*': (c) => {
       list = list.filter((r) => !c.url.endsWith('/' + r.id));
@@ -92,6 +112,7 @@ describe('Recordings, in the Guide | Recordings segment', () => {
     expect(parts.map((a) => [a.textContent, a.getAttribute('href'), a.getAttribute('aria-current')])).toEqual([
       ['Guide', '/channels', null],
       ['Recordings', '/recordings', 'page'],
+      ['Sports', '/sports', null],
     ]);
     expect(segment.parentElement!.contains(screen.getByRole('heading', { level: 1 }))).toBe(true);
   });
@@ -136,6 +157,50 @@ describe('Recordings', () => {
     fireEvent.click(within(stopping).getByRole('button', { name: 'Stop series' }));
     await waitFor(() => expect(screen.queryByTestId('series-row')).toBeNull());
     expect(f.calls.some((c) => c.method === 'DELETE' && c.url.endsWith('/recording-series/s1'))).toBe(true);
+  });
+
+  it('stops a recording under way and keeps it, on a server that can', async () => {
+    const f = setup([rec({ id: 'live', state: 'recording', finished_at: null, expires_at: null })], [], { ...INFO, stop: true });
+    const row = (await screen.findAllByTestId('recording-row'))[0]!;
+    expect(within(row).getAllByRole('button').map((b) => b.textContent)).toEqual(['Stop', 'Delete']);
+    fireEvent.click(within(row).getByRole('button', { name: 'Stop' }));
+    await waitFor(() => expect(screen.getAllByTestId('recording-row')[0]!.getAttribute('data-state')).toBe('stopped'));
+    expect(f.calls.some((c) => c.method === 'POST' && c.url.endsWith('/recordings/live/stop'))).toBe(true);
+    expect(f.calls.some((c) => c.method === 'DELETE')).toBe(false);
+  });
+
+  it('shows Stopping… until another server has stopped it', async () => {
+    setup([rec({ id: 'live', state: 'recording', finished_at: null, expires_at: null })], [], { ...INFO, stop: true }, true);
+    const row = (await screen.findAllByTestId('recording-row'))[0]!;
+    fireEvent.click(within(row).getByRole('button', { name: 'Stop' }));
+    const busy = await screen.findByRole('button', { name: 'Stopping…' });
+    expect((busy as HTMLButtonElement).disabled).toBe(true);
+    await waitFor(() => expect(screen.getAllByTestId('recording-row')[0]!.getAttribute('data-state')).toBe('stopped'), {
+      timeout: 6000,
+    });
+  });
+
+  it('asks before deleting a recording under way when Stop keeps it', async () => {
+    const f = setup([rec({ id: 'live', state: 'recording', finished_at: null, expires_at: null })], [], { ...INFO, stop: true });
+    const ask = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    expect(ask).toHaveBeenCalled();
+    expect(f.calls.some((c) => c.method === 'DELETE')).toBe(false);
+  });
+
+  it('asks before stopping another member’s recording', async () => {
+    const owner = { id: 'u2', username: 'maya' };
+    const f = setup([rec({ id: 'live', state: 'recording', mine: false, owner, finished_at: null, expires_at: null })], [], { ...INFO, stop: true });
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop' }));
+    const d = screen.getByRole('dialog', { name: 'maya scheduled this. Stop recording it now? What was recorded is kept.' });
+    fireEvent.click(within(d).getByRole('button', { name: 'Stop recording' }));
+    await waitFor(() => expect(f.calls.some((c) => c.method === 'POST' && c.url.endsWith('/recordings/live/stop'))).toBe(true));
+  });
+
+  it('keeps a single Stop, which deletes, on an older server', async () => {
+    setup([rec({ id: 'live', state: 'recording', finished_at: null, expires_at: null })], []);
+    const row = (await screen.findAllByTestId('recording-row'))[0]!;
+    expect(within(row).getAllByRole('button').map((b) => b.textContent)).toEqual(['Stop']);
   });
 
   it('says why a series rule records nothing new', async () => {

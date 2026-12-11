@@ -148,6 +148,28 @@
 // languages), so the server chooses again for the new mode; a version
 // the viewer picked, or a streamed copy the play fell back on, stays.
 //
+// Reconnecting: when the server loses the play (it restarted or is
+// restarting), the player starts it again by
+// itself. The signs: a ticket the server answers 410 ticket_gone for (or
+// an older server's 404), on the progress report, a seek or the media; or,
+// once the ticket has played, a media load that fails (hls.js's network
+// error, the video's network error, the new player giving way), which is
+// checked with a progress report first (lost): a ticket still served is
+// the failure it was, one gone or a server not answering is reconnected.
+// The last frame stays on screen (drawn into opts.frame's canvas) with
+// state.reconnecting, and a new ticket is asked for where the play was (a
+// channel's at its live edge), after RECONNECT_DELAYS_MS (iOS's
+// RetuneSchedule), each failure waiting the next, until one plays or
+// RECONNECT_LIMIT_MS have passed (RECONNECT_GAVE_UP, with Try again). A
+// play request the server can't take yet (503 draining while it shuts
+// down, 429, no answer, a proxy's 502/503/504) waits the same way, the
+// first ticket's too; while reconnecting, so does one the server fails
+// (a 404 or 5xx, reconnectRetries), a streamed copy it chose let go of. These tickets aren't counted as retries. A ticket
+// paused when it is lost is parked instead (play starts it again). A
+// ticket the server ended on purpose (409 ticket_ended: the same
+// account's newer play, an admin, lost access) is the error, in the
+// server's words, never started again.
+//
 // Stalls: a ticket that keeps stopping to load (STALLS stalls of over
 // STALL_MS within STALL_WINDOW_MS, once it has played STALL_GRACE_MS and
 // not just after a seek, which loads anyway) sets state.stalling, so the
@@ -166,8 +188,9 @@ import {
 } from '../api/playback';
 import type { CatchupRequest, DeviceProfile, MediaVersion, ProfileName, RawLimit, Segment, SubtitleTrack, Ticket } from '../api/types';
 import { browserProfile, measureProfile, rawDecodeLimit } from './deviceProfile';
+import { besideChannel } from './guide';
 import { heightRawLimit, lowDataHeight, lowDataProfile, lowDataRawLimit } from './lowData';
-import { cueText, parseVtt, parseVttFrom, pictureCue, shiftCue, type Cue, type PictureCue } from './vtt';
+import { cueKey, cueText, parseVtt, parseVttFrom, pictureCue, shiftCue, type Cue, type PictureCue } from './vtt';
 import { classifyPixels, judgePicture, PICTURE_CHECK_INTERVAL_MS, type PictureSample } from './pictureCheck';
 import { newPlayerPaused, newPlayerStarted, newPlayerStartFailed, type Engine, type EnginePlayer, type EngineStatus } from './webgpu';
 import { PlayHealth, type PlayEnd } from './playHealth';
@@ -217,6 +240,56 @@ export interface PlayerState {
   subtitlePicture: PictureCue | null;
   /** Whether an error may be tried again: false once the item's retries are spent (GAVE_UP). */
   retryable: boolean;
+  /** The server lost the play and a new ticket is being asked for (see Reconnecting above); the page shows opts.frame. */
+  reconnecting: boolean;
+  /**
+   * The picture is paused for an HLS seek (see holdForSeek) and plays again
+   * when the jump lands: the page shows it as playing, with its spinner,
+   * not as paused by the viewer.
+   */
+  held?: boolean;
+}
+
+/** The waits before each new ticket while reconnecting (iOS's RetuneSchedule); the last repeats. */
+export const RECONNECT_DELAYS_MS = [0, 3000, 5000, 10_000, 20_000, 30_000];
+/** How long reconnecting goes on before the play stops with RECONNECT_GAVE_UP. */
+export const RECONNECT_LIMIT_MS = 5 * 60_000;
+/** state.error when reconnecting gave up. */
+export const RECONNECT_GAVE_UP = "Reeltinee's server didn't come back in time. Try again in a minute.";
+
+/**
+ * What a failed request about a ticket, or for one, says (see Reconnecting
+ * above): 'gone' the server doesn't know the ticket (410 ticket_gone, an
+ * older server's 404); 'ended' it ended it on purpose (409 ticket_ended);
+ * 'away' it isn't answering or is restarting (no answer, 503 draining, 429,
+ * a proxy's 502/503/504); 'other' anything else.
+ */
+export function lostKind(e: unknown): 'gone' | 'ended' | 'away' | 'other' {
+  if (e instanceof TypeError) return 'away';
+  if (!(e instanceof ApiError)) return 'other';
+  if (e.status === 410 || (e.status === 404 && (e.code === 'not_found' || e.code === 'http_404'))) return 'gone';
+  if (e.status === 409 && e.code === 'ticket_ended') return 'ended';
+  if (e.status === 429 || e.code === 'draining') return 'away';
+  if ((e.status === 502 || e.status === 503 || e.status === 504) && e.code.startsWith('http_')) return 'away';
+  return 'other';
+}
+
+/**
+ * Whether a failed play request, made while reconnecting, is asked again
+ * (see Reconnecting above): the server's own failures (a 404 for an item
+ * or copy it can't find yet, a 5xx such as a source that didn't answer)
+ * are, while a refusal (400, 401, 403, 409, 415) is the error at once.
+ */
+export function reconnectRetries(e: unknown): boolean {
+  const k = lostKind(e);
+  if (k === 'away' || k === 'gone') return true;
+  return e instanceof ApiError && (e.status === 404 || e.status >= 500) && e.code !== 'busy';
+}
+
+/** The server's words for a ticket it ended on purpose, as a sentence. */
+function endedMessage(e: ApiError): string {
+  const m = e.message.trim() || 'this play was stopped';
+  return m.charAt(0).toUpperCase() + m.slice(1) + (/[.!?]$/.test(m) ? '' : '.');
 }
 
 /** The new player (see above). */
@@ -253,6 +326,12 @@ export interface ControllerOptions {
   loadHls?: () => Promise<HlsClass | null>;
   onChange?: (s: PlayerState) => void;
   onRecordingInProgress?: () => void;
+  /**
+   * A started-over program (catchup.start_over) reached what has aired:
+   * the page switches to the channel live. Called once; the play has
+   * stopped by then.
+   */
+  onLiveEdge?: () => void;
   /** How often progress is reported, playing or paused. */
   progressEveryMs?: number;
   /** How long an HLS stream may stay paused before it is let go of. */
@@ -288,6 +367,8 @@ export interface ControllerOptions {
   newPlayerStartMs?: number;
   /** What the new player's decode keeps up with here, sent with raw; rawDecodeLimit() if unset, none if null. */
   rawLimit?: RawLimit | null;
+  /** A canvas the last frame is drawn into while reconnecting, for the page to show over the picture. */
+  frame?: () => HTMLCanvasElement | null;
 }
 
 /** How long the new player may take to start playing (it answers start only then). */
@@ -305,6 +386,10 @@ const NEW_PLAYER_START_POLL_MS = 500;
 const COPY_SEEK_MARGIN_S = 2;
 /** A catch-up copy ending further than this before its program's end goes on in a new copy. */
 const COPY_END_MARGIN_MS = 10_000;
+/** A started-over program within this of what has aired switches to the channel live. */
+export const START_OVER_EDGE_MS = 5_000;
+/** How often a started-over program checks whether it reached what has aired. */
+const START_OVER_CHECK_MS = 1_000;
 
 /** A change in its clock between two checks bigger than this is a jump, not playing. */
 const NEW_PLAYER_CLOCK_JUMP_S = 2;
@@ -361,6 +446,35 @@ export const STALL_GRACE_MS = 10_000;
 export const SEEK_GRACE_MS = 5000;
 
 /**
+ * A seek the server answers without a restart may be to a place its run
+ * hasn't written yet: it is "a short wait" ahead of the encoder
+ * (Session.Seek, up to three segments). The player then waits for the
+ * playlist to reach the target, with REACH_ROOM_S of media past it, for
+ * up to REACH_WAIT_MS, checking every REACH_POLL_MS, instead of a jump the
+ * browser clamps to the playlist's end (an auto-skip 0.5 s into a
+ * conversion landed at 0:08, short of the intro's end at 0:19).
+ */
+export const REACH_ROOM_S = 1;
+export const REACH_WAIT_MS = 20_000;
+export const REACH_POLL_MS = 250;
+/**
+ * seekTo's answer: the position has landed when the video has been within
+ * LAND_SLACK_MS of the target, and not seeking, for LAND_CHECKS checks in a
+ * row, every REACH_POLL_MS; it hasn't when it settled elsewhere as long, or
+ * after LAND_WAIT_MS.
+ */
+export const LAND_SLACK_MS = 1500;
+export const LAND_CHECKS = 2;
+export const LAND_WAIT_MS = REACH_WAIT_MS + 10_000;
+/**
+ * While the jump waits, the playlist is read again every REACH_RELOAD_MS
+ * (hls.js would read it only every target duration, 4 s). The server
+ * answers such a seek once the target is written, so the first read
+ * usually has it; this covers a server that answered before.
+ */
+export const REACH_RELOAD_MS = 1500;
+
+/**
  * The segment to offer to skip at item position ms: an intro, recap or
  * preview the position is in, up to a second before its end (a skip
  * then would hardly move). The credits are the next episode's cue, not
@@ -369,6 +483,28 @@ export const SEEK_GRACE_MS = 5000;
 export function skippable(t: Ticket | null, ms: number): Segment | null {
   if (!t || t.live) return null;
   return t.segments?.find((s) => s.type !== 'credits' && ms >= s.start_ms && ms < s.end_ms - 1000) ?? null;
+}
+
+/** How far one position may move from the last for playback to count as playing into a segment, not seeking into it. */
+export const AUTO_SKIP_STEP_MS = 3000;
+
+/**
+ * The segment to skip by itself: one of a kind the ticket
+ * auto-skips (ticket.auto_skip) that playback has just entered by playing
+ * (from prevMs, before its start, to nowMs, inside it, no further than
+ * AUTO_SKIP_STEP_MS), or that a play starts at the start of (prevMs null).
+ * A seek into it is not entering it, and each segment is skipped once a
+ * ticket (done holds the start_ms of those skipped), so Undo stays undone.
+ */
+export function autoSkipEntered(t: Ticket | null, prevMs: number | null, nowMs: number, done: ReadonlySet<number>): Segment | null {
+  if (!t || t.live || !t.auto_skip?.length) return null;
+  for (const s of t.segments ?? []) {
+    if (!t.auto_skip.includes(s.type) || done.has(s.start_ms)) continue;
+    if (nowMs < s.start_ms || nowMs >= s.end_ms - 1000) continue;
+    const entered = prevMs === null ? nowMs - s.start_ms <= 1500 : prevMs < s.start_ms && nowMs - prevMs <= AUTO_SKIP_STEP_MS;
+    if (entered) return s;
+  }
+  return null;
 }
 
 /**
@@ -545,6 +681,22 @@ export class PlaybackController {
   /** A seek waiting to settle, in item ms. */
   private seekTarget: number | null = null;
   private seekGen = 0;
+  /**
+   * Seeks sent to the server whose answers haven't come back yet, and
+   * whether one that did, or one that never will, may have restarted the
+   * run. A restart deletes the run hls.js has loaded, so
+   * the next seek answered reloads the playlist even when it says
+   * restarted: false, which is only about the run before it. The server
+   * answers one seek of a ticket at a time, in order.
+   */
+  private seeksOut = 0;
+  private runChanged = false;
+  /** A seek answered without a restart, waiting for the playlist to reach its target (REACH_WAIT_MS). */
+  private reachTimer: ReturnType<typeof setInterval> | null = null;
+  /** The latest seekTo's landing check, answered false when another seek or the end of the media takes its place. */
+  private landing: { timer: ReturnType<typeof setInterval>; done: (ok: boolean) => void } | null = null;
+  /** The video was playing when an HLS seek paused it (holdForSeek): it plays again once the seek is answered. */
+  private holding = false;
   private stopped = false;
   /** Watched to the end: the viewer moved on to the next episode from the credits. */
   private finished = false;
@@ -613,6 +765,12 @@ export class PlaybackController {
   /** The closed captions the new player says show ('' for none). */
   private engineCaptions = '';
   private fileTimer: ReturnType<typeof setInterval> | null = null;
+  /** A started-over ticket's aired_ms, and when it arrived (Date.now()). */
+  private aired: { ms: number; at: number } | null = null;
+  private edgeTimer: ReturnType<typeof setInterval> | null = null;
+  private wentLive = false;
+  /** Where a started-over run that ran out short last went on from, to stop going on when it gets nowhere. */
+  private continuedFrom: number | null = null;
   /** A seek in the file the new player hasn't reached yet, which positionMs answers meanwhile. */
   private fileSeek: { ms: number; until: number } | null = null;
   /** The new player's subtitle: its cues so far, and the read in flight from subFrom, reached up to subReached (ms). */
@@ -634,6 +792,13 @@ export class PlaybackController {
   private readonly endedTickets = new Set<string>();
   /** Whether a ticket has been asked for yet: the first counts toward the item's retries. */
   private asked = false;
+  /** When reconnecting began (see Reconnecting above), or null. */
+  private reconnectSince: number | null = null;
+  /** How many tickets reconnecting has asked for. */
+  private reconnectTries = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The ticket a lost check is asking about, so a second sign doesn't ask again. */
+  private checking: Ticket | null = null;
   /** The tickets whose usual-player failure was reported: one report each. */
   private readonly reportedTickets = new Set<string>();
   /** The last media segment the usual player loaded, as a path without its query. */
@@ -679,6 +844,8 @@ export class PlaybackController {
       subtitleText: '',
       subtitlePicture: null,
       retryable: true,
+      reconnecting: false,
+      held: false,
     };
   }
 
@@ -717,17 +884,22 @@ export class PlaybackController {
    * the play stops with GAVE_UP when they are spent (see Retries above).
    */
   async start(startMs = this.opts.startMs, retry = false): Promise<void> {
+    // One start at a time: a start asked for meanwhile (a track, a version) takes the reconnect's place.
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     // Stalls are counted afresh for each ticket (another version, say).
     this.stalls = [];
     this.playingSince = null;
     this.lastSegment = '';
     this.set({ phase: 'starting', error: '', stalling: false, retryable: true });
+    // The device's profile is measured while the new player loads (the first play's two waits overlap).
+    const measuring = this.opts.profile ? null : (this.opts.measure ?? measureProfile)().catch(() => browserProfile());
     // The new player is loaded first: where it can't run, no raw is asked.
     const engine = this.newPlayerOn() ? await this.loadNewPlayer() : null;
     if (this.newPlayerOn() && !engine) this.newFailed = true;
     // hls.js loads while the server opens the ticket.
     if (!this.newPlayerOn() && this.needsHlsJs()) void this.hlsJs().catch(() => {});
-    const profile = this.opts.profile ?? (await (this.opts.measure ?? measureProfile)().catch(() => browserProfile()));
+    const profile = this.opts.profile ?? (await measuring!);
     if (this.stopped) return;
     const raw = !this.convert && this.newPlayerOn();
     const lowData = typeof this.opts.lowData === 'function' ? this.opts.lowData() : !!this.opts.lowData;
@@ -786,6 +958,7 @@ export class PlaybackController {
           ...(this.audioLanguage ? { audio_language: this.audioLanguage } : {}),
           ...(this.subtitleLanguage ? { subtitle_language: this.subtitleLanguage } : {}),
           ...(maxHeight ? { max_height: maxHeight } : {}),
+          ...(this.opts.catchup || this.opts.trailer ? {} : besideChannel(this.opts.item)),
           ...(this.convert ? { convert: true } : raw
               ? { raw: true, ...(limit ? { raw_limit: limit } : {}), ...(rawAudio.length > 0 ? { raw_audio: rawAudio } : {}) }
               : {}),
@@ -794,8 +967,34 @@ export class PlaybackController {
       );
     } catch (e) {
       if (this.stopped) return;
+      if (lostKind(e) === 'away') {
+        // The server is restarting or can't take it yet: wait and ask again.
+        this.reconnect(null, startMs, false);
+        return;
+      }
+      if (this.reconnectSince !== null && reconnectRetries(e)) {
+        // Reconnecting, the play request failed on the server (a source
+        // not back yet, a streamed copy that no longer opens): keep asking
+        // on the same schedule until the limit, which ends with Try again.
+        // A streamed copy the server chose is let go of, for it to choose
+        // again; the viewer's own pick stays.
+        if (this.version !== undefined && !this.versionPicked && (this.preferred || this.onStreamed)) {
+          if (this.debug) this.log('reconnecting: letting go of the streamed copy that failed', this.version);
+          this.failedStreamed.add(this.version);
+          this.version = undefined;
+          this.audio = undefined;
+          if (this.subtitle !== null) {
+            this.subtitle = null;
+            this.set({ subtitle: null });
+          }
+        }
+        this.reconnect(null, startMs, false);
+        return;
+      }
       if (e instanceof ApiError && e.status === 409 && e.code === 'recording_in_progress' && this.opts.onRecordingInProgress) {
         this.opts.onRecordingInProgress();
+      } else if (notAired(e) && this.opts.onLiveEdge) {
+        void this.goLive();
       } else this.fail(startError(e), !(e instanceof ApiError && e.code === 'busy'));
       return;
     }
@@ -808,6 +1007,12 @@ export class PlaybackController {
       return;
     }
     this.lastMs = t.live ? 0 : at;
+    this.aired = t.start_over ? { ms: t.aired_ms ?? 0, at: Date.now() } : null;
+    if (t.start_over && !this.edgeTimer) this.edgeTimer = setInterval(() => this.checkEdge(), START_OVER_CHECK_MS);
+    else if (!t.start_over && this.edgeTimer) {
+      clearInterval(this.edgeTimer);
+      this.edgeTimer = null;
+    }
     const streamed = t.versions?.filter((x) => x.streamed) ?? [];
     if (streamed.length > 0) this.streamedVersions = streamed;
     if (t.streamed_preferred && !this.versionPicked) {
@@ -980,11 +1185,19 @@ export class PlaybackController {
     const v = this.video;
     this.listen('ended', () => void this.onEnded());
     this.listen('pause', () => {
-      this.pausedAt = Date.now();
+      // A seek's hold isn't the viewer's pause: a play lost meanwhile
+      // reconnects rather than parks.
+      if (!this.holding) this.pausedAt = Date.now();
       this.engine?.pause();
       if (!v.ended && this.s.phase === 'ready') void this.report();
     });
     this.listen('play', () => {
+      if (this.holding) {
+        // Played by someone else (hls.js, the browser) during a seek's
+        // hold: it holds until the jump (releaseHold).
+        v.pause();
+        return;
+      }
       this.pausedAt = null;
       this.engine?.play().catch(() => {});
     });
@@ -996,7 +1209,9 @@ export class PlaybackController {
     this.listen('playing', () => {
       this.playingSince ??= Date.now();
       this.clearStall();
+      this.reconnected();
     });
+    this.listen('loadeddata', () => this.reconnected());
     this.listen('pause', () => this.clearStall());
     this.listen('seeking', () => this.seeked());
     this.listen('loadedmetadata', () => this.applyPending());
@@ -1019,11 +1234,17 @@ export class PlaybackController {
     }
     this.listen('error', () => {
       if (this.s.mode === 'hls.js' || this.s.mode === 'webgpu' || this.stopped) return;
-      if (this.s.ticket === t) this.reportUsualFailure(t, 'the video element failed');
-      // The browser's own player refused it before showing a frame (Safari
-      // does that to some HDR video sent as it is).
-      if (this.refused(t)) return;
-      this.fail('The video could not be played.');
+      const failNow = () => {
+        if (this.s.ticket === t) this.reportUsualFailure(t, 'the video element failed');
+        // The browser's own player refused it before showing a frame (Safari
+        // does that to some HDR video sent as it is).
+        if (this.refused(t)) return;
+        this.fail('The video could not be played.');
+      };
+      // Not a decode error, once it played: the server may have lost it.
+      const code = v.error?.code;
+      if (code !== 3 && (this.playingSince !== null || this.reconnectSince !== null)) void this.lost(t, failNow);
+      else failNow();
     });
 
     const forNew = t.raw_url && t.probe_url && (t.live || t.method === 'direct' || this.catchupCopy(t)) && this.newPlayerOn();
@@ -1153,7 +1374,12 @@ export class PlaybackController {
       // No worker: the app's CSP allows workers only from 'self', and
       // hls.js would make its worker from a blob. Subtitles are the
       // controller's (showSubtitle), not hls.js's renditions.
-      const hls = new Hls({ autoStartLoad: false, enableWorker: false });
+      // No interstitials either: the server never sends them, and hls.js's
+      // controller for them plays the video itself when a playlist update
+      // comes (resumePrimary), which undid a seek's hold.
+      const hls = new Hls({ autoStartLoad: false, enableWorker: false, enableInterstitialPlayback: false });
+      // A new playlist: no earlier run of it to leave.
+      this.runChanged = false;
       hls.subtitleDisplay = false;
       this.hls = hls;
       this.pendingLocal = local;
@@ -1165,16 +1391,37 @@ export class PlaybackController {
       });
       hls.on(Hls.Events.ERROR, (_e, data) => {
         if (this.debug) this.log('hls error', data.details, data.fatal ? 'fatal' : '');
-        if (!data.fatal || this.stopped) return;
-        if (this.s.ticket === t) this.reportUsualFailure(t, 'hls.js failed', data);
-        // The browser took none of the media (a codec it said it plays).
-        if (data.type === 'mediaError' && this.refused(t)) return;
-        // The server's conversion limit, reached as the playlist starts.
-        if (data.response?.code === 503) {
-          this.fail('The server is busy playing other videos. Try again in a minute.', false);
+        if (this.stopped) return;
+        const code = data.response?.code;
+        const network = data.type === 'networkError';
+        if (!data.fatal) {
+          // A load hls.js tries again isn't the same place failing over and
+          // over (MAX_FRAGMENT_LOADS): the server may be restarting.
+          if (network && data.frag && data.frag.sn !== 'initSegment') {
+            const key = data.frag.type + ':' + data.frag.sn;
+            this.fragLoads.set(key, Math.max(0, (this.fragLoads.get(key) ?? 1) - 1));
+          }
           return;
         }
-        this.fail('The video could not be played (' + data.details + ').');
+        const failNow = () => {
+          if (this.s.ticket === t) this.reportUsualFailure(t, 'hls.js failed', data);
+          // The browser took none of the media (a codec it said it plays).
+          if (data.type === 'mediaError' && this.refused(t)) return;
+          // The server's conversion limit, reached as the playlist starts.
+          if (code === 503) {
+            this.fail('The server is busy playing other videos. Try again in a minute.', false);
+            return;
+          }
+          this.fail('The video could not be played (' + data.details + ').');
+        };
+        // A ticket gone or ended, or a load failing once it played: ask the
+        // server what became of it. Another 4xx (forbidden) is the error.
+        const askable = code === 410 || code === 409 || code === 404 || code === undefined || code === 0 || code >= 500;
+        if (network && (code === 410 || code === 409 || ((this.playingSince !== null || this.reconnectSince !== null) && askable))) {
+          void this.lost(t, failNow);
+          return;
+        }
+        failNow();
       });
       hls.on(Hls.Events.FRAG_LOADING, (_e, data) => {
         const f = data.frag;
@@ -1258,6 +1505,7 @@ export class PlaybackController {
         if (started) return;
         started = true;
         newPlayerStarted();
+        this.reconnected();
         this.clearEngineStartTimer();
         this.clearEngineStartPoll();
         // Started, it is watched: a clock that stops for STALL_GRACE_MS while
@@ -1331,7 +1579,12 @@ export class PlaybackController {
         }
         if (status === 'failed' && file) this.fileFallBack(t, this.positionMs(), detail ?? 'it failed', !started);
         else if (status === 'failed') this.fallBack(t, detail ?? 'it gave up', !started);
-        else if (status === 'ended' && file && this.catchupCopy(t) && this.positionMs() < t.duration_ms - COPY_END_MARGIN_MS) {
+        else if (status === 'ended' && file && this.catchupCopy(t) && t.start_over &&
+            (this.atEdge(this.positionMs(), COPY_END_MARGIN_MS) || this.runStuck(this.positionMs()))) {
+          // A started-over program read up to what has aired (or the
+          // archive gives no more): the channel.
+          void this.goLive();
+        } else if (status === 'ended' && file && this.catchupCopy(t) && this.positionMs() < t.duration_ms - COPY_END_MARGIN_MS) {
           // The copy's playlist ran out before the program's end (the
           // archive is still being read, or stopped): go on from here.
           this.renewCopy(t, this.positionMs());
@@ -1424,6 +1677,8 @@ export class PlaybackController {
         this.fileTimer = setInterval(() => this.fileTick(), FILE_TICK_MS);
       } else {
         this.engineLive = true;
+        // A build with a live window can rewind: the page follows its clock as it follows a file's.
+        if (typeof player.liveWindow === 'function') this.fileTimer = setInterval(() => this.fileTick(), FILE_TICK_MS);
       }
       // It plays by itself; the video without a source follows, so its
       // paused state (the play button) is right.
@@ -1524,6 +1779,17 @@ export class PlaybackController {
    * in the usual player. atStart is for a failure before it played.
    */
   private fileFallBack(t: Ticket, atMs: number, reason: string | null, atStart = false) {
+    // Once it played, the server may have lost the ticket: that is no
+    // failure of the new player's (see Reconnecting above).
+    if (reason !== null && (!atStart || this.reconnectSince !== null)) {
+      void this.lost(t, () => this.fileFallBackNow(t, atMs, reason, atStart));
+      return;
+    }
+    this.fileFallBackNow(t, atMs, reason, atStart);
+  }
+
+  private fileFallBackNow(t: Ticket, atMs: number, reason: string | null, atStart: boolean) {
+    if (this.stopped || this.s.ticket !== t) return;
     if (reason !== null && this.health?.end === 'stopped') this.health.end = 'fallback';
     this.stopEngine();
     if (reason === null) {
@@ -1581,7 +1847,7 @@ export class PlaybackController {
 
   /** Tells the page where the new player is, and shows the cue of the moment. */
   private fileTick() {
-    if (!this.engineFile) return;
+    if (!this.engineFile && !this.engineLive) return;
     this.video.dispatchEvent(new Event('timeupdate'));
     this.engineTick();
   }
@@ -1642,15 +1908,20 @@ export class PlaybackController {
           next = read.next;
           for (const c of read.cues) {
             this.subReached = Math.max(this.subReached, c.start * 1000);
-            const key = `${c.start}|${c.end}|${c.text}`;
-            if (this.cueKeys.has(key)) continue;
-            this.cueKeys.add(key);
             if (!pictures) {
+              const key = cueKey(c);
+              if (this.cueKeys.has(key)) continue;
+              this.cueKeys.add(key);
               this.cues.push(c);
               continue;
             }
             const picture = pictureCue(c.text);
-            if (picture) this.cues.push({ ...c, picture });
+            if (!picture) continue;
+            const key = cueKey(c, picture);
+            if (this.cueKeys.has(key)) continue;
+            this.cueKeys.add(key);
+            // The picture's src is the PNG; the cue's text (the same base64 in JSON) isn't kept as well.
+            this.cues.push({ start: c.start, end: c.end, text: '', picture });
           }
         },
         ac.signal,
@@ -1672,6 +1943,15 @@ export class PlaybackController {
 
   /** The new player gave up on t (atStart: before it played): the usual player plays it from here. */
   private fallBack(t: Ticket, reason: string, atStart = false) {
+    if (!atStart || this.reconnectSince !== null) {
+      void this.lost(t, () => this.fallBackNow(t, reason, atStart));
+      return;
+    }
+    this.fallBackNow(t, reason, atStart);
+  }
+
+  private fallBackNow(t: Ticket, reason: string, atStart: boolean) {
+    if (this.stopped || this.s.ticket !== t) return;
     if (this.health?.end === 'stopped') this.health.end = 'fallback';
     this.stopEngine();
     this.newPlayerFailed(reason, NEW_PLAYER_FALLBACK, atStart);
@@ -1816,8 +2096,8 @@ export class PlaybackController {
   /**
    * Turns the new player on or off for this play. A channel playing
    * switches: on takes a new ticket (with the raw ingest), off plays the
-   * same ticket in the usual player. A film or episode switches with a
-   * new ticket at the current position.
+   * same ticket in the usual player. A film, an episode or a past program
+   * (catch-up) switches with a new ticket at the current position.
    */
   setNewPlayer(on: boolean) {
     this.newWanted = on;
@@ -1825,7 +2105,7 @@ export class PlaybackController {
     // The viewer turned it on: it is tried on this item again.
     if (on) newPlayerFailedItems.delete(this.failKey());
     const t = this.s.ticket;
-    if (!t || !this.opts.newPlayer || this.opts.catchup || this.s.phase !== 'ready') return;
+    if (!t || !this.opts.newPlayer || this.s.phase !== 'ready') return;
     if (on === (this.s.mode === 'webgpu')) return;
     if (on || !t.live) {
       void this.retry();
@@ -1886,6 +2166,8 @@ export class PlaybackController {
   }
 
   private play() {
+    // Held for a seek: releaseHold plays once the jump lands.
+    if (this.holding) return;
     const p = this.video.play();
     // Autoplay may be refused (no gesture yet); the person presses play.
     if (p && typeof p.catch === 'function') p.catch(() => {});
@@ -1911,25 +2193,144 @@ export class PlaybackController {
     try {
       await reportProgress(t.id, at, this.video.paused, this.client);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 404 && !this.stopped && this.s.ticket === t) {
-        this.endedOnServer();
-      }
+      if (this.stopped || this.s.ticket !== t) return;
+      const kind = lostKind(e);
+      // A server not answering matters once the picture waits on it; the
+      // new player says so itself (lost).
+      const stuck = this.s.mode !== 'webgpu' && !this.video.paused && this.video.readyState < 3;
+      if (kind === 'gone' || kind === 'ended' || (kind === 'away' && stuck)) this.onLost(t, at, kind, e);
     }
   }
 
-  private endedOnServer() {
-    // Ended there already: nothing to end again.
-    if (this.s.ticket) this.endedTickets.add(this.s.ticket.id);
-    this.teardownMedia();
-    this.set({ ticket: null, mode: null });
-    this.fail('Playback stopped on the server.', false);
+  /**
+   * A sign that the server lost ticket t once it played (a media load
+   * failed): a progress report says what became of it. Still served, the
+   * failure is what it was (otherwise); gone, ended or the server away, the
+   * play is reconnected or ends (onLost).
+   */
+  private async lost(t: Ticket, otherwise: () => void) {
+    if (this.checking === t) return;
+    this.checking = t;
+    const at = t.live ? 0 : this.positionMs();
+    let kind: ReturnType<typeof lostKind> | 'served' = 'served';
+    let err: unknown;
+    try {
+      await reportProgress(t.id, at, this.video.paused, this.client);
+    } catch (e) {
+      kind = lostKind(e);
+      err = e;
+    }
+    if (this.checking === t) this.checking = null;
+    if (this.stopped || this.s.ticket !== t) return;
+    if (kind === 'served' || kind === 'other') otherwise();
+    else this.onLost(t, at, kind, err);
+  }
+
+  /** Ticket t is gone, ended on purpose, or its server away: see Reconnecting above. */
+  private onLost(t: Ticket, atMs: number, kind: 'gone' | 'ended' | 'away', e: unknown) {
+    if (this.debug) this.log('ticket lost:', kind, t.id);
+    if (kind === 'ended') {
+      // Ended there already: nothing to end again, nor to start.
+      this.endedTickets.add(t.id);
+      this.reconnectSince = null;
+      this.fail(e instanceof ApiError ? endedMessage(e) : 'This play was stopped on the server.', false);
+      return;
+    }
+    this.reconnect(t, atMs, kind === 'gone');
+  }
+
+  /**
+   * Starts the play again where it was (see Reconnecting above): ticket t
+   * (null when the play request failed) is let go of (gone: the server has
+   * it no more), the last frame kept on screen, and a new ticket asked for
+   * after the next wait.
+   */
+  private reconnect(t: Ticket | null, atMs: number, gone: boolean) {
+    if (this.stopped || (t && this.s.ticket !== t)) return;
+    const live = t ? t.live : this.live;
+    const at = live ? 0 : atMs;
+    this.lastMs = at;
+    if (t) {
+      if (gone) this.endedTickets.add(t.id);
+      else void this.endTicket(t, at);
+    }
+    if (t && this.pausedAt !== null && this.reconnectSince === null) {
+      // Paused: nothing to watch until play, which starts it again.
+      this.teardownMedia();
+      this.pausedAt = null;
+      this.set({ phase: 'parked', ticket: null, mode: null });
+      return;
+    }
+    if (this.reconnectSince === null) {
+      this.reconnectSince = Date.now();
+      this.reconnectTries = 0;
+      this.keepFrame();
+    }
+    if (t) this.teardownMedia();
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    if (Date.now() - this.reconnectSince >= RECONNECT_LIMIT_MS) {
+      this.reconnectSince = null;
+      this.set({ ticket: null, mode: null });
+      this.fail(RECONNECT_GAVE_UP, false);
+      return;
+    }
+    this.set({ phase: 'starting', ticket: null, mode: null, error: '', reconnecting: true });
+    // Up to a fifth longer, at random: viewers cut off together don't all come back in the same second.
+    const step = RECONNECT_DELAYS_MS[Math.min(this.reconnectTries, RECONNECT_DELAYS_MS.length - 1)]!;
+    const wait = Math.round(step * (1 + Math.random() * 0.2));
+    this.reconnectTries++;
+    if (this.debug) this.log('reconnecting in', wait, 'ms, try', this.reconnectTries);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.stopped && !this.s.ticket) void this.start(this.lastMs);
+    }, wait);
+  }
+
+  /** A ticket plays again after reconnecting: the frame kept goes. */
+  private reconnected() {
+    if (this.reconnectSince === null && !this.s.reconnecting) return;
+    if (this.debug && this.reconnectSince !== null) this.log('reconnected after', Date.now() - this.reconnectSince, 'ms');
+    this.reconnectSince = null;
+    this.reconnectTries = 0;
+    this.set({ reconnecting: false });
+    // Let go of the frame's pixels (a 4K frame is 33 MB).
+    const c = this.opts.frame?.();
+    if (c) c.width = 0;
+  }
+
+  /**
+   * Draws the video's picture into opts.frame's canvas, to stay on screen
+   * while reconnecting; a blank (black) one if it can't. The new player's
+   * WebGPU canvas can only be read while its frame is current
+   * (lib/pictureCheck.ts), so it is left blank there.
+   */
+  private keepFrame() {
+    const c = this.opts.frame?.();
+    if (!c) return;
+    try {
+      const v = this.video;
+      const w = this.s.mode === 'webgpu' ? 0 : v.videoWidth;
+      const h = this.s.mode === 'webgpu' ? 0 : v.videoHeight;
+      const ctx = w > 0 && h > 0 ? c.getContext('2d') : null;
+      if (!ctx) {
+        c.width = 0;
+        return;
+      }
+      c.width = w;
+      c.height = h;
+      ctx.drawImage(v, 0, 0, w, h);
+    } catch {
+      c.width = 0;
+    }
   }
 
   /** Ends a long-paused HLS session, keeping the position to resume from. */
   private park(t: Ticket, at: number) {
     this.teardownMedia();
     this.pausedAt = null;
-    this.set({ phase: 'parked', ticket: null, mode: null });
+    this.reconnectSince = null;
+    this.set({ phase: 'parked', ticket: null, mode: null, reconnecting: false });
     void this.endTicket(t, at);
   }
 
@@ -1938,21 +2339,39 @@ export class PlaybackController {
       void this.start(this.lastMs);
       return;
     }
+    if (this.holding) {
+      // Paused during a seek's hold: it stays paused after the jump.
+      this.holding = false;
+      this.pausedAt = Date.now();
+      this.set({ held: false });
+      return;
+    }
     if (this.s.phase !== 'ready') return;
     if (this.video.paused || this.video.ended) this.play();
     else this.video.pause();
   }
 
   /**
-   * Live in the browser's player (hls.js or the browser's own HLS): the
-   * stretch the stream keeps behind its edge (the server's live window,
-   * 3 minutes by default) and where the picture is in it, in seconds of the
-   * video's own time. Moving in it is the browser's alone; the server isn't
-   * asked. Null otherwise: the new player plays live at its edge.
+   * Live: the stretch the stream keeps behind its edge and where the
+   * picture is in it. In the browser's player (hls.js or the browser's own
+   * HLS) that is the server's live window, 3 minutes by default, in seconds
+   * of the video's own time; in the Reeltinee engine it is the raw ingest's
+   * playlist, about 2 minutes, in seconds of the engine's clock, its end
+   * where the engine joins live. Moving in it is the player's alone; the
+   * server isn't asked. Null otherwise (an engine build without a live
+   * window plays live at its edge).
    */
   liveWindow(): { start: number; end: number; at: number } | null {
     const t = this.s.ticket;
-    if (!t?.live || (this.s.mode !== 'hls.js' && this.s.mode !== 'native') || this.s.phase !== 'ready') return null;
+    if (!t?.live || this.s.phase !== 'ready') return null;
+    if (this.s.mode === 'webgpu') {
+      const e = this.engine;
+      if (!this.engineLive || !e || typeof e.liveWindow !== 'function' || typeof e.currentTime !== 'function') return null;
+      const w = e.liveWindow();
+      if (!w || !(w.end > w.start)) return null;
+      return { start: w.start, end: w.end, at: e.currentTime() };
+    }
+    if (this.s.mode !== 'hls.js' && this.s.mode !== 'native') return null;
     const r = this.video.seekable;
     if (!r || r.length === 0) return null;
     const start = r.start(0);
@@ -1965,6 +2384,12 @@ export class PlaybackController {
   seekLive(at: number) {
     const w = this.liveWindow();
     if (!w) return;
+    if (this.s.mode === 'webgpu') {
+      // The engine's window already ends where it joins live, a few seconds short of the newest segment.
+      this.engine?.seek?.(Math.max(w.start, Math.min(at, w.end)));
+      this.video.dispatchEvent(new Event('timeupdate'));
+      return;
+    }
     this.video.currentTime = Math.max(w.start, Math.min(at, w.end - LIVE_EDGE_GAP_S));
   }
 
@@ -1975,25 +2400,36 @@ export class PlaybackController {
 
   /**
    * Moves to an item position. A direct play seeks in the file; an HLS
-   * session asks the server once a run of seeks settles.
+   * session asks the server once a run of seeks settles. The answer is
+   * whether the picture really got there (LAND_SLACK_MS): false when it
+   * didn't, when it couldn't move, or when another seek came first. A
+   * notice about a jump (an auto-skip's) waits for it.
    */
-  seekTo(ms: number) {
+  seekTo(ms: number): Promise<boolean> {
     const t = this.s.ticket;
     // Live doesn't seek: the server answers 409 not_seekable.
-    if (!t || t.live || (this.s.phase !== 'ready' && this.s.phase !== 'seeking')) return;
+    if (!t || t.live || (this.s.phase !== 'ready' && this.s.phase !== 'seeking')) return Promise.resolve(false);
     const dur = t.duration_ms;
-    const target = Math.max(0, dur > 0 ? Math.min(ms, dur - 1000) : ms);
+    const edge = this.startOverEdgeMs();
+    if (edge !== null && ms > edge && this.opts.onLiveEdge) {
+      // Past what has aired is the channel itself.
+      void this.goLive();
+      return Promise.resolve(false);
+    }
+    const target = Math.max(0, Math.min(dur > 0 ? Math.min(ms, dur - 1000) : ms, edge !== null ? edge - START_OVER_EDGE_MS : Infinity));
     this.seeked();
+    this.stopReachWait();
+    const landed = this.watchLanding(t, target);
     if (this.s.mode === 'direct') {
       this.video.currentTime = target / 1000;
-      return;
+      return landed;
     }
     if (this.engineFile && this.engine?.seek) {
       const local = (target - this.offsetMs) / 1000;
       if (this.catchupCopy(t) && !this.copyHas(local)) {
         // Outside what the copy has written: a new copy from there.
         this.renewCopy(t, target);
-        return;
+        return landed;
       }
       this.engine.seek(local);
       this.fileSeek = { ms: target, until: Date.now() + 3000 };
@@ -2004,12 +2440,147 @@ export class PlaybackController {
         this.readFileSubtitle(s, target);
       }
       this.fileTick();
-      return;
+      return landed;
     }
     this.seekTarget = target;
+    // A reply to an earlier seek still on its way must not answer for this one.
+    this.seekGen++;
     this.set({ phase: 'seeking' });
     if (this.seekTimer) clearTimeout(this.seekTimer);
+    // After 'seeking': the hold's pause isn't reported as the viewer's.
+    this.holdForSeek();
     this.seekTimer = setTimeout(() => void this.serverSeek(t), this.opts.seekSettleMs ?? 400);
+    return landed;
+  }
+
+  /**
+   * How far the HLS playlist hls.js or the browser has reaches, in local
+   * seconds (the end of its last segment), or null when it can't tell.
+   */
+  private playlistReach(): number | null {
+    const hls = this.hls;
+    if (hls) {
+      const lv = hls.levels?.[hls.currentLevel >= 0 ? hls.currentLevel : 0];
+      const edge = lv?.details?.edge;
+      if (typeof edge === 'number' && Number.isFinite(edge) && edge > 0) return edge;
+    }
+    const r = this.video.seekable;
+    if (!r || r.length === 0) return null;
+    const end = r.end(r.length - 1);
+    return Number.isFinite(end) && end > 0 ? end : null;
+  }
+
+  /** Whether the playlist has local (seconds), with REACH_ROOM_S past it, or can't tell. */
+  private playlistHas(local: number): boolean {
+    const reach = this.playlistReach();
+    return reach === null || local + REACH_ROOM_S <= reach;
+  }
+
+  /**
+   * The server's run hasn't written local yet but will soon (Session.Seek
+   * didn't restart): hls.js loads on from where the picture is, which
+   * reloads the growing playlist, and the jump waits until the playlist
+   * has the target, or REACH_WAIT_MS. The play stays 'seeking' meanwhile.
+   */
+  private awaitReach(t: Ticket, target: number, local: number, gen: number) {
+    this.seekTarget = target;
+    this.set({ phase: 'seeking' });
+    this.holdForSeek();
+    this.hls?.startLoad(this.video.currentTime);
+    const until = Date.now() + REACH_WAIT_MS;
+    let read = Date.now();
+    this.reachTimer = setInterval(() => {
+      if (gen !== this.seekGen || this.stopped || this.s.ticket !== t) {
+        this.stopReachWait();
+        return;
+      }
+      const has = this.playlistHas(local);
+      if (!has && Date.now() < until) {
+        if (Date.now() - read >= REACH_RELOAD_MS) {
+          read = Date.now();
+          this.hls?.startLoad(this.video.currentTime);
+        }
+        return;
+      }
+      if (!has && this.debug) this.log('seek target not in the playlist after', REACH_WAIT_MS, 'ms; jumping anyway');
+      this.stopReachWait();
+      this.seekTarget = null;
+      this.seeked();
+      this.video.currentTime = local;
+      this.lastMs = target;
+      this.set({ phase: 'ready', error: '' });
+      this.releaseHold();
+    }, REACH_POLL_MS);
+  }
+
+  /**
+   * An HLS seek waits on the server, and may wait on the playlist
+   * (awaitReach): the picture pauses meanwhile rather than play on, with
+   * its sound, under the spinner (an auto-skip played the first seconds of
+   * the intro before its jump), and plays again when the jump lands
+   * (releaseHold). A video the viewer paused stays paused.
+   */
+  private holdForSeek() {
+    if (this.holding || this.s.mode === 'direct' || this.engineFile) return;
+    const v = this.video;
+    if (v.ended) return;
+    // Paused by the viewer: it stays paused. A video that hasn't started
+    // yet isn't (an auto-skip seeks as the ticket comes, before the
+    // playlist is read and its play): it holds too, and play() waits for
+    // the jump rather than start the intro with its sound.
+    if (v.paused && this.pausedAt !== null) return;
+    this.holding = true;
+    if (!v.paused) v.pause();
+    this.set({ held: true });
+  }
+
+  /** Ends holdForSeek's pause; play is false when the play moves on another way (a new ticket, an error). */
+  private releaseHold(play = true) {
+    if (!this.holding) return;
+    this.holding = false;
+    this.set({ held: false });
+    if (play && !this.stopped) this.play();
+  }
+
+  private stopReachWait() {
+    if (this.reachTimer) clearInterval(this.reachTimer);
+    this.reachTimer = null;
+  }
+
+  /** seekTo's answer for target (see LAND_SLACK_MS); the check before it answers false. */
+  private watchLanding(t: Ticket, target: number): Promise<boolean> {
+    this.endLanding(false);
+    return new Promise<boolean>((resolve) => {
+      const until = Date.now() + LAND_WAIT_MS;
+      let near = 0;
+      let away = 0;
+      const timer = setInterval(() => {
+        if (this.stopped || this.s.ticket !== t) return this.endLanding(false);
+        if (Date.now() > until) return this.endLanding(false);
+        // Still on its way: the server, a restarted run or the playlist.
+        if (this.s.phase !== 'ready' || this.seekTarget !== null || this.pendingLocal !== null || this.reachTimer) {
+          near = away = 0;
+          return;
+        }
+        if (this.video.seeking) return;
+        if (Math.abs(this.positionMs() - target) <= LAND_SLACK_MS) {
+          away = 0;
+          if (++near >= LAND_CHECKS) this.endLanding(true);
+        } else {
+          near = 0;
+          if (++away >= LAND_CHECKS) this.endLanding(false);
+        }
+      }, REACH_POLL_MS);
+      this.landing = { timer, done: resolve };
+    });
+  }
+
+  private endLanding(ok: boolean) {
+    const l = this.landing;
+    if (!l) return;
+    this.landing = null;
+    clearInterval(l.timer);
+    l.done(ok);
   }
 
   private async serverSeek(t: Ticket) {
@@ -2017,15 +2588,32 @@ export class PlaybackController {
     const target = this.seekTarget;
     if (target === null || this.stopped) return;
     const gen = ++this.seekGen;
+    // Nothing more from the run hls.js has: the server may delete it
+    // before it answers (a restart), and hls.js would then ask for its
+    // segments (a 404) or read the new run's playlist as the old one's
+    // (media sequence mismatch). The answer starts loading again.
+    this.hls?.stopLoad();
+    this.seeksOut++;
     let res;
     try {
       res = await seekPlayback(t.id, target, this.client);
     } catch (e) {
-      if (gen !== this.seekGen || this.stopped) return;
+      this.seeksOut--;
+      // Its restart may have happened before it failed.
+      this.runChanged = true;
+      // Let go of meanwhile (reconnected, parked, another ticket): nothing to answer.
+      if (gen !== this.seekGen || this.stopped || this.s.ticket !== t) return;
       this.seekTarget = null;
-      if (e instanceof ApiError && e.status === 404) {
+      // What comes next (a new ticket) starts playing by itself.
+      this.releaseHold(false);
+      if (notAired(e) && this.opts.onLiveEdge) {
+        void this.goLive();
+        return;
+      }
+      const kind = lostKind(e);
+      if (kind !== 'other') {
         this.lastMs = target;
-        this.endedOnServer();
+        this.onLost(t, target, kind, e);
         return;
       }
       // A restart that failed has taken the old run's playlist with it:
@@ -2035,13 +2623,20 @@ export class PlaybackController {
       void this.retry(true);
       return;
     }
+    this.seeksOut--;
+    if (res.restarted) this.runChanged = true;
     if (gen !== this.seekGen || this.stopped || this.s.ticket !== t) return;
     this.seekTarget = null;
     this.offsetMs = res.offset_ms;
     // The grace runs from when the new position starts loading.
     this.seeked();
     const local = Math.max(0, (target - res.offset_ms) / 1000);
-    if (res.restarted) {
+    // A seek still out may yet restart the run; this one's answer is then
+    // the run before it, and the reload that answer brings reads the run
+    // the server has by then.
+    const reload = this.runChanged || this.seeksOut > 0;
+    this.runChanged = this.seeksOut > 0;
+    if (reload) {
       // The new run's subtitle file starts again, at the new time 0.
       this.showSubtitle();
       this.pendingLocal = local;
@@ -2053,16 +2648,37 @@ export class PlaybackController {
         this.video.src = t.url;
         this.play();
       }
+    } else if (!this.playlistHas(local)) {
+      // Not written yet, but soon: wait for it, rather than a jump the
+      // browser clamps to the playlist's end (REACH_WAIT_MS).
+      this.awaitReach(t, target, local, gen);
+      return;
     } else {
+      this.hls?.startLoad(local);
+      // A run that had ended (Start over going on from it) plays again.
+      const ended = this.video.ended;
       this.video.currentTime = local;
+      if (ended) this.play();
     }
     this.lastMs = target;
     this.set({ phase: 'ready', error: '' });
+    this.releaseHold();
   }
 
   private async onEnded() {
     if (this.stopped) return;
     const t = this.s.ticket;
+    if (t?.start_over && this.opts.onLiveEdge) {
+      const at = this.positionMs();
+      if (this.atEdge(at, COPY_END_MARGIN_MS) || this.s.mode === 'direct' || this.engineFile || this.runStuck(at)) {
+        void this.goLive();
+        return;
+      }
+      // The run read the archive up to when it was asked: past its end
+      // the server asks the archive again, written up to now.
+      this.seekTo(at + 1500);
+      return;
+    }
     // A live stream that ends has no position to record.
     this.lastMs = t?.live ? 0 : t ? t.duration_ms : this.positionMs();
     this.set({ phase: 'ended' });
@@ -2093,7 +2709,10 @@ export class PlaybackController {
       }
     }
     if (t) this.lastMs = t.live ? 0 : this.positionMs();
-    this.set({ phase: 'error', error: msg });
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.reconnectSince = null;
+    this.set({ phase: 'error', error: msg, reconnecting: false });
     // An error ends the session's media too, including Safari's native HLS,
     // and the ticket, so a conversion doesn't run on for nobody. Try again
     // takes a new one; the ticket stays in the state for the page.
@@ -2288,6 +2907,8 @@ export class PlaybackController {
           this.addTextCue(track, c);
         }
       }
+      // A downloaded file is whole once read; a converted one grows while the session converts.
+      if (s.external && text !== null) return;
       this.subTimer = setTimeout(() => void load(), this.opts.subtitleRefreshMs ?? 10_000);
     };
     void load();
@@ -2384,6 +3005,9 @@ export class PlaybackController {
     if (this.timer) clearInterval(this.timer);
     if (this.seekTimer) clearTimeout(this.seekTimer);
     this.timer = this.seekTimer = null;
+    this.stopReachWait();
+    this.endLanding(false);
+    this.releaseHold(false);
     this.seekTarget = null;
     this.pendingLocal = null;
     for (const c of this.cleanups.splice(0)) c();
@@ -2412,23 +3036,79 @@ export class PlaybackController {
   }
 
   /**
+   * For a started-over program, the end of what has aired in item ms: the
+   * ticket's aired_ms counted on with this page's clock. Null otherwise.
+   */
+  startOverEdgeMs(): number | null {
+    const t = this.s.ticket;
+    if (!t?.start_over || !this.aired) return null;
+    // A clock stepped back doesn't take back what has aired.
+    return Math.min(t.duration_ms, this.aired.ms + Math.max(0, Date.now() - this.aired.at));
+  }
+
+  /**
+   * Whether a started-over run that ran out at ms got nowhere since the last
+   * one went on (less than COPY_END_MARGIN_MS further): the archive is
+   * behind what the clock says has aired, so going on would only loop.
+   */
+  private runStuck(ms: number): boolean {
+    const stuck = this.continuedFrom !== null && ms - this.continuedFrom < COPY_END_MARGIN_MS;
+    this.continuedFrom = ms;
+    return stuck;
+  }
+
+  /** Whether item position ms is within marginMs of what a started-over program has aired. */
+  private atEdge(ms: number, marginMs = START_OVER_EDGE_MS): boolean {
+    const edge = this.startOverEdgeMs();
+    return edge !== null && ms >= edge - marginMs;
+  }
+
+  /** Switches a started-over program to the channel once it plays up to what has aired. */
+  private checkEdge() {
+    if (this.stopped || this.wentLive) return;
+    // Paused, the edge only moves away; seeking, the position isn't settled.
+    if (this.s.phase !== 'ready' || this.pausedAt !== null) return;
+    // A program that has finished airing plays to its end (onEnded goes live).
+    const edge = this.startOverEdgeMs();
+    if (edge !== null && edge >= (this.s.ticket?.duration_ms ?? 0)) return;
+    if (this.atEdge(this.positionMs())) void this.goLive();
+  }
+
+  /** Ends a started-over program and tells the page to play the channel live (onLiveEdge). */
+  async goLive(): Promise<void> {
+    if (this.wentLive || this.stopped || !this.opts.onLiveEdge) return;
+    this.wentLive = true;
+    await this.stop();
+    this.opts.onLiveEdge();
+  }
+
+  /**
    * Ends the ticket, recording where it got to, and lets go of the video.
    * Safe to call more than once; keepalive lets the request outlive the
    * page.
    */
   async stop(keepalive = true): Promise<void> {
     if (this.stopped) return;
+    if (this.edgeTimer) clearInterval(this.edgeTimer);
+    this.edgeTimer = null;
     const t = this.s.ticket;
     const at = t?.live ? undefined : this.s.phase === 'ended' || this.finished ? this.lastMs : this.positionMs();
     this.stopped = true;
     if (this.noticeTimer) clearTimeout(this.noticeTimer);
     this.noticeTimer = null;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     this.teardownMedia();
     if (this.s.phase !== 'ended') this.set({ phase: 'closed' });
     if (!t) return;
     // A failure ends by itself when nothing fetches from it.
     await this.endTicket(t, at, keepalive);
   }
+}
+
+/** Whether e is the server's 409 not_aired: past what a started-over program has aired. */
+function notAired(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 409 && e.code === 'not_aired';
 }
 
 /** What p gives, or fallback if it fails or takes longer than ms. */

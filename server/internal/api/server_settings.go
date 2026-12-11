@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -17,9 +18,9 @@ import (
 
 // The server page and the playback settings.
 //
-// Eight playback settings come from the environment (REELTINEE_MAX_TRANSCODES,
+// Nine playback settings come from the environment (REELTINEE_MAX_TRANSCODES,
 // _MAX_SESSIONS, _MAX_SESSIONS_PER_USER, _MAX_HEIGHT, _MAX_HEIGHT_APPLIES_TO,
-// _PREFER_STREAMED, _PASSTHROUGH, _SUBTITLE_LANGUAGES) and can be changed by an admin while the server runs. A value an admin
+// _PREFER_STREAMED, _AUTO_SKIP_INTROS, _PASSTHROUGH, _SUBTITLE_LANGUAGES) and can be changed by an admin while the server runs. A value an admin
 // saves is an override: it is kept in the settings table, under
 // playbackSettingsKey, as a JSON object of the overridden keys only, and
 // wins over the environment's value until it is reset (saved as null).
@@ -64,12 +65,13 @@ const (
 	maxSubtitleLanguages = 20
 )
 
-// PlaybackSettings are the eight playback settings, as the API shows them;
+// PlaybackSettings are the nine playback settings, as the API shows them;
 // 0, or no languages, for no limit. MaxHeightAppliesTo is what MaxHeight
 // limits: "conversions" (only what a conversion writes) or "all" (every
 // play). PreferStreamed plays a streamed copy rather than converting the
 // owned one, when the device plays the streamed copy without a video
-// conversion (prefer.go). Passthrough relays a channel's HLS with no
+// conversion (prefer.go). AutoSkipIntros is the default of whether players
+// skip intros by themselves (autoskip.go). Passthrough relays a channel's HLS with no
 // FFmpeg when the device plays it as it is (live.go passable).
 type PlaybackSettings struct {
 	MaxTranscodes      int      `json:"max_transcodes"`
@@ -78,6 +80,7 @@ type PlaybackSettings struct {
 	MaxHeight          int      `json:"max_height"`
 	MaxHeightAppliesTo string   `json:"max_height_applies_to"`
 	PreferStreamed     bool     `json:"prefer_streamed"`
+	AutoSkipIntros     bool     `json:"auto_skip_intros"`
 	Passthrough        bool     `json:"passthrough"`
 	SubtitleLanguages  []string `json:"subtitle_languages"`
 }
@@ -99,6 +102,7 @@ type playbackOverrides struct {
 	MaxHeight          *int      `json:"max_height,omitempty"`
 	MaxHeightAppliesTo *string   `json:"max_height_applies_to,omitempty"`
 	PreferStreamed     *bool     `json:"prefer_streamed,omitempty"`
+	AutoSkipIntros     *bool     `json:"auto_skip_intros,omitempty"`
 	Passthrough        *bool     `json:"passthrough,omitempty"`
 	SubtitleLanguages  *[]string `json:"subtitle_languages,omitempty"`
 }
@@ -123,6 +127,9 @@ func (o playbackOverrides) apply(d PlaybackLimits) PlaybackLimits {
 	if o.PreferStreamed != nil {
 		d.PreferStreamed = *o.PreferStreamed
 	}
+	if o.AutoSkipIntros != nil {
+		d.AutoSkipIntros = *o.AutoSkipIntros
+	}
 	if o.Passthrough != nil {
 		d.Passthrough = *o.Passthrough
 	}
@@ -145,6 +152,7 @@ func (o playbackOverrides) keys() []string {
 		{"max_height", o.MaxHeight != nil},
 		{"max_height_applies_to", o.MaxHeightAppliesTo != nil},
 		{"prefer_streamed", o.PreferStreamed != nil},
+		{"auto_skip_intros", o.AutoSkipIntros != nil},
 		{"passthrough", o.Passthrough != nil},
 		{"subtitle_languages", o.SubtitleLanguages != nil},
 	} {
@@ -205,6 +213,8 @@ func (o *playbackOverrides) set(key string, raw json.RawMessage) error {
 		return nil
 	case "prefer_streamed":
 		return flag(&o.PreferStreamed)
+	case "auto_skip_intros":
+		return flag(&o.AutoSkipIntros)
 	case "passthrough":
 		return flag(&o.Passthrough)
 	case "subtitle_languages":
@@ -259,7 +269,7 @@ func playbackSettings(l PlaybackLimits) PlaybackSettings {
 	}
 	return PlaybackSettings{MaxTranscodes: l.MaxTranscodes, MaxSessions: l.MaxSessions,
 		MaxSessionsPerUser: l.MaxPerUser, MaxHeight: l.MaxHeight, MaxHeightAppliesTo: appliesTo,
-		PreferStreamed: l.PreferStreamed, Passthrough: l.Passthrough, SubtitleLanguages: langs}
+		PreferStreamed: l.PreferStreamed, AutoSkipIntros: l.AutoSkipIntros, Passthrough: l.Passthrough, SubtitleLanguages: langs}
 }
 
 // limitDefaults are the environment's playback limits.
@@ -315,9 +325,40 @@ func (s *Service) LoadSettings(ctx context.Context) error {
 		s.pb.SetLimits(l)
 	}
 	s.log.Info("playback settings", "max_transcodes", l.MaxTranscodes, "max_sessions", l.MaxSessions,
-		"max_sessions_per_user", l.MaxPerUser, "max_height", l.MaxHeight, "max_height_applies_to", playbackSettings(l).MaxHeightAppliesTo, "prefer_streamed", l.PreferStreamed, "passthrough", l.Passthrough, "subtitle_languages", l.SubtitleLanguages,
+		"max_sessions_per_user", l.MaxPerUser, "max_height", l.MaxHeight, "max_height_applies_to", playbackSettings(l).MaxHeightAppliesTo, "prefer_streamed", l.PreferStreamed, "auto_skip_intros", l.AutoSkipIntros, "passthrough", l.Passthrough, "subtitle_languages", l.SubtitleLanguages,
 		"overridden", o.keys())
 	return nil
+}
+
+// reloadSettings puts the stored playback overrides in force again, for a
+// change another server sharing the database made (cluster.go), and logs
+// the limits when they changed here.
+func (s *Service) reloadSettings(ctx context.Context) error {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	o, err := s.playbackOverrides(ctx)
+	if err != nil {
+		return err
+	}
+	l := o.apply(s.limitDefaults())
+	if s.pb == nil || sameLimits(s.pb.Limits(), l) {
+		return nil
+	}
+	s.pb.SetLimits(l)
+	s.log.Info("playback settings changed on another server", "max_transcodes", l.MaxTranscodes, "max_sessions", l.MaxSessions,
+		"max_sessions_per_user", l.MaxPerUser, "max_height", l.MaxHeight, "prefer_streamed", l.PreferStreamed, "auto_skip_intros", l.AutoSkipIntros,
+		"passthrough", l.Passthrough, "subtitle_languages", l.SubtitleLanguages, "overridden", o.keys())
+	return nil
+}
+
+// sameLimits reports whether a and b are the same limits (no languages
+// and an empty list alike).
+func sameLimits(a, b PlaybackLimits) bool {
+	if !slices.Equal(a.SubtitleLanguages, b.SubtitleLanguages) {
+		return false
+	}
+	a.SubtitleLanguages, b.SubtitleLanguages = nil, nil
+	return reflect.DeepEqual(a, b)
 }
 
 // ServerOverview is GET /api/v1/admin/server: the admin's Server page.
@@ -435,9 +476,10 @@ func (s *Service) putPlaybackSettings(w http.ResponseWriter, r *http.Request) {
 	if s.pb != nil {
 		s.pb.SetLimits(l)
 	}
+	s.cluster.Wake(wakeConfig, configSettings)
 	u := currentUser(r)
 	s.log.Info("playback settings changed", "by", u.Username, "user_id", u.ID, "changed", changed,
 		"max_transcodes", l.MaxTranscodes, "max_sessions", l.MaxSessions, "max_sessions_per_user", l.MaxPerUser,
-		"max_height", l.MaxHeight, "max_height_applies_to", playbackSettings(l).MaxHeightAppliesTo, "prefer_streamed", l.PreferStreamed, "passthrough", l.Passthrough, "subtitle_languages", l.SubtitleLanguages, "overridden", o.keys())
+		"max_height", l.MaxHeight, "max_height_applies_to", playbackSettings(l).MaxHeightAppliesTo, "prefer_streamed", l.PreferStreamed, "auto_skip_intros", l.AutoSkipIntros, "passthrough", l.Passthrough, "subtitle_languages", l.SubtitleLanguages, "overridden", o.keys())
 	httpapi.JSON(w, http.StatusOK, s.settingsBody(o))
 }

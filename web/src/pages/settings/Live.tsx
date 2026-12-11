@@ -7,7 +7,7 @@
 // A favorite channel is an item favorited (PUT /items/{ref}/favorite), as
 // a film is; which ones are comes from the home page's favorites row.
 
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { api, type Client, errorMessage } from '../../api/client';
 import { setFavorite } from '../../api/playback';
 import type { Category, Item, Page, Preferences } from '../../api/types';
@@ -27,7 +27,8 @@ import {
   Toggle,
 } from '../../components/ui';
 import { useGet } from '../../lib/hooks';
-import { DEFAULT_HOME_ROWS, homeRowLabel, moveHomeRow } from '../../lib/homeRows';
+import { type CategoryRow, categoryPrefs, editorRows, moveCategory } from '../../lib/guideCategories';
+import { DEFAULT_HOME_ROWS, homeRowAppOnly, homeRowLabel, homeRowListed, moveHomeRow } from '../../lib/homeRows';
 import { savePrefs, usePrefs } from '../../lib/prefs';
 import { categoryLabel } from '../Library';
 import { useFavoriteChannels } from '../Guide';
@@ -153,6 +154,8 @@ export function LiveSection({ client = api }: { client?: Client }) {
         </div>
       </section>
 
+      {p.guide_categories && <GuideCategoriesPanel client={client} />}
+
       <ChannelsPanel client={client} />
     </div>
   );
@@ -265,10 +268,132 @@ function ChannelsPanel({ client }: { client: Client }) {
   );
 }
 
+/** More categories than this get a filter field above the list. */
+const FILTER_FROM = 12;
+
+/**
+ * The guide's channel categories: each with buttons to move it and a switch
+ * to show or hide it, and a way back to the default (by name, none hidden).
+ * The server applies the list to every device's guide.
+ */
+function GuideCategoriesPanel({ client }: { client: Client }) {
+  const saved = usePrefs().guide_categories;
+  const savedKey = saved ? JSON.stringify(saved) : '';
+  const [all, setAll] = useState<Category[] | null>(null);
+  const [error, setError] = useState('');
+  const [text, setText] = useState('');
+  const section = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const ac = new AbortController();
+    client
+      .get<{ categories: Category[] }>('/categories', { query: { kind: 'channel', all: 'true' }, signal: ac.signal })
+      .then((d) => {
+        setAll(d.categories ?? []);
+        setError('');
+      })
+      .catch((e: unknown) => {
+        if (!ac.signal.aborted) setError(errorMessage(e));
+      });
+    return () => ac.abort();
+  }, [client, savedKey]);
+  // Opened from the guide's Edit categories: bring it into view.
+  useEffect(() => {
+    if (all && window.location.hash === '#guide-categories') section.current?.scrollIntoView({ block: 'start' });
+  }, [all !== null]);
+
+  const cats = all ?? [];
+  const multi = useMemo(() => new Set(cats.map((c) => c.source.id)).size > 1, [cats]);
+  const label = (c: Category) => categoryLabel(c, multi);
+  // Shown at once; the server's list follows the save.
+  const [rows, setRows] = useState<CategoryRow[]>([]);
+  useEffect(() => setRows(editorRows(cats, saved, label)), [all, multi]);
+  const save = (next: CategoryRow[]) => {
+    setRows(next);
+    void savePrefs({ guide_categories: categoryPrefs(next) });
+  };
+  const hiddenCount = rows.filter((r) => r.hidden).length;
+  const isDefault = !saved || saved.length === 0;
+  const t = text.trim().toLowerCase();
+  const shown = rows.map((r, i) => ({ r, i })).filter(({ r }) => !t || label(r.cat).toLowerCase().includes(t));
+
+  return (
+    <section ref={section} id="guide-categories" class={SECTION} aria-labelledby="guide-categories-title">
+      <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 mb-1">
+        <h2 id="guide-categories-title" class={SECTION_TITLE + ' !mb-0'}>
+          Guide categories
+        </h2>
+        <div class="flex items-center gap-3 min-h-9 text-sm text-gray-400">
+          <span role="status">{hiddenCount === 0 ? 'No categories hidden' : `${hiddenCount} ${hiddenCount === 1 ? 'category' : 'categories'} hidden`}</span>
+          <button
+            type="button"
+            class={BTN_SMALL}
+            disabled={isDefault}
+            onClick={() => {
+              setRows(editorRows(cats.map((c) => ({ ...c, hidden: false })), [], label));
+              void savePrefs({ guide_categories: [] });
+            }}
+          >
+            Reset to default
+          </button>
+        </div>
+      </div>
+      <p class="text-[13px] leading-snug text-gray-400 mb-3">
+        Choose which categories the guide lists and in what order, on every device you sign in on. A hidden category's channels stay in All
+        channels and Search.
+      </p>
+      {error && <ErrorBox>{error}</ErrorBox>}
+      {!all && !error && <p class="text-sm text-gray-400">Loading…</p>}
+      {all && rows.length === 0 && <p class="text-sm text-gray-400">No categories yet.</p>}
+      {rows.length > FILTER_FROM && (
+        <input
+          type="search"
+          class={INPUT + ' mb-2 w-full sm:max-w-xs'}
+          placeholder="Filter categories"
+          aria-label="Filter categories"
+          value={text}
+          onInput={(e) => setText((e.target as HTMLInputElement).value)}
+        />
+      )}
+      {rows.length > 0 && (
+        <ul aria-label="Guide categories" class="max-h-[32rem] overflow-y-auto -mx-1 px-1 divide-y divide-white/8">
+          {shown.map(({ r, i }) => {
+            const name = label(r.cat);
+            return (
+              <li key={r.cat.id} class="flex flex-wrap items-center gap-x-3 gap-y-1 min-h-14 py-1.5">
+                <span class={'flex-1 min-w-[8rem] truncate text-[15px] ' + (r.hidden ? 'text-gray-500' : '')}>{name}</span>
+                <span class="flex items-center gap-2">
+                  <button type="button" class={BTN_SMALL} aria-label={`Move ${name} to the top`} disabled={i === 0} onClick={() => save(moveCategory(rows, i, 0))}>
+                    Top
+                  </button>
+                  <button type="button" class={BTN_SMALL} aria-label={`Move ${name} up`} disabled={i === 0} onClick={() => save(moveCategory(rows, i, i - 1))}>
+                    Up
+                  </button>
+                  <button
+                    type="button"
+                    class={BTN_SMALL}
+                    aria-label={`Move ${name} down`}
+                    disabled={i === rows.length - 1}
+                    onClick={() => save(moveCategory(rows, i, i + 1))}
+                  >
+                    Down
+                  </button>
+                  <Toggle label={`${name}: show in the guide`} checked={!r.hidden} onChange={(on) => save(rows.map((x, k) => (k === i ? { ...x, hidden: !on } : x)))} />
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 /** The Home rows: each with buttons to move it and a switch to show or hide it, and a way back to the default. */
 function HomeRowsPanel() {
   const rows = usePrefs().home_rows;
   const save = (next: Preferences['home_rows']) => void savePrefs({ home_rows: next });
+  // Rows from a newer server that this app can't name stay in the list it saves, unlisted.
+  const listed = rows.map((r, i) => ({ r, i })).filter(({ r }) => homeRowListed(r.id));
   const isDefault = rows.length === DEFAULT_HOME_ROWS.length && rows.every((r, i) => r.id === DEFAULT_HOME_ROWS[i]!.id && !r.hidden);
   return (
     <section class={SECTION} aria-labelledby="home-rows-title">
@@ -282,15 +407,18 @@ function HomeRowsPanel() {
       </div>
       <p class="text-[13px] leading-snug text-gray-400 mb-3">Choose which rows Home shows and in what order, on every device you sign in on.</p>
       <ul aria-label="Home rows" class="divide-y divide-white/8">
-        {rows.map((r, i) => {
+        {listed.map(({ r, i }, k) => {
           const name = homeRowLabel(r.id);
           return (
             <li key={r.id} class="flex items-center gap-3 min-h-14 py-1.5">
-              <span class={'flex-1 min-w-0 truncate text-[15px] ' + (r.hidden ? 'text-gray-500' : '')}>{name}</span>
-              <button type="button" class={BTN_SMALL} aria-label={`Move ${name} up`} disabled={i === 0} onClick={() => save(moveHomeRow(rows, i, -1))}>
+              <div class="flex-1 min-w-0 flex flex-col">
+                <span class={'truncate text-[15px] ' + (r.hidden ? 'text-gray-500' : '')}>{name}</span>
+                {homeRowAppOnly(r.id) && <span class="text-[12px] leading-tight text-gray-400">On Apple TV and iPhone</span>}
+              </div>
+              <button type="button" class={BTN_SMALL} aria-label={`Move ${name} up`} disabled={k === 0} onClick={() => save(moveHomeRow(rows, i, -1))}>
                 Move up
               </button>
-              <button type="button" class={BTN_SMALL} aria-label={`Move ${name} down`} disabled={i === rows.length - 1} onClick={() => save(moveHomeRow(rows, i, 1))}>
+              <button type="button" class={BTN_SMALL} aria-label={`Move ${name} down`} disabled={k === listed.length - 1} onClick={() => save(moveHomeRow(rows, i, 1))}>
                 Move down
               </button>
               <Toggle label={`${name}: show on Home`} checked={!r.hidden} onChange={(on) => save(rows.map((x) => (x.id === r.id ? { ...x, hidden: !on } : x)))} />

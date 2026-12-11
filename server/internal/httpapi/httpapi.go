@@ -31,6 +31,10 @@ type Server struct {
 	// OIDCName is what the OIDC provider is called, when there is one.
 	OIDCName string
 
+	// Ready, if set, reports whether the server takes new work; /readyz
+	// answers 503 draining when it doesn't (at shutdown).
+	Ready func() bool
+
 	mux        *http.ServeMux
 	operations []string
 }
@@ -67,6 +71,7 @@ func (s *Server) Routes() []string { return slices.Clone(s.operations) }
 
 func (s *Server) routes() {
 	s.HandleFunc("GET /healthz", s.healthz)
+	s.HandleFunc("GET /readyz", s.readyz)
 	s.HandleFunc("GET /api/v1/server", s.serverInfo)
 	s.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		Error(w, http.StatusNotFound, "not_found", "no such endpoint")
@@ -98,7 +103,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if gz != nil {
 			gz.Close()
 		}
-		if r.URL.Path == "/healthz" {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 			return
 		}
 		// Path only: query strings can carry signed tokens.
@@ -246,16 +251,45 @@ func AcceptsGzip(r *http.Request) bool {
 	return wildcardQ > 0
 }
 
+// healthz is the liveness probe: the process answers and, on SQLite, its
+// database file does. A Postgres database is another service: its outage
+// (a failover) fails readiness, not liveness, so it doesn't restart every
+// server and end the plays they could keep serving. It stays 200 while the
+// server drains, so a probe doesn't kill a pod that is shutting down on
+// purpose.
 func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
+	if !s.Store.Postgres && !s.databaseUp(w, r) {
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Write([]byte("ok\n"))
+}
+
+// readyz is the readiness probe: the database answers, and 503 draining
+// from the moment the server starts shutting down, so no new viewer is
+// sent to it.
+func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
+	if s.Ready != nil && !s.Ready() {
+		Error(w, http.StatusServiceUnavailable, "draining", "the server is shutting down")
+		return
+	}
+	if !s.databaseUp(w, r) {
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Write([]byte("ok\n"))
+}
+
+// databaseUp pings the database; if it doesn't answer it has written 503.
+func (s *Server) databaseUp(w http.ResponseWriter, r *http.Request) bool {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	if err := s.Store.R.PingContext(ctx); err != nil {
 		s.Log.Warn("health check: database", "err", err)
 		Error(w, http.StatusServiceUnavailable, "unhealthy", "database unavailable")
-		return
+		return false
 	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Write([]byte("ok\n"))
+	return true
 }
 
 // ServerInfo is GET /api/v1/server: what a client needs before signing in.
@@ -309,10 +343,25 @@ func Error(w http.ResponseWriter, status int, code, message string) {
 	JSON(w, status, b)
 }
 
+// BodyTimeout is how long a handler waits for a request's body (see
+// LimitBody). The server sets no ReadTimeout, which would cut off media
+// streams and uploads, so a body sent a byte at a time would otherwise hold
+// a handler and its connection for as long as the client liked.
+var BodyTimeout = 30 * time.Second
+
+// LimitBody is r's body, at most n bytes (http.MaxBytesReader), to be read
+// within BodyTimeout from now: past it, a read fails. For the small bodies
+// handlers decode (JSON), not uploads or streams.
+func LimitBody(w http.ResponseWriter, r *http.Request, n int64) io.ReadCloser {
+	// Not every ResponseWriter can (a test's recorder can't): then no deadline.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(BodyTimeout))
+	return http.MaxBytesReader(w, r.Body, n)
+}
+
 // DecodeJSON reads a JSON request body of at most 1 MiB into v, refusing
 // unknown fields. On failure it has already written a 400.
 func DecodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec := json.NewDecoder(LimitBody(w, r, 1<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		var tooBig *http.MaxBytesError

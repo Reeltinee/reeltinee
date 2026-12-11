@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -42,6 +43,37 @@ func fakeLines(t *testing.T, dir, name string) []string {
 		t.Fatal(err)
 	}
 	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
+
+// fedPipes are the pipes ("video", "audio") the fake encoders running
+// in dir, a session's directory, have had bytes on, waiting up to 3 s for
+// all of want.
+func fedPipes(t *testing.T, fake, dir string, want ...string) []string {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var got []string
+		for _, l := range fakeLines(t, fake, "pipes") {
+			if name, wd, ok := strings.Cut(l, "\t"); ok && sameDir(wd, dir) && !slices.Contains(got, name) {
+				got = append(got, name)
+			}
+		}
+		if !slices.ContainsFunc(want, func(w string) bool { return !slices.Contains(got, w) }) || time.Now().After(deadline) {
+			return got
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// sameDir reports whether a and b are the same directory, symlinks
+// (macOS's /var) resolved.
+func sameDir(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ra, err1 := filepath.EvalSymlinks(a)
+	rb, err2 := filepath.EvalSymlinks(b)
+	return err1 == nil && err2 == nil && ra == rb
 }
 
 // fakeRuns returns the argument lists of every fake run so far.

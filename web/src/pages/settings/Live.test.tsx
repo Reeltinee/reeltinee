@@ -6,6 +6,7 @@ import { forgetPrefs, prefs } from '../../lib/prefs';
 import { json, noContent, routedFetch } from '../../test/fakes';
 import { givePrefs } from '../../test/prefs';
 import { LiveSection, matchChannels } from './Live';
+import { AXE_TIMEOUT, expectAccessible } from '../../test/axe';
 
 const source = { id: 'src', name: 'Tuner', kind: 'hdhr' };
 const chan = (n: number, title: string): Item => ({ ref: `src:c${n}`, kind: 'channel', title, number: n, source });
@@ -15,7 +16,7 @@ function setup() {
   const f = routedFetch({
     'GET /api/v1/categories': () => json(200, { categories: [{ id: 'src:news', kind: 'channel', name: 'News', items: 2, source }] }),
     'GET /api/v1/channels': () => json(200, { items: CHANNELS }),
-    'GET /api/v1/home': () => json(200, { rows: [{ id: 'favorites', title: 'Favorites', items: [CHANNELS[2]] }] }),
+    'GET /api/v1/favorites': () => json(200, { items: [CHANNELS[2]] }),
     'PUT /api/v1/items/*': () => noContent(),
     'DELETE /api/v1/items/*': () => noContent(),
   });
@@ -44,6 +45,12 @@ describe('Settings, Live TV & Home', () => {
     expect(matchChannels(CHANNELS, '4').map((c) => c.number)).toEqual([4, 40]);
   });
 
+  it('has no accessibility violations axe can find', async () => {
+    await givePrefs();
+    setup();
+    await expectAccessible();
+  }, AXE_TIMEOUT);
+
   it('saves the start page, clock and guide category as they are chosen', async () => {
     await givePrefs();
     const { patch } = setup();
@@ -51,11 +58,13 @@ describe('Settings, Live TV & Home', () => {
     fireEvent.click(screen.getByRole('radio', { name: 'Live TV guide' }));
     expect(patch).toHaveBeenLastCalledWith('/me/preferences', { start_page: 'guide' });
     fireEvent.click(screen.getByRole('radio', { name: '24-hour' }));
-    expect(patch).toHaveBeenLastCalledWith('/me/preferences', { clock: '24' });
+    // Sent once the change before it has been answered.
+    await waitFor(() => expect(patch).toHaveBeenLastCalledWith('/me/preferences', { clock: '24' }));
     const cat = screen.getByLabelText('Guide opens on') as HTMLSelectElement;
     await waitFor(() => expect(within(cat).getByRole('option', { name: 'News' })).toBeTruthy());
     fireEvent.change(cat, { target: { value: 'src:news' } });
-    expect(patch).toHaveBeenLastCalledWith('/me/preferences', { guide_category: 'src:news' });
+    // Sent once the change before it has been answered.
+    await waitFor(() => expect(patch).toHaveBeenLastCalledWith('/me/preferences', { guide_category: 'src:news' }));
   });
 
   it('lists the channels with how many are hidden, hides one and shows all again', async () => {
@@ -68,9 +77,11 @@ describe('Settings, Live TV & Home', () => {
     expect(patch).toHaveBeenLastCalledWith('/me/preferences', { hidden_channels: ['src:c4', 'src:c2'] });
     await waitFor(() => expect(screen.getByText('2 hidden')).toBeTruthy());
     fireEvent.click(screen.getByRole('switch', { name: '4 NBC: show in guide' }));
-    expect(patch).toHaveBeenLastCalledWith('/me/preferences', { hidden_channels: ['src:c2'] });
+    // Sent once the change before it has been answered.
+    await waitFor(() => expect(patch).toHaveBeenLastCalledWith('/me/preferences', { hidden_channels: ['src:c2'] }));
     fireEvent.click(screen.getByRole('button', { name: 'Show all' }));
-    expect(patch).toHaveBeenLastCalledWith('/me/preferences', { hidden_channels: [] });
+    // Sent once the change before it has been answered.
+    await waitFor(() => expect(patch).toHaveBeenLastCalledWith('/me/preferences', { hidden_channels: [] }));
     await waitFor(() => expect(screen.getByText('None hidden')).toBeTruthy());
     expect(screen.queryByRole('button', { name: 'Show all' })).toBeNull();
   });
@@ -108,9 +119,9 @@ describe('Settings, Home rows', () => {
   it('lists every row in order with Move and Show/Hide controls, the ends unable to move off the list', async () => {
     await givePrefs();
     setup();
-    expect(names()).toEqual(['Continue watching', 'Unfinished series', 'Your channels', 'Favorites', "Top rated you haven't seen", 'New films', 'New episodes']);
+    expect(names()).toEqual(['Continue watching', 'Recent channels', 'Favorite channels', 'Trending movies', 'Trending shows', 'Ready for you', 'Unfinished series', 'Your channels', 'Games on now', 'Favorites', "Top rated you haven't seen", 'New films', 'New episodes', 'Because you watched', "Today's pick"]);
     expect((screen.getByRole('button', { name: 'Move Continue watching up' }) as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByRole('button', { name: 'Move New episodes down' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: "Move Today's pick down" }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByRole('switch', { name: 'Favorites: show on Home' }).getAttribute('aria-checked')).toBe('true');
     expect((screen.getByRole('button', { name: 'Reset to default' }) as HTMLButtonElement).disabled).toBe(true);
   });
@@ -120,9 +131,9 @@ describe('Settings, Home rows', () => {
     const { patch } = setup();
     fireEvent.click(screen.getByRole('button', { name: 'Move Continue watching down' }));
     const moved = prefs().home_rows.map((r) => r.id);
-    expect(moved.slice(0, 2)).toEqual(['unfinished_series', 'continue_watching']);
+    expect(moved.slice(0, 2)).toEqual(['recent_channels', 'continue_watching']);
     expect(patch).toHaveBeenLastCalledWith('/me/preferences', { home_rows: expect.arrayContaining([{ id: 'continue_watching', hidden: false }]) });
-    await waitFor(() => expect(names().slice(0, 2)).toEqual(['Unfinished series', 'Continue watching']));
+    await waitFor(() => expect(names().slice(0, 2)).toEqual(['Recent channels', 'Continue watching']));
 
     fireEvent.click(screen.getByRole('switch', { name: 'Favorites: show on Home' }));
     expect(patch.mock.calls.at(-1)![1]).toMatchObject({ home_rows: expect.arrayContaining([{ id: 'favorites', hidden: true }]) });
@@ -135,6 +146,76 @@ describe('Settings, Home rows', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Reset to default' }));
     expect(patch.mock.calls.at(-1)![1]).toMatchObject({ home_rows: expect.arrayContaining([{ id: 'continue_watching', hidden: false }]) });
     await waitFor(() => expect(names()[0]).toBe('Continue watching'));
-    expect(prefs().home_rows).toHaveLength(7);
+    expect(prefs().home_rows).toHaveLength(15);
+  });
+
+  it("keeps what another device chose for rows this app doesn't draw, saving the list whole", async () => {
+    await givePrefs({
+      home_rows: [
+        { id: 'trending_shows', hidden: true },
+        { id: 'from_a_newer_server', hidden: true },
+        { id: 'continue_watching', hidden: false },
+        { id: 'favorites', hidden: false },
+      ],
+    });
+    const { patch } = setup();
+    expect(names()).toEqual(['Trending shows', 'Continue watching', 'Favorites']);
+    expect(screen.getByText('On Apple TV and iPhone')).toBeTruthy();
+    expect(screen.getByRole('switch', { name: 'Trending shows: show on Home' }).getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(screen.getByRole('switch', { name: 'Favorites: show on Home' }));
+    expect(patch.mock.calls.at(-1)![1]).toEqual({
+      home_rows: [
+        { id: 'trending_shows', hidden: true },
+        { id: 'from_a_newer_server', hidden: true },
+        { id: 'continue_watching', hidden: false },
+        { id: 'favorites', hidden: true },
+      ],
+    });
+    await waitFor(() => expect(screen.getByRole('switch', { name: 'Favorites: show on Home' }).getAttribute('aria-checked')).toBe('false'));
+    // Moving skips the row it can't name, which keeps its place.
+    fireEvent.click(screen.getByRole('button', { name: 'Move Trending shows down' }));
+    expect((patch.mock.calls.at(-1)![1] as { home_rows: { id: string }[] }).home_rows.map((r) => r.id)).toEqual(['continue_watching', 'from_a_newer_server', 'trending_shows', 'favorites']);
+  });
+
+  it('hides, moves and resets guide categories, all saved as one list', async () => {
+    await givePrefs({ guide_categories: [] });
+    const all = [
+      { id: 'src:sports', kind: 'channel', name: 'Sports', items: 3, source, hidden: false },
+      { id: 'src:news', kind: 'channel', name: 'News', items: 2, source, hidden: false },
+    ];
+    const f = routedFetch({
+      'GET /api/v1/categories': (c) => json(200, { categories: c.url.includes('all=true') ? all : all.slice(0, 1) }),
+      'GET /api/v1/channels': () => json(200, { items: CHANNELS }),
+      'GET /api/v1/home': () => json(200, { rows: [] }),
+    });
+    const patch = vi.spyOn(api, 'patch').mockImplementation(async (_p, body) => ({ ...prefs(), ...(body as object) }));
+    render(<LiveSection client={f.client} />);
+    const list = await screen.findByRole('list', { name: 'Guide categories' });
+    // Nothing saved yet: by name, as the guide lists them.
+    expect(within(list).getAllByRole('listitem').map((li) => li.querySelector('span')!.textContent)).toEqual(['News', 'Sports']);
+    fireEvent.click(within(list).getByRole('button', { name: 'Move Sports to the top' }));
+    await waitFor(() => expect(patch).toHaveBeenLastCalledWith('/me/preferences', {
+      guide_categories: [
+        { id: 'src:sports', hidden: false },
+        { id: 'src:news', hidden: false },
+      ],
+    }));
+    fireEvent.click(within(list).getByRole('switch', { name: 'News: show in the guide' }));
+    await waitFor(() => expect(patch).toHaveBeenLastCalledWith('/me/preferences', {
+      guide_categories: [
+        { id: 'src:sports', hidden: false },
+        { id: 'src:news', hidden: true },
+      ],
+    }));
+    await waitFor(() => expect(screen.getByText('1 category hidden')).toBeTruthy());
+    fireEvent.click(within(screen.getByRole('region', { name: 'Guide categories' })).getByRole('button', { name: 'Reset to default' }));
+    await waitFor(() => expect(patch).toHaveBeenLastCalledWith('/me/preferences', { guide_categories: [] }));
+  });
+
+  it('has no guide categories editor on a server without the preference', async () => {
+    await givePrefs();
+    setup();
+    await waitFor(() => expect(rowOf('CBS')).toBeTruthy());
+    expect(screen.queryByRole('list', { name: 'Guide categories' })).toBeNull();
   });
 });

@@ -55,8 +55,9 @@ import (
 // can fetch them; the URL names no user. Playlists sign every name in
 // them as they are served. A request with no signature must be signed in
 // instead (cookie or bearer token). Either way the ticket must be the
-// caller's, and its user enabled and the sign-in it was made in still
-// current: anything else is 404. Ending the ticket (DELETE, the session
+// caller's (else 410 ticket_gone, or 409 ticket_ended for one ended on
+// purpose: ticketgone.go), and its user enabled and the sign-in it was
+// made in still current (else 404). Ending the ticket (DELETE, the session
 // going idle, an admin) ends its URLs too, and so does the user being
 // disabled, signed out of that sign-in, or no longer allowed the source:
 // that is checked every sweep, at once after an admin changes sources,
@@ -97,10 +98,18 @@ type Playback struct {
 	// video conversion rather than converting the owned copy
 	// (REELTINEE_PREFER_STREAMED; see prefer.go).
 	PreferStreamed bool
+	// AutoSkipIntros is the default, for viewers who haven't chosen in
+	// their preferences, of whether players skip intros by themselves
+	// (REELTINEE_AUTO_SKIP_INTROS; Ticket.AutoSkip).
+	AutoSkipIntros bool
 	// Passthrough relays a channel's HLS with no FFmpeg when the device
 	// plays it as it is (REELTINEE_PASSTHROUGH; see passable). Off, every
 	// channel is converted or remuxed by FFmpeg.
 	Passthrough bool
+	// LiveWarm is which sources' channels are probed ahead of a channel
+	// change (REELTINEE_LIVE_WARM; see livewarm.go): "limited" or empty,
+	// a source that knows its stream limit; "on", every source; "off".
+	LiveWarm string
 	// SubtitleLanguages are the only subtitle languages offered; all if
 	// empty (playback.DecideOptions.SubtitleLanguages).
 	SubtitleLanguages []string
@@ -124,12 +133,13 @@ type PlaybackLimits struct {
 	// (playback.Config.MaxTranscodes).
 	MaxTranscodes int
 	// MaxSessions, MaxPerUser, MaxHeight, MaxHeightAppliesTo,
-	// PreferStreamed, Passthrough and SubtitleLanguages are as in
-	// Playback.
+	// PreferStreamed, AutoSkipIntros, Passthrough and SubtitleLanguages
+	// are as in Playback.
 	MaxSessions, MaxPerUser int
 	MaxHeight               int
 	MaxHeightAppliesTo      string
 	PreferStreamed          bool
+	AutoSkipIntros          bool
 	Passthrough             bool
 	SubtitleLanguages       []string
 }
@@ -154,7 +164,7 @@ func (l PlaybackLimits) decideOptions() playback.DecideOptions {
 func (p *Playback) Defaults() PlaybackLimits {
 	return PlaybackLimits{MaxTranscodes: p.MaxTranscodes, MaxSessions: p.MaxSessions, MaxPerUser: p.MaxPerUser,
 		MaxHeight: p.MaxHeight, MaxHeightAppliesTo: p.MaxHeightAppliesTo, PreferStreamed: p.PreferStreamed,
-		Passthrough: p.Passthrough, SubtitleLanguages: p.SubtitleLanguages}
+		AutoSkipIntros: p.AutoSkipIntros, Passthrough: p.Passthrough, SubtitleLanguages: p.SubtitleLanguages}
 }
 
 // Limits are the limits in force: what SetLimits last stored, or Defaults.
@@ -185,8 +195,8 @@ const (
 	// paused player in the background reports nothing (iOS suspends the
 	// app and Safari's timers, Chrome runs a hidden tab's timers once a
 	// minute, and a paused Chromecast whose sender has gone reads
-	// nothing), and the web player's direct play doesn't recover from a
-	// ticket ended under it. The same user's next play ends such a ticket
+	// nothing), and a player whose ticket ended under it has to start
+	// again (ticket_gone). The same user's next play ends such a ticket
 	// sooner when the server is full (see yieldDirect).
 	directIdle = 30 * time.Minute
 	// directUnused ends a direct ticket that nothing has ever used: no
@@ -288,6 +298,10 @@ type ticket struct {
 	// programme is the past program a catch-up ticket plays (see
 	// catchup.go); nothing is written to watch state for it either.
 	programme *Programme
+	// startOver: a catch-up ticket for the program on now (catchup.go's
+	// Start over), which began at progStart.
+	startOver bool
+	progStart time.Time
 	// trailer is a trailer's ticket: nor for it.
 	trailer bool
 	// versions are the item's versions, if it has several.
@@ -302,6 +316,7 @@ type ticket struct {
 	// segments are the item's intro, recap, preview and credits, as its
 	// source knows them.
 	segments []Segment
+	autoSkip []string
 	// trickplay are the preview thumbnail sheets of the version playing,
 	// and trickplayVersion that version's ID (the sheet route asks the
 	// source for it); nil when the source has none.
@@ -350,6 +365,12 @@ type ticket struct {
 	// delivered counts media served: segments of a session, bytes of a
 	// direct play (see quietEnd).
 	delivered atomic.Int64
+
+	// writeMu orders t's progress writes (flushProgress): held from reading
+	// the position through its write, so the last flush (a stop's) is the
+	// last write, never overtaken by a periodic one still waiting on a
+	// slow source.
+	writeMu sync.Mutex
 
 	mu         sync.Mutex
 	lastActive time.Time
@@ -410,6 +431,8 @@ type plays struct {
 	liveFailed map[string]liveFailure
 	// liveProbed keeps what each channel's last probe found (see liveProbedFor).
 	liveProbed map[string]liveProbe
+	// ended keeps the tickets ended on purpose, for ticket_ended (ticketgone.go).
+	ended map[string]endedTicket
 	// Plays admitted and not yet registered (see admit.go): per user,
 	// those running something of their own, and live starts per source.
 	startingUser map[string]int
@@ -458,7 +481,14 @@ func (p *plays) all() []*ticket {
 }
 
 // playbackOn reports whether playback can run; if not, it has answered.
+// While the server drains (see Drain) a new play answers 503 draining, which
+// players wait out like a 429.
 func (s *Service) playbackOn(w http.ResponseWriter) bool {
+	if s.draining.Load() {
+		w.Header().Set("Retry-After", "10")
+		httpapi.Error(w, http.StatusServiceUnavailable, "draining", "the server is restarting; try again in a few seconds")
+		return false
+	}
 	if s.pb == nil || s.pb.Manager == nil || s.pb.Prober == nil || s.pb.Relay == nil {
 		httpapi.Error(w, http.StatusServiceUnavailable, "playback_unavailable",
 			"playback is unavailable: the server has no FFmpeg")
@@ -578,6 +608,12 @@ type PlayRequest struct {
 	// channel's archive (see catchup.go); start_ms is then a position in
 	// the program.
 	Catchup *CatchupRequest `json:"catchup,omitempty"`
+	// NextChannels names, for a channel, the channels before and after it
+	// in the player's lineup, those a channel change goes to (refs, at most
+	// maxNextChannels): the server probes them ahead of the change where
+	// a connection is free to spare (livewarm.go). Ignored for anything
+	// else.
+	NextChannels []string `json:"next_channels,omitempty"`
 	// Raw is for a player that decodes the source in the browser: a
 	// channel's ticket serves its raw ingest too (Ticket.RawURL), and a
 	// media server's movie or episode that player can play from its file
@@ -618,6 +654,10 @@ type PlayRequest struct {
 	// were spent), not one the viewer picked. It plays the same; only
 	// the log tells the two apart.
 	StreamedFallback bool `json:"streamed_fallback,omitempty"`
+	// skipStreamed are streamed versions that failed to open for this
+	// request, left out when it is asked again without them
+	// (withoutStreamed). Never read from the client.
+	skipStreamed []string
 	// LowData is the device's low data mode: the server holds
 	// the play to lowDataHeight and lowDataBitrate (whatever the profile
 	// and max_height say, and the new player's file too), logs it, and
@@ -628,6 +668,12 @@ type PlayRequest struct {
 	// its conversion: the player's fallback after a streamed copy the
 	// server preferred (Ticket.StreamedPreferred) would not play.
 	Owned bool `json:"owned,omitempty"`
+	// Client is the app asking: "web", "ios", "tvos", "android" or
+	// "android-tv" (any other value counts as "other"), and AppVersion its
+	// version. Both are logged on the ticket and counted
+	// (reeltinee_plays_total), never stored with the person.
+	Client     string `json:"client,omitempty"`
+	AppVersion string `json:"app_version,omitempty"`
 }
 
 // Ticket is a play ticket. URL is on this server and signed; for HLS the
@@ -655,9 +701,15 @@ type Ticket struct {
 	// (REELTINEE_LIVE_WINDOW), so a player sizes its rewind window to it.
 	// Absent when the server doesn't set the window: not a channel, a
 	// passed-through channel (the provider's window), a catch-up program.
-	LiveWindowSeconds int      `json:"live_window_seconds,omitempty"`
-	Tracks            Tracks   `json:"tracks"`
-	Reasons           []string `json:"reasons"`
+	LiveWindowSeconds int `json:"live_window_seconds,omitempty"`
+	// StartOver: a catch-up ticket for the program on now (catchup.go's
+	// Start over). AiredMs is how much of it the archive holds at this
+	// answer; the player counts it on with its own clock as the end of
+	// its seek bar, and switches to the channel on reaching it.
+	StartOver bool     `json:"start_over,omitempty"`
+	AiredMs   int64    `json:"aired_ms,omitempty"`
+	Tracks    Tracks   `json:"tracks"`
+	Reasons   []string `json:"reasons"`
 	// Programme is the past program a catch-up ticket plays: a finite,
 	// seekable session whose time 0 is the program's start.
 	Programme *Programme `json:"programme,omitempty"`
@@ -686,6 +738,12 @@ type Ticket struct {
 	// (its intro, a recap, a preview, the credits), in order, in item
 	// positions like start_ms: the player's time 0 is StartOffsetMs.
 	Segments []Segment `json:"segments,omitempty"`
+	// AutoSkip are the kinds of Segments the player skips by itself, for
+	// this viewer: "intro" when their auto-skip setting is on (their
+	// preference, or else the server's default), and none on a series'
+	// first episode. A player skips such a segment when playback enters
+	// it, and not when the viewer seeks into it.
+	AutoSkip []string `json:"auto_skip,omitempty"`
 	// Trickplay describes the preview thumbnails a seek bar can show, when
 	// the source made them for the version playing (Jellyfin 10.9+).
 	Trickplay *Trickplay `json:"trickplay,omitempty"`
@@ -823,6 +881,11 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 	if !httpapi.DecodeJSON(w, r, &req) {
 		return
 	}
+	s.playReq(w, r, req, lim)
+}
+
+// playReq answers a play request, decoded as req; play has read it.
+func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayRequest, lim PlaybackLimits) {
 	if req.StartMs < 0 || req.StartDurationMs < 0 || req.MaxHeight < 0 || req.MaxHeight > 10000 {
 		badRequest(w, "start_ms, start_duration_ms and max_height can't be negative")
 		return
@@ -894,6 +957,9 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 	var streamed *streamedSearch
 	if !isRec && !req.Trailer {
 		streamed = s.streamedOf(r, a, v, ref, viewer, detail)
+		if streamed != nil {
+			streamed.skip = req.skipStreamed
+		}
 	}
 	var vc *versions
 	// one is the item's version when it has one, listed beside streamed
@@ -923,7 +989,7 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 		req.Convert = true
 	}
 	segments := func(time.Duration) []Segment { return nil }
-	trickplay := func(string) *source.Trickplay { return nil }
+	trickplay := func(string, bool) *source.Trickplay { return nil }
 	if !isRec {
 		segments = s.segmentsOf(r, v, ref, viewer)
 		trickplay = s.trickplayOf(r, v, ref, viewer)
@@ -979,6 +1045,38 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 			runtime = detail().Runtime
 		}
 		pr, fail = s.probeStreamed(r, a, ref, sv, runtime)
+		if fail != nil && fail.status != 0 && req.StreamedFallback && len(req.skipStreamed) == 0 {
+			// The player fell back on this streamed copy because the
+			// owned one doesn't play there: another streamed copy, if one
+			// opens, rather than the owned copy again.
+			failed := sv.id
+			for _, alt := range streamed.wait(streamedWait) {
+				if alt.id == failed {
+					continue
+				}
+				s.log.Warn("playback: the streamed copy the player fell back on failed, trying another", "item", ref.String(),
+					"version", failed, "error", fail.code, "next", alt.id)
+				p2, f2 := s.probeStreamed(r, a, ref, &alt, detail().Runtime)
+				pr, fail = p2, f2
+				if f2 == nil {
+					sv = &alt
+				}
+				if f2 == nil || f2.status == 0 {
+					break
+				}
+			}
+		} else if fail != nil && fail.status != 0 && streamedReticket(req) {
+			// A streamed copy the server chose for an earlier ticket (the
+			// player asks for it again after a restart) no longer opens:
+			// the request is answered as though it named no version, the
+			// owned copy and the other streamed ones to choose from.
+			s.log.Warn("playback: the streamed copy an earlier ticket played failed, choosing again", "source", sv.src.id,
+				"item", ref.String(), "version", sv.id, "error", fail.code)
+			s.plays.endProbe(a.userID)
+			probing = false
+			s.playReq(w, r, withoutStreamed(req, sv.id), lim)
+			return
+		}
 	case vc == nil:
 		pr, fail = s.probeStream(r, v, ref, stream)
 	default:
@@ -1112,11 +1210,16 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 		start: start, startAt: start, started: time.Now(), versions: withStreamed(vc, one, streamed.wait(streamedGrace), sv), segments: segments(media.Duration),
 		trailer: req.Trailer, streamed: sv != nil, preferred: preferred,
 	}
+	if !req.Trailer {
+		t.autoSkip = s.autoSkipFor(r.Context(), a.userID, lim, t.segments, detail)
+	}
 	if sv != nil && sv.src.loaded != v.loaded {
 		ss := sv.src
 		t.streamSrc = &ss
 	}
-	// The owned version playing: a streamed copy has no sheets of its own.
+	// The owned version playing has its own sheets. A streamed copy has
+	// none, so it borrows those of an owned version as long as it
+	// (streamedTrickplayVersion), when there is one.
 	if sv == nil {
 		switch {
 		case vc != nil:
@@ -1124,7 +1227,18 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 		case len(one) > 0:
 			t.trickplayVersion = one[0].ID
 		}
-		t.trickplay = trickplay(t.trickplayVersion)
+		t.trickplay = trickplay(t.trickplayVersion, false)
+	} else {
+		owned := one
+		if vc != nil {
+			owned = vc.all
+		}
+		if id := streamedTrickplayVersion(owned, itemRuntime(detail, owned), media.Duration); id != "" {
+			if t.trickplay = trickplay(id, true); t.trickplay != nil {
+				t.trickplayVersion = id
+				s.log.Info("playback: streamed copy shows the owned version's previews", "item", ref.String(), "version", id)
+			}
+		}
 	}
 	t.runtime = runtime
 	t.extSubs, t.extVersion, t.extSelected = extSubs, extVersion, extSelected
@@ -1200,10 +1314,30 @@ func (s *Service) play(w http.ResponseWriter, r *http.Request) {
 		s.log.Info("playback: streamed copy", "ticket", t.id, "source", sv.src.id, "item", ref.String(), "title", sv.q.Key(),
 			"version", sv.id, "why", why)
 	}
-	s.log.Info("playback: ticket", "ticket", t.id, "user", t.userID, "source", v.id, "method", t.method, "streamed", sv != nil,
+	s.log.Info("playback: ticket", append([]any{"ticket", t.id, "user", t.userID, "source", v.id, "method", t.method, "streamed", sv != nil,
 		"raw", req.Raw, "not_raw", notRaw, "low_data", req.LowData, "owned", req.Owned, "reasons", strings.Join(t.reasons, "; "), "version", version, "media", mediaSummary(media, decision),
-		"profile", profileSummary(profile))
+		"profile", profileSummary(profile)}, s.countPlay(req, false)...)...)
 	httpapi.JSON(w, http.StatusCreated, s.ticketJSON(t, media, decision))
+}
+
+// streamedReticket says whether req names a streamed version an earlier
+// ticket chose (VersionAuto: the server preferred it, or fell back on it),
+// not the viewer, and none has failed for it yet: one that fails to open
+// is then chosen again (withoutStreamed) rather than answered with its
+// error. A player's own fallback (StreamedFallback) tries the other
+// streamed copies instead, the owned one not playing there.
+func streamedReticket(req PlayRequest) bool {
+	return req.VersionAuto && !req.StreamedFallback && len(req.skipStreamed) == 0
+}
+
+// withoutStreamed is req asked again with no version (nor that version's
+// track indexes), streamed version failed left out of what is chosen.
+// The viewer's languages, the start and its length stay.
+func withoutStreamed(req PlayRequest, failed string) PlayRequest {
+	req.Version, req.VersionAuto, req.StreamedFallback = "", false, false
+	req.Audio, req.Subtitle = nil, nil
+	req.skipStreamed = append(slices.Clone(req.skipStreamed), failed)
+	return req
 }
 
 // playPlan is how a probed stream plays: its media, the device profile
@@ -1400,7 +1534,9 @@ func (s *Service) startError(w http.ResponseWriter, r *http.Request, err error) 
 		w.Header().Set("Retry-After", "30")
 		httpapi.Error(w, http.StatusServiceUnavailable, "busy", "every tuner of this source is in use")
 	case errors.Is(err, playback.ErrClosed):
-		httpapi.Error(w, http.StatusServiceUnavailable, "playback_unavailable", "the server is shutting down")
+		// Shutting down: players wait for the next server (Drain).
+		w.Header().Set("Retry-After", "10")
+		httpapi.Error(w, http.StatusServiceUnavailable, "draining", "the server is restarting; try again in a few seconds")
 	case errors.Is(err, playback.ErrNoVideo), errors.Is(err, playback.ErrUnplayable):
 		httpapi.Error(w, http.StatusUnsupportedMediaType, "unplayable", "this item can't be played")
 	default:
@@ -1622,6 +1758,41 @@ func carriedStart(start, from, to time.Duration) time.Duration {
 // more than carryTolerance; false when either is unknown (0).
 func lengthsDiffer(from, to time.Duration) bool {
 	return from > 0 && to > 0 && math.Abs(float64(to)/float64(from)-1) > carryTolerance
+}
+
+// trickplayMatch is how far a streamed copy's length may be from an owned
+// version's for the copy to show that version's previews: a different
+// release of the film (another studio card, a cut) would show them early
+// or late.
+const trickplayMatch = 2 * time.Second
+
+// streamedTrickplayVersion is the owned version whose previews a streamed
+// copy of length copyLen shows: the one closest to it in length, within
+// trickplayMatch. A version that doesn't say its length is the item's
+// runtime long, and loses a tie to one that does. "" when the copy's
+// length is unknown or none is close.
+func streamedTrickplayVersion(owned []source.Version, runtime, copyLen time.Duration) string {
+	if copyLen <= 0 {
+		return ""
+	}
+	best, bestOff, bestMeasured := "", trickplayMatch+1, false
+	for _, v := range owned {
+		n, measured := v.Duration, v.Duration > 0
+		if !measured {
+			n = runtime
+		}
+		if n <= 0 || v.ID == "" {
+			continue
+		}
+		off := n - copyLen
+		if off < 0 {
+			off = -off
+		}
+		if off <= trickplayMatch && (off < bestOff || off == bestOff && measured && !bestMeasured) {
+			best, bestOff, bestMeasured = v.ID, off, measured
+		}
+	}
+	return best
 }
 
 // itemRuntime is the item's own length, which a streamed copy's positions
@@ -1914,13 +2085,17 @@ func (s *Service) ticketJSON(t *ticket, m playback.MediaInfo, d playback.Decisio
 	out := Ticket{
 		ID: t.id, Method: string(t.method), DurationMs: t.duration.Milliseconds(), Reasons: t.reasons, Live: t.live,
 		Programme: t.programme, Versions: t.versions, Streamed: t.streamed, StreamedPreferred: t.preferred, Segments: t.segments,
-		Trickplay: trickplayJSON(t.trickplay),
-		Tracks:    Tracks{Audio: []AudioTrack{}, Subtitles: []SubtitleTrack{}},
+		AutoSkip: t.autoSkip, Trickplay: trickplayJSON(t.trickplay),
+		Tracks: Tracks{Audio: []AudioTrack{}, Subtitles: []SubtitleTrack{}},
 	}
 	if !t.live {
 		out.StartMs = t.startAt.Milliseconds()
 	}
 	out.Passthrough = t.live && d.Pass
+	if t.startOver {
+		out.StartOver = true
+		out.AiredMs = max(airedOfStart(t.progStart, t.duration, time.Now()).Milliseconds(), 1)
+	}
 	if t.live && !d.Pass && s.pb != nil && s.pb.Manager != nil {
 		out.LiveWindowSeconds = int(s.pb.Manager.LiveWindow().Seconds())
 	}
@@ -2000,11 +2175,12 @@ func (s *Service) ticketJSON(t *ticket, m playback.MediaInfo, d playback.Decisio
 }
 
 // ownTicket finds the {id} ticket if it is the caller's; on failure it
-// has answered 404.
+// has answered 410 ticket_gone or 409 ticket_ended (ticketgone.go).
 func (s *Service) ownTicket(w http.ResponseWriter, r *http.Request) (*ticket, bool) {
-	t := s.plays.get(r.PathValue("id"))
-	if t == nil || t.userID != currentUser(r).ID {
-		httpapi.Error(w, http.StatusNotFound, "not_found", "no such playback session")
+	id, user := r.PathValue("id"), currentUser(r).ID
+	t := s.plays.get(id)
+	if t == nil || t.userID != user {
+		s.ticketGone(w, id, user)
 		return nil, false
 	}
 	return t, true
@@ -2026,8 +2202,19 @@ func (s *Service) mediaHandler(g Guard) http.Handler {
 			authed.ServeHTTP(w, r)
 			return
 		}
-		t := s.plays.get(r.PathValue("id"))
-		if t == nil || !s.media.verify(t.id, t.userID, r.PathValue("name"), q.Get("exp"), q.Get("sig"), time.Now()) {
+		id := r.PathValue("id")
+		t := s.plays.get(id)
+		if t == nil {
+			mediaCORS(w.Header())
+			if e, ok := s.plays.endedFor(id, time.Now()); ok &&
+				s.media.verify(id, e.userID, r.PathValue("name"), q.Get("exp"), q.Get("sig"), time.Now()) {
+				s.ticketGone(w, id, "")
+				return
+			}
+			ticketGone(w)
+			return
+		}
+		if !s.media.verify(t.id, t.userID, r.PathValue("name"), q.Get("exp"), q.Get("sig"), time.Now()) {
 			httpapi.Error(w, http.StatusNotFound, "not_found", "no such playback session")
 			return
 		}
@@ -2082,9 +2269,25 @@ func (s *Service) signInCurrent(ctx context.Context, t *ticket) (current, ok boo
 	return !disabled && !revoked && signedIn, true
 }
 
-func (s *Service) serveMedia(w http.ResponseWriter, r *http.Request, t *ticket) {
-	if current, _ := s.signInCurrent(r.Context(), t); !current {
+// mediaAllowed answers for a media request whose sign-in is over (404) or
+// couldn't be checked (503, so the player tries again rather than giving
+// the play up), and reports whether the request may go on.
+func (s *Service) mediaAllowed(w http.ResponseWriter, r *http.Request, t *ticket) bool {
+	current, ok := s.signInCurrent(r.Context(), t)
+	switch {
+	case !ok:
+		w.Header().Set("Retry-After", "2")
+		httpapi.Error(w, http.StatusServiceUnavailable, "unavailable", "the server couldn't check the sign-in; try again")
+		return false
+	case !current:
 		httpapi.Error(w, http.StatusNotFound, "not_found", "no such playback session")
+		return false
+	}
+	return true
+}
+
+func (s *Service) serveMedia(w http.ResponseWriter, r *http.Request, t *ticket) {
+	if !s.mediaAllowed(w, r, t) {
 		return
 	}
 	h := w.Header()
@@ -2251,13 +2454,22 @@ func (s *Service) seek(w http.ResponseWriter, r *http.Request) {
 		httpapi.JSON(w, http.StatusOK, SeekResult{})
 		return
 	}
+	if at := time.Duration(*p.PositionMs) * time.Millisecond; t.startOver && at > airedOfStart(t.progStart, t.duration, time.Now())+notAiredSlack {
+		httpapi.Error(w, http.StatusConflict, "not_aired", "that part of the program hasn't aired yet; play the channel")
+		return
+	}
 	res, err := t.session.Seek(r.Context(), time.Duration(*p.PositionMs)*time.Millisecond)
 	switch {
 	case err == nil:
 	case r.Context().Err() != nil:
 		return
 	case errors.Is(err, playback.ErrNotFound):
-		httpapi.Error(w, http.StatusNotFound, "not_found", "no such playback session")
+		// Ended meanwhile: on purpose (ticket_ended) or not.
+		s.ticketGone(w, t.id, t.userID)
+		return
+	case errors.Is(err, playback.ErrClosed):
+		w.Header().Set("Retry-After", "10")
+		httpapi.Error(w, http.StatusServiceUnavailable, "draining", "the server is restarting; try again in a few seconds")
 		return
 	default:
 		s.log.Warn("playback: seek failed", "ticket", t.id, "err", redactText(err.Error()))
@@ -2277,6 +2489,16 @@ func (s *Service) progress(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if t.session != nil && s.pb != nil && s.pb.Manager != nil {
+		// Its session stopped (a channel's upstream dropped, say) and the
+		// sweep hasn't come by yet: a player asking is told now, and starts
+		// again.
+		if _, running := s.pb.Manager.Get(t.session.ID()); !running {
+			s.endTicket(r.Context(), t, "session ended")
+			ticketGone(w)
+			return
+		}
+	}
 	p, ok := decodePosition(w, r, true)
 	if !ok {
 		return
@@ -2294,7 +2516,11 @@ func (s *Service) progress(w http.ResponseWriter, r *http.Request) {
 }
 
 // flushProgress writes t's last reported position if it hasn't been.
+// Flushes of one ticket run one at a time (t.writeMu), each writing the
+// position as it is when its turn comes.
 func (s *Service) flushProgress(ctx context.Context, t *ticket) {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
 	t.mu.Lock()
 	if t.live || t.programme != nil || t.trailer {
 		// A channel, a past program of one, or a trailer has no
@@ -2378,11 +2604,17 @@ func (s *Service) endTicket(ctx context.Context, t *ticket, why string) {
 	s.plays.mu.Lock()
 	if s.plays.tickets[t.id] == t {
 		delete(s.plays.tickets, t.id)
+		// In the same hold, so no request sees the ticket neither served
+		// nor remembered (ticket_gone instead of ticket_ended).
+		s.plays.rememberEndedLocked(t, why, time.Now())
 	}
 	s.plays.mu.Unlock()
 	t.mu.Lock()
 	if t.ended {
 		t.mu.Unlock()
+		// Ended already (a sweep, another server): a stop's position,
+		// reported since, is still written (nothing if none).
+		s.flushProgress(ctx, t)
 		return
 	}
 	t.ended = true
@@ -2399,6 +2631,7 @@ func (s *Service) endTicket(ctx context.Context, t *ticket, why string) {
 		t.revoke()
 	}
 	s.flushProgress(ctx, t)
+	s.fleet.changed()
 	s.log.Info("playback: ticket ended", "ticket", t.id, "why", why)
 }
 
@@ -2447,6 +2680,7 @@ func lastLines(s string, n int) string {
 // Manager's idle timeout (their channel's other viewers keep the session),
 // and direct tickets idle for directIdle (directUnused if never used).
 func (s *Service) sweep(ctx context.Context, now time.Time) {
+	s.plays.pruneEnded(now)
 	idle := s.pb.Manager.IdleTimeout()
 	for _, t := range s.plays.all() {
 		var gone bool
@@ -2573,6 +2807,7 @@ func (s *Service) Recheck() {
 func (s *Service) RunPlayback(ctx context.Context) {
 	if s.pb == nil || s.pb.Manager == nil {
 		<-ctx.Done()
+		s.Drain()
 		return
 	}
 	tick := time.NewTicker(sweepEvery)
@@ -2581,6 +2816,9 @@ func (s *Service) RunPlayback(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			// No new play may start on its way out, or a player told its
+			// ticket is gone would start the next one here.
+			s.Drain()
 			s.endAll(shutdownFlush)
 			return
 		case <-s.plays.recheck:
@@ -2596,6 +2834,15 @@ func (s *Service) RunPlayback(ctx context.Context) {
 		}
 	}
 }
+
+// Drain stops new plays (POST /playback answers 503 draining) and makes
+// Ready false; RunPlayback calls it when its context ends, before ending
+// every ticket.
+func (s *Service) Drain() { s.draining.Store(true) }
+
+// Ready reports whether the server takes new plays: false once it drains.
+// /readyz answers from it.
+func (s *Service) Ready() bool { return !s.draining.Load() }
 
 // endAll ends every ticket at once, giving their last positions within
 // limit to be written.
@@ -2623,6 +2870,9 @@ type AdminSession struct {
 	LastActive time.Time   `json:"last_active_at"`
 	PositionMs int64       `json:"position_ms"`
 	Paused     bool        `json:"paused,omitempty"`
+	// Server names the server holding the play when servers share a
+	// Postgres database (store.Cluster.Instance); empty with one server.
+	Server string `json:"server,omitempty"`
 }
 
 // UserBrief names a user.
@@ -2644,35 +2894,77 @@ type AdminSessions struct {
 
 func (s *Service) adminSessions(w http.ResponseWriter, r *http.Request) {
 	out := AdminSessions{Sessions: []AdminSession{}}
-	names := map[string]string{}
 	for _, t := range s.plays.all() {
-		if _, ok := names[t.userID]; !ok {
-			var name string
-			s.st.R.QueryRowContext(r.Context(), `SELECT username FROM users WHERE id = ?`, t.userID).Scan(&name)
-			names[t.userID] = name
+		out.Sessions = append(out.Sessions, s.adminSession(t))
+	}
+	if s.fleet != nil {
+		// The other servers' plays, as they last wrote them.
+		remote, err := s.fleet.remoteSessions(r.Context())
+		if err != nil {
+			s.log.Warn("playback: listing the other servers' plays", "err", err)
 		}
-		t.mu.Lock()
-		pos, last, paused := t.position, t.lastActive, t.paused
-		if !t.reported {
-			pos = t.start
+		out.Sessions = append(out.Sessions, remote...)
+		slices.SortStableFunc(out.Sessions, func(a, b AdminSession) int { return a.StartedAt.Compare(b.StartedAt) })
+	}
+	names := map[string]string{}
+	for i, a := range out.Sessions {
+		name, ok := names[a.User.ID]
+		if !ok {
+			s.st.R.QueryRowContext(r.Context(), `SELECT username FROM users WHERE id = ?`, a.User.ID).Scan(&name)
+			names[a.User.ID] = name
 		}
-		t.mu.Unlock()
-		out.Sessions = append(out.Sessions, AdminSession{
-			ID: t.id, User: UserBrief{ID: t.userID, Username: names[t.userID]},
-			Item: ItemBrief{Ref: t.ref.String(), Title: t.title}, Source: brief(t.src),
-			Method: string(t.method), Live: t.live, Reasons: t.reasons, StartedAt: t.started.UTC(), LastActive: last.UTC(),
-			PositionMs: pos.Milliseconds(), Paused: paused,
-		})
+		out.Sessions[i].User.Username = name
 	}
 	httpapi.JSON(w, http.StatusOK, out)
 }
 
+// adminSession is t as the admin's sessions list shows it, without its
+// user's name.
+func (s *Service) adminSession(t *ticket) AdminSession {
+	t.mu.Lock()
+	pos, last, paused := t.position, t.lastActive, t.paused
+	if !t.reported {
+		pos = t.start
+	}
+	t.mu.Unlock()
+	a := AdminSession{
+		ID: t.id, User: UserBrief{ID: t.userID},
+		Item:   ItemBrief{Ref: t.ref.String(), Title: t.title},
+		Method: string(t.method), Live: t.live, Reasons: t.reasons, StartedAt: t.started.UTC(), LastActive: last.UTC(),
+		PositionMs: pos.Milliseconds(), Paused: paused,
+	}
+	if t.src.loaded != nil {
+		a.Source = brief(t.src)
+	}
+	if s.fleet != nil {
+		a.Server = s.fleet.instance
+	}
+	return a
+}
+
+// adminStopSession ends a play: here, or, on another server sharing the
+// database, by marking its row ended and waking that server, which ends it
+// as it would one put over its user's limit (fleet.go).
 func (s *Service) adminStopSession(w http.ResponseWriter, r *http.Request) {
-	t := s.plays.get(r.PathValue("id"))
-	if t == nil {
-		notFound(w)
+	id := r.PathValue("id")
+	if t := s.plays.get(id); t != nil {
+		s.endTicket(r.Context(), t, "stopped by an admin")
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	s.endTicket(r.Context(), t, "stopped by an admin")
-	w.WriteHeader(http.StatusNoContent)
+	if s.fleet != nil {
+		inst, err := s.fleet.endRemote(r.Context(), id, "stopped by an admin")
+		switch {
+		case err != nil:
+			s.internalError(w, r, err)
+			return
+		case inst != "":
+			s.log.Info("playback: an admin stopped a play on another server", "ticket", id, "server", inst,
+				"by", currentUser(r).ID)
+			s.cluster.Wake(wakeFleet, inst)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
+	notFound(w)
 }

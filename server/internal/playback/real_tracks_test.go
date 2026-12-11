@@ -272,7 +272,7 @@ type trackRun struct {
 func startTrackRun(t *testing.T, ffmpeg, ffprobe string, data []byte, dur time.Duration, method Method,
 	choose func(MediaInfo) DecideOptions) trackRun {
 	t.Helper()
-	ch := &liveChannel{data: data, dur: dur, start: time.Now()}
+	ch := &liveChannel{data: data, dur: dur, start: time.Now(), keyframe: true}
 	srv := httptest.NewServer(ch)
 	t.Cleanup(srv.Close)
 	u, _ := url.Parse(srv.URL)

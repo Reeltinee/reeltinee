@@ -173,6 +173,20 @@ func (m m3uChannels) FromRecorder(ctx context.Context, c *dispatcharr.Client, id
 	return ""
 }
 
+// idScheme names the stream-ID scheme for source.ItemMover.
+const idScheme = "m3u-stream-id"
+
+// MovedItems implements source.ItemMover: channels' IDs from before
+// stream IDs (a unique tvg-id, else the URL hash) to their IDs now, by
+// the current playlist.
+func (s *Source) MovedItems(ctx context.Context) (string, map[string]string, error) {
+	chs, _, err := s.getPlaylist(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	return idScheme, movedIDs(chs), nil
+}
+
 func (s *Source) ID() string                { return s.id }
 func (s *Source) Kind() string              { return "m3u" }
 func (s *Source) Identity() source.Identity { return source.Shared }

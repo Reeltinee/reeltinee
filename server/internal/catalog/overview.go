@@ -111,8 +111,8 @@ SELECT name, n, source_id, view_key, item_id, image FROM (
 		return out, err
 	}
 	rows, err = c.st.R.QueryContext(ctx, visible+`
-SELECT CASE WHEN year < :older THEN 0 ELSE year / 10 * 10 END AS d, count(*) FROM v
-WHERE year > 0 GROUP BY d ORDER BY d = 0, d DESC`, args...)
+SELECT d, n FROM (SELECT CASE WHEN year < :older THEN 0 ELSE year / 10 * 10 END AS d, count(*) AS n FROM v
+WHERE year > 0 GROUP BY 1) AS decades ORDER BY d = 0, d DESC`, args...)
 	if err != nil {
 		return out, err
 	}

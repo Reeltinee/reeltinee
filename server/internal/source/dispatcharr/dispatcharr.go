@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +38,12 @@ const maxResponse = 32 << 20
 
 // channelsTTL is how long the channel list (uuid to ID) is reused.
 const channelsTTL = 10 * time.Minute
+
+// channelsMissAfter is how old the cached channel list must be before a
+// lookup that misses it fetches the list again: a channel added in
+// Dispatcharr since is found (and can be recorded) at once, not up to
+// channelsTTL later, while repeated misses don't fetch it every time.
+var channelsMissAfter = 30 * time.Second
 
 // Channels translates between a source's channel item IDs and
 // Dispatcharr's channel IDs.
@@ -207,9 +214,15 @@ type Channel struct {
 
 // Channels lists Dispatcharr's channels, cached for channelsTTL.
 func (c *Client) Channels(ctx context.Context) ([]Channel, error) {
+	return c.channels(ctx, channelsTTL)
+}
+
+// channels is Channels with the cached list reused while younger than
+// maxAge.
+func (c *Client) channels(ctx context.Context, maxAge time.Duration) ([]Channel, error) {
 	c.chMu.Lock()
 	defer c.chMu.Unlock()
-	if c.chans != nil && time.Since(c.chAt) < channelsTTL {
+	if c.chans != nil && time.Since(c.chAt) < maxAge {
 		return c.chans, nil
 	}
 	var list []Channel
@@ -225,13 +238,15 @@ func (c *Client) Channels(ctx context.Context) ([]Channel, error) {
 
 // ChannelByUUID is the ID of the channel with uuid.
 func (c *Client) ChannelByUUID(ctx context.Context, uuid string) (int, error) {
-	list, err := c.Channels(ctx)
-	if err != nil {
-		return 0, err
-	}
-	for _, ch := range list {
-		if strings.EqualFold(ch.UUID, uuid) {
-			return ch.ID, nil
+	for _, maxAge := range []time.Duration{channelsTTL, channelsMissAfter} {
+		list, err := c.channels(ctx, maxAge)
+		if err != nil {
+			return 0, err
+		}
+		for _, ch := range list {
+			if strings.EqualFold(ch.UUID, uuid) {
+				return ch.ID, nil
+			}
 		}
 	}
 	return 0, fmt.Errorf("dispatcharr: channel %s: %w", uuid, source.ErrNotFound)
@@ -239,13 +254,15 @@ func (c *Client) ChannelByUUID(ctx context.Context, uuid string) (int, error) {
 
 // ChannelUUID is the uuid of the channel id; "" if unknown.
 func (c *Client) ChannelUUID(ctx context.Context, id int) string {
-	list, err := c.Channels(ctx)
-	if err != nil {
-		return ""
-	}
-	for _, ch := range list {
-		if ch.ID == id {
-			return ch.UUID
+	for _, maxAge := range []time.Duration{channelsTTL, channelsMissAfter} {
+		list, err := c.channels(ctx, maxAge)
+		if err != nil {
+			return ""
+		}
+		for _, ch := range list {
+			if ch.ID == id {
+				return ch.UUID
+			}
 		}
 	}
 	return ""
@@ -445,6 +462,22 @@ func (r *Recorder) DeleteRecording(ctx context.Context, id string) error {
 	return r.c.do(ctx, http.MethodDelete, "/api/channels/recordings/"+strconv.Itoa(n)+"/", nil, nil)
 }
 
+// StopRecording implements source.RecordingStopper with Dispatcharr's
+// stop, which ends the capture and keeps the partial file for playback. It
+// answers 409 for a recording already over, and nothing for one that hasn't
+// started; Reeltinee only asks while its state is "recording".
+func (r *Recorder) StopRecording(ctx context.Context, id string) error {
+	n, err := recordingID(id)
+	if err != nil {
+		return err
+	}
+	err = r.c.do(ctx, http.MethodPost, "/api/channels/recordings/"+strconv.Itoa(n)+"/stop/", map[string]any{}, nil)
+	if errors.Is(err, source.ErrRecordRefused) {
+		return fmt.Errorf("%w: %v", source.ErrNotRecording, err)
+	}
+	return err
+}
+
 // OpenRecording implements source.Recorder with the recording's file
 // (Matroska as Dispatcharr remuxes it), which answers range requests.
 func (r *Recorder) OpenRecording(_ context.Context, id string) (source.Stream, error) {
@@ -480,26 +513,141 @@ func (r *Recorder) AddSeries(ctx context.Context, s source.SeriesRule) error {
 	if err != nil {
 		return err
 	}
+	tvg, epgSource, err := r.seriesEPG(ctx, ch, s.EPGID)
+	if err != nil {
+		return err
+	}
 	mode := "all"
 	if s.NewOnly {
 		mode = "new"
 	}
-	body := map[string]any{"tvg_id": s.EPGID, "title": s.Title, "title_mode": "exact", "mode": mode, "channel_id": ch}
+	body := map[string]any{"tvg_id": tvg, "title": s.Title, "title_mode": "exact", "mode": mode, "channel_id": ch}
+	if epgSource != 0 {
+		// The same tvg_id can be on more than one EPG source; the
+		// channel's own source picks its row.
+		body["epg_source_id"] = epgSource
+	}
 	if err := r.c.do(ctx, http.MethodPost, "/api/channels/series-rules/", body, nil); err != nil {
 		return err
 	}
-	return r.c.do(ctx, http.MethodPost, "/api/channels/series-rules/evaluate/", map[string]any{"tvg_id": s.EPGID}, nil)
+	// The rule is made; evaluating it only schedules its airings now. If
+	// that fails, keep the rule and let Dispatcharr's own evaluation catch
+	// up, rather than removing a rule that was created.
+	_ = r.c.do(ctx, http.MethodPost, "/api/channels/series-rules/evaluate/", map[string]any{"tvg_id": tvg}, nil)
+	return nil
+}
+
+// seriesEPG is the tvg_id Dispatcharr matches a series rule against, and
+// the EPG source it is on: the EPG data its channel ch is mapped to. That
+// tvg_id is not always the guide ID the source sends: Dispatcharr's Xtream
+// output (and its M3U output by default) sends the channel's number there,
+// which its own EPG lookup can't resolve. fallback, the source's guide ID,
+// is used (with no EPG source) when the channel has no EPG data.
+func (r *Recorder) seriesEPG(ctx context.Context, ch int, fallback string) (string, int, error) {
+	var c struct {
+		EPGDataID *int `json:"epg_data_id"`
+		// Effective is the EPG data after a channel override; newer
+		// Dispatcharr versions send it, and match rules against it.
+		Effective *int `json:"effective_epg_data_id"`
+	}
+	if err := r.c.do(ctx, http.MethodGet, "/api/channels/channels/"+strconv.Itoa(ch)+"/", nil, &c); err != nil {
+		if errors.Is(err, source.ErrNotFound) {
+			return fallback, 0, nil
+		}
+		return "", 0, err
+	}
+	if c.Effective != nil {
+		c.EPGDataID = c.Effective
+	}
+	if c.EPGDataID == nil {
+		return fallback, 0, nil
+	}
+	var e struct {
+		TVGID  string `json:"tvg_id"`
+		Source *int   `json:"epg_source"`
+	}
+	if err := r.c.do(ctx, http.MethodGet, "/api/epg/epgdata/"+strconv.Itoa(*c.EPGDataID)+"/", nil, &e); err != nil {
+		if errors.Is(err, source.ErrNotFound) {
+			return fallback, 0, nil
+		}
+		return "", 0, err
+	}
+	if e.TVGID == "" {
+		return fallback, 0, nil
+	}
+	if e.Source == nil {
+		return e.TVGID, 0, nil
+	}
+	return e.TVGID, *e.Source, nil
+}
+
+// seriesRule is a rule as Dispatcharr's series-rules/ lists it.
+type seriesRule struct {
+	TVGID     string          `json:"tvg_id"`
+	Title     string          `json:"title"`
+	TitleMode string          `json:"title_mode"`
+	ChannelID json.RawMessage `json:"channel_id"`
+}
+
+// pinned is the channel the rule is pinned to, or 0.
+func (x seriesRule) pinned() int {
+	n, _ := strconv.Atoi(strings.Trim(string(x.ChannelID), `"`))
+	return n
 }
 
 // RemoveSeries implements source.SeriesRecorder. Dispatcharr also removes
 // the rule's upcoming recordings; finished ones stay.
+//
+// Dispatcharr deletes a rule by its tvg_id and title. The rule was added
+// under its channel's EPG tvg_id when it was made (seriesEPG), or under
+// the source's guide ID by servers before that, and the channel may have
+// been remapped or overridden since. So every rule Dispatcharr lists for
+// the title that is under either ID, or that is an exact-title rule
+// pinned to the channel, goes. A Dispatcharr without the list (404) gets
+// both IDs deleted blind.
 func (r *Recorder) RemoveSeries(ctx context.Context, s source.SeriesRule) error {
-	q := url.Values{"tvg_id": {s.EPGID}, "title": {s.Title}}
-	err := r.c.do(ctx, http.MethodDelete, "/api/channels/series-rules/?"+q.Encode(), nil, nil)
-	if errors.Is(err, source.ErrNotFound) {
-		return nil
+	var ids []string
+	add := func(id string) {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
 	}
-	return err
+	add(s.EPGID)
+	ch := 0
+	if n, err := r.ch.ToRecorder(ctx, r.c, s.ChannelID); err == nil {
+		ch = n
+		tvg, _, err := r.seriesEPG(ctx, ch, s.EPGID)
+		if err != nil {
+			return err
+		}
+		add(tvg)
+	} else if !errors.Is(err, source.ErrNotFound) {
+		return err
+	}
+	var list struct {
+		Rules []seriesRule `json:"rules"`
+	}
+	if err := r.c.do(ctx, http.MethodGet, "/api/channels/series-rules/", nil, &list); err == nil {
+		for _, x := range list.Rules {
+			if x.Title != s.Title {
+				continue
+			}
+			exact := x.TitleMode == "" || x.TitleMode == "exact"
+			if slices.Contains(ids, x.TVGID) || (ch != 0 && exact && x.pinned() == ch) {
+				add(x.TVGID)
+			}
+		}
+	} else if !errors.Is(err, source.ErrNotFound) {
+		return err
+	}
+	for _, id := range ids {
+		q := url.Values{"tvg_id": {id}, "title": {s.Title}}
+		err := r.c.do(ctx, http.MethodDelete, "/api/channels/series-rules/?"+q.Encode(), nil, nil)
+		if err != nil && !errors.Is(err, source.ErrNotFound) {
+			return err
+		}
+	}
+	return nil
 }
 
 // DVR is embedded by a source that can have a Dispatcharr recorder: it
@@ -538,6 +686,14 @@ func (d DVR) DeleteRecording(ctx context.Context, id string) error {
 		return errNoRecorder
 	}
 	return d.Rec.DeleteRecording(ctx, id)
+}
+
+// StopRecording implements source.RecordingStopper.
+func (d DVR) StopRecording(ctx context.Context, id string) error {
+	if d.Rec == nil {
+		return errNoRecorder
+	}
+	return d.Rec.StopRecording(ctx, id)
 }
 
 // OpenRecording implements source.Recorder.

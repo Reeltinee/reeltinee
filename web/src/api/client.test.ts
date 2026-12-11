@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApiError, Client, errorMessage, url } from './client';
+import { ApiError, Client, errorMessage, REFRESH_RETRY_MS, url } from './client';
 
 function json(status: number, body: unknown): Response {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -87,6 +87,31 @@ describe('Client', () => {
     const err = (await c.get('/movies').catch((e: unknown) => e)) as ApiError;
     expect(err.status).toBe(401);
     expect(onUnauthorized).toHaveBeenCalledOnce();
+  });
+
+  it('tries a timed refresh again when it fails on the way, not when the session is over', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fakeFetch(
+        json(503, { error: { code: 'unavailable', message: 'busy' } }),
+        json(200, { expires_in: 900, refresh_expires_in: 1, session_id: 's' }),
+        json(401, { error: { code: 'invalid_token', message: 'gone' } }),
+      );
+      const c = new Client({ fetch: f.fn });
+      c.scheduleRefresh(100);
+      await vi.advanceTimersByTimeAsync(80_000);
+      expect(f.calls).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(REFRESH_RETRY_MS);
+      expect(f.calls).toHaveLength(2);
+      // The next timed refresh finds the session over: no more tries.
+      await vi.advanceTimersByTimeAsync(720_000);
+      expect(f.calls).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(10 * REFRESH_RETRY_MS);
+      expect(f.calls).toHaveLength(3);
+      c.stopRefreshing();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('does not refresh a session that ended', async () => {

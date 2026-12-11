@@ -67,7 +67,15 @@ const (
 	// 18 s), one after the other.
 	lateSearchTimeout = 30 * time.Second
 	lateSearchKeep    = 2 * time.Minute
+	// lateSearchMax is how many sources' searches may be under way at
+	// once, server-wide, so a flood of searches can't pile up goroutines
+	// and upstream requests that outlive their requests.
+	lateSearchMax = 64
 )
+
+// errSearchBusy is a source's search not started: lateSearchMax are
+// under way. The request goes without that source's results.
+var errSearchBusy = errors.New("too many source searches under way")
 
 // sourceSearchLimit is how many results each source is asked for, whatever
 // the request's limit and kinds (one more than the API's largest limit, for
@@ -90,6 +98,8 @@ type lateSearch struct {
 type lateSearches struct {
 	mu sync.Mutex
 	m  map[string]*lateSearch
+	// running counts the searches under way (at most lateSearchMax).
+	running int
 }
 
 // get returns the search for key, starting it with run when there is
@@ -110,12 +120,20 @@ func (l *lateSearches) get(key string, run func(context.Context) ([]source.Item,
 		return e
 	}
 	e := &lateSearch{done: make(chan struct{})}
+	if l.running >= lateSearchMax {
+		// Not kept: the next request asks again.
+		e.err = errSearchBusy
+		close(e.done)
+		return e
+	}
+	l.running++
 	l.m[key] = e
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), lateSearchTimeout)
 		items, err := run(ctx)
 		cancel()
 		l.mu.Lock()
+		l.running--
 		e.items, e.err = items, err
 		if err != nil {
 			// Not kept: the next request asks again.

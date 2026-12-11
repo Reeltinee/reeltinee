@@ -92,16 +92,27 @@ func rawSegmentPattern(run, gen int) string {
 // none: the raw probe of it found no picture size or profile, and the
 // Reeltinee engine refused the channel (codec-unsupported), or its
 // demuxer found no decoder configuration.
-func RawArgs(n, gen, start int, videoCodec string) []string {
+//
+// fromStart says the segmenter reads the ingest's copy from its first
+// byte, which is a keyframe with its parameter sets (FFmpeg starts a copy
+// at one): half a second of it names the streams, where FFmpeg's default
+// probe waited out five seconds of a channel arriving no faster than it
+// plays before the first segment. A segmenter that joins the copy later
+// (a replacement) starts mid-picture-group and keeps the default, long
+// enough to reach the next parameter sets.
+func RawArgs(n, gen, start int, videoCodec string, fromStart bool) []string {
 	flags := "delete_segments+temp_file"
 	var number []string
 	if start > 0 {
 		flags += "+discont_start"
 		number = []string{"-start_number", strconv.Itoa(start)}
 	}
-	args := []string{"-hide_banner", "-nostdin", "-loglevel", "error",
-		"-fflags", "+discardcorrupt", "-protocol_whitelist", "pipe", "-f", "mpegts", "-i", "pipe:0",
-		"-map", "0:v:0", "-map", "0:a?", "-c", "copy"}
+	args := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-fflags", "+discardcorrupt"}
+	if fromStart {
+		args = append(args, "-probesize", rawFromStartProbeSize, "-analyzeduration", rawFromStartAnalyze)
+	}
+	args = append(args, "-protocol_whitelist", "pipe", "-f", "mpegts", "-i", "pipe:0",
+		"-map", "0:v:0", "-map", "0:a?", "-c", "copy")
 	if videoCodec == "h264" {
 		args = append(args, "-bsf:v", "dump_extra=freq=keyframe")
 	}
@@ -111,6 +122,13 @@ func RawArgs(n, gen, start int, videoCodec string) []string {
 	args = append(args, number...)
 	return append(args, "-hls_segment_filename", rawSegmentPattern(n, gen), rawPlaylistFile(n, gen))
 }
+
+// The raw segmenter's probe when it reads the ingest's copy from its start
+// (RawArgs): half a second, and room for it at a broadcast's bitrate.
+const (
+	rawFromStartProbeSize = "2000000"
+	rawFromStartAnalyze   = "500000"
+)
 
 // rawResumeWait bounds how long a new raw segmenter waits for the one it
 // replaces to exit, so as to number on from its last segment.
@@ -209,7 +227,7 @@ func (g *liveIngest) attachRaw() (*rawSegmenter, error) {
 	if s.media.Video != nil {
 		codec = s.media.Video.Codec
 	}
-	args := RawArgs(g.r.n, k.gen, s.rawStart(), codec)
+	args := RawArgs(g.r.n, k.gen, s.rawStart(), codec, !g.outBegan)
 	cmd := command(g.ctx, m.c.FFmpeg, args, m.c.Env, s.dir, m.c.StopGrace)
 	cmd.Stdin = pr
 	cmd.Stderr = k.stderr
@@ -692,23 +710,27 @@ func (s *Session) startHLS() error {
 // limit as admit, and marks s as encoding.
 func (m *Manager) admitEncoder(s *Session) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed {
+		m.mu.Unlock()
 		return ErrClosed
 	}
+	var yielded *Background
 	if s.decision.encodesVideo() && m.maxTranscodes > 0 {
-		transcodes := 0
-		for _, o := range m.sessions {
-			if o != s && o.encoding && o.decision.encodesVideo() {
-				transcodes++
+		transcodes := m.transcodesLocked(s)
+		if transcodes+len(m.background) >= m.maxTranscodes {
+			if transcodes < m.maxTranscodes {
+				yielded = m.yieldBackgroundLocked()
 			}
-		}
-		if transcodes >= m.maxTranscodes {
-			return ErrCapacity
+			if yielded == nil {
+				m.mu.Unlock()
+				return ErrCapacity
+			}
 		}
 	}
 	s.mu.Lock()
 	s.encoding = true
 	s.mu.Unlock()
+	m.mu.Unlock()
+	m.waitYielded(yielded)
 	return nil
 }

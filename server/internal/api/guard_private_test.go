@@ -176,3 +176,15 @@ func TestPrivateApprovalCountsEnvEndpoint(t *testing.T) {
 		t.Error("an addon on the LAN isn't approved")
 	}
 }
+
+// An IPv6 address that reaches a private IPv4 one (NAT64, 6to4) is private.
+func TestIsPrivateEmbeddedIPv4(t *testing.T) {
+	for _, a := range []string{"64:ff9b::c0a8:101", "2002:a00:1::1", "::ffff:10.1.2.3", "64:ff9b::6440:1"} {
+		if !isPrivate(netip.MustParseAddr(a)) {
+			t.Errorf("%s not private", a)
+		}
+	}
+	if isPrivate(netip.MustParseAddr("64:ff9b::cb00:7107")) {
+		t.Error("NAT64 to a public address private")
+	}
+}

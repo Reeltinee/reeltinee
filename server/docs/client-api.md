@@ -57,7 +57,7 @@ in the same change.
 `GET /api/v1/server` needs no token:
 
 ```json
-{"name": "Reeltinee", "version": "v0.25.0", "api_version": "1", "sign_in": ["pairing", "password", "oidc"]}
+{"name": "Reeltinee", "version": "v1.11.1", "api_version": "1", "sign_in": ["pairing", "password", "oidc"]}
 ```
 
 `sign_in` lists the sign-in methods this server offers. Native apps use
@@ -95,11 +95,49 @@ After that:
 The server's sign-in policy (Pocket ID, local accounts, OIDC re-checks) stays
 on the server. A client only ever holds its own device's tokens.
 
+### Several people on one TV ("Who's watching?", 1.16.0)
+
+A TV can hold several people's own sessions, each added by pairing again
+(Add person). Each is that person's account, so Continue watching,
+favorites, preferences and kids limits stay theirs. The app keeps one
+refresh token per person and sends only the current person's token.
+Remove from this TV is `POST /api/v1/auth/logout` with that person's
+refresh token.
+
+- `GET /api/v1/me` has `pin_set` (and `kids`). A person with a PIN is
+  asked for it before the TV switches to them: `POST /api/v1/me/pin/verify`
+  with `{"pin"}`, sent with **that person's** token, is 204 when it's
+  right (or no PIN is set) and 403 `wrong_pin` otherwise. Wrong guesses
+  are counted per person: 5, then one every 5 minutes (429 `rate_limited`
+  with `Retry-After`).
+- `PUT /api/v1/me/pin` with `{"pin": "1234" | null, "current_pin"}` sets,
+  changes or turns off the PIN. From a paired device, `current_pin` is
+  needed once a PIN is set. The web app's Settings resets a forgotten
+  one without it. A kids profile can't have one (403 `kids_no_pin`) and
+  is never asked.
+- A server before 1.16.0 leaves `pin_set` out and answers 404 to both:
+  treat every person as having no PIN.
+
 ## Errors
 
 Errors are JSON, `{"error": {"code": string, "message": string}}`, with a
 status code. A client shows `message` when it has nothing better. `429` comes
 with `Retry-After` (seconds) when the server is busy starting a stream.
+
+Playback tickets (1.13.0 on):
+
+- `410 ticket_gone` on any `/api/v1/playback/{id}` route: the server doesn't
+  have the ticket (it restarted, the ticket went idle or ended at shutdown,
+  or it isn't this user's). Start a new play at the current position, with
+  backoff (0, 3, 5, 10, 20, then 30 seconds, for up to 5 minutes), keeping
+  the last frame up with "Reconnecting". Don't show an error.
+- `409 ticket_ended`: the server ended the ticket on purpose (the same
+  user's newer play replaced it, an admin stopped it, the user lost access).
+  Show `message` and stop. Starting again would undo the end, and two devices
+  of one account would keep replacing each other.
+- `503 draining` with `Retry-After` on `POST /api/v1/playback`: the server is
+  shutting down. Wait and try again, as for `429`. A proxy's own 502, 503 or
+  504, or no answer at all, means the same while the server restarts.
 
 ## Endpoints the native apps use
 
@@ -117,9 +155,11 @@ object with each play request.
 | POST | /api/v1/auth/refresh | 0.1.0 | Rotate tokens (no token) |
 | POST | /api/v1/auth/logout | 0.1.0 | Sign out |
 | GET | /api/v1/home | 0.1.0 | Home rows |
-| GET | /api/v1/me | 1.11.0 | `kids: true` means a kids profile: hide the admin pages, recording, Keep and problem reports (the server refuses them anyway) |
-| GET | /api/v1/me/preferences | 0.13.0 | Guide preferences; `home_rows` (1.11.0) is the Home rows in the person's order, each `{id, hidden}` |
-| GET | /api/v1/categories | 0.1.0 | Channel categories (`?kind=channel`) |
+| GET | /api/v1/me | 1.11.0 | `kids: true` means a kids profile: hide the admin pages, recording, Keep and problem reports (the server refuses them anyway); `pin_set` (1.16.0) says whether switching to the person asks for a PIN |
+| PUT | /api/v1/me/pin | 1.16.0 | Set, change or turn off the person's TV PIN |
+| POST | /api/v1/me/pin/verify | 1.16.0 | Check a person's PIN before switching to them |
+| GET | /api/v1/me/preferences | 0.13.0 | Guide preferences; `home_rows` (1.11.0) is the Home rows in the person's order, each `{id, hidden}`; `guide_categories` (1.17.1) the guide's channel categories, each `{id, hidden}` |
+| GET | /api/v1/categories | 0.1.0 | Channel categories (`?kind=channel`); in the person's order with hidden ones left out, `?all=true` for every one with `hidden` (1.17.1) |
 | GET | /api/v1/guide | 0.2.0 | Guide pages |
 | GET | /api/v1/channels/{ref}/now | 0.2.0 | Now and next on a channel |
 | GET | /api/v1/genres | 0.5.0 | Genres for films or series |
@@ -137,7 +177,7 @@ object with each play request.
 | GET | /api/v1/items/{ref}/similar | 0.19.0 | More like this |
 | GET | /api/v1/collections/{ref} | 0.21.0 | A collection |
 | GET | /api/v1/library/landing | 0.21.0 | Library landing rows |
-| POST | /api/v1/playback | 0.1.0 | Start playback: a ticket |
+| POST | /api/v1/playback | 0.1.0 | Start playback: a ticket. A channel's play may name `next_channels`, the channels beside it in the lineup, for the server to probe ahead (1.17.0) |
 | POST | /api/v1/playback/{id}/progress | 0.1.0 | Report position |
 | POST | /api/v1/playback/{id}/seek | 0.1.0 | Seek through the server |
 | DELETE | /api/v1/playback/{id} | 0.1.0 | Stop |
@@ -151,9 +191,85 @@ object with each play request.
 | DELETE | /api/v1/recordings/{id} | 0.19.0 | Delete a recording |
 | GET | /api/v1/recording-series | 0.19.0 | Series rules |
 | DELETE | /api/v1/recording-series/{id} | 0.19.0 | Delete a series rule |
+| GET | /api/v1/sports | 1.17.0 | The sports view: games on the viewer's channels (below) |
+| GET | /api/v1/sports/teams | 1.17.0 | Teams to follow |
+| GET | /api/v1/sports/stats | 1.17.0 | A game's quick stats (`?event=`) |
+| PATCH | /api/v1/me/preferences | 0.13.0 | Save `sports_teams` and `sports_hide_scores` (1.17.0) |
+| POST | /api/v1/downloads | 1.17.0 | Save a film or episode for offline (`{item, height}`); 422 for a title that can't be saved (below) |
+| GET | /api/v1/downloads | 1.17.0 | The person's offline copies and whether downloads are offered |
+| GET | /api/v1/downloads/{id} | 1.17.0 | One copy: state, progress, expiry; a ready one's signed `playlist_url` |
+| DELETE | /api/v1/downloads/{id} | 1.17.0 | Remove a copy |
+| POST | /api/v1/downloads/sync | 1.17.0 | Renew copies, hear which are revoked, hand in positions watched offline |
 
 Stream and image URLs come from the server's answers, and the client resolves
 them against the server address. It doesn't build them itself.
+
+Item detail also carries `people`: the cast and directors as the source lists
+them, each `{name, role, kind, image}`. `role` is the character an actor
+plays (absent when unknown), `kind` is `actor` or `director`, and `image` is
+a path on this server like `backdrop` (absent when the source has no photo).
+`cast` and `directors` stay as bare names for older clients; a server that
+predates `people` sends none.
+
+### Offline downloads (1.17.0)
+
+Item detail and episode lists carry `downloadable: true` for a film or
+episode the person may save: one from their own Jellyfin or Emby library,
+never live TV, catch-up, recordings, IPTV films or streamed titles (the
+server refuses those with 422 whatever the client sends). A client offers
+"Save for offline" only there, on iPhone and iPad (Android phones later).
+
+`POST /api/v1/downloads` queues the server's copy (H.264/AAC fMP4 HLS, 720
+or 1080 lines). Follow it with `GET /api/v1/downloads/{id}` (`state`
+queued, preparing, ready or failed; `progress`) until it is ready, then
+download its `playlist_url` (HLS, signed until `url_expires_at`) and keep the copy in the app's own storage, never where
+the person can export or share it. The server keeps its copy for a few days
+only (`available_until`); the device's copy lasts until `expires_at`.
+
+`POST /api/v1/downloads/sync` with the IDs the device keeps (and any
+positions watched offline) renews each copy for 30 days, or answers it
+revoked (`downloads_off`, `not_allowed`, `gone`, `unavailable`): delete
+those. Sync at launch, on return to the foreground and when the network
+comes back; a copy past `expires_at` must not play. Signing out or changing
+servers deletes every copy. A server before 1.17.0 answers 404 here and
+never sets `downloadable`.
+
+### The sports view (1.17.0)
+
+`GET /api/v1/sports` lists the games the guide shows on the viewer's own
+channels, live first, then by start, over the next 36 hours (`?hours=` 1 to
+168; `?live=1` for live games only, the Home row "Games on now"). Each game
+has `sport` (football, basketball, hockey, baseball, soccer, other), a
+`league` label, `state` (`pre`, `live`, `post`), `start`, two `teams`
+(away then home when `home_known`; each with `name`, `abbr` for the badge,
+`color` when known, `score` when a scores source covers the game, and
+`followed`), and `channels`, best first (on now, sharpest picture, number),
+each with the channel `Item`, the guide's program `title`, `start`, `stop`
+and `live`. Play a channel as from the guide.
+
+Scores are off unless the server's admin turns a source on. With one,
+`scores_source` is `"espn"`, a covered game has `scored: true`, `detail`
+(the source's status, "4:12 - 3rd", "Final") and `event`, and
+`GET /api/v1/sports/stats?event=<event>` gives up to four quick stats, each
+`{label, away, home, away_share}` (`away_share` 0 to 1 is the away team's
+part of the bar). A game with no `scored` shows no score: the guide alone
+found it ("from the guide").
+
+The person's choices are preferences, the same on every device:
+`sports_teams` (followed teams, each `{name, abbr, color, sport}`, from
+`GET /api/v1/sports/teams`) and `sports_hide_scores` (the no-spoiler
+switch). With it on, a client hides every score, stat and `detail` that
+gives a result away (the clock stays), and may reveal one game when the
+person asks (a long press); the reveal isn't saved. `home_rows` has
+`sports_now` (after `your_channels`) for the Home row; a client draws it
+only when there are live games.
+
+`home_rows` also has `recent_channels`, `favorite_channels`,
+`trending_movies` and `trending_shows` (after `continue_watching`): the
+Apple TV and iPhone apps' rows of the channels watched last, the favorite
+channels, and the films and series of the sources' trending `shelf_` rows
+in `GET /api/v1/home`. A client that doesn't draw a row leaves it out, and
+keeps it in the list it saves so another device's choice of it stands.
 
 ### Web pages the app opens
 

@@ -56,6 +56,9 @@ type liveIngest struct {
 	rawGen    int
 	rawAll    []*rawSegmenter // every one started, for finish to wait on
 	copyEnded bool
+	// outBegan is set once the ingest's output began: a segmenter
+	// started before that reads the copy from its start (RawArgs).
+	outBegan bool
 
 	// outs are the encoders of the channel's rungs (ladder.go): each gets
 	// a copy of what the session's own encoder gets, and one that falls a
@@ -233,6 +236,9 @@ func (g *liveIngest) copy() {
 		waitingSince.Store(0)
 		if n > 0 {
 			if total == 0 {
+				g.rawMu.Lock()
+				g.outBegan = true
+				g.rawMu.Unlock()
 				g.s.m.log.Info("playback: ingest output began", "session", g.s.id, "run", g.r.n,
 					"after", time.Since(began).Round(time.Millisecond))
 			}

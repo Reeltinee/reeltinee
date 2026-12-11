@@ -137,7 +137,17 @@ export function SubtitleSearch({ itemRef, language: first, client = api, onClose
         >
           <label class="flex flex-col gap-1 text-xs text-gray-300">
             Language
-            <select ref={select} class={SELECT} value={language} disabled={busy} onChange={(e) => setLanguage(e.currentTarget.value)}>
+            {/* Not disabled while searching: a disabled select loses the focus, and Back would reach the player behind. */}
+            <select
+              ref={select}
+              class={SELECT}
+              value={language}
+              aria-disabled={busy}
+              onChange={(e) => {
+                if (busy) e.currentTarget.value = language;
+                else setLanguage(e.currentTarget.value);
+              }}
+            >
               {languagesWith(first).map((l) => (
                 <option key={l.code} value={l.code}>
                   {l.name}

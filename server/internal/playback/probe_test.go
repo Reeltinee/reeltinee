@@ -155,10 +155,58 @@ func TestProbeScansForCaptions(t *testing.T) {
 			t.Fatal(err)
 		}
 		args := fakeRuns(t, dir)[0]
-		if !slices.Contains(args, "-analyze_frames") || argAfter(args, "-read_intervals") != "%+#120" ||
+		packets := "%+#120"
+		if c.name == "live" {
+			packets = "%+#30" // what the short probe of a channel read
+		}
+		if !slices.Contains(args, "-analyze_frames") || argAfter(args, "-read_intervals") != packets ||
 			slices.Index(args, "-read_intervals") > slices.Index(args, "-i") {
 			t.Errorf("%s: %q", c.name, args)
 		}
+	}
+}
+
+// A channel's probe is half a second; one that leaves the picture's size
+// or the default sound's format unknown runs again for two seconds.
+func TestProbeLiveShortThenLonger(t *testing.T) {
+	p, dir, logs := newProber(t, "ok")
+	st := testStream()
+	st.Live = true
+	if _, err := p.Probe(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	runs := fakeRuns(t, dir)
+	if len(runs) != 1 || argAfter(runs[0], "-analyzeduration") != "500000" {
+		t.Fatalf("complete: %q", runs)
+	}
+
+	short := strings.Replace(movieProbe, `"height": 2160`, `"height": 0`, 1)
+	if short == movieProbe {
+		t.Fatal("the fixture's height moved")
+	}
+	env, dir := fakeEnv(t, "ffprobe", "ok", "FAKE_PROBE_JSON="+movieProbe, "FAKE_PROBE_SHORT_JSON="+short)
+	p.Env = env
+	m, err := p.Probe(context.Background(), st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs = fakeRuns(t, dir)
+	if len(runs) != 2 || argAfter(runs[1], "-analyzeduration") != "2000000" || m.Video == nil || m.Video.Height != 2160 {
+		t.Fatalf("incomplete: %d runs %q, video %+v", len(runs), runs, m.Video)
+	}
+	if !strings.Contains(logs.String(), "longer=true") {
+		t.Errorf("log:\n%s", logs.String())
+	}
+
+	// Not live: one run, whatever it found.
+	st.Live = false
+	env, dir = fakeEnv(t, "ffprobe", "ok", "FAKE_PROBE_JSON="+short)
+	p.Env = env
+	if _, err := p.Probe(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	if runs := fakeRuns(t, dir); len(runs) != 1 {
+		t.Fatalf("not live: %q", runs)
 	}
 }
 
@@ -183,7 +231,7 @@ func TestProbeScansForCaptionsOldFFprobe(t *testing.T) {
 		if i == 0 {
 			want = "-analyze_frames"
 		}
-		if !slices.Contains(args, want) || argAfter(args, "-read_intervals") != "%+#120" {
+		if !slices.Contains(args, want) || argAfter(args, "-read_intervals") != "%+#30" {
 			t.Errorf("run %d: %q", i, args)
 		}
 	}

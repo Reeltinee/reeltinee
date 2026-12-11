@@ -93,6 +93,25 @@ func (s *Service) LoadSetting(ctx context.Context) error {
 	return nil
 }
 
+// ReloadSetting puts the stored setting in force again, for a change
+// another server sharing the database made, logging it if it changed here.
+func (s *Service) ReloadSetting(ctx context.Context) error {
+	s.settingMu.Lock()
+	defer s.settingMu.Unlock()
+	o, err := s.stored(ctx)
+	if err != nil {
+		return err
+	}
+	on := s.def
+	if o != nil {
+		on = *o
+	}
+	if s.on.Swap(on) != on {
+		s.log.Info("agents setting changed on another server", "enabled", on, "overridden", o != nil)
+	}
+	return nil
+}
+
 // Enabled says whether agents may use the server now.
 func (s *Service) Enabled() bool { return s.on.Load() }
 
@@ -149,6 +168,9 @@ func (s *Service) putSetting(w http.ResponseWriter, r *http.Request) {
 		on = *v
 	}
 	s.on.Store(on)
+	if s.changed != nil {
+		s.changed()
+	}
 	s.log.Info("agents setting changed", "enabled", on, "overridden", v != nil, "by", auth.UserFrom(r.Context()).ID)
 	out, err := s.setting(r.Context())
 	if err != nil {

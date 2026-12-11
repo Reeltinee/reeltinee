@@ -29,6 +29,7 @@ package auth
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
@@ -104,6 +105,9 @@ type Options struct {
 	Now func() time.Time
 	// HTTPClient reaches the OIDC provider; http.DefaultClient if nil.
 	HTTPClient *http.Client
+	// Leading says whether this server leads the ones sharing the database
+	// (store.Cluster), and so deletes what expired; nil always leads.
+	Leading func() bool
 }
 
 // Service is sign-in and sessions.
@@ -127,6 +131,12 @@ type Service struct {
 	// restricted says whether a user has a kids profile (see
 	// OnRestricted).
 	restricted func(ctx context.Context, userID string, isAdmin bool) bool
+	// library says whether a user's library is connected (see OnLibrary).
+	library func(ctx context.Context, userID string) string
+	// newMember says whether a user has watched nothing yet (see OnNewMember).
+	newMember func(ctx context.Context, userID string) bool
+	// leading: see Options.Leading.
+	leading func() bool
 
 	// Sign-in limits: strict per account and address, so a guesser can't
 	// lock the owner out from elsewhere; a looser ceiling per account
@@ -134,6 +144,9 @@ type Service struct {
 	loginByUserAddr, loginByUser, loginByAddr *limiter
 	pairStart                                 *limiter
 	pairByUser, pairByAddr                    *limiter
+	// pinByUser counts wrong PIN guesses per person (pin.go): 5, then
+	// one every 5 minutes, about 300 a day out of 10,000 PINs.
+	pinByUser *limiter
 }
 
 // New makes the service. It doesn't contact the OIDC provider; that waits
@@ -165,6 +178,26 @@ func New(st *store.Store, log *slog.Logger, opts Options) (*Service, error) {
 		pairStart:       newLimiter(10, 30*time.Second, now),
 		pairByUser:      newLimiter(5, time.Minute, now),
 		pairByAddr:      newLimiter(10, 30*time.Second, now),
+		pinByUser:       newLimiter(5, 5*time.Minute, now),
+		leading:         opts.Leading,
+	}
+	if s.leading == nil {
+		s.leading = func() bool { return true }
+	}
+	if st.Postgres {
+		// Servers sharing the database share the buckets, so a guesser
+		// can't multiply the limits by the number of servers.
+		warn := func(err error) {
+			log.Warn("sign-in rate limit: database unavailable; counting on this server only", "err", err)
+		}
+		mac := hmac.New(sha256.New, opts.Key)
+		mac.Write([]byte("reeltinee rate limit keys"))
+		hashKey := mac.Sum(nil)
+		for name, l := range map[string]*limiter{"login_user_addr": s.loginByUserAddr, "login_user": s.loginByUser,
+			"login_addr": s.loginByAddr, "pair_start": s.pairStart, "pair_user": s.pairByUser, "pair_addr": s.pairByAddr,
+			"pin_user": s.pinByUser} {
+			l.share(st.C, name, hashKey, warn)
+		}
 	}
 	if u := opts.Config.BaseURL; u.Scheme != "https" && !isLoopback(u.Hostname()) {
 		log.Warn("REELTINEE_BASE_URL is not https: cookies won't be Secure. Set it to the public https URL, even behind a TLS-terminating proxy",
@@ -259,10 +292,12 @@ func (s *Service) Run(ctx context.Context) {
 	t := time.NewTicker(10 * time.Minute)
 	defer t.Stop()
 	for {
-		if err := s.cleanup(ctx); err != nil && ctx.Err() == nil {
+		if !s.leading() {
+			// The leading server deletes what expired.
+		} else if err := s.cleanup(ctx); err != nil && ctx.Err() == nil {
 			s.log.Warn("auth cleanup", "err", err)
 		}
-		for _, l := range []*limiter{s.loginByUserAddr, s.loginByUser, s.loginByAddr, s.pairStart, s.pairByUser, s.pairByAddr} {
+		for _, l := range []*limiter{s.loginByUserAddr, s.loginByUser, s.loginByAddr, s.pairStart, s.pairByUser, s.pairByAddr, s.pinByUser} {
 			l.sweep()
 		}
 		select {
@@ -284,8 +319,10 @@ func (s *Service) cleanup(ctx context.Context) error {
 			`DELETE FROM pairings WHERE expires_at <= ?1 - 3600`,
 			// A rotated token older than RefreshTTL couldn't be used anyway.
 			`DELETE FROM refresh_tokens WHERE rotated_at <= ?2`,
+			// Shared sign-in buckets (Postgres) long since refilled.
+			`DELETE FROM rate_limits WHERE at_ms <= ?3`,
 		} {
-			if _, err := tx.ExecContext(ctx, q, now, now-int64(RefreshTTL/time.Second)); err != nil {
+			if _, err := tx.ExecContext(ctx, q, now, now-int64(RefreshTTL/time.Second), s.now().Add(-sharedKeep).UnixMilli()); err != nil {
 				return err
 			}
 		}

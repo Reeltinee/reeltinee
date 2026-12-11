@@ -15,7 +15,9 @@ import { useEffect, useState } from 'preact/hooks';
 import { getPreferences, patchPreferences } from '../api/account';
 import { api, type Client, errorMessage } from '../api/client';
 import type { Preferences, PreferencesPatch } from '../api/types';
+import { readGuideCategories } from './guideCategories';
 import { DEFAULT_HOME_ROWS, readHomeRows } from './homeRows';
+import { readFollowedTeams } from './sports';
 import { newPlayerWanted, setNewPlayerWanted } from './webgpu';
 
 export const DEFAULTS: Preferences = {
@@ -23,6 +25,7 @@ export const DEFAULTS: Preferences = {
   subtitles: 'off',
   subtitle_language: '',
   autoplay_next: true,
+  auto_skip_intros: 'default',
   max_height: 0,
   data_saver: false,
   favorites_first: true,
@@ -32,6 +35,9 @@ export const DEFAULTS: Preferences = {
   start_page: 'home',
   new_player: true,
   home_rows: DEFAULT_HOME_ROWS,
+  sports_teams: [],
+  sports_hide_scores: false,
+  first_run_done: false,
 };
 
 export const HEIGHTS = [1080, 720, 480];
@@ -113,6 +119,8 @@ export function readPrefs(v: unknown): Preferences {
     subtitles: oneOf(o.subtitles, ['off', 'on'] as const, DEFAULTS.subtitles),
     subtitle_language: str(o.subtitle_language),
     autoplay_next: bool(o.autoplay_next, DEFAULTS.autoplay_next),
+    auto_skip_intros: oneOf(o.auto_skip_intros, ['default', 'on', 'off'] as const, DEFAULTS.auto_skip_intros),
+    ...(typeof o.auto_skip_intros_default === 'boolean' ? { auto_skip_intros_default: o.auto_skip_intros_default } : {}),
     max_height: oneOf(o.max_height, [0, ...HEIGHTS], DEFAULTS.max_height),
     data_saver: bool(o.data_saver, DEFAULTS.data_saver),
     favorites_first: bool(o.favorites_first, DEFAULTS.favorites_first),
@@ -122,6 +130,10 @@ export function readPrefs(v: unknown): Preferences {
     start_page: oneOf(o.start_page, ['home', 'guide', 'movies', 'series'] as const, DEFAULTS.start_page),
     new_player: bool(o.new_player, DEFAULTS.new_player),
     home_rows: readHomeRows(o.home_rows),
+    sports_teams: readFollowedTeams(o.sports_teams),
+    sports_hide_scores: bool(o.sports_hide_scores, DEFAULTS.sports_hide_scores),
+    first_run_done: bool(o.first_run_done, DEFAULTS.first_run_done),
+    guide_categories: readGuideCategories(o.guide_categories),
   };
 }
 
@@ -185,9 +197,14 @@ export function forgetPrefs() {
   emit();
 }
 
+// The PATCH last sent: the next waits for its answer, so the server takes
+// changes in the order they were made, not the order they happen to arrive.
+let sending: Promise<unknown> | null = null;
+
 /**
- * Changes preferences: shown at once, then saved. Resolves whether the
- * server kept them; if not, the keys go back to what they were.
+ * Changes preferences: shown at once, then saved, one change after
+ * another. Resolves whether the server kept them; if not, the keys go back
+ * to what they were.
  */
 export async function savePrefs(patch: Partial<Preferences>, client: Client = api): Promise<boolean> {
   const before = current;
@@ -198,7 +215,14 @@ export async function savePrefs(patch: Partial<Preferences>, client: Client = ap
   emit();
   const user = owner;
   try {
-    const p = readPrefs(await patchPreferences(patch as PreferencesPatch, client));
+    const send = () => patchPreferences(patch as PreferencesPatch, client);
+    // Sent at once when nothing is on its way.
+    const req = sending ? sending.then(send) : send();
+    const done: Promise<unknown> = req.catch(() => {}).then(() => {
+      if (sending === done) sending = null;
+    });
+    sending = done;
+    const p = readPrefs(await req);
     if (owner !== user) return true;
     setStatus({ saving: status.saving - 1, saved: status.saved + 1 });
     // With another change still on its way, the server's answer is already old.

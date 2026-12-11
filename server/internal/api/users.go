@@ -14,6 +14,7 @@ import (
 	"github.com/reeltinee/reeltinee/internal/auth"
 	"github.com/reeltinee/reeltinee/internal/httpapi"
 	"github.com/reeltinee/reeltinee/internal/id"
+	"github.com/reeltinee/reeltinee/internal/store"
 )
 
 // AdminUser is a user as admins see it.
@@ -148,7 +149,7 @@ func (s *Service) users(ctx context.Context, userID string) ([]AdminUser, error)
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	rows, err = s.st.R.QueryContext(ctx, `SELECT gm.user_id, g.id, g.name, coalesce(json_extract(g.policy, '$.admin') = 1, 0)
+	rows, err = s.st.R.QueryContext(ctx, `SELECT gm.user_id, g.id, g.name, coalesce(CAST(json_extract(g.policy, '$.admin') AS INTEGER), 0) = 1
 		FROM group_members gm JOIN groups g ON g.id = gm.group_id
 		WHERE ? = '' OR gm.user_id = ? ORDER BY g.name`, userID, userID)
 	if err != nil {
@@ -242,7 +243,7 @@ func (s *Service) userWriteErr(w http.ResponseWriter, r *http.Request, err error
 		httpapi.Error(w, http.StatusConflict, ce.code, ce.msg)
 	case errors.Is(err, sql.ErrNoRows):
 		notFound(w)
-	case strings.Contains(err.Error(), "UNIQUE constraint failed: users.username"):
+	case store.IsUnique(err, "users.username"):
 		httpapi.Error(w, http.StatusConflict, "username_taken", "another user has that username")
 	default:
 		s.writeErr(w, r, err)
@@ -491,7 +492,7 @@ func (s *Service) deleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, sid := range sources {
 		if s.reg.get(sid) != nil {
-			s.sched.Trigger(sid)
+			s.triggerIndex(sid)
 		}
 	}
 	s.log.Info("user deleted", "user_id", uid, "by", me.ID)
@@ -510,7 +511,7 @@ func (s *Service) triggerUserSources(ctx context.Context, uid string) {
 	for rows.Next() {
 		var sid string
 		if rows.Scan(&sid) == nil && s.reg.get(sid) != nil {
-			s.sched.Trigger(sid)
+			s.triggerIndex(sid)
 		}
 	}
 }

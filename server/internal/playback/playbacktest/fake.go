@@ -53,8 +53,8 @@ import (
 // first ingest of the test sends nothing after its n'th packet, its
 // connection held open, as an upstream that stalls. In fail mode it fails as fail
 // does. An encoder reading the ingest's pipes (pipe:0, pipe:3) drains
-// them and, on its first bytes from each, appends "video" or "audio" to
-// FAKE_DIR/pipes. A run given -start_number numbers its segments from it.
+// them and, on its first bytes from each, appends "video" or "audio",
+// a tab and its working directory (the session's) to FAKE_DIR/pipes. A run given -start_number numbers its segments from it.
 //
 // A subtitle read (-c:s webvtt to pipe:1) appends its arguments to FAKE_DIR/sub_args
 // instead, writes a WebVTT file with one cue at its -ss (or 0) and exits;
@@ -322,8 +322,13 @@ func fakeProbe(args []string) {
 	}
 }
 
-// drain reads f to its end, noting its first bytes in FAKE_DIR/pipes.
+// drain reads f to its end, noting its first bytes in FAKE_DIR/pipes,
+// with the run's working directory: every encoder of a test notes its
+// pipes in the one file.
 func drain(f *os.File, name string) {
+	if wd, err := os.Getwd(); err == nil {
+		name += "\t" + wd
+	}
 	buf := make([]byte, 32<<10)
 	noted := false
 	for {
@@ -534,6 +539,10 @@ func fakeFFprobe() {
 	}
 	if strings.HasPrefix(ArgAfter(args, "-show_entries"), "frame=") {
 		fmt.Print(cmp.Or(os.Getenv("FAKE_PROBE_FRAMES_JSON"), `{"frames": []}`))
+		return
+	}
+	if short := os.Getenv("FAKE_PROBE_SHORT_JSON"); short != "" && ArgAfter(args, "-analyzeduration") == "500000" {
+		fmt.Print(short) // a channel's short probe (FAKE_PROBE_SHORT_JSON)
 		return
 	}
 	if alt := os.Getenv("FAKE_PROBE_ALT_SUFFIX"); alt != "" && strings.HasSuffix(ArgAfter(args, "-i"), alt) {

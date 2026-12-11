@@ -120,6 +120,12 @@ type Manager struct {
 	// maxTranscodes is Config.MaxTranscodes until SetMaxTranscodes
 	// changes it.
 	maxTranscodes int
+	// yieldWait bounds a play's wait for a background conversion it
+	// stopped (YieldWait; tests shorten it).
+	yieldWait time.Duration
+	// background are the conversion slots background jobs hold
+	// (background.go); a play takes one back when it needs it.
+	background map[*Background]struct{}
 	// stopping counts, per group, sessions stopped whose FFmpeg hasn't
 	// exited yet: they still hold their tuner.
 	stopping map[string]int
@@ -148,6 +154,11 @@ func (m *Manager) LiveWindow() time.Duration { return m.c.LiveWindow }
 
 // FFmpegPath is the ffmpeg binary the Manager runs.
 func (m *Manager) FFmpegPath() string { return m.c.FFmpeg }
+
+// Encoder is how the manager encodes video now: Config.Encoder, with GPU
+// tone mapping off once it failed. Background jobs build their FFmpeg
+// arguments with it.
+func (m *Manager) Encoder() Encoder { return m.encoder() }
 
 func (m *Manager) encoder() Encoder {
 	e := m.c.Encoder
@@ -229,12 +240,14 @@ func NewManager(c Config) (*Manager, error) {
 		return nil, fmt.Errorf("playback: %w", err)
 	}
 	for _, e := range entries {
-		if e.IsDir() && id.Valid(e.Name()) {
+		// A session's directory, or a background job's (download-<id>).
+		if rest, _ := strings.CutPrefix(e.Name(), "download-"); e.IsDir() && id.Valid(rest) {
 			os.RemoveAll(filepath.Join(c.WorkDir, e.Name()))
 		}
 	}
 	m := &Manager{c: c, log: c.Log, sessions: map[string]*Session{}, stopping: map[string]int{}, stop: make(chan struct{}),
 		maxTranscodes: c.MaxTranscodes,
+		yieldWait:     YieldWait,
 		probeSlots:    make(chan struct{}, rawProbeRuns)}
 	m.wg.Add(1)
 	go m.reap()
@@ -515,10 +528,11 @@ func (m *Manager) start(ctx context.Context, req StartRequest, live *LiveOptions
 		}
 	}
 
-	evict, err := m.admit(s)
+	evict, yielded, err := m.admit(s)
 	if err != nil {
 		return nil, err
 	}
+	m.waitYielded(yielded)
 	for _, old := range evict {
 		m.log.Info("playback: user at session limit, stopping their oldest", "session", old.id, "user", old.userID)
 		old.Stop()
@@ -593,19 +607,20 @@ func (m *Manager) SetMaxTranscodes(n int) {
 }
 
 // admit checks the limits and adds s, returning sessions to stop to make
-// room under the per-user limit.
-func (m *Manager) admit(s *Session) ([]*Session, error) {
+// room under the per-user limit and the background conversion that gave
+// up its slot for s, if any (wait for it with waitYielded).
+func (m *Manager) admit(s *Session) (evict []*Session, yielded *Background, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
-		return nil, ErrClosed
+		return nil, nil, ErrClosed
 	}
 	if p := s.parent; p != nil {
 		p.mu.Lock()
 		gone := p.stopped || p.refs <= 0
 		p.mu.Unlock()
 		if gone {
-			return nil, ErrNotFound
+			return nil, nil, ErrNotFound
 		}
 	}
 	var mine []*Session
@@ -622,9 +637,8 @@ func (m *Manager) admit(s *Session) ([]*Session, error) {
 		inGroup += m.stopping[s.group]
 	}
 	if s.maxInGroup > 0 && inGroup >= s.maxInGroup {
-		return nil, ErrSourceBusy
+		return nil, nil, ErrSourceBusy
 	}
-	var evict []*Session
 	if s.live == nil && m.c.MaxPerUser > 0 && len(mine) >= m.c.MaxPerUser {
 		slices.SortFunc(mine, func(a, b *Session) int { return a.created.Compare(b.created) })
 		evict = mine[:len(mine)-m.c.MaxPerUser+1]
@@ -640,10 +654,15 @@ func (m *Manager) admit(s *Session) ([]*Session, error) {
 		}
 	}
 	if m.c.MaxSessions > 0 && total >= m.c.MaxSessions {
-		return nil, ErrBusy
+		return nil, nil, ErrBusy
 	}
-	if s.encoding && s.decision.encodesVideo() && m.maxTranscodes > 0 && transcodes >= m.maxTranscodes {
-		return nil, ErrCapacity
+	if s.encoding && s.decision.encodesVideo() && m.maxTranscodes > 0 && transcodes+len(m.background) >= m.maxTranscodes {
+		if transcodes >= m.maxTranscodes {
+			return nil, nil, ErrCapacity
+		}
+		if yielded = m.yieldBackgroundLocked(); yielded == nil {
+			return nil, nil, ErrCapacity
+		}
 	}
 	for _, o := range evict {
 		delete(m.sessions, o.id)
@@ -659,7 +678,7 @@ func (m *Manager) admit(s *Session) ([]*Session, error) {
 		p.rungs[s] = struct{}{}
 		p.mu.Unlock()
 	}
-	return evict, nil
+	return evict, yielded, nil
 }
 
 // clamp keeps a start position inside the item, a segment short of its end.
@@ -1142,7 +1161,8 @@ type SeekResult struct {
 
 // Seek moves the session to position at. If the current run has written
 // at (or is about to), nothing changes and the player seeks within the
-// playlist. Otherwise FFmpeg restarts there: the run's files are deleted
+// playlist; a target it is about to write is answered once it has
+// (awaitWritten). Otherwise FFmpeg restarts there: the run's files are deleted
 // and the new run's playlist begins at at, as ffmpeg_session.seek_transcode
 // does. Seek returns once the new run's first segments exist.
 func (s *Session) Seek(ctx context.Context, at time.Duration) (SeekResult, error) {
@@ -1150,7 +1170,12 @@ func (s *Session) Seek(ctx context.Context, at time.Duration) (SeekResult, error
 		return SeekResult{}, ErrLiveSeek
 	}
 	s.seekMu.Lock()
-	defer s.seekMu.Unlock()
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			s.seekMu.Unlock()
+		}
+	}()
 	m := s.m
 	at = m.clamp(max(at, 0), s.media.Duration)
 
@@ -1180,6 +1205,9 @@ func (s *Session) Seek(ctx context.Context, at time.Duration) (SeekResult, error
 			ahead = end
 		}
 		if at >= r.start && at <= ahead {
+			s.seekMu.Unlock()
+			unlocked = true
+			s.awaitWritten(ctx, r, at+seekReachRoom)
 			return SeekResult{Offset: r.start}, nil
 		}
 	}
@@ -1189,6 +1217,63 @@ func (s *Session) Seek(ctx context.Context, at time.Duration) (SeekResult, error
 	}
 	m.log.Info("playback: seek restarted ffmpeg", "session", s.id, "run", nr.n, "at", at, "offset", nr.start)
 	return SeekResult{Offset: nr.start, Restarted: true}, nil
+}
+
+// A seek within the run that its encoder hasn't written yet answers once
+// the run's playlist reaches the target plus seekReachRoom, checked every
+// seekReachPoll, for up to seekReachWait. The player's reload of the
+// playlist then has the target at once: hls.js would otherwise reload
+// only every target duration (4 s), and a player that jumps on the answer
+// would be clamped to the playlist's end (an auto-skip 0.5 s into a
+// conversion landed at 0:08, not 0:19). Past the wait, the answer goes
+// anyway and the player waits on.
+const (
+	seekReachRoom = time.Second
+	seekReachPoll = 100 * time.Millisecond
+)
+
+var seekReachWait = 15 * time.Second // a var for tests
+
+// awaitWritten returns once run r has written up to item position at, or
+// has ended, been replaced or stopped, or ctx ends, or seekReachWait.
+// It holds no lock: a later seek isn't kept waiting behind it.
+func (s *Session) awaitWritten(ctx context.Context, r *run, at time.Duration) {
+	written := func() bool {
+		p, _ := readPlaylist(filepath.Join(s.dir, r.files.Playlist))
+		return p.EndList || r.start+p.Duration() >= at
+	}
+	if written() {
+		return
+	}
+	start := time.Now()
+	deadline := time.NewTimer(seekReachWait)
+	defer deadline.Stop()
+	tick := time.NewTicker(seekReachPoll)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-deadline.C:
+			s.m.log.Warn("playback: seek target not written in time", "session", s.id, "run", r.n,
+				"at", at, "waited", seekReachWait)
+			return
+		case <-r.done:
+			return
+		case <-tick.C:
+		}
+		s.mu.Lock()
+		gone := s.stopped || s.run != r
+		s.mu.Unlock()
+		if gone {
+			return
+		}
+		if written() {
+			s.m.log.Debug("playback: seek waited for the encoder", "session", s.id, "run", r.n,
+				"at", at, "waited", time.Since(start).Round(time.Millisecond))
+			return
+		}
+	}
 }
 
 // Stop ends the session: FFmpeg is stopped and the directory removed.
@@ -1315,6 +1400,25 @@ func (m *Manager) GroupSessions(group string) int {
 		}
 	}
 	return n
+}
+
+// GroupCounts is GroupSessions of every group that has a session (or one
+// stopping), for servers sharing their counts.
+func (m *Manager) GroupCounts() map[string]int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := map[string]int{}
+	for g, n := range m.stopping {
+		if g != "" && n > 0 {
+			out[g] += n
+		}
+	}
+	for _, o := range m.sessions {
+		if o.group != "" {
+			out[o.group]++
+		}
+	}
+	return out
 }
 
 // IdleTimeout is how long a session nobody fetches from lives.
@@ -1505,6 +1609,10 @@ func (m *Manager) Close(ctx context.Context) error {
 	}
 	m.closed = true
 	close(m.stop)
+	for b := range m.background {
+		delete(m.background, b)
+		b.cancel(ErrClosed)
+	}
 	all := make([]*Session, 0, len(m.sessions))
 	for _, s := range m.sessions {
 		all = append(all, s)

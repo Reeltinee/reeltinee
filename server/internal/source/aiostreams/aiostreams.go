@@ -160,14 +160,14 @@ func (s *Source) Detail(ctx context.Context, _ source.Viewer, itemID string) (so
 	case source.KindSeason:
 		for _, se := range m.seasons() {
 			if se.Number == float64(id.season) {
-				return source.Detail{Item: se, Backdrop: m.Background}, nil
+				return source.Detail{Item: se, Backdrop: m.Background, Logo: m.Logo}, nil
 			}
 		}
 	case source.KindEpisode:
 		for _, v := range m.Videos {
 			if v.ID == id.video {
 				ep := v.item(id.stremio, m.Name)
-				return source.Detail{Item: ep, Overview: firstNonEmpty(v.Overview, v.Description), Backdrop: m.Background}, nil
+				return source.Detail{Item: ep, Overview: firstNonEmpty(v.Overview, v.Description), Backdrop: m.Background, Logo: m.Logo}, nil
 			}
 		}
 	}

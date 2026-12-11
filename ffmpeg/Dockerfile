@@ -3,7 +3,10 @@
 # Reeltinee's redistributable FFmpeg base image.
 #
 # Multi-stage BuildKit build on a pinned Debian trixie (13) base, for linux/amd64
-# and linux/arm64. Produces a minimal runtime image that carries:
+# and linux/arm64. The builder runs on the build machine's own architecture: on
+# an amd64 machine, arm64 is cross-compiled (Debian's aarch64 toolchain and arm64
+# -dev packages), so only the short runtime stage runs under emulation.
+# Produces a minimal runtime image that carries:
 #   /opt/ffmpeg/{bin,licenses,SOURCES,check.sh}
 #   /usr/local/bin/{ffmpeg,ffprobe}
 #
@@ -26,9 +29,10 @@ ARG DEBIAN_RUNTIME=debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58
 # =============================================================================
 # Builder stage
 # =============================================================================
-FROM ${DEBIAN_BUILDER} AS builder
+FROM --platform=$BUILDPLATFORM ${DEBIAN_BUILDER} AS builder
 
 ARG TARGETARCH
+ARG BUILDARCH
 
 # Source pins: sha256 of the exact archive build.sh downloads (see README §7).
 ARG FFMPEG_VERSION=9.0.2
@@ -74,9 +78,22 @@ ENV TZ=Etc/UTC
 # NOTE: we install libx265-dev/libvpx-dev even when disabled; harmless.
 # libx264-dev is deliberately NOT installed: x264 is built static from the
 # pinned commit, and a second (Debian) x264 must not be able to win the link.
+# Cross-compiling (BUILDARCH != TARGETARCH): the target's -dev packages
+# (name:arm64) and crossbuild-essential-arm64 instead of the build machine's.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends \
+    set -eu; \
+    host=""; cross=""; \
+    if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
+        dpkg --add-architecture "$TARGETARCH"; host=":$TARGETARCH"; cross="crossbuild-essential-$TARGETARCH"; \
+    fi; \
+    libs=""; \
+    for p in libx265-dev libdav1d-dev libvpx-dev libzimg-dev libass-dev libfreetype-dev \
+        libfontconfig1-dev libfribidi-dev libharfbuzz-dev libgnutls28-dev libmp3lame-dev \
+        libopus-dev libva-dev libdrm-dev libnuma-dev zlib1g-dev liblzma-dev libzstd-dev; do \
+        libs="$libs $p$host"; \
+    done; \
+    apt-get update && apt-get install -y --no-install-recommends $cross $libs \
         build-essential \
         pkg-config \
         curl \
@@ -94,25 +111,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         python3 \
         xxd \
         xz-utils \
-        bzip2 \
-        libx265-dev \
-        libdav1d-dev \
-        libvpx-dev \
-        libzimg-dev \
-        libass-dev \
-        libfreetype-dev \
-        libfontconfig1-dev \
-        libfribidi-dev \
-        libharfbuzz-dev \
-        libgnutls28-dev \
-        libmp3lame-dev \
-        libopus-dev \
-        libva-dev \
-        libdrm-dev \
-        libnuma-dev \
-        zlib1g-dev \
-        liblzma-dev \
-        libzstd-dev
+        bzip2
 
 # amd64-only extras:
 #   * clang for --enable-cuda-llvm. FFmpeg compiles its CUDA filters with
@@ -163,7 +162,8 @@ ENV FFMPEG_VERSION=${FFMPEG_VERSION} \
     ENABLE_NVENC=${ENABLE_NVENC} \
     ENABLE_CUDA=${ENABLE_CUDA} \
     ALLOW_UNPINNED=${ALLOW_UNPINNED} \
-    TARGETARCH=${TARGETARCH}
+    TARGETARCH=${TARGETARCH} \
+    BUILDARCH=${BUILDARCH}
 
 COPY ffmpeg/build.sh /tmp/build.sh
 RUN chmod +x /tmp/build.sh && KEEP_SOURCES=/opt/ffmpeg-src/upstream /tmp/build.sh

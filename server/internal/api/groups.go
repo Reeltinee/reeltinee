@@ -12,6 +12,7 @@ import (
 
 	"github.com/reeltinee/reeltinee/internal/httpapi"
 	"github.com/reeltinee/reeltinee/internal/id"
+	"github.com/reeltinee/reeltinee/internal/store"
 )
 
 // Group is a group as admins see it.
@@ -167,7 +168,7 @@ func (s *Service) groupWriteErr(w http.ResponseWriter, r *http.Request, err erro
 		httpapi.Error(w, http.StatusConflict, ce.code, ce.msg)
 	case errors.Is(err, sql.ErrNoRows):
 		notFound(w)
-	case strings.Contains(err.Error(), "UNIQUE constraint failed"):
+	case store.IsUnique(err, ""):
 		httpapi.Error(w, http.StatusConflict, "conflict", "another group has that name or oidc_group")
 	default:
 		s.writeErr(w, r, err)
@@ -304,8 +305,8 @@ func (s *Service) addMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	gid := r.PathValue("id")
-	res, err := s.st.W.ExecContext(r.Context(), `INSERT OR IGNORE INTO group_members (group_id, user_id)
-		SELECT id, ? FROM groups WHERE id = ?`, uid, gid)
+	res, err := s.st.W.ExecContext(r.Context(), `INSERT INTO group_members (group_id, user_id)
+		SELECT id, ? FROM groups WHERE id = ? ON CONFLICT DO NOTHING`, uid, gid)
 	if err != nil {
 		s.internalError(w, r, err)
 		return

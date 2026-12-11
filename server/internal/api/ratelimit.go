@@ -66,6 +66,11 @@ func (l *userLimiter) take(user string) (bool, time.Duration) {
 // across the three, so no account can flood the logs or churn the reports
 // directory. Players ignore the 429.
 const (
+	// searchBurst and searchEvery limit each user's searches: each asks
+	// every source that searches live (sourcesearch.go). Generous for
+	// search as you type.
+	searchBurst    = 60
+	searchEvery    = time.Second
 	telemetryBurst = 30
 	telemetryEvery = 20 * time.Second
 )

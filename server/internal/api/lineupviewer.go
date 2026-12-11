@@ -327,7 +327,8 @@ type liveBackup struct {
 
 // liveBackups are ref's backup channels the caller's access reaches, in
 // order. A backup is often hidden (a duplicate merged into ref): an
-// admin chose it, so it plays all the same.
+// admin chose it, so it plays all the same, but for a kids profile only
+// within its live categories (kidsChannelOK), as any channel.
 func (s *Service) liveBackups(ctx context.Context, a *access, ref source.Ref) []liveBackup {
 	rows, err := s.st.R.QueryContext(ctx, `SELECT backup_source_id, backup_item_id FROM channel_backups
 		WHERE source_id = ? AND item_id = ? ORDER BY position`, ref.Source, ref.Item)
@@ -345,7 +346,11 @@ func (s *Service) liveBackups(ctx context.Context, a *access, ref source.Ref) []
 			out = append(out, liveBackup{b, v})
 		}
 	}
-	return out
+	if rows.Err() != nil || !a.restricted() {
+		return out
+	}
+	rows.Close() // kidsChannelOK reads the store too
+	return slices.DeleteFunc(out, func(b liveBackup) bool { return !s.kidsChannelOK(ctx, a, b.ref.Source, b.ref.Item) })
 }
 
 // failsOver reports whether a channel's failed start should try its

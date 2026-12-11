@@ -290,6 +290,155 @@ index 0000000..0e53bf7
 +symbols.asyncDispose ??= Symbol('Symbol.asyncDispose');
 +
 +export {};
+diff --git a/src/audio/NativeMultichannelAudioOutput.ts b/src/audio/NativeMultichannelAudioOutput.ts
+index 6687c82..0e4c4bb 100644
+--- a/src/audio/NativeMultichannelAudioOutput.ts
++++ b/src/audio/NativeMultichannelAudioOutput.ts
+@@ -86,12 +86,14 @@ export function selectCustomAudioOutputLayout(
+ /** Sets the hardware-facing AudioContext destination channel count and verifies that the browser applied it. */
+ export function configureCustomAudioDestination(audioContext: AudioContext, outputChannelCount: number): void {
+     const maximumChannelCount = getMaximumDestinationChannelCount(audioContext);
+-    if (outputChannelCount > maximumChannelCount) {
++    // A mono destination (one speaker, a headset in call mode) takes stereo: Web Audio mixes the stereo node down to it
++    if (outputChannelCount > maximumChannelCount && outputChannelCount > CUSTOM_STEREO_OUTPUT_CHANNEL_COUNT) {
+         throw new RangeError(`Audio destination exposes ${maximumChannelCount} channels, not ${outputChannelCount}`);
+     }
+ 
+-    audioContext.destination.channelCount = outputChannelCount;
+-    if (audioContext.destination.channelCount !== outputChannelCount) {
++    const destinationChannelCount = Math.min(outputChannelCount, maximumChannelCount);
++    audioContext.destination.channelCount = destinationChannelCount;
++    if (audioContext.destination.channelCount !== destinationChannelCount) {
+         throw new Error('The browser did not apply the requested audio destination channel count');
+     }
+ }
+diff --git a/src/audio/output/BrowserAudioWorkletPool.ts b/src/audio/output/BrowserAudioWorkletPool.ts
+index 9940b2f..16c8e6a 100644
+--- a/src/audio/output/BrowserAudioWorkletPool.ts
++++ b/src/audio/output/BrowserAudioWorkletPool.ts
+@@ -23,6 +23,8 @@ type PooledBrowserAudioWorkletState = {
+     invalidated: boolean
+     leased: boolean
+     releasePromise: Promise<void> | null
++    /** The current lease's output, revoked when a new lease takes the output from it (Reeltinee) */
++    holder?: GuardedAudioWorkletOutput
+ };
+ 
+ export type SharedBrowserAudioWorkletLease = {
+@@ -287,6 +289,7 @@ function createLease(
+     leaseId: number
+ ): SharedBrowserAudioWorkletLease {
+     const guardedOutput = new GuardedAudioWorkletOutput(controller);
++    state.holder = guardedOutput;
+     let settlementPromise: Promise<void> | null = null;
+ 
+     return {
+@@ -381,21 +384,87 @@ async function leaseIdlePooledState(
+     return createLease(audioContext, state, controller, leaseId);
+ }
+ 
++/**
++ * How long a new lease waits for the holder of the output to give it back before taking it (Reeltinee). The page
++ * plays one session at a time, so a lease still held then belongs to a session that stopped without releasing it, or
++ * whose release waits on an audio thread that isn't running (a suspended context on iOS); without this, every later
++ * start on the page failed with "already leased" until a reload (Safari on iPhone, 2026-11-28).
++ */
++export const LEASE_HANDOVER_MILLISECONDS = 5000;
++const LEASE_HANDOVER_POLL_MILLISECONDS = 50;
++
++function delay(milliseconds: number): Promise<void> {
++    return new Promise((resolve): void => {
++        setTimeout(resolve, milliseconds);
++    });
++}
++
++/** Whether the promise settled (either way) before the deadline. */
++async function settlesBy(promise: Promise<unknown>, deadline: number): Promise<boolean> {
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    const settled = promise.then((): boolean => true, (): boolean => true);
++    const timedOut = new Promise<boolean>((resolve): void => {
++        timer = setTimeout((): void => resolve(false), Math.max(0, deadline - Date.now()));
++    });
++    try {
++        return await Promise.race([ settled, timedOut ]);
++    } finally {
++        clearTimeout(timer);
++    }
++}
++
++/** Waits on a retirement, bounded: a destroy that never settles must not hold the page's audio for good. */
++async function awaitRetirement(audioContext: AudioContext, retirement: Promise<void>, deadline: number): Promise<void> {
++    if (!await settlesBy(retirement, deadline + LEASE_HANDOVER_MILLISECONDS)
++        && retirementPromises.get(audioContext) === retirement) {
++        retirementPromises.delete(audioContext);
++    }
++}
++
++/** Takes the output from its holder: revokes the holder's facade and retires the controller. */
++async function takeFromHolder(audioContext: AudioContext, state: PooledBrowserAudioWorkletState): Promise<void> {
++    state.holder?.revoke();
++    await invalidatePooledState(audioContext, state).catch((): void => undefined);
++}
++
++/**
++ * Waits for a held lease to be given back, or takes it once the handover is over. A lease whose controller is still
++ * being created is waited for longer, then refused.
++ */
++async function awaitHeldLease(
++    audioContext: AudioContext,
++    state: PooledBrowserAudioWorkletState,
++    deadline: number
++): Promise<void> {
++    const now = Date.now();
++    if (now < deadline || !state.controller) {
++        if (now >= deadline + LEASE_HANDOVER_MILLISECONDS) {
++            throw new Error('The shared audio worklet output is already leased');
++        }
++        await delay(LEASE_HANDOVER_POLL_MILLISECONDS);
++        return;
++    }
++    console.warn('[WEBGPU] The shared audio worklet output was still leased; taking it from its holder');
++    await takeFromHolder(audioContext, state);
++}
++
+ /**
+  * Exclusively leases the page-lifetime output for an AudioContext.
+  * Release is acknowledged on the worklet thread before another guarded facade is issued.
++ * A lease still held after LEASE_HANDOVER_MILLISECONDS is taken from its holder (Reeltinee).
+  */
+ export async function acquireSharedBrowserAudioWorklet(
+     audioContext: AudioContext,
+     options: AudioWorkletControllerOptions
+ ): Promise<SharedBrowserAudioWorkletLease> {
+     const requestedConfiguration = createRequestedConfiguration(audioContext, options);
++    const deadline = Date.now() + LEASE_HANDOVER_MILLISECONDS;
+ 
+     // State changes across every awaited retirement or release
+     while (true) {
+         const pendingRetirement = retirementPromises.get(audioContext);
+         if (pendingRetirement) {
+-            await pendingRetirement;
++            await awaitRetirement(audioContext, pendingRetirement, deadline);
+             continue;
+         }
+ 
+@@ -404,11 +473,14 @@ export async function acquireSharedBrowserAudioWorklet(
+             return createPooledState(audioContext, requestedConfiguration, takeLeaseId());
+         }
+         if (existingState.releasePromise) {
+-            await existingState.releasePromise;
++            if (!await settlesBy(existingState.releasePromise, deadline)) {
++                await takeFromHolder(audioContext, existingState);
++            }
+             continue;
+         }
+         if (existingState.leased) {
+-            throw new Error('The shared audio worklet output is already leased');
++            await awaitHeldLease(audioContext, existingState, deadline);
++            continue;
+         }
+         if (!configurationsMatch(existingState.configuration, requestedConfiguration)) {
+             await invalidatePooledState(audioContext, existingState);
 diff --git a/src/capability/H264ProfileCapabilities.ts b/src/capability/H264ProfileCapabilities.ts
 index d98e751..c38de38 100644
 --- a/src/capability/H264ProfileCapabilities.ts
@@ -1805,6 +1954,202 @@ index 48c406a..51abbfc 100644
          case 'timing-trace':
              return Array.isArray(value.events)
                  && value.events.length > 0
+diff --git a/test/audio/NativeMultichannelAudioOutput.test.ts b/test/audio/NativeMultichannelAudioOutput.test.ts
+index e70865d..9f9e8c0 100644
+--- a/test/audio/NativeMultichannelAudioOutput.test.ts
++++ b/test/audio/NativeMultichannelAudioOutput.test.ts
+@@ -151,6 +151,21 @@ describe('native multichannel audio output', () => {
+         )).toThrow('Audio destination exposes 6 channels, not 8');
+     });
+ 
++    it('plays stereo to a mono destination, which mixes it down', () => {
++        const audioContext = createAudioContext(1);
++
++        configureCustomAudioDestination(audioContext, 2);
++
++        expect(audioContext.destination.channelCount).toBe(1);
++    });
++
++    it('rejects a multichannel layout on a mono destination', () => {
++        expect(() => configureCustomAudioDestination(
++            createAudioContext(1),
++            6
++        )).toThrow('Audio destination exposes 1 channels, not 6');
++    });
++
+     it('rejects a destination that ignores channel-count configuration', () => {
+         const destination: FakeDestination = {
+             channelCount: 2,
+diff --git a/test/audio/output/BrowserAudioWorkletPool.test.ts b/test/audio/output/BrowserAudioWorkletPool.test.ts
+index f82de2a..d590932 100644
+--- a/test/audio/output/BrowserAudioWorkletPool.test.ts
++++ b/test/audio/output/BrowserAudioWorkletPool.test.ts
+@@ -8,6 +8,7 @@ import AudioWorkletController, {
+ } from 'webgpu-player/audio/output/AudioWorkletController';
+ import {
+     acquireSharedBrowserAudioWorklet,
++    LEASE_HANDOVER_MILLISECONDS,
+     type SharedBrowserAudioWorkletLease
+ } from 'webgpu-player/audio/output/BrowserAudioWorkletPool';
+ 
+@@ -148,6 +149,7 @@ function createControllerDeferred(): ControllerDeferred {
+ 
+ describe('BrowserAudioWorkletPool', () => {
+     afterEach(() => {
++        vi.useRealTimers();
+         vi.restoreAllMocks();
+     });
+ 
+@@ -215,51 +217,103 @@ describe('BrowserAudioWorkletPool', () => {
+         await secondLease.invalidate();
+     });
+ 
+-    it('issues exactly one lease to two acquisitions waiting on one release', async () => {
++    it('issues the released output to the first of two waiting acquisitions, and the second takes it after the handover', async () => {
++        vi.useFakeTimers();
+         const audioContext = createAudioContext();
+         const deactivation = createDeferred();
+         const harness = createControllerHarness();
++        const replacementHarness = createControllerHarness();
+         harness.deactivate.mockReturnValueOnce(deactivation.promise);
+-        vi.spyOn(AudioWorkletController, 'create').mockResolvedValue(harness.controller);
++        const create = vi.spyOn(AudioWorkletController, 'create')
++            .mockResolvedValueOnce(harness.controller)
++            .mockResolvedValueOnce(replacementHarness.controller);
+         const activeLease = await acquireSharedBrowserAudioWorklet(audioContext, defaultOptions);
+         const release = activeLease.release();
+ 
+-        const waitingAcquisitions = [
+-            acquireSharedBrowserAudioWorklet(audioContext, defaultOptions),
+-            acquireSharedBrowserAudioWorklet(audioContext, defaultOptions)
+-        ];
++        const first = acquireSharedBrowserAudioWorklet(audioContext, defaultOptions);
++        const second = acquireSharedBrowserAudioWorklet(audioContext, defaultOptions);
+         deactivation.resolve();
+         await release;
+-        const acquisitionResults = await Promise.allSettled(waitingAcquisitions);
+-        const fulfilledResults = acquisitionResults.filter(
+-            (result): result is PromiseFulfilledResult<SharedBrowserAudioWorkletLease> =>
+-                result.status === 'fulfilled'
+-        );
+-        const rejectedResults = acquisitionResults.filter(
+-            (result): result is PromiseRejectedResult => result.status === 'rejected'
+-        );
++        const firstLease = await first;
++        expect(create).toHaveBeenCalledOnce();
+ 
+-        expect(fulfilledResults).toHaveLength(1);
+-        expect(rejectedResults).toHaveLength(1);
+-        expect(rejectedResults[0].reason).toEqual(
+-            new Error('The shared audio worklet output is already leased')
+-        );
+-        await fulfilledResults[0].value.invalidate();
++        await vi.advanceTimersByTimeAsync(LEASE_HANDOVER_MILLISECONDS + 100);
++        const secondLease = await second;
++        expect(() => firstLease.output.setMuted(true)).toThrow('no longer active');
++        expect(harness.destroy).toHaveBeenCalledOnce();
++        expect(create).toHaveBeenCalledTimes(2);
++        await secondLease.invalidate();
+     });
+ 
+-    it('rejects a concurrent active lease for the same AudioContext', async () => {
++    it('hands the output over when its holder releases it within the handover', async () => {
++        vi.useFakeTimers();
+         const audioContext = createAudioContext();
+         const harness = createControllerHarness();
+-        vi.spyOn(AudioWorkletController, 'create').mockResolvedValue(harness.controller);
++        const create = vi.spyOn(AudioWorkletController, 'create').mockResolvedValue(harness.controller);
+ 
+         const activeLease = await acquireSharedBrowserAudioWorklet(audioContext, defaultOptions);
++        const waiting = acquireSharedBrowserAudioWorklet(audioContext, defaultOptions);
++        await vi.advanceTimersByTimeAsync(1000);
++        await activeLease.release();
++        await vi.advanceTimersByTimeAsync(100);
++        const nextLease = await waiting;
+ 
+-        await expect(acquireSharedBrowserAudioWorklet(audioContext, defaultOptions))
+-            .rejects.toThrow('already leased');
+-        await activeLease.invalidate();
++        expect(create).toHaveBeenCalledOnce();
++        expect(harness.destroy).not.toHaveBeenCalled();
++        await nextLease.invalidate();
++    });
++
++    it('takes the output from a lease not given back within the handover (a stopped session that never released it)', async () => {
++        vi.useFakeTimers();
++        const audioContext = createAudioContext();
++        const harness = createControllerHarness();
++        const replacementHarness = createControllerHarness();
++        vi.spyOn(AudioWorkletController, 'create')
++            .mockResolvedValueOnce(harness.controller)
++            .mockResolvedValueOnce(replacementHarness.controller);
++        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
++
++        const staleLease = await acquireSharedBrowserAudioWorklet(audioContext, defaultOptions);
++        let taken = false;
++        const waiting = acquireSharedBrowserAudioWorklet(audioContext, defaultOptions).then((lease) => {
++            taken = true;
++            return lease;
++        });
++        await vi.advanceTimersByTimeAsync(LEASE_HANDOVER_MILLISECONDS - 200);
++        expect(taken).toBe(false);
++        await vi.advanceTimersByTimeAsync(400);
++        const nextLease = await waiting;
++
++        expect(() => staleLease.output.setMuted(true)).toThrow('no longer active');
++        expect(harness.destroy).toHaveBeenCalledOnce();
++        expect(warn).toHaveBeenCalledWith(expect.stringContaining('still leased'));
++        nextLease.output.setMuted(true);
++        expect(replacementHarness.setMuted).toHaveBeenCalledWith(true);
++        await nextLease.invalidate();
++    });
++
++    it('takes the output from a holder whose release never settles (an audio thread that is not running)', async () => {
++        vi.useFakeTimers();
++        const audioContext = createAudioContext();
++        const harness = createControllerHarness();
++        const replacementHarness = createControllerHarness();
++        harness.deactivate.mockReturnValueOnce(new Promise<void>(() => undefined));
++        vi.spyOn(AudioWorkletController, 'create')
++            .mockResolvedValueOnce(harness.controller)
++            .mockResolvedValueOnce(replacementHarness.controller);
++
++        const staleLease = await acquireSharedBrowserAudioWorklet(audioContext, defaultOptions);
++        void staleLease.release();
++        const waiting = acquireSharedBrowserAudioWorklet(audioContext, defaultOptions);
++        await vi.advanceTimersByTimeAsync(LEASE_HANDOVER_MILLISECONDS + 100);
++        const nextLease = await waiting;
++
++        expect(harness.destroy).toHaveBeenCalledOnce();
++        await nextLease.invalidate();
+     });
+ 
+     it('reserves the exclusive lease while controller creation is pending', async () => {
++        vi.useFakeTimers();
+         const audioContext = createAudioContext();
+         const harness = createControllerHarness();
+         const deferredCreation = createControllerDeferred();
+@@ -267,13 +321,17 @@ describe('BrowserAudioWorkletPool', () => {
+             .mockReturnValue(deferredCreation.promise);
+ 
+         const firstAcquisition = acquireSharedBrowserAudioWorklet(audioContext, defaultOptions);
+-        await expect(acquireSharedBrowserAudioWorklet(audioContext, defaultOptions))
+-            .rejects.toThrow('already leased');
++        const secondAcquisition = acquireSharedBrowserAudioWorklet(audioContext, defaultOptions);
++        await vi.advanceTimersByTimeAsync(1000);
+         expect(create).toHaveBeenCalledOnce();
+         deferredCreation.resolve(harness.controller);
+ 
+         const firstLease = await firstAcquisition;
+-        await firstLease.invalidate();
++        await firstLease.release();
++        await vi.advanceTimersByTimeAsync(100);
++        const secondLease = await secondAcquisition;
++        expect(create).toHaveBeenCalledOnce();
++        await secondLease.invalidate();
+     });
+ 
+     it('retires an idle configuration mismatch before creating an exact replacement', async () => {
 diff --git a/test/capability/H264ProfileCapabilities.test.ts b/test/capability/H264ProfileCapabilities.test.ts
 index 95007bb..b34d6be 100644
 --- a/test/capability/H264ProfileCapabilities.test.ts

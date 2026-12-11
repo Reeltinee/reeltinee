@@ -16,8 +16,9 @@ import (
 // Per-account preferences.
 //
 // How one person likes Reeltinee to play and look, the same on all their
-// devices. The server only keeps and checks them; the web app applies
-// them. A user's row in user_preferences holds, as a JSON object, only
+// devices. The server keeps and checks them and the apps apply them, but
+// GET /api/v1/home leaves out the rows a person hid in home_rows that it
+// would ask the sources for ("Because you watched", Today's pick). A user's row in user_preferences holds, as a JSON object, only
 // the preferences that differ from the defaults, so a default that changes
 // later reaches everyone who never chose otherwise.
 
@@ -31,6 +32,12 @@ type Preferences struct {
 	Subtitles        string `json:"subtitles"`
 	SubtitleLanguage string `json:"subtitle_language"`
 	AutoplayNext     bool   `json:"autoplay_next"`
+	// AutoSkipIntros is "default" (the server's setting), "on" or "off":
+	// whether players skip intros by themselves (autoskip.go).
+	AutoSkipIntros string `json:"auto_skip_intros"`
+	// AutoSkipIntrosDefault is the server's setting, which "default"
+	// follows. Read-only: it is filled in for answers, never stored.
+	AutoSkipIntrosDefault bool `json:"auto_skip_intros_default"`
 	// SkipSeconds is 5, 10, 15 or 30.
 	SkipSeconds int `json:"skip_seconds"`
 	// MaxHeight is 480, 720 or 1080; 0 for whatever suits the device.
@@ -50,6 +57,19 @@ type Preferences struct {
 	// which the person hid. The server resolves what they saved against the
 	// rows it knows, so clients don't each reimplement the merge.
 	HomeRows []HomeRowPref `json:"home_rows"`
+	// SportsTeams are the teams the person follows in the sports view, in
+	// the order they added them; SportsHideScores hides every score and
+	// stat there (the no-spoiler switch).
+	SportsTeams      []FollowedTeam `json:"sports_teams"`
+	SportsHideScores bool           `json:"sports_hide_scores"`
+	// FirstRunDone says the person finished or skipped the first run
+	// (favorite channels, subtitle language) on any device. Apps offer the
+	// first run only while it is false and the person has no favorites.
+	FirstRunDone bool `json:"first_run_done"`
+	// GuideCategories is the person's order of the guide's channel
+	// categories and which they hid, as they last sent it. GET
+	// /api/v1/categories applies it to the categories of the moment.
+	GuideCategories []CategoryPref `json:"guide_categories"`
 }
 
 // Bounds on preferences.
@@ -59,9 +79,9 @@ const (
 )
 
 func defaultPreferences() Preferences {
-	return Preferences{Subtitles: "off", AutoplayNext: true, SkipSeconds: 10, FavoritesFirst: true,
+	return Preferences{Subtitles: "off", AutoplayNext: true, AutoSkipIntros: autoSkipDefault, SkipSeconds: 10, FavoritesFirst: true,
 		HiddenChannels: []string{}, StartPage: "home", NewPlayer: true,
-		HomeRows: resolveHomeRows(nil)}
+		HomeRows: resolveHomeRows(nil), SportsTeams: []FollowedTeam{}, GuideCategories: []CategoryPref{}}
 }
 
 // set changes the preference named key to the JSON value raw, or to its
@@ -117,6 +137,8 @@ func (p *Preferences) set(key string, raw json.RawMessage) error {
 		return language(&p.SubtitleLanguage)
 	case "autoplay_next":
 		return boolean(&p.AutoplayNext)
+	case "auto_skip_intros":
+		return str(&p.AutoSkipIntros, `"default", "on" or "off"`, oneOf(autoSkipDefault, autoSkipOn, autoSkipOff))
 	case "skip_seconds":
 		return number(&p.SkipSeconds, "5, 10, 15 or 30", 5, 10, 15, 30)
 	case "max_height":
@@ -125,6 +147,8 @@ func (p *Preferences) set(key string, raw json.RawMessage) error {
 		return boolean(&p.DataSaver)
 	case "favorites_first":
 		return boolean(&p.FavoritesFirst)
+	case "first_run_done":
+		return boolean(&p.FirstRunDone)
 	case "hidden_channels":
 		var in []string
 		if err := json.Unmarshal(raw, &in); err != nil || in == nil {
@@ -164,6 +188,26 @@ func (p *Preferences) set(key string, raw json.RawMessage) error {
 		// before or after this server may send rows this one doesn't have.
 		p.HomeRows = resolveHomeRows(in)
 		return nil
+	case "sports_teams":
+		teams, err := followedTeams(raw)
+		if err != nil {
+			return err
+		}
+		p.SportsTeams = teams
+		return nil
+	case "sports_hide_scores":
+		return boolean(&p.SportsHideScores)
+	case "guide_categories":
+		var in []CategoryPref
+		if err := json.Unmarshal(raw, &in); err != nil || in == nil {
+			return &userError{"guide_categories must be a list of {id, hidden}"}
+		}
+		out, err := checkGuideCategories(in)
+		if err != nil {
+			return err
+		}
+		p.GuideCategories = out
+		return nil
 	}
 	return &userError{"unknown preference " + key}
 }
@@ -181,6 +225,7 @@ func (p Preferences) fields() map[string]json.RawMessage {
 // what is stored.
 func (p Preferences) changed() string {
 	out, def := p.fields(), defaultPreferences().fields()
+	delete(out, "auto_skip_intros_default") // the server's, not the person's
 	for key, v := range out {
 		if string(v) == string(def[key]) {
 			delete(out, key)
@@ -225,7 +270,50 @@ func (s *Service) getPreferences(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	p.AutoSkipIntrosDefault = s.autoSkipDefaultNow()
 	httpapi.JSON(w, http.StatusOK, p)
+}
+
+// changePreferences merges req into userID's stored preferences and
+// returns the result.
+func (s *Service) changePreferences(ctx context.Context, userID string, req map[string]json.RawMessage) (Preferences, error) {
+	var p Preferences
+	err := s.st.Tx(ctx, func(tx *sql.Tx) error {
+		if err := s.lockPreferences(ctx, tx, userID); err != nil {
+			return err
+		}
+		var err error
+		if p, err = s.preferences(ctx, tx, userID); err != nil {
+			return err
+		}
+		for key, raw := range req {
+			if err := p.set(key, raw); err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO user_preferences (user_id, value, updated_at) VALUES (?, ?, ?)
+			ON CONFLICT (user_id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+			userID, p.changed(), time.Now().Unix())
+		return err
+	})
+	return p, err
+}
+
+// lockPreferences holds userID's preferences row until tx ends, so that
+// two servers sharing a Postgres database can't both read the same
+// preferences and the second write drop the first one's change. The
+// row is created first, holding the defaults, so a person's first change
+// is covered too. SQLite needs nothing: it runs one writer at a time.
+func (s *Service) lockPreferences(ctx context.Context, tx *sql.Tx, userID string) error {
+	if !s.st.Postgres {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO user_preferences (user_id, value, updated_at) VALUES (?, '{}', ?)
+		ON CONFLICT (user_id) DO NOTHING`, userID, time.Now().Unix()); err != nil {
+		return err
+	}
+	var held string
+	return tx.QueryRowContext(ctx, `SELECT user_id FROM user_preferences WHERE user_id = ? FOR UPDATE`, userID).Scan(&held)
 }
 
 // patchPreferences is PATCH /api/v1/me/preferences: the body has the
@@ -236,26 +324,11 @@ func (s *Service) patchPreferences(w http.ResponseWriter, r *http.Request) {
 	if !httpapi.DecodeJSON(w, r, &req) {
 		return
 	}
-	ctx, uid := r.Context(), currentUser(r).ID
-	var p Preferences
-	err := s.st.Tx(ctx, func(tx *sql.Tx) error {
-		var err error
-		if p, err = s.preferences(ctx, tx, uid); err != nil {
-			return err
-		}
-		for key, raw := range req {
-			if err := p.set(key, raw); err != nil {
-				return err
-			}
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO user_preferences (user_id, value, updated_at) VALUES (?, ?, ?)
-			ON CONFLICT (user_id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-			uid, p.changed(), time.Now().Unix())
-		return err
-	})
+	p, err := s.changePreferences(r.Context(), currentUser(r).ID, req)
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
 	}
+	p.AutoSkipIntrosDefault = s.autoSkipDefaultNow()
 	httpapi.JSON(w, http.StatusOK, p)
 }

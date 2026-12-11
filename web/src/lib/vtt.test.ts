@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { cueText, parseVtt, parseVttFrom, pictureCue } from './vtt';
+import { cueKey, cueText, parseVtt, parseVttFrom, pictureCue } from './vtt';
 
 describe('parseVtt', () => {
   it('reads cues, skipping notes, styles and settings', () => {
@@ -102,5 +102,26 @@ describe('pictureCue', () => {
     ]) {
       expect(pictureCue(bad)).toBeNull();
     }
+  });
+});
+
+describe('cueKey', () => {
+  const png = (body: string) => 'data:image/png;base64,' + body;
+  const pic = (src: string) => ({ x: 1, y: 2, width: 3, height: 4, canvas_width: 10, canvas_height: 10, aspect: 1.78, src });
+
+  it('keys a text cue by its times and text', () => {
+    expect(cueKey({ start: 1, end: 2, text: 'Hi' })).toBe('1|2|Hi');
+  });
+
+  it("keys a picture cue without its PNG, and tells two pictures apart", () => {
+    const big = 'A'.repeat(200_000);
+    const p = pic(png(big));
+    const c = { start: 1, end: 2, text: JSON.stringify(p) };
+    const k = cueKey(c, p);
+    expect(k.length).toBeLessThan(100);
+    expect(k).not.toContain(big.slice(0, 50));
+    expect(cueKey(c, pic(png(big)))).toBe(k);
+    expect(cueKey(c, pic(png(big.slice(1) + 'B')))).not.toBe(k);
+    expect(cueKey({ ...c, end: 3 }, p)).not.toBe(k);
   });
 });

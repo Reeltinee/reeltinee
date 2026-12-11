@@ -40,6 +40,7 @@ func TestCheckURL(t *testing.T) {
 		"http://tuner.local/auto/v1",
 		"http://127.0.0.1:4100/relay/x", // a host:port entry trusts that port
 		"http://[::1]:4101/relay/x",
+		"http://[64:ff9b::cb00:7107]/", // NAT64 to a public address
 	}
 	bad := []string{
 		"file:///etc/passwd",
@@ -58,6 +59,13 @@ func TestCheckURL(t *testing.T) {
 		"http://0.0.0.0/",
 		"http://224.0.0.1/",
 		"http://rebind.example/",
+		// IPv4 inside IPv6: NAT64 (to the metadata address, loopback),
+		// 6to4 and IPv4-compatible forms.
+		"http://[64:ff9b::a9fe:a9fe]/",
+		"http://[64:ff9b::7f00:1]/",
+		"http://[2002:7f00:1::]/",
+		"http://[::7f00:1]/",
+		"http://[64:ff9b:1::a9fe:a9fe]/",
 	}
 	ctx := context.Background()
 	for _, u := range ok {
@@ -152,5 +160,22 @@ func TestCompareRelease(t *testing.T) {
 	}
 	if want := []string{"feb", "may", "y2027", "y2028", "none"}; !slices.Equal(got, want) {
 		t.Fatalf("order %v, want %v", got, want)
+	}
+}
+
+func TestEmbeddedIPv4(t *testing.T) {
+	for in, want := range map[string]string{
+		"64:ff9b::c0a8:101":    "192.168.1.1",
+		"64:ff9b:1::a9fe:a9fe": "169.254.169.254",
+		"2002:a00:1::1":        "10.0.0.1",
+		"::7f00:1":             "127.0.0.1",
+		"::ffff:10.0.0.1":      "10.0.0.1",
+		"2001:db8::1":          "2001:db8::1",
+		"::1":                  "::1",
+		"10.0.0.1":             "10.0.0.1",
+	} {
+		if got := EmbeddedIPv4(netip.MustParseAddr(in)).String(); got != want {
+			t.Errorf("EmbeddedIPv4(%s) = %s, want %s", in, got, want)
+		}
 	}
 }

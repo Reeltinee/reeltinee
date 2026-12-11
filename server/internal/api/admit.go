@@ -33,6 +33,10 @@ type reservation struct {
 	// session), rather than joining a live session.
 	own  bool
 	done bool // committed or released, under p.mu
+	// s and rowID, when set, are the service whose other servers counted
+	// the play (fleet.go), and its start row.
+	s     *Service
+	rowID string
 }
 
 // reserve admits a play of userID's: errStarting if they have
@@ -40,6 +44,11 @@ type reservation struct {
 // take more than MaxSessions, both as lim has them (the request's view of
 // the limits). The caller commits or releases it.
 func (s *Service) reserve(userID string, own bool, lim PlaybackLimits) (*reservation, error) {
+	if s.fleet != nil && (lim.MaxPerUser > 0 || (own && lim.MaxSessions > 0)) {
+		if res, err, ok := s.reserveShared(userID, own, lim); ok {
+			return res, err
+		}
+	}
 	p := &s.plays
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -111,8 +120,13 @@ func (r *reservation) unreserve() bool {
 // reservation does nothing.
 func (r *reservation) release() {
 	r.p.mu.Lock()
-	r.unreserve()
+	released := r.unreserve()
 	r.p.mu.Unlock()
+	if released && r.s != nil {
+		f := r.s.fleet
+		f.starting(r.rowID, false)
+		f.exec("releasing a start", `DELETE FROM cluster_plays WHERE instance = ? AND id = ?`, f.instance, r.rowID)
+	}
 }
 
 // commit registers the play's ticket t and returns the user's oldest
@@ -120,10 +134,13 @@ func (r *reservation) release() {
 func (r *reservation) commit(t *ticket, maxPerUser int) []*ticket {
 	p := r.p
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	r.unreserve()
 	evict := p.replaced(r.userID, maxPerUser)
 	p.tickets[t.id] = t
+	p.mu.Unlock()
+	if r.s != nil {
+		evict = r.s.commitShared(r, t, maxPerUser, evict)
+	}
 	return evict
 }
 
@@ -147,11 +164,15 @@ func (s *Service) reserveYielding(ctx context.Context, userID string, own bool, 
 }
 
 // yieldQuiet ends userID's silent direct tickets and quiet live ones (see
-// yieldDirect and yieldLive), and says whether it ended any.
+// yieldDirect and yieldLive), here and on the other servers sharing the
+// database (yieldRemote), and says whether it ended any.
 func (s *Service) yieldQuiet(ctx context.Context, userID string) bool {
 	direct := s.yieldDirect(ctx, userID)
 	live := s.yieldLive(ctx, userID)
-	return direct || live
+	// Sharing a database, the server is busy counting the others' plays
+	// too: the user's quiet ones there give way as well (fleet.go).
+	remote := s.yieldRemote(ctx, userID)
+	return direct || live || remote
 }
 
 // directYield: a direct ticket with no read in flight, and no file
@@ -223,6 +244,11 @@ func (s *Service) yieldLive(ctx context.Context, userID string) bool {
 func (s *Service) reserveTuner(group string, limit int) (release func(), ok bool) {
 	if limit <= 0 {
 		return func() {}, true
+	}
+	if s.fleet != nil {
+		if release, admitted, ok := s.reserveTunerShared(group, limit); ok {
+			return release, admitted
+		}
 	}
 	p := &s.plays
 	p.mu.Lock()

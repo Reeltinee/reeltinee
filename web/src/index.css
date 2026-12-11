@@ -583,3 +583,36 @@
   color: var(--rt-highlight);
 }
 
+
+/* Subtitles and closed captions in text (lib/subtitleStyle.ts): this
+   browser's size and background, from data-sub-size and data-sub-bg.
+   Medium is the size they have always had (1.25rem, 1.5rem from the sm
+   breakpoint, 1rem in a picture in picture window); the others multiply it.
+   The text stays white: on the boxes it is over black (21:1 on solid), and
+   without one a dark outline of shadows keeps it apart from a bright picture. */
+[data-sub-size="small"] { --sub-scale: 0.75; }
+[data-sub-size="large"] { --sub-scale: 1.35; }
+[data-sub-size="xlarge"] { --sub-scale: 1.75; }
+.subtitle {
+  --sub-base: 1.25rem;
+  font-size: calc(var(--sub-base) * var(--sub-scale, 1));
+  color: white;
+  background-color: rgb(0 0 0 / 0.7);
+}
+@media (min-width: 40rem) {
+  .subtitle { --sub-base: 1.5rem; }
+}
+.subtitle.subtitle-small-window { --sub-base: 1rem; }
+.subtitle[data-sub-bg="solid"] { background-color: black; }
+.subtitle[data-sub-bg="shadow"],
+video[data-sub-bg="shadow"]::cue {
+  background-color: transparent;
+  text-shadow: 0 0 2px black, 0 0 3px black, 1px 1px 2px black, -1px -1px 2px black;
+}
+/* The browser's own player draws text tracks itself: its size is the
+   browser's (a share of the picture's height), multiplied the same way, and
+   its translucent box is the browser's own. */
+video[data-sub-size="small"]::cue { font-size: 75%; }
+video[data-sub-size="large"]::cue { font-size: 135%; }
+video[data-sub-size="xlarge"]::cue { font-size: 175%; }
+video[data-sub-bg="solid"]::cue { background-color: black; color: white; }

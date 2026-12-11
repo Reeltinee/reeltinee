@@ -28,9 +28,13 @@ interface ListEntry {
 interface Cache {
   /** The last response of each GET, shown at once the next time it is asked. */
   got: Map<string, unknown>;
+  /** When each of got's answers arrived (Date.now()). */
+  gotAt: Map<string, number>;
   /** GETs under way, shared by everything asking the same thing. */
   flights: Map<string, Promise<unknown>>;
   lists: Map<string, ListEntry>;
+  /** Pages' own memos (clientMemo), dropped with the rest at sign-out. */
+  memos: Map<string, Map<string, unknown>>;
 }
 
 // Per client: the app has one, and each test's fake starts empty.
@@ -38,7 +42,7 @@ const caches = new WeakMap<Client, Cache>();
 
 function cacheOf(client: Client): Cache {
   let c = caches.get(client);
-  if (!c) caches.set(client, (c = { got: new Map(), flights: new Map(), lists: new Map() }));
+  if (!c) caches.set(client, (c = { got: new Map(), gotAt: new Map(), flights: new Map(), lists: new Map(), memos: new Map() }));
   return c;
 }
 
@@ -51,6 +55,18 @@ function remember<V>(m: Map<string, V>, key: string, value: V): void {
 /** Forgets every remembered response: they are one person's. */
 export function clearCache(client: Client = api): void {
   caches.delete(client);
+}
+
+/**
+ * A page's own memo named name, one person's like the rest of the cache:
+ * clearCache drops it. Hold on to the map across an await, so an answer
+ * that arrives after sign-out lands in the old person's memo, not the next.
+ */
+export function clientMemo<V>(client: Client, name: string): Map<string, V> {
+  const memos = cacheOf(client).memos;
+  let m = memos.get(name);
+  if (!m) memos.set(name, (m = new Map()));
+  return m as Map<string, V>;
 }
 
 /** Admin pages show what was just saved: nothing of theirs is remembered. */
@@ -66,10 +82,14 @@ function fetchShared<T>(client: Client, key: string, path: string, query: Reques
   c.flights.set(key, p);
   p.then(
     (d) => {
-      if (cacheable(path) && caches.get(client) === c) remember(c.got, key, d);
+      if (cacheable(path) && caches.get(client) === c && c.flights.get(key) === p) {
+        remember(c.got, key, d);
+        remember(c.gotAt, key, Date.now());
+      }
     },
     () => {
       c.got.delete(key);
+      c.gotAt.delete(key);
     },
   ).finally(() => {
     if (c.flights.get(key) === p) c.flights.delete(key);
@@ -80,6 +100,21 @@ function fetchShared<T>(client: Client, key: string, path: string, query: Reques
 export interface GetOptions {
   /** Wait for the server's answer instead of showing the remembered one first. */
   fresh?: boolean;
+  /**
+   * With fresh: an answer remembered less than this long ago (ms) is used
+   * without asking again, until forgetGets drops it.
+   */
+  reuseMs?: number;
+}
+
+/** Forgets the remembered answers to path (any query), and what is under way, after a change to what it lists. */
+export function forgetGets(client: Client, path: string): void {
+  const c = caches.get(client);
+  if (!c) return;
+  const prefix = path + '?';
+  for (const m of [c.got, c.gotAt, c.flights] as Map<string, unknown>[]) {
+    for (const k of [...m.keys()]) if (k.startsWith(prefix)) m.delete(k);
+  }
 }
 
 /**
@@ -94,7 +129,12 @@ export function useGet<T>(
   opts: GetOptions = {},
 ): Loaded<T> {
   const key = path === null ? null : path + '?' + JSON.stringify(query ?? {});
-  const peek = () => (key === null || opts.fresh ? undefined : (cacheOf(client).got.get(key) as T | undefined));
+  const peek = () => {
+    if (key === null) return undefined;
+    const c = cacheOf(client);
+    if (opts.fresh && !(opts.reuseMs !== undefined && Date.now() - (c.gotAt.get(key) ?? -Infinity) < opts.reuseMs)) return undefined;
+    return c.got.get(key) as T | undefined;
+  };
   const [data, setData] = useState<T | undefined>(peek);
   const [error, setError] = useState('');
   const [failure, setFailure] = useState<unknown>(null);
@@ -123,6 +163,8 @@ export function useGet<T>(
     } else if (!silently) setLoading(true);
     setError('');
     setFailure(null);
+    // A recent enough answer is used as it is.
+    if (seen !== undefined && opts.fresh) return;
     fetchShared<T>(client, key, path, query, force)
       .then((d) => {
         if (gone) return;
@@ -193,13 +235,16 @@ export function useCursorList(
     (cursor: string | undefined, g: number) => {
       busy.current = true;
       setLoading(true);
+      // The cache of whoever asked: a page that arrives after sign-out isn't the next viewer's.
+      const c = cacheOf(client);
       client
         .get<Page>(path, { query: { ...query, limit: pageSize, cursor } })
         .then((p) => {
           if (g !== gen.current) return;
-          const lists = cacheOf(client).lists;
           const all = cursor ? shown.current.concat(p.items) : p.items;
-          remember(lists, key, { items: all, next: p.next, at: cursor ? (lists.get(key)?.at ?? Date.now()) : Date.now() });
+          if (caches.get(client) === c) {
+            remember(c.lists, key, { items: all, next: p.next, at: cursor ? (c.lists.get(key)?.at ?? Date.now()) : Date.now() });
+          }
           setItems(all);
           setNext(p.next);
           setDone(!p.next);
@@ -229,6 +274,10 @@ export function useCursorList(
     setError('');
     if (e) setLoading(false);
     else load(undefined, gen.current);
+    // A page that arrives after the list has gone answers no one.
+    return () => {
+      gen.current++;
+    };
   }, [load]);
 
   // After a page arrives, keep going while the sentinel is still on screen

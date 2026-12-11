@@ -279,7 +279,7 @@ func TestBecauseYouWatched(t *testing.T) {
 		ids = append(ids, r.ID)
 	}
 	if want := []string{"continue_watching", "up_next", "recordings", "favorites", "because_you_watched", "because_you_watched_2", "recently_added",
-		"top_rated", "on_now", "recent_channels", "start_series", "new_films", "new_series"}; !slices.Equal(ids, want) {
+		"top_rated", "on_now", "recent_channels", "start_series", "new_films", "new_series", "ready_for_you"}; !slices.Equal(ids, want) {
 		t.Fatalf("rows %q", ids)
 	}
 	row := func(r HomeRow) []string {
@@ -592,5 +592,47 @@ func TestBecauseYouWatchedStreamedFull(t *testing.T) {
 	}
 	if got := titles(itemsOf(wire)); !slices.Equal(got, want) {
 		t.Errorf("because The Wire\n got  %q\n want %q", got, want)
+	}
+}
+
+// A finished film is in no "Because you watched" row, and a viewer who hid
+// the row gets none.
+func TestBecauseYouWatchedFinishedAndHidden(t *testing.T) {
+	e := newRecEnv(t, true, 1)
+	fakeMu.Lock()
+	fakeHistoryErr = source.ErrUnavailable
+	fakeMu.Unlock()
+	ctx := context.Background()
+	e.svc.watch.Put(ctx, e.annID, source.Ref{Source: e.iptv, Item: "i-thief"}, source.Position{Played: true})
+	because := func() []string {
+		t.Helper()
+		var out []string
+		for _, r := range decode[Home](t, e.do("GET", "/api/v1/home", e.ann, nil)).Rows {
+			if strings.HasPrefix(r.ID, "because") {
+				for _, it := range r.Items {
+					out = append(out, it.Title)
+				}
+			}
+		}
+		return out
+	}
+	if got := because(); !slices.Contains(got, "Se7en") {
+		t.Fatalf("because Thief %q, want Se7en in it", got)
+	}
+	// Ann finished Se7en, then played more than the recent plays a Home
+	// looks at (historyAsk), then Thief again: Se7en is left out as
+	// finished, not as played lately.
+	e.svc.watch.Put(ctx, e.annID, source.Ref{Source: e.plex, Item: "p-se7en"}, source.Position{Played: true})
+	for i := range historyAsk + 1 {
+		e.svc.watch.Put(ctx, e.annID, source.Ref{Source: e.iptv, Item: fmt.Sprintf("gone-%d", i)}, source.Position{At: time.Minute})
+	}
+	e.svc.watch.Put(ctx, e.annID, source.Ref{Source: e.iptv, Item: "i-thief"}, source.Position{Played: true})
+	if got := because(); slices.Contains(got, "Se7en") {
+		t.Errorf("because Thief lists Se7en, which Ann finished: %q", got)
+	}
+
+	expect(t, e.do("PATCH", "/api/v1/me/preferences", e.ann, `{"home_rows":[{"id":"because_you_watched","hidden":true}]}`), http.StatusOK, "")
+	if got := because(); len(got) != 0 {
+		t.Errorf("hidden row still built: %q", got)
 	}
 }

@@ -395,7 +395,11 @@ func TestOIDCSignIn(t *testing.T) {
 func TestOIDCStateAndNonce(t *testing.T) {
 	e, idp := oidcEnv(t)
 	idp.addUser(&idpUser{sub: "s", username: "a", groups: []string{"friends"}})
-	before := e.count(`SELECT count(*) FROM sqlite_master`)
+	schema := `SELECT count(*) FROM sqlite_master`
+	if e.st.Postgres {
+		schema = `SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace`
+	}
+	before := e.count(schema)
 	start := func() (string, *http.Cookie) {
 		w := e.do(req{method: "GET", path: "/api/v1/auth/oidc/start"})
 		expect(t, w, 302, "")
@@ -462,11 +466,11 @@ func TestOIDCStateAndNonce(t *testing.T) {
 		}
 	})
 	// Starting sign-ins writes nothing: the state lives in the cookie.
-	if n := e.count(`SELECT count(*) FROM sqlite_master`); n != before {
+	if n := e.count(schema); n != before {
 		t.Errorf("schema changed: %d -> %d", before, n)
 	}
 	for _, table := range []string{"sessions", "refresh_tokens", "identities"} {
-		if n := e.count(`SELECT count(*) FROM ` + table + ` WHERE 0`); n != 0 {
+		if n := e.count(`SELECT count(*) FROM ` + table + ` WHERE 1 = 0`); n != 0 {
 			t.Error(table)
 		}
 	}

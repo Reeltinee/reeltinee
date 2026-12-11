@@ -85,6 +85,18 @@ describe('MovieDetail', () => {
     expect(screen.getByRole('button', { name: /Mark played/ }).getAttribute('aria-pressed')).toBe('false');
   });
 
+  it('follows a newer answer than the remembered one on a revisit', async () => {
+    answer({ '/items/src%3Am9': { ref: 'src:m9', kind: 'movie', title: 'A Film', source, favorite: false, played: false } });
+    const first = render(<MovieDetail ref_="src:m9" />);
+    await screen.findByRole('button', { name: /Favorite/ });
+    first.unmount();
+    // Favorited and watched elsewhere (another device, or this page before the remembered answer).
+    answer({ '/items/src%3Am9': { ref: 'src:m9', kind: 'movie', title: 'A Film', source, favorite: true, played: true } });
+    render(<MovieDetail ref_="src:m9" />);
+    await waitFor(() => expect(screen.getByRole('button', { name: /Favorite/ }).getAttribute('aria-pressed')).toBe('true'));
+    expect(screen.getByRole('button', { name: /played/i }).getAttribute('aria-pressed')).toBe('true');
+  });
+
   it('resumes at the resume point, says how much is left, and plays from the start', async () => {
     answer({
       '/items/src%3Am1': {

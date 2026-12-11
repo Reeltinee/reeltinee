@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/reeltinee/reeltinee/internal/source"
@@ -17,6 +18,9 @@ const keepBuilt = false
 type Keeper struct{}
 
 func (s *Service) registerKeep(func(string, http.HandlerFunc)) {}
+
+// checkKeeps has no requests to check (notify.go).
+func (s *Service) checkKeeps(context.Context) {}
 
 func (s *Service) keepOffered(*http.Request, *access, visible, source.Ref, source.Item) bool {
 	return false

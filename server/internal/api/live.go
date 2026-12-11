@@ -230,6 +230,7 @@ func passable(stream source.Stream, m playback.MediaInfo, d playback.Decision, p
 // join it, or are given its failure.
 func (s *Service) playLive(w http.ResponseWriter, r *http.Request, a *access, ref source.Ref, v visible,
 	stream *source.Stream, profile playback.DeviceProfile, req PlayRequest, lim PlaybackLimits) {
+	began := time.Now()
 	key := liveKey(v, ref)
 	opts := lim.decideOptions()
 	opts.Audio, opts.Subtitle, opts.Live, opts.Convert = req.Audio, req.Subtitle, true, req.Convert
@@ -337,8 +338,12 @@ func (s *Service) playLive(w http.ResponseWriter, r *http.Request, a *access, re
 	if err := s.watch.RecordLiveView(r.Context(), a.userID, asked); err != nil {
 		s.log.Warn("playback: recording a live view failed", "err", redactText(err.Error()))
 	}
-	s.log.Info("playback: live ticket", "ticket", t.id, "user", t.userID, "source", v.id, "session", sess.ID(),
-		"joined", joined, "method", t.method, "raw", req.Raw, "reasons", strings.Join(t.reasons, "; "))
+	// took is the channel's start as this viewer waited for it: joining,
+	// or probing and starting the session.
+	s.log.Info("playback: live ticket", append([]any{"ticket", t.id, "user", t.userID, "source", v.id, "session", sess.ID(),
+		"joined", joined, "method", t.method, "raw", req.Raw, "reasons", strings.Join(t.reasons, "; "),
+		"took", time.Since(began).Round(time.Millisecond).String()}, s.countPlay(req, true)...)...)
+	s.warmLive(a, asked, req.NextChannels)
 	httpapi.JSON(w, http.StatusCreated, s.ticketJSON(t, media, decision))
 }
 
@@ -483,6 +488,7 @@ func (s *Service) startLive(r *http.Request, a *access, ref source.Ref, v visibl
 			msg: "the source gave no usable stream", channel: true}
 	}
 	if !probed {
+		pb.Relay.share(token) // the ingest carries on with the probe's read
 		media, err = pb.Prober.Probe(r.Context(), relayed, token)
 		s.plays.endProbe(a.userID)
 		if err != nil {

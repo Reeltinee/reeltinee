@@ -1,11 +1,15 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { Programme } from '../api/types';
 import {
+  besideChannel,
   anchorOf,
   arrangeChannels,
   blockAt,
   canShift,
+  canStartOver,
   catchupPlayHref,
+  livePlayHref,
+  startOverPlayHref,
   channelOrder,
   floorHalfHour,
   guidePlayHref,
@@ -176,6 +180,24 @@ describe('catch-up', () => {
       '/play/src%3Ac%201?start=0&catchup=2026-11-06T09%3A00%3A00.000Z&stop=2026-11-06T09%3A30%3A00.000Z',
     );
   });
+
+  it('starts the program on now over, only where the guide says so and until it ends', () => {
+    const on = { ...prog(0, 60), start_over: true };
+    expect(canStartOver(on, T0 + 30 * MINUTE)).toBe(true);
+    expect(canStartOver(on, T0 + 60 * MINUTE)).toBe(false);
+    // Offered once it has aired 2.5 minutes, by this clock.
+    expect(canStartOver(on, T0 + 2 * MINUTE)).toBe(false);
+    expect(canStartOver(on, T0 + 2.5 * MINUTE)).toBe(true);
+    expect(canStartOver(prog(0, 60), T0 + 30 * MINUTE)).toBe(false);
+    expect(canStartOver(undefined, T0)).toBe(false);
+    expect(startOverPlayHref('src:c 1', on)).toBe(
+      '/play/src%3Ac%201?start=0&catchup=2026-11-06T09%3A00%3A00.000Z&stop=2026-11-06T10%3A00%3A00.000Z&start_over=1',
+    );
+    expect(livePlayHref('src:c 1')).toBe('/play/src%3Ac%201?start=0&live=1');
+    // From the guide, channel up and down carry across Start over and back.
+    expect(startOverPlayHref('src:c 1', on, true)).toContain('&from=guide');
+    expect(livePlayHref('src:c 1', true)).toBe('/play/src%3Ac%201?start=0&from=guide&live=1');
+  });
 });
 
 describe('arranging channels', () => {
@@ -193,5 +215,17 @@ describe('arranging channels', () => {
     // Not wanted, or none of them here: as it came.
     expect(arrangeChannels(list, [], null)).toBe(list);
     expect(arrangeChannels(list, [], new Set(['zz']))).toBe(list);
+  });
+});
+
+describe('besideChannel', () => {
+  it('names the channels before and after, wrapping round', () => {
+    expect(besideChannel('b', ['a', 'b', 'c'])).toEqual({ next_channels: ['a', 'c'] });
+    expect(besideChannel('a', ['a', 'b', 'c'])).toEqual({ next_channels: ['c', 'b'] });
+    expect(besideChannel('a', ['a', 'b'])).toEqual({ next_channels: ['b'] });
+  });
+  it('names none for a ref outside the guide, or a guide of one', () => {
+    expect(besideChannel('x', ['a', 'b'])).toEqual({});
+    expect(besideChannel('a', ['a'])).toEqual({});
   });
 });

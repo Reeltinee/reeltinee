@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -73,9 +75,66 @@ func (s *Service) RunDVR(ctx context.Context) {
 	}
 }
 
+// dvrLockKey is the advisory lock servers sharing a database hold over a
+// DVR sync and over scheduling a recording ("ReelDVR!").
+const dvrLockKey = 0x5265656c44565221
+
+// lockDVR holds s.dvr.mu and, with servers sharing a Postgres database,
+// the DVR's advisory lock, so the leader's sync never sees a recording
+// another server is halfway through scheduling. It returns the unlock, or
+// an error, holding nothing, when the shared lock can't be had: going ahead
+// without it could let a sync forget a recording being scheduled.
+func (s *Service) lockDVR(ctx context.Context) (func(), error) {
+	s.dvr.mu.Lock()
+	if !s.cluster.Shared() {
+		return s.dvr.mu.Unlock, nil
+	}
+	conn, err := s.st.C.Conn(ctx)
+	if err == nil {
+		if _, err = conn.ExecContext(ctx, `SELECT pg_advisory_lock(?)`, int64(dvrLockKey)); err != nil {
+			conn.Raw(func(any) error { return driver.ErrBadConn }) // in case the lock was taken
+			conn.Close()
+		}
+	}
+	if err != nil {
+		s.dvr.mu.Unlock()
+		return nil, fmt.Errorf("the DVR's shared lock: %w", err)
+	}
+	return func() {
+		uctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := conn.ExecContext(uctx, `SELECT pg_advisory_unlock(?)`, int64(dvrLockKey)); err != nil {
+			// Dropping the connection frees the lock.
+			conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+		conn.Close()
+		s.dvr.mu.Unlock()
+	}, nil
+}
+
+// pokeDVR has the leading server's DVR loop sync and sweep now.
+func (s *Service) pokeDVR() {
+	s.dvr.poke()
+	s.cluster.Wake(wakeDVR, "")
+}
+
+// syncDVRHere syncs now when this server leads, and otherwise wakes the
+// one that does.
+func (s *Service) syncDVRHere(ctx context.Context) {
+	if s.leads() {
+		s.syncDVRNow(ctx)
+	} else {
+		s.pokeDVR()
+	}
+}
+
 // syncDVRIfStale syncs when the last sync is older than dvrStale, for a
-// list to show the recorder's latest.
+// list to show the recorder's latest. Only the leading server syncs; the
+// others read what it wrote.
 func (s *Service) syncDVRIfStale(ctx context.Context) {
+	if !s.leads() {
+		return
+	}
 	s.dvr.mu.Lock()
 	stale := time.Since(s.dvr.last) > dvrStale
 	s.dvr.mu.Unlock()
@@ -89,8 +148,14 @@ func (s *Service) syncDVRIfStale(ctx context.Context) {
 // syncDVRNow syncs with every recorder and applies retention; failures are
 // logged and retried at the next sync.
 func (s *Service) syncDVRNow(ctx context.Context) {
-	s.dvr.mu.Lock()
-	defer s.dvr.mu.Unlock()
+	unlock, err := s.lockDVR(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.log.Warn("DVR sync skipped; retried at the next", "err", err)
+		}
+		return
+	}
+	defer unlock()
 	if err := s.syncDVR(ctx); err != nil && ctx.Err() == nil {
 		s.log.Warn("DVR sync failed", "err", redactText(err.Error()))
 	}
@@ -246,6 +311,9 @@ func (s *Service) updateRec(ctx context.Context, x recRow, u source.Recording, n
 	}
 	_, err := s.st.W.ExecContext(ctx, `UPDATE recordings SET state = ?, start = ?, stop = ?, bytes = ?, finished_at = ?
 		WHERE id = ?`, string(state), start.Unix(), stop.Unix(), bytes, finAt, x.ID)
+	if err == nil && x.FinishedAt.IsZero() && !fin.IsZero() {
+		s.notifyRecording(ctx, x, state)
+	}
 	return err
 }
 

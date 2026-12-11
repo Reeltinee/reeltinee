@@ -120,6 +120,18 @@ type SeriesRecorder interface {
 	RemoveSeries(ctx context.Context, r SeriesRule) error
 }
 
+// RecordingStopper is a Recorder that can end a recording in progress
+// early and keep what it has written: the recording becomes
+// RecordingStopped (RecordingFailed if nothing was written). It answers
+// ErrNotRecording for a recording that isn't being written.
+type RecordingStopper interface {
+	StopRecording(ctx context.Context, id string) error
+}
+
+// ErrNotRecording: a stop asked for a recording that isn't being written
+// (not started yet, or over).
+var ErrNotRecording = errors.New("the recording isn't in progress")
+
 // CommercialSkipper is a Recorder that can find the commercials in a
 // finished recording and cut them out (or mark them, as the recorder is
 // set up), in the background.

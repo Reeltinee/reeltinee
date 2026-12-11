@@ -357,7 +357,8 @@ function TitlePage({ d, kind, play, children }: { d: DetailT; kind: Kind; play: 
           <h1 class="text-[32px] sm:text-5xl font-bold leading-[1.02] break-words">{d.title}</h1>
           <Meta d={d} kind={kind} />
           <Scores d={d} />
-          {when ? <ComingBlock d={d} when={when} /> : play}
+          {/* Keyed on the details' values: an answer newer than a remembered one shows, not the remembered one. */}
+          {when ? <ComingBlock key={`${d.ref}|${!!d.favorite}`} d={d} when={when} /> : play}
           {d.overview && <p class="text-sm sm:text-base leading-normal text-gray-300">{d.overview}</p>}
           <People d={d} />
           {d.also_in && d.also_in.length > 0 && (
@@ -370,7 +371,7 @@ function TitlePage({ d, kind, play, children }: { d: DetailT; kind: Kind; play: 
               {d.source.name} couldn't be reached, so only some details are shown.
             </p>
           )}
-          <Marks d={d} kind={kind} coming={!!when} />
+          <Marks key={`${d.ref}|${!!d.favorite}|${!!d.played}`} d={d} kind={kind} coming={!!when} />
           {d.keep && <KeepBlock itemRef={d.ref} />}
           {d.report_issue && <ReportIssue key={d.ref} itemRef={d.ref} />}
         </div>

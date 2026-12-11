@@ -3,7 +3,7 @@
 // which can be signed out; pairing a TV starts here too.
 
 import { useEffect, useState } from 'preact/hooks';
-import { changePassword, getDevices, removeDevice } from '../../api/account';
+import { changePassword, getDevices, removeDevice, setPin } from '../../api/account';
 import { api, ApiError, type Client, errorMessage } from '../../api/client';
 import type { Device, Me } from '../../api/types';
 import { Badge, BTN_PRIMARY, BTN_SECONDARY, BTN_SMALL, ErrorBox, Field, INPUT, Notice, SECTION, SECTION_TITLE } from '../../components/ui';
@@ -72,6 +72,9 @@ export function AccountSection({ client = api }: { client?: Client }) {
         </button>
       </div>
       {me.has_password && <PasswordForm client={client} onChanged={() => setDevicesAt((n) => n + 1)} />}
+      {me.pin_set !== undefined && !me.kids && (
+        <PinForm client={client} pinSet={me.pin_set} onChanged={(pinSet) => setMe({ ...me, pin_set: pinSet })} />
+      )}
       <Devices key={devicesAt} client={client} />
     </>
   );
@@ -173,6 +176,102 @@ function PasswordForm({ client, onChanged }: { client: Client; onChanged: () => 
       <button type="submit" class={BTN_PRIMARY + ' mt-4'} disabled={busy}>
         {busy ? 'Changing…' : 'Change password'}
       </button>
+    </form>
+  );
+}
+
+/** What to tell a person when setting their TV PIN is refused. */
+export function pinError(err: unknown): string {
+  if (err instanceof ApiError) {
+    switch (err.code) {
+      case 'bad_request':
+        return 'A PIN is 4 digits.';
+      case 'kids_no_pin':
+        return "A kids profile doesn't have a PIN.";
+      case 'rate_limited':
+        return 'Too many tries. Wait a few minutes and try again.';
+      case 'busy':
+        return 'The server is busy. Try again in a moment.';
+    }
+    return err.message;
+  }
+  return 'The server could not be reached. Try again.';
+}
+
+/**
+ * The PIN a shared TV asks for before it switches to this person ("Who's
+ * watching?"). The same PIN works on every TV. Signed in here, it changes or
+ * turns off without the current one, so a forgotten PIN is reset here.
+ */
+function PinForm({ client, pinSet, onChanged }: { client: Client; pinSet: boolean; onChanged: (pinSet: boolean) => void }) {
+  const [pin, setPinValue] = useState('');
+  const [error, setError] = useState('');
+  const [done, setDone] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function save(next: string | null) {
+    setDone('');
+    if (next !== null && !/^[0-9]{4}$/.test(next)) {
+      setError('A PIN is 4 digits.');
+      return;
+    }
+    setError('');
+    setBusy(true);
+    try {
+      await setPin(next, client);
+      setPinValue('');
+      setDone(next === null ? 'PIN turned off.' : 'PIN saved. TVs ask for it before switching to you.');
+      onChanged(next !== null);
+    } catch (err) {
+      setError(pinError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form
+      class={SECTION}
+      aria-labelledby="pin-title"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void save(pin);
+      }}
+    >
+      <h2 id="pin-title" class={SECTION_TITLE}>
+        TV profile PIN
+      </h2>
+      <p class="text-sm text-gray-400 mb-3 sm:max-w-prose">
+        On a TV that several people use, Reeltinee asks for this PIN before switching to you. It works on every TV.
+        {pinSet ? ' Forgot it? Set a new one here.' : ''}
+      </p>
+      <ErrorBox class="mb-3">{error}</ErrorBox>
+      <Notice class="mb-3">{done}</Notice>
+      <div class="sm:max-w-[12rem]">
+        <Field label={pinSet ? 'New PIN' : 'PIN'} htmlFor="tv-pin" hint="4 digits.">
+          <input
+            id="tv-pin"
+            name="tv-pin"
+            type="password"
+            inputMode="numeric"
+            autocomplete="off"
+            maxLength={4}
+            value={pin}
+            onInput={(e) => setPinValue((e.target as HTMLInputElement).value.replace(/[^0-9]/g, ''))}
+            class={INPUT}
+          />
+        </Field>
+      </div>
+      <div class="flex gap-3 mt-4">
+        <button type="submit" class={BTN_PRIMARY} disabled={busy}>
+          {pinSet ? 'Change PIN' : 'Set PIN'}
+        </button>
+        {pinSet && (
+          <button type="button" class={BTN_SECONDARY} disabled={busy} onClick={() => void save(null)}>
+            Turn off PIN
+          </button>
+        )}
+      </div>
     </form>
   );
 }

@@ -305,6 +305,43 @@ describe('PlaybackController, new player', () => {
     expect(p.stop).toHaveBeenCalled();
   });
 
+  it('rewinds live inside the window the engine reports, and jumps back to live at its end', async () => {
+    const engine = new FakeEngine();
+    engine.window = { start: 8, end: 114 };
+    const { c, v } = setup({ engine });
+    await c.start();
+    engine.time(114);
+    const p = engine.players[0]!;
+    expect(c.liveWindow()).toEqual({ start: 8, end: 114, at: 114 });
+    // The page follows the engine's clock, as it does a file's.
+    const ticks = vi.fn();
+    v.addEventListener('timeupdate', ticks);
+    vi.advanceTimersByTime(FILE_TICK_MS);
+    expect(ticks).toHaveBeenCalled();
+    // A seek goes to the engine, never to the server, and stays inside the window.
+    c.seekLive(104);
+    expect(p.seek).toHaveBeenLastCalledWith(104);
+    c.seekLive(-50);
+    expect(p.seek).toHaveBeenLastCalledWith(8);
+    // Jump to live lands at the window's end, which is already short of the newest segment.
+    c.seekLive(Infinity);
+    expect(p.seek).toHaveBeenLastCalledWith(114);
+    // Before the engine knows its window, there is none to show.
+    engine.window = null;
+    expect(c.liveWindow()).toBeNull();
+    await c.stop();
+  });
+
+  it('shows no live window for an engine build without one', async () => {
+    const { c, engine } = setup();
+    await c.start();
+    engine.time(100);
+    expect(c.liveWindow()).toBeNull();
+    c.seekLive(90);
+    expect(engine.players[0]!.seek).not.toHaveBeenCalled();
+    await c.stop();
+  });
+
   it("falls back to the usual player, saying so, when the new player can't start", async () => {
     const engine = new FakeEngine();
     engine.fail = new Error('no decoder');
@@ -333,7 +370,8 @@ describe('PlaybackController, new player', () => {
     engine.status('loading');
     expect(c.state.mode).toBe('webgpu');
     engine.status('failed', 'rejoined 3 times');
-    expect(engine.players[0]!.stop).toHaveBeenCalled();
+    // Once it played, the server is asked first whether it still has the ticket (it has).
+    await vi.waitFor(() => expect(engine.players[0]!.stop).toHaveBeenCalled());
     expect(surface.children).toHaveLength(0);
     await vi.waitFor(() => expect(FakeHls.instances).toHaveLength(1));
     expect(c.state.mode).toBe('hls.js');
@@ -671,7 +709,7 @@ describe('PlaybackController, new player', () => {
       engine.time(1);
       await vi.advanceTimersByTimeAsync(500);
       engine.status('failed', 'rejoined 3 times');
-      expect(c.state.notice).toContain(NEW_PLAYER_FALLBACK);
+      await vi.waitFor(() => expect(c.state.notice).toContain(NEW_PLAYER_FALLBACK));
       expect(c.state.notice).not.toContain(NEW_PLAYER_PAUSED);
       await c.stop();
     }

@@ -23,8 +23,7 @@
 //
 // A person's preferences (lib/prefs.ts) shape it: the category it opens
 // on, the channels they hid (left out), their favorite channels first
-// (marked ★; the favorites are the items they favorited, as the home
-// page's row has them) and the clock times are written in. The Favorites
+// (marked ★; GET /favorites's channels) and the clock times are written in. The Favorites
 // chip shows only those channels.
 //
 // Under 640 px (a phone) the page is a now/next list instead (PhoneList): one row a channel, with what's on, how far through,
@@ -42,7 +41,7 @@ import type { Ref } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { api, errorMessage, type Client } from '../api/client';
 import { getGuide } from '../api/guide';
-import type { Category, DVRInfo, GuideChannel, Home, Item, Programme, ProgrammeRecording } from '../api/types';
+import type { Category, DVRInfo, GuideChannel, Item, Page, Programme, ProgrammeRecording } from '../api/types';
 import { ChevronIcon, PlayIcon, SearchIcon } from '../components/Icons';
 import { RecordControls, RecordDot, useDVR } from '../components/Record';
 import { Badge, BTN_SECONDARY, BTN_SMALL, ErrorBox, LiveTVTabs, PageTitle, Poster, tint } from '../components/ui';
@@ -51,6 +50,7 @@ import {
   arrangeChannels,
   blockAt,
   canShift,
+  canStartOver,
   catchupPlayHref,
   guidePlayHref,
   guideWindow,
@@ -58,6 +58,7 @@ import {
   isAiring,
   isCatchup,
   lastPlayedChannel,
+  startOverPlayHref,
   layoutRow,
   MINUTE,
   nowLeft,
@@ -73,6 +74,7 @@ import { applyChange, type MarkChange, markOf, NO_CHANGES, upcoming } from '../l
 import { useClock, useGet } from '../lib/hooks';
 import { usePrefs } from '../lib/prefs';
 import { Link, navigate } from '../lib/router';
+import { arrangeGuideCategories, EDIT_RETURN_KEY, shownCategory } from '../lib/guideCategories';
 import { categoryLabel } from './Library';
 
 /** Row and header heights, px: 68 px cells with 4 px between rows. */
@@ -94,6 +96,10 @@ const AHEAD = 20;
 export const TICK_MS = 30_000;
 /** The most channels one GET /guide returns. */
 const MAX_PAGE = 500;
+/** How many more pages are asked for to find a channel to come back to before giving up. */
+const FIND_PAGES = 10;
+/** The most favorite channels asked for: one page of GET /favorites. */
+const FAVORITE_CHANNELS = 500;
 
 /** A CSS length in px: Preact 11 no longer appends "px" to numeric style values. */
 const px = (n: number) => `${n}px`;
@@ -104,7 +110,7 @@ interface Focus {
   col: number;
 }
 
-interface GuidePages {
+export interface GuidePages {
   channels: GuideChannel[];
   next: string | undefined;
   incomplete: boolean;
@@ -201,7 +207,11 @@ export function useGuidePages(
     if (nextRef.current && !busy.current && !errRef.current) load(nextRef.current, gen.current);
   }, [load]);
   const reload = useCallback(() => setTick((t) => t + 1), []);
-  const retry = useCallback(() => (failedFirst.current ? reload() : loadMore()), [reload, loadMore]);
+  // A later page that failed is asked for again (loadMore holds back while an error shows).
+  const retry = useCallback(() => {
+    if (failedFirst.current) reload();
+    else if (nextRef.current && !busy.current) load(nextRef.current, gen.current);
+  }, [reload, load]);
   return { channels, next, incomplete, loading, error, loadMore, reload, retry };
 }
 
@@ -263,18 +273,16 @@ const HERO_BTN_SECONDARY = HERO_BTN + ' btn-outline';
 const isShown = (el: Element | null): el is HTMLElement => !!el && (el as HTMLElement).offsetParent !== null;
 
 /**
- * The channels a person favorited: the channels in the home page's
- * favorites row, which is where the server tells of them (its newest
- * twenty favorites of any kind). Asked for only when wanted; null until
- * the home page answers (none if it can't).
+ * The channels a person favorited (GET /favorites, up to 500 of them).
+ * Asked for only when wanted; null until the server answers (none if it
+ * can't).
  */
 export function useFavoriteChannels(wanted: boolean, client: Client = api): ReadonlySet<string> | null {
-  const home = useGet<Home>(wanted ? '/home' : null, undefined, client);
+  const favs = useGet<Page>(wanted ? '/favorites' : null, { kind: 'channel', limit: FAVORITE_CHANNELS }, client);
   return useMemo(() => {
-    if (!wanted || (!home.data && !home.error)) return null;
-    const favs = home.data?.rows.find((r) => r.id === 'favorites')?.items ?? [];
-    return new Set(favs.filter((it) => it.kind === 'channel').map((it) => it.ref));
-  }, [wanted, home.data, home.error]);
+    if (!wanted || (!favs.data && !favs.error)) return null;
+    return new Set((favs.data?.items ?? []).filter((it) => it.kind === 'channel').map((it) => it.ref));
+  }, [wanted, favs.data, favs.error]);
 }
 
 export function Guide({ query, client = api }: { query: URLSearchParams; client?: Client }) {
@@ -287,7 +295,25 @@ export function Guide({ query, client = api }: { query: URLSearchParams; client?
   const narrow = useNarrow();
   const dayGuide = narrow && query.get('grid') === '1';
   const list = narrow && !dayGuide;
-  const category = favMode ? '' : (query.get('category') ?? prefs.guide_category);
+  // Categories, as the Library page lists them, in the person's order with
+  // the ones they hid left out (the server applies guide_categories).
+  const [cats, setCats] = useState<Category[]>([]);
+  const [catsLoaded, setCatsLoaded] = useState(false);
+  const savedCats = prefs.guide_categories;
+  const savedKey = savedCats ? JSON.stringify(savedCats) : '';
+  useEffect(() => {
+    const ac = new AbortController();
+    client
+      .get<{ categories: Category[] }>('/categories', { query: { kind: 'channel' }, signal: ac.signal })
+      .then((d) => {
+        setCats(d.categories ?? []);
+        setCatsLoaded(true);
+      })
+      .catch(() => {});
+    return () => ac.abort();
+  }, [client, savedKey]);
+  // A category the person has since hidden (or that is gone) opens All channels.
+  const category = favMode ? '' : shownCategory(query.get('category') ?? prefs.guide_category, cats, catsLoaded);
   /** What the rows are filtered by: a new one starts at the top left. */
   const filterKey = favMode ? '\u2605' : category;
   const favorites = useFavoriteChannels(prefs.favorites_first || favMode, client);
@@ -316,20 +342,10 @@ export function Guide({ query, client = api }: { query: URLSearchParams; client?
   /** How far the window is from Now's. */
   const offset = win.from - guideWindow(now).from;
 
-  // Categories, as the Library page lists them.
-  const [cats, setCats] = useState<Category[]>([]);
-  useEffect(() => {
-    const ac = new AbortController();
-    client
-      .get<{ categories: Category[] }>('/categories', { query: { kind: 'channel' }, signal: ac.signal })
-      .then((d) => setCats(d.categories ?? []))
-      .catch(() => {});
-    return () => ac.abort();
-  }, [client]);
   const multi = useMemo(() => new Set(cats.map((c) => c.source.id)).size > 1, [cats]);
   const sortedCats = useMemo(
-    () => [...cats].sort((a, b) => categoryLabel(a, multi).localeCompare(categoryLabel(b, multi))),
-    [cats, multi],
+    () => arrangeGuideCategories(cats, savedCats, (c) => categoryLabel(c, multi)),
+    [cats, multi, savedCats],
   );
   const catName = sortedCats.find((c) => c.id === category)?.name;
 
@@ -366,18 +382,27 @@ export function Guide({ query, client = api }: { query: URLSearchParams; client?
       if (el) setScroll({ top: el.scrollTop, height: el.clientHeight });
     });
   }, []);
-  useEffect(() => {
-    const el = scroller.current;
+  // The grid is watched from whenever it mounts: it can come after a
+  // loading or empty state, or a phone turned on its side.
+  const resized = useRef<ResizeObserver | null>(null);
+  const scrollerRef = useCallback((el: HTMLDivElement | null) => {
+    resized.current?.disconnect();
+    resized.current = null;
+    scroller.current = el;
     if (!el) return;
     setScroll({ top: el.scrollTop, height: el.clientHeight });
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => setScroll({ top: el.scrollTop, height: el.clientHeight }));
     ro.observe(el);
-    return () => {
-      ro.disconnect();
-      if (raf.current) cancelAnimationFrame(raf.current);
-    };
+    resized.current = ro;
   }, []);
+  useEffect(
+    () => () => {
+      resized.current?.disconnect();
+      if (raf.current) cancelAnimationFrame(raf.current);
+    },
+    [],
+  );
   // A new window or category starts at the top left; sliding on keeps the
   // rows and the programs where they were on screen.
   const scrolledFor = useRef({ from: win.from, filterKey });
@@ -531,19 +556,31 @@ export function Guide({ query, client = api }: { query: URLSearchParams; client?
     [blocks, win.from],
   );
 
+  // A channel to come back to may be on a later page: those are asked for,
+  // up to FIND_PAGES of them, while it isn't found.
+  const findPages = useRef(0);
+  const findLater = useCallback((): boolean => {
+    if (!pages.next || pages.error || findPages.current >= FIND_PAGES) return false;
+    if (!pages.loading) {
+      findPages.current++;
+      pages.loadMore();
+    }
+    return true;
+  }, [pages]);
+
   // Coming back from the player: the channel that was playing.
   const restored = useRef(false);
   useEffect(() => {
     if (restored.current || channels.length === 0) return;
     const ref = lastPlayedChannel();
     const row = ref ? channels.findIndex((c) => c.channel.ref === ref) : -1;
-    if (ref && row < 0 && pages.next) return; // maybe on a later page
+    if (ref && row < 0 && findLater()) return; // maybe on a later page
     restored.current = true;
     if (row >= 0) {
       anchor.current = Math.max(Date.now(), win.from);
       moveTo({ row, col: startCol(row) });
     }
-  }, [channels, pages.next, moveTo, startCol, win.from]);
+  }, [channels, findLater, moveTo, startCol, win.from]);
 
   // The day guide opened from the phone's list: the grid at that channel.
   const wantChannel = dayGuide ? query.get('channel') : null;
@@ -551,14 +588,14 @@ export function Guide({ query, client = api }: { query: URLSearchParams; client?
   useEffect(() => {
     if (!wantChannel || shownChannel.current === wantChannel || channels.length === 0) return;
     const row = channels.findIndex((c) => c.channel.ref === wantChannel);
-    if (row < 0 && pages.next) return; // maybe on a later page
+    if (row < 0 && findLater()) return; // maybe on a later page
     shownChannel.current = wantChannel;
     restored.current = true;
     if (row >= 0) {
       anchor.current = Math.max(Date.now(), win.from);
       moveTo({ row, col: startCol(row) });
     }
-  }, [wantChannel, channels, pages.next, moveTo, startCol, win.from]);
+  }, [wantChannel, channels, findLater, moveTo, startCol, win.from]);
 
   const play = useCallback(
     (ref: string) => {
@@ -571,6 +608,8 @@ export function Guide({ query, client = api }: { query: URLSearchParams; client?
 
   /** A past program from the channel's archive: no channel up and down, it isn't live. */
   const playCatchup = useCallback((ref: string, p: Programme) => navigate(catchupPlayHref(ref, p)), []);
+  /** The program on now from its start, from the archive (Start over). */
+  const playStartOver = useCallback((ref: string, p: Programme) => navigate(startOverPlayHref(ref, p, true)), []);
 
   const chipsRef = useRef<HTMLDivElement>(null);
   const toolbar = useRef<HTMLDivElement>(null);
@@ -756,53 +795,58 @@ document.querySelector<HTMLElement>('nav .nav-link.active, nav .nav-link')?.focu
         class="absolute left-0 flex"
         style={{ top: px(i * ROW_H), height: px(ROW_H), width: px(chW + span) }}
       >
-        <button
-          type="button"
-          // ARIA in HTML does not list rowheader among a <button>'s roles,
-          // so Preact 11's types reject it; the grid's row header is kept as is.
-          role={'rowheader' as 'gridcell'}
-          data-row={i}
-          data-col={-1}
-          tabIndex={tabbable(-1) ? 0 : -1}
-          onClick={() => play(gc.channel.ref)}
-          onFocus={() => focusedCol !== -1 && setFocus({ row: i, col: -1 })}
-          // Opaque, so programs scrolled under the column don't show through.
-          class="group sticky left-0 z-10 flex-shrink-0 py-0.5 pr-1 bg-ink text-left focus-visible:outline-none"
+        {/* The row header holds the channel's button: ARIA in HTML allows no
+            rowheader role on a <button> itself. Opaque, so programs scrolled
+            under the column don't show through. */}
+        <div
+          role="rowheader"
+          aria-label={`${gc.channel.number ? gc.channel.number + ' ' : ''}${gc.channel.title}`}
+          class="sticky left-0 z-10 flex-shrink-0 py-0.5 pr-1 bg-ink"
           style={{ width: px(chW) }}
-          title={gc.channel.title}
-          aria-label={`${gc.channel.number ? gc.channel.number + ' ' : ''}${gc.channel.title}, play`}
         >
-          <span
-            class={
-              'h-full w-full rounded-xl bg-card flex flex-col sm:flex-row items-center justify-center sm:justify-start gap-0.5 sm:gap-2.5 px-1.5 sm:px-2.5 transition-colors group-hover:bg-[#1c2540] group-hover:text-white group-focus-visible:ring-2 group-focus-visible:ring-accent ' +
-              (selectedCol === -1 ? 'ring-2 ring-accent text-white' : 'text-gray-200')
-            }
+          <button
+            type="button"
+            data-row={i}
+            data-col={-1}
+            tabIndex={tabbable(-1) ? 0 : -1}
+            onClick={() => play(gc.channel.ref)}
+            onFocus={() => focusedCol !== -1 && setFocus({ row: i, col: -1 })}
+            class="group h-full w-full text-left focus-visible:outline-none"
+            title={gc.channel.title}
+            aria-label={`${gc.channel.number ? gc.channel.number + ' ' : ''}${gc.channel.title}, play`}
           >
-            {logo && (
-              <span class="w-11 h-7 sm:w-10 sm:h-10 flex-shrink-0 flex items-center justify-center">
-                <Poster src={logo} alt="" class="max-w-full max-h-full object-contain" />
-              </span>
-            )}
-            <span class="min-w-0 max-w-full flex flex-col items-center sm:items-start text-center sm:text-left">
-              {gc.channel.number !== undefined && (
-                <span class="text-[10px] sm:text-xs leading-tight text-muted tabular-nums">{gc.channel.number}</span>
+            <span
+              class={
+                'h-full w-full rounded-xl bg-card flex flex-col sm:flex-row items-center justify-center sm:justify-start gap-0.5 sm:gap-2.5 px-1.5 sm:px-2.5 transition-colors group-hover:bg-[#1c2540] group-hover:text-white group-focus-visible:ring-2 group-focus-visible:ring-accent ' +
+                (selectedCol === -1 ? 'ring-2 ring-accent text-white' : 'text-gray-200')
+              }
+            >
+              {logo && (
+                <span class="w-11 h-7 sm:w-10 sm:h-10 flex-shrink-0 flex items-center justify-center">
+                  <Poster src={logo} alt="" class="max-w-full max-h-full object-contain" />
+                </span>
               )}
-              <span
-                class={
-                  (logo ? 'hidden sm:block ' : 'block ') +
-                  'max-w-full text-[11px] sm:text-sm font-semibold leading-tight line-clamp-2 break-words'
-                }
-              >
-                {favorites?.has(gc.channel.ref) && (
-                  <span class="mr-1 text-[11px] text-muted" title="A favorite channel" aria-hidden="true">
-                    ★
-                  </span>
+              <span class="min-w-0 max-w-full flex flex-col items-center sm:items-start text-center sm:text-left">
+                {gc.channel.number !== undefined && (
+                  <span class="text-[10px] sm:text-xs leading-tight text-muted tabular-nums">{gc.channel.number}</span>
                 )}
-                {gc.channel.title}
+                <span
+                  class={
+                    (logo ? 'hidden sm:block ' : 'block ') +
+                    'max-w-full text-[11px] sm:text-sm font-semibold leading-tight line-clamp-2 break-words'
+                  }
+                >
+                  {favorites?.has(gc.channel.ref) && (
+                    <span class="mr-1 text-[11px] text-muted" title="A favorite channel" aria-hidden="true">
+                      ★
+                    </span>
+                  )}
+                  {gc.channel.title}
+                </span>
               </span>
             </span>
-          </span>
-        </button>
+          </button>
+        </div>
         <div class="relative flex-shrink-0" style={{ width: px(span) }}>
           {bs.length === 0 && (
             <div
@@ -904,7 +948,8 @@ document.querySelector<HTMLElement>('nav .nav-link.active, nav .nav-link')?.focu
 
   return (
     <div class="flex flex-col h-full min-w-0">
-      <div class="flex items-center gap-3 mb-3 min-w-0">
+      {/* Wraps the segments under the title on a phone, rather than cut the title to "L…". */}
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-2 mb-3 min-w-0">
         <div class="flex items-baseline gap-2 min-w-0 mr-auto">
           <PageTitle class="truncate">{heading}</PageTitle>
           <span class="text-xs text-gray-500 flex-shrink-0">{count}</span>
@@ -923,6 +968,7 @@ document.querySelector<HTMLElement>('nav .nav-link.active, nav .nav-link')?.focu
           onMark={onMark}
           onWatch={() => play(detail.channel.ref)}
           onCatchup={() => detail.programme && playCatchup(detail.channel.ref, detail.programme)}
+          onStartOver={() => detail.programme && playStartOver(detail.channel.ref, detail.programme)}
           client={client}
         />
       )}
@@ -949,6 +995,9 @@ document.querySelector<HTMLElement>('nav .nav-link.active, nav .nav-link')?.focu
             </button>
           ))}
         </div>
+        {savedCats && (
+          <EditCategoriesLink />
+        )}
         {!list && (
         <div
           ref={toolbar}
@@ -1042,7 +1091,7 @@ document.querySelector<HTMLElement>('nav .nav-link.active, nav .nav-link')?.focu
         </div>
       ) : pages.error && channels.length === 0 ? null : (
         <div
-          ref={scroller}
+          ref={scrollerRef}
           id="guide-grid"
           role="grid"
           aria-label="TV guide"
@@ -1112,6 +1161,11 @@ document.querySelector<HTMLElement>('nav .nav-link.active, nav .nav-link')?.focu
   );
 }
 
+/** A row of the phone's list, px: its 64 px logo, 10 px above and below, and the line under it. */
+export const PHONE_ROW_H = 85;
+/** Rows of the phone's list kept above and below the screen. */
+const PHONE_OVERSCAN = 10;
+
 /** A long press, ms: opens a channel's day guide from the phone's list. */
 const LONG_PRESS_MS = 500;
 
@@ -1152,8 +1206,26 @@ function PhoneList({
   onPlay: (ref: string) => void;
   dayHref: (ref: string) => string;
 }) {
-  const rows = channels.map((gc) => ({ gc, ...nowNextOf(gc, now) }));
-  // The next program boundary among the rows: refresh then.
+  // Only the rows on screen (and a few around them) are drawn: a long list
+  // of channels would otherwise all be laid out and redrawn at every boundary.
+  const list = useRef<HTMLDivElement>(null);
+  const [scroll, setScroll] = useState({ top: 0, height: 0 });
+  useEffect(() => {
+    const el = list.current;
+    if (!el) return;
+    const read = () => setScroll((s) => (s.top === el.scrollTop && s.height === el.clientHeight ? s : { top: el.scrollTop, height: el.clientHeight }));
+    read();
+    el.addEventListener('scroll', read, { passive: true });
+    window.addEventListener('resize', read);
+    return () => {
+      el.removeEventListener('scroll', read);
+      window.removeEventListener('resize', read);
+    };
+  }, []);
+  const first = Math.max(0, Math.floor(scroll.top / PHONE_ROW_H) - PHONE_OVERSCAN);
+  const last = Math.min(channels.length, Math.ceil((scroll.top + (scroll.height || 800)) / PHONE_ROW_H) + PHONE_OVERSCAN);
+  const rows = channels.slice(first, last).map((gc) => ({ gc, ...nowNextOf(gc, now) }));
+  // The next program boundary among the rows drawn: refresh then.
   const boundary = rows.reduce((t, r) => {
     const end = r.now ? Date.parse(r.now.stop) : r.next ? Date.parse(r.next.start) : Infinity;
     return end > now && end < t ? end : t;
@@ -1187,16 +1259,19 @@ function PhoneList({
   const cancelPress = () => {
     if (press.current && !press.current.fired) clearTimeout(press.current.timer);
   };
+  // Leaving the list mid-press doesn't open the day guide afterwards.
+  useEffect(() => () => cancelPress(), []);
 
   return (
-    <div class="flex-1 min-h-0 overflow-y-auto -mx-4 px-4" data-testid="phone-list">
+    <div ref={list} class="flex-1 min-h-0 overflow-y-auto -mx-4 px-4" data-testid="phone-list">
+      <div style={{ height: px(first * PHONE_ROW_H) }} data-testid="rows-above" />
       <ul aria-label="Channels on now">
         {rows.map(({ gc, now: on, next }) => {
           const c = gc.channel;
           const name = (c.number !== undefined ? c.number + ' ' : '') + c.title;
           const pct = on ? progressOf(on, now) : 0;
           return (
-            <li key={c.ref} class="flex items-center gap-1 border-b border-white/[.06]">
+            <li key={c.ref} class="flex items-center gap-1 border-b border-white/[.06] overflow-hidden" style={{ height: px(PHONE_ROW_H) }}>
               <Link
                 href={guidePlayHref(c.ref)}
                 onClick={(e: MouseEvent) => {
@@ -1259,6 +1334,7 @@ function PhoneList({
           );
         })}
       </ul>
+      <div style={{ height: px((channels.length - last) * PHONE_ROW_H) }} data-testid="rows-below" />
       <div ref={end} class="p-3 text-center text-sm text-gray-400">
         {loading ? (
           <span role="status">{channels.length ? 'Loading more channels…' : 'Loading the guide…'}</span>
@@ -1291,6 +1367,7 @@ function GuideHero({
   onMark,
   onWatch,
   onCatchup,
+  onStartOver,
   client,
 }: {
   heroRef: Ref<HTMLElement>;
@@ -1303,12 +1380,14 @@ function GuideHero({
   onMark: (c: MarkChange) => void;
   onWatch: () => void;
   onCatchup: () => void;
+  onStartOver: () => void;
   client: Client;
 }) {
   const start = programme ? Date.parse(programme.start) : 0;
   const stop = programme ? Date.parse(programme.stop) : 0;
   const live = !!programme && isAiring({ start, stop }, now);
   const catchup = !!programme && !live && isCatchup(programme, { stop }, now);
+  const startOver = live && canStartOver(programme, now);
   const art = programme?.backdrop || programme?.image;
   const when = !programme ? '' : live ? `${minutes(stop - now)} left` : start > now ? `in ${minutes(start - now)}` : 'ended';
   const meta = [
@@ -1377,6 +1456,11 @@ function GuideHero({
               ↺ Play from the start
             </button>
           )}
+          {startOver && (
+            <button type="button" class={HERO_BTN_SECONDARY} onClick={onStartOver} data-testid="start-over">
+              ↺ Start over
+            </button>
+          )}
           {programme && (
             <RecordControls
               key={channel.ref + '|' + programme.start}
@@ -1394,5 +1478,42 @@ function GuideHero({
         </div>
       </div>
     </section>
+  );
+}
+
+/**
+ * The guide's way to Settings › Live TV › Guide categories, beside the chips
+ * and outside their scroll so it stays in sight. Coming back from there puts
+ * the focus on it again.
+ */
+function EditCategoriesLink() {
+  const ref = useRef<HTMLAnchorElement>(null);
+  useEffect(() => {
+    try {
+      if (sessionStorage.getItem(EDIT_RETURN_KEY)) {
+        sessionStorage.removeItem(EDIT_RETURN_KEY);
+        ref.current?.focus();
+      }
+    } catch {
+      // Storage refused: the focus starts where it always does.
+    }
+  }, []);
+  return (
+    <a
+      ref={ref}
+      href="/settings/live#guide-categories"
+      class={BTN_SMALL + ' flex-shrink-0 self-start lg:self-auto whitespace-nowrap'}
+      onClick={(e) => {
+        e.preventDefault();
+        try {
+          sessionStorage.setItem(EDIT_RETURN_KEY, '1');
+        } catch {
+          // Only the focus on coming back is lost.
+        }
+        navigate('/settings/live#guide-categories');
+      }}
+    >
+      Edit categories
+    </a>
   );
 }

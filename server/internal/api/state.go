@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -153,6 +154,8 @@ type HomeItem struct {
 	PositionMs int64 `json:"position_ms,omitempty"`
 	DurationMs int64 `json:"duration_ms,omitempty"`
 	Owned      bool  `json:"owned"`
+	// Ready is set on the ready_for_you row's items (see notify.go).
+	Ready *ReadyNote `json:"ready,omitempty"`
 }
 
 // HomeRow is one row of GET /api/v1/home. Because is the film or series
@@ -175,7 +178,8 @@ type HomeRow struct {
 // shelves, soonest first; see comingSoonRow) when it has any, then
 // todays_pick when a theme has enough in it: owned films
 // shuffled for the day, alternating with streamed ones from the sources'
-// catalogs (see discover.go). Owned is set on every row's items alike.
+// catalogs (see discover.go), and last ready_for_you (what became ready for
+// the caller: see notify.go). Owned is set on every row's items alike.
 type Home struct {
 	Rows []HomeRow `json:"rows"`
 }
@@ -185,31 +189,39 @@ func (s *Service) home(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ctx := r.Context()
+	// Favorites and On now both start from the favorites: read once.
+	ctx := withFavoritesOnce(r.Context())
 	// The rows don't depend on each other, and some ask the sources.
-	var cont, upNext, recs, favs, top, recent, newFilms, newSeries, start, onNow, recentCh []HomeItem
+	var ready, cont, upNext, recs, favs, top, recent, newFilms, newSeries, start, onNow, recentCh []HomeItem
 	rows := []struct {
 		items *[]HomeItem
 		build func(context.Context, *access) ([]HomeItem, error)
-	}{{&cont, s.continueRow}, {&upNext, s.upNextRow}, {&recs, s.recordingsRow}, {&favs, s.favoritesRow}, {&top, s.topRatedRow},
+	}{{&ready, s.readyRow}, {&cont, s.continueRow}, {&upNext, s.upNextRow}, {&recs, s.recordingsRow}, {&favs, s.favoritesRow}, {&top, s.topRatedRow},
 		{&recent, s.recentRow}, {&newFilms, s.newFilmsRow}, {&newSeries, s.newSeriesRow}, {&start, s.startSeriesRow},
 		{&onNow, s.onNowRow}, {&recentCh, s.recentChannelsRow}}
 	errs := make([]error, len(rows)+2)
 	var because, shelves []HomeRow
 	var pick, soon HomeRow
 	var picked bool
+	// The rows a viewer hid aren't built: "Because you watched" and Today's
+	// pick ask the sources, and no app would show them.
+	prefs, err := s.preferences(ctx, s.st.R, a.userID)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
 	var wg sync.WaitGroup
 	for i, row := range rows {
 		wg.Go(func() {
 			*row.items, errs[i] = row.build(ctx, a)
 		})
 	}
-	wg.Go(func() {
-		because, errs[len(rows)] = s.becauseRows(ctx, a)
-	})
-	wg.Go(func() {
-		pick, picked, errs[len(rows)+1] = s.todaysPick(ctx, a)
-	})
+	if !homeRowHidden(prefs.HomeRows, homeRowBecause) {
+		wg.Go(func() { because, errs[len(rows)] = s.becauseRows(ctx, a) })
+	}
+	if !homeRowHidden(prefs.HomeRows, homeRowTodaysPick) {
+		wg.Go(func() { pick, picked, errs[len(rows)+1] = s.todaysPick(ctx, a) })
+	}
 	wg.Go(func() { shelves, soon = s.shelfRows(ctx, a) })
 	wg.Wait()
 	if err := errors.Join(errs...); err != nil {
@@ -251,6 +263,9 @@ func (s *Service) home(w http.ResponseWriter, r *http.Request) {
 		HomeRow{ID: "start_series", Title: "Start a series", Items: start},
 		HomeRow{ID: "new_films", Title: "New films", Items: newFilms},
 		HomeRow{ID: "new_series", Title: "New episodes", Items: newSeries},
+		// Last, so clients that read rows by position before it existed
+		// still find theirs; Home draws it where home_rows puts it.
+		HomeRow{ID: "ready_for_you", Title: "Ready for you", Items: ready},
 	)
 	for _, row := range out {
 		for i := range row.Items {
@@ -403,9 +418,100 @@ func (s *Service) favoritesRow(ctx context.Context, a *access) ([]HomeItem, erro
 	return homeItems(items), nil
 }
 
+// favoritesPage is how many favorites a page of GET /favorites has when
+// ?limit= is absent, and favoritesMax the most it may ask for.
+const (
+	favoritesPage = 100
+	favoritesMax  = 500
+)
+
+// listFavorites is GET /api/v1/favorites: every favorite of the caller, in
+// the favorites row's order (Reeltinee's newest first, then each per-user
+// source's own), a page at a time; ?kind= (movie, series or channel)
+// narrows it. The cursor is where the next page starts in that order.
+func (s *Service) listFavorites(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.access(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	var keep func(Item) bool
+	switch k := source.ItemKind(q.Get("kind")); k {
+	case "":
+	case source.KindMovie, source.KindSeries, source.KindChannel:
+		keep = func(it Item) bool { return it.Kind == string(k) }
+	default:
+		badRequest(w, "kind must be movie, series or channel")
+		return
+	}
+	limit, ok := limitParam(w, r, favoritesMax)
+	if !ok {
+		return
+	}
+	if limit == 0 {
+		limit = favoritesPage
+	}
+	from := 0
+	if c := q.Get("cursor"); c != "" {
+		n, err := strconv.Atoi(c)
+		if err != nil || n < 0 {
+			httpapi.Error(w, http.StatusBadRequest, "bad_cursor", "invalid cursor")
+			return
+		}
+		from = n
+	}
+	refs, err := s.favoriteRefs(r.Context(), a)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	from = min(from, len(refs))
+	items, at, err := s.resolveRow(r.Context(), a, refs[from:], limit, keep)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	out := Page{Items: items}
+	if out.Items == nil {
+		out.Items = []Item{}
+	}
+	if len(items) == limit {
+		if after := from + at[len(at)-1] + 1; after < len(refs) {
+			out.Next = strconv.Itoa(after)
+		}
+	}
+	httpapi.JSON(w, http.StatusOK, out)
+}
+
+type favoritesKey struct{}
+
+// favoritesMemo is one reading of the favorites, shared by everything
+// under a context from withFavoritesOnce.
+type favoritesMemo struct {
+	once sync.Once
+	refs []source.Ref
+	err  error
+}
+
+// withFavoritesOnce has every favoriteRefs under ctx share one reading: a
+// /home's rows, which would otherwise each ask every per-user source.
+func withFavoritesOnce(ctx context.Context) context.Context {
+	return context.WithValue(ctx, favoritesKey{}, &favoritesMemo{})
+}
+
 // favoriteRefs is Reeltinee's favorites, newest first, then each per-user
-// source's own; a source that can't list them is left out.
+// source's own; a source that can't list them is left out. Under
+// withFavoritesOnce, they are read once.
 func (s *Service) favoriteRefs(ctx context.Context, a *access) ([]source.Ref, error) {
+	m, ok := ctx.Value(favoritesKey{}).(*favoritesMemo)
+	if !ok {
+		return s.readFavoriteRefs(ctx, a)
+	}
+	m.once.Do(func() { m.refs, m.err = s.readFavoriteRefs(ctx, a) })
+	return slices.Clone(m.refs), m.err
+}
+
+func (s *Service) readFavoriteRefs(ctx context.Context, a *access) ([]source.Ref, error) {
 	refs, err := s.watch.Favorites(ctx, a.userID)
 	if err != nil {
 		return nil, err

@@ -28,6 +28,23 @@ DEPS="${DEPS:-/opt/ffmpeg_build}"      # external libs install prefix
 SRC="${SRC:-/src}"                     # source tarball / build cache
 NPROC="${NPROC:-$(nproc 2>/dev/null || echo 4)}"
 ARCH="${TARGETARCH:-$(uname -m)}"
+# Cross-compiling: BUILDARCH (the machine building) differs from TARGETARCH. Only
+# arm64 targets are supported, with Debian's cross toolchain and the arm64 -dev
+# packages (multiarch) the Dockerfile installs; amd64 is always built natively.
+BUILD_ARCH="${BUILDARCH:-$ARCH}"
+case "$BUILD_ARCH" in x86_64) BUILD_ARCH=amd64 ;; aarch64) BUILD_ARCH=arm64 ;; esac
+case "$ARCH" in x86_64) ARCH=amd64 ;; aarch64) ARCH=arm64 ;; esac
+CROSS=""
+DEB_SUFFIX=""
+if [ "$BUILD_ARCH" != "$ARCH" ]; then
+    case "$ARCH" in
+        arm64) CROSS=aarch64-linux-gnu; DEB_SUFFIX=":arm64" ;;
+        *) echo "ERROR: cross-compiling for '$ARCH' is not supported (only arm64)" >&2; exit 1 ;;
+    esac
+    # pkg-config reads only the target's .pc files (and ours in $DEPS), never the build machine's.
+    export PKG_CONFIG_LIBDIR="/usr/lib/$CROSS/pkgconfig:/usr/share/pkgconfig"
+    echo "==> cross-compiling for $ARCH on $BUILD_ARCH ($CROSS)"
+fi
 
 mkdir -p "$PREFIX/bin" "$PREFIX/licenses" "$DEPS/lib/pkgconfig" "$DEPS/include" "$SRC"
 
@@ -144,8 +161,10 @@ build_x264() {
     rm -rf "$SRC/x264-$X264_REF"
     tar xjf "$SRC/x264.tar.bz2" -C "$SRC"
     cd "$SRC/x264-$X264_REF"
+    # shellcheck disable=SC2086
     ./configure --prefix="$DEPS" --enable-static --disable-shared \
-        --enable-pic --disable-cli --bit-depth=all
+        --enable-pic --disable-cli --bit-depth=all \
+        ${CROSS:+--host=$CROSS --cross-prefix=$CROSS-}
     make -j "$NPROC"
     make install
     cp COPYING "$PREFIX/licenses/x264-COPYING"
@@ -388,6 +407,11 @@ if [ "$ENABLE_QSV" = "1" ]; then
     build_libvpl
 fi
 
+if [ -n "$CROSS" ] && { [ "$BUILD_LIBPLACEBO" = "1" ] || [ "$ENABLE_CUDA" = "1" ] || [ "$ENABLE_QSV" = "1" ]; }; then
+    echo "ERROR: libplacebo, CUDA and QSV are not cross-compiled; build those natively" >&2
+    exit 1
+fi
+
 if [ "$BUILD_LIBPLACEBO" = "1" ]; then
     build_vulkan_headers
     # FFmpeg 9.0's Vulkan code needs headers >= 1.3.277: stop here, not late
@@ -430,6 +454,16 @@ DRM_FLAG="";  [ "$ENABLE_VAAPI"  = "1" ] && DRM_FLAG="--enable-libdrm"
 PLACEBO_FLAG=""
 if [ "$BUILD_LIBPLACEBO" = "1" ]; then
     PLACEBO_FLAG="--enable-libplacebo --enable-vulkan"
+fi
+
+# Cross-compiling: FFmpeg's own cross mode, with the target's tools
+# (aarch64-linux-gnu-gcc, -strip, ...) and pkg-config reading the target's
+# .pc files (PKG_CONFIG_LIBDIR, above).
+CROSS_FLAGS=""
+LINKER="g++"
+if [ -n "$CROSS" ]; then
+    CROSS_FLAGS="--enable-cross-compile --arch=aarch64 --target-os=linux --cross-prefix=$CROSS- --pkg-config=pkg-config"
+    LINKER="$CROSS-g++"
 fi
 
 # Portable optimization: -O3 but NO -march=native, so the binary runs on any
@@ -540,7 +574,8 @@ fi
     --extra-cflags="$EXTRA_CFLAGS" \
     --extra-ldflags="$EXTRA_LDFLAGS" \
     --extra-libs="-lpthread -lm -ldl" \
-    --ld="g++" || {
+    $CROSS_FLAGS \
+    --ld="$LINKER" || {
     # configure says only "not found"; the reason is in its log.
     echo "--- configure failed; the end of ffbuild/config.log:" >&2
     tail -n 60 ffbuild/config.log >&2
@@ -601,18 +636,18 @@ write_sources() {
             libass-dev libfreetype-dev libfontconfig-dev libfribidi-dev libharfbuzz-dev \
             libgnutls28-dev libmp3lame-dev libopus-dev libzimg-dev libdav1d-dev \
             zlib1g-dev liblzma-dev libzstd-dev; do
-            ver=$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || echo "?")
+            ver=$(dpkg-query -W -f='${Version}' "$pkg$DEB_SUFFIX" 2>/dev/null || echo "?")
             echo "  $pkg   $ver"
         done
         if [ "$BUILD_LIBX265" = "1" ]; then
-            echo "  libx265-dev   $(dpkg-query -W -f='${Version}' libx265-dev 2>/dev/null || echo '?')"
+            echo "  libx265-dev   $(dpkg-query -W -f='${Version}' libx265-dev$DEB_SUFFIX 2>/dev/null || echo '?')"
         fi
         if [ "$BUILD_LIBVPX" = "1" ]; then
-            echo "  libvpx-dev    $(dpkg-query -W -f='${Version}' libvpx-dev 2>/dev/null || echo '?')"
+            echo "  libvpx-dev    $(dpkg-query -W -f='${Version}' libvpx-dev$DEB_SUFFIX 2>/dev/null || echo '?')"
         fi
         if [ "$ENABLE_VAAPI" = "1" ]; then
-            echo "  libva-dev     $(dpkg-query -W -f='${Version}' libva-dev 2>/dev/null || echo '?')"
-            echo "  libdrm-dev    $(dpkg-query -W -f='${Version}' libdrm-dev 2>/dev/null || echo '?')"
+            echo "  libva-dev     $(dpkg-query -W -f='${Version}' libva-dev$DEB_SUFFIX 2>/dev/null || echo '?')"
+            echo "  libdrm-dev    $(dpkg-query -W -f='${Version}' libdrm-dev$DEB_SUFFIX 2>/dev/null || echo '?')"
         fi
         if [ "$ALLOW_UNPINNED" = "1" ]; then
             echo
@@ -626,4 +661,4 @@ write_sources() {
 write_sources
 
 echo "====> build complete: $PREFIX/bin/ffmpeg"
-"$PREFIX/bin/ffmpeg" -version 2>&1 | sed -n '1,3p' || true
+if [ -z "$CROSS" ]; then "$PREFIX/bin/ffmpeg" -version 2>&1 | sed -n '1,3p' || true; fi

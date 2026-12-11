@@ -19,12 +19,11 @@ export function PageTitle({ children, class: cls = '' }: { children: ComponentCh
 }
 
 /**
- * Live TV's two parts, Guide and Recordings, as one segmented control
- * beside the page title. Recordings shows while the
+ * Live TV's parts, Guide, Recordings and Sports, as one segmented control
+ * beside the page title, on every screen size. Recordings shows while the
  * DVR is on, and always on the Recordings page itself.
  */
-export function LiveTVTabs({ at, recordings = true }: { at: 'guide' | 'recordings'; recordings?: boolean }) {
-  if (!recordings) return null;
+export function LiveTVTabs({ at, recordings = true }: { at: 'guide' | 'recordings' | 'sports'; recordings?: boolean }) {
   const tab = (on: boolean) =>
     'flex items-center h-8 sm:h-9 px-3.5 sm:px-4 rounded-full text-[13px] sm:text-sm font-semibold whitespace-nowrap transition-colors ' +
     (on ? 'bg-surface-raised text-white' : 'text-gray-300 hover:text-white');
@@ -33,8 +32,13 @@ export function LiveTVTabs({ at, recordings = true }: { at: 'guide' | 'recording
       <Link href="/channels" aria-current={at === 'guide' ? 'page' : undefined} class={tab(at === 'guide')}>
         Guide
       </Link>
-      <Link href="/recordings" aria-current={at === 'recordings' ? 'page' : undefined} class={tab(at === 'recordings')}>
-        Recordings
+      {recordings && (
+        <Link href="/recordings" aria-current={at === 'recordings' ? 'page' : undefined} class={tab(at === 'recordings')}>
+          Recordings
+        </Link>
+      )}
+      <Link href="/sports" aria-current={at === 'sports' ? 'page' : undefined} class={tab(at === 'sports')}>
+        Sports
       </Link>
     </nav>
   );
@@ -89,7 +93,7 @@ export function ErrorBox({ children, class: cls = '', retry }: { children: Compo
       {retry && (
         <>
           {' '}
-          <button type="button" class="underline underline-offset-2 hover:text-white" onClick={() => retry()}>
+          <button type="button" class="inline-flex items-center min-h-6 underline underline-offset-2 hover:text-white" onClick={() => retry()}>
             Try again
           </button>
         </>

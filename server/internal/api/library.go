@@ -66,11 +66,18 @@ type Item struct {
 	// media libraries, false for one only streamed or from IPTV, as
 	// HomeItem's Owned is on Home.
 	Owned *bool `json:"owned,omitempty"`
-	// Streams is set for a film a media library relays from elsewhere
-	// rather than holds (a STRM file, such as the Discover catalog's): it
+	// Streams is set for a film or episode a media library relays from
+	// elsewhere rather than holds (a STRM file, such as the Discover
+	// catalog's), and for a series or season whose episodes all are: it
 	// plays from a stream that takes a few seconds longer to start, and
-	// "Keep in the library" asks for a copy (Detail.Keep).
+	// "Keep in the library" asks for a copy of a film or series
+	// (Detail.Keep).
 	Streams bool `json:"streams,omitempty"`
+	// Downloadable is set on a film or episode the caller may save for
+	// offline (POST /api/v1/downloads): one from their own library,
+	// downloads on and allowed for them (see downloads.go). Item detail
+	// and episode lists set it.
+	Downloadable bool `json:"downloadable,omitempty"`
 }
 
 // Copy is another copy of an item.
@@ -79,15 +86,39 @@ type Copy struct {
 	Source SourceBrief `json:"source"`
 }
 
+// Person is someone in an item's cast or crew: an actor with the
+// character they play, or a director. Image is a path on this server
+// (GET /api/v1/images/...).
+type Person struct {
+	Name  string `json:"name"`
+	Role  string `json:"role,omitempty"`
+	Kind  string `json:"kind"`
+	Image string `json:"image,omitempty"`
+}
+
 // Detail is GET /api/v1/items/{ref}. Partial is true when the source
 // couldn't be asked for the details and only the index's copy is shown.
 type Detail struct {
 	Item
-	Overview       string   `json:"overview,omitempty"`
-	Directors      []string `json:"directors,omitempty"`
-	Cast           []string `json:"cast,omitempty"`
+	Overview  string   `json:"overview,omitempty"`
+	Directors []string `json:"directors,omitempty"`
+	Cast      []string `json:"cast,omitempty"`
+	// People are the cast and directors with their roles and photos;
+	// Cast and Directors remain for older clients.
+	People         []Person `json:"people,omitempty"`
 	RuntimeSeconds int64    `json:"runtime_seconds,omitempty"`
 	Backdrop       string   `json:"backdrop,omitempty"`
+	// Logo is the title's logo artwork (transparent), through the image
+	// proxy; from Jellyfin and AIOStreams, a season's or episode's is its
+	// series'.
+	Logo string `json:"logo,omitempty"`
+	// Network is the series' network or the film's studio.
+	Network string `json:"network,omitempty"`
+	// SeasonCount is a series' number of numbered seasons (no specials);
+	// EndYear the year it
+	// ended (absent while it runs or when the source doesn't say).
+	SeasonCount int `json:"season_count,omitempty"`
+	EndYear     int `json:"end_year,omitempty"`
 	// Trailer is the item's trailer on YouTube, a watch URL; players
 	// show it in YouTube's privacy-enhanced embed.
 	Trailer string `json:"trailer,omitempty"`
@@ -137,6 +168,9 @@ type CategoryJSON struct {
 	Name   string      `json:"name"`
 	Items  int         `json:"items"`
 	Source SourceBrief `json:"source"`
+	// Hidden is whether the person hid this channel category from their
+	// guide; only with ?all=true (hidden ones are left out otherwise).
+	Hidden *bool `json:"hidden,omitempty"`
 }
 
 // CategoryList is GET /api/v1/categories.
@@ -162,6 +196,21 @@ const maxGenres = 50
 const maxChildren = 2000
 
 func brief(v visible) SourceBrief { return SourceBrief{ID: v.id, Name: v.name, Kind: v.kind} }
+
+// peopleJSON turns a source's people into the API's, with each photo
+// through the image proxy as an item's artwork is.
+func (s *Service) peopleJSON(v visible, ps []source.Person) []Person {
+	var out []Person
+	for _, p := range ps {
+		out = append(out, Person{
+			Name:  p.Name,
+			Role:  p.Role,
+			Kind:  p.Kind,
+			Image: s.img.path(v.id, p.Image),
+		})
+	}
+	return out
+}
 
 func (s *Service) itemJSON(v visible, it source.Item) Item {
 	out := Item{
@@ -516,7 +565,9 @@ func (s *Service) searchItems(ctx context.Context, a *access, live *sourceSearch
 		}
 		if e.Kind == source.KindChannel && e.EPGID != "" {
 			if p, ok := guides[e.Key.SourceID].onNow(e.EPGID, now); ok {
-				pj := s.programmeJSON(a, a.sources[e.Key.SourceID], p)
+				v := a.sources[e.Key.SourceID]
+				pj := s.programmeJSON(a, v, p)
+				pj.StartOver = startOverOn(catchupDays(v, e.Item), p, now)
 				it.Now = &pj
 			}
 		}
@@ -591,6 +642,11 @@ func (s *Service) categories(w http.ResponseWriter, r *http.Request) {
 		}
 		kind = ks[0]
 	}
+	all, ok := categoriesAll(r)
+	if !ok {
+		badRequest(w, "all is true or false")
+		return
+	}
 	a, ok := s.access(w, r)
 	if !ok {
 		return
@@ -629,6 +685,15 @@ func (s *Service) categories(w http.ResponseWriter, r *http.Request) {
 			ID: source.Ref{Source: c.SourceID, Item: c.ID}.String(), Kind: string(c.Kind), Name: c.Name,
 			Items: c.Items, Source: brief(v),
 		})
+	}
+	if kind == "" || kind == source.KindChannel {
+		// The person's order of the channel categories, and which they hid.
+		p, err := s.preferences(r.Context(), s.st.R, currentUser(r).ID)
+		if err != nil {
+			s.internalError(w, r, err)
+			return
+		}
+		out.Categories = arrangeCategories(out.Categories, p.GuideCategories, all)
 	}
 	httpapi.JSON(w, http.StatusOK, out)
 }
@@ -792,8 +857,13 @@ func (s *Service) item(w http.ResponseWriter, r *http.Request) {
 		Overview:       d.Overview,
 		Directors:      d.Directors,
 		Cast:           d.Cast,
+		People:         s.peopleJSON(v, d.People),
 		RuntimeSeconds: int64(d.Runtime / time.Second),
 		Backdrop:       s.img.path(v.id, d.Backdrop),
+		Logo:           s.img.path(v.id, d.Logo),
+		Network:        d.Network,
+		SeasonCount:    d.SeasonCount,
+		EndYear:        d.EndYear,
 		Trailer:        trailerURL(d.Trailer),
 		LocalTrailers:  localTrailersJSON(v, d.LocalTrailers),
 		ResumeSeconds:  int64(d.Resume / time.Second),
@@ -828,6 +898,12 @@ func (s *Service) item(w http.ResponseWriter, r *http.Request) {
 		// Only a listing reads an item's path, so the index knows.
 		out.Streams = out.Streams || (entry.Remote && source.IsLibrary(v.src))
 	}
+	switch d.Kind {
+	case source.KindEpisode:
+		out.Streams = out.Streams || s.seriesStreams(r.Context(), a, v, d.SeriesID)
+	case source.KindSeason:
+		out.Streams = out.Streams || s.seriesStreams(r.Context(), a, v, d.ParentID)
+	}
 	s.rate(r.Context(), true, &out.Item)
 	out.Keep = s.keepOffered(r, a, v, ref, source.Item{Kind: d.Kind, ProviderIDs: out.ProviderIDs})
 	d.ProviderIDs = out.ProviderIDs
@@ -836,6 +912,8 @@ func (s *Service) item(w http.ResponseWriter, r *http.Request) {
 	}
 	out.ReportIssue = s.issueOffered(r, a, v, d.Item)
 	out.SubtitleSearch = subtitlesOffered(v, d.Kind)
+	out.Downloadable = !out.Streams && downloadableItem(v, d.Item) && s.downloadsOffered(r.Context(), a, v) &&
+		s.ownedTitle(r.Context(), a, v, d.Item)
 	httpapi.JSON(w, http.StatusOK, out)
 }
 
@@ -860,7 +938,7 @@ func (s *Service) seasons(w http.ResponseWriter, r *http.Request) {
 		s.sourceError(w, r, v, err)
 		return
 	}
-	s.writeChildren(w, a, v, items)
+	s.writeChildren(w, a, v, items, s.seriesStreams(ctx, a, v, ref.Item), false)
 }
 
 func (s *Service) episodes(w http.ResponseWriter, r *http.Request) {
@@ -889,10 +967,26 @@ func (s *Service) episodes(w http.ResponseWriter, r *http.Request) {
 		s.sourceError(w, r, v, err)
 		return
 	}
-	s.writeChildren(w, a, v, items)
+	offer := s.downloadsOffered(r.Context(), a, v) && s.indexedOwned(r.Context(), a, v, ref.Item)
+	s.writeChildren(w, a, v, items, s.seriesStreams(ctx, a, v, ref.Item), offer)
 }
 
-func (s *Service) writeChildren(w http.ResponseWriter, a *access, v visible, items []source.Item) {
+// seriesStreams reports whether the index lists seriesID, of v, as a
+// series a media library streams (every episode a STRM file): its seasons
+// and episodes are then marked Streams too, whatever the source tells of
+// them.
+func (s *Service) seriesStreams(ctx context.Context, a *access, v visible, seriesID string) bool {
+	if seriesID == "" || !source.IsLibrary(v.src) {
+		return false
+	}
+	e, err := s.cat.Get(ctx, a.catalog, catalogKey(v, source.Ref{Source: v.id, Item: seriesID}))
+	return err == nil && e.Remote
+}
+
+// writeChildren answers a season or episode list; streams marks them all
+// Streams (their series streams), and offer the episodes that may be
+// saved for offline (Item.Downloadable).
+func (s *Service) writeChildren(w http.ResponseWriter, a *access, v visible, items []source.Item, streams, offer bool) {
 	if len(items) > maxChildren {
 		items = items[:maxChildren]
 	}
@@ -901,7 +995,10 @@ func (s *Service) writeChildren(w http.ResponseWriter, a *access, v visible, ite
 		if a.restricted() && strings.TrimSpace(it.ContentRating) != "" && !a.catalog.Kids.AllowsRating(it.ContentRating) {
 			continue // rated above the profile, though its series is not
 		}
-		out.Items = append(out.Items, s.itemJSON(v, it))
+		j := s.itemJSON(v, it)
+		j.Streams = j.Streams || streams
+		j.Downloadable = offer && !j.Streams && downloadableItem(v, it)
+		out.Items = append(out.Items, j)
 	}
 	httpapi.JSON(w, http.StatusOK, out)
 }

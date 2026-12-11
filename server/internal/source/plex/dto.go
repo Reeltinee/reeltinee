@@ -50,16 +50,26 @@ type metadata struct {
 	AudienceRatingImage string `json:"audienceRatingImage"`
 	// ExtraType is an extra's kind (1 a trailer), Subtype its name
 	// ("trailer"), for the clips in Extras.
-	ExtraType            int    `json:"extraType"`
-	Subtype              string `json:"subtype"`
-	Duration             int64  `json:"duration"` // milliseconds
-	AddedAt              int64  `json:"addedAt"`  // Unix seconds
-	Thumb                string `json:"thumb"`
-	Art                  string `json:"art"`
-	ParentThumb          string `json:"parentThumb"`
-	ParentArt            string `json:"parentArt"`
-	GrandparentThumb     string `json:"grandparentThumb"`
-	GrandparentArt       string `json:"grandparentArt"`
+	ExtraType        int    `json:"extraType"`
+	Subtype          string `json:"subtype"`
+	Duration         int64  `json:"duration"` // milliseconds
+	AddedAt          int64  `json:"addedAt"`  // Unix seconds
+	Thumb            string `json:"thumb"`
+	Art              string `json:"art"`
+	ParentThumb      string `json:"parentThumb"`
+	ParentArt        string `json:"parentArt"`
+	GrandparentThumb string `json:"grandparentThumb"`
+	GrandparentArt   string `json:"grandparentArt"`
+	// Studio is the show's network or the film's studio.
+	Studio string `json:"studio"`
+	// ChildCount is a show's season count.
+	ChildCount int `json:"childCount"`
+	// Image lists the item's artwork by type ("coverPoster",
+	// "background", "clearLogo"), on Plex Media Server 1.40 and later.
+	Image []struct {
+		Type string `json:"type"`
+		URL  string `json:"url"`
+	} `json:"Image"`
 	ParentRatingKey      string `json:"parentRatingKey"`
 	GrandparentRatingKey string `json:"grandparentRatingKey"`
 	Guids                []struct {
@@ -396,6 +406,19 @@ func (c *client) mapDetail(m metadata) source.Detail {
 		Overview: m.Summary,
 		Runtime:  ms(m.Duration),
 		Backdrop: c.imageURL(firstNonEmpty(m.Art, m.ParentArt, m.GrandparentArt), 1920, 1080),
+	}
+	for _, im := range m.Image {
+		if im.Type == "clearLogo" {
+			// PNG, so the logo keeps its transparency.
+			if u := c.imageURL(im.URL, 800, 310); u != "" {
+				det.Logo = u + "&format=png"
+			}
+			break
+		}
+	}
+	det.Network = strings.TrimSpace(m.Studio)
+	if m.Type == "show" {
+		det.SeasonCount = max(m.ChildCount, 0)
 	}
 	for _, d := range m.Director {
 		det.Directors = append(det.Directors, d.Tag)

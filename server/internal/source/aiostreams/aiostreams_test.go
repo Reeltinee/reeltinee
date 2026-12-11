@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -141,6 +142,9 @@ func (f *fakeAddon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m := meta("tt0903747", "series", "Breaking Bad", "2008–2013")
 		m["runtime"] = "47 min"
 		m["cast"] = []string{"Bryan Cranston"}
+		m["logo"] = "https://img.test/bb-logo.png"
+		// AIOStreams sends both lists, the same names in each.
+		m["genre"] = []string{"crime", "Drama"}
 		m["videos"] = []map[string]any{
 			{"id": "tt0903747:2:1", "season": 2, "episode": 1, "title": "Seven Thirty-Seven", "released": "2009-03-08T00:00:00.000Z"},
 			{"id": "tt0903747:1:2", "season": 1, "episode": 2, "name": "Cat's in the Bag...", "thumbnail": "https://img.test/e2.jpg"},
@@ -153,6 +157,7 @@ func (f *fakeAddon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m["released"] = "1995-12-15T00:00:00.000Z"
 		m["trailers"] = []map[string]any{{"source": "2GfZl4kuVNI", "type": "Trailer"}}
 		m["runtime"] = "170"
+		m["logo"] = "https://img.test/heat-logo.png"
 		js(map[string]any{"meta": m})
 	case "/meta/movie/tt0000404.json":
 		js(map[string]any{"meta": nil})
@@ -814,7 +819,7 @@ func TestMetaAndEpisodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Title != "Heat" || d.Overview != "Heat." || d.Runtime != 170*time.Minute || d.Trailer != "https://www.youtube.com/watch?v=2GfZl4kuVNI" ||
+	if d.Title != "Heat" || d.Overview != "Heat." || d.Runtime != 170*time.Minute || d.Trailer != "https://www.youtube.com/watch?v=2GfZl4kuVNI" || d.Logo != "https://img.test/heat-logo.png" ||
 		d.ID != "movie:tt0113277" || !d.Released.Equal(time.Date(1995, 12, 15, 0, 0, 0, 0, time.UTC)) {
 		t.Fatalf("detail %+v", d)
 	}
@@ -840,7 +845,7 @@ func TestMetaAndEpisodes(t *testing.T) {
 		t.Fatalf("episode %+v", eps[1])
 	}
 	ep, err := s.Detail(ctx, v, eps[0].ID)
-	if err != nil || ep.Title != "Pilot" || ep.Overview != "Walt." {
+	if err != nil || ep.Title != "Pilot" || ep.Overview != "Walt." || ep.Logo != "https://img.test/bb-logo.png" {
 		t.Fatalf("episode detail %+v, %v", ep, err)
 	}
 	// An episode names its show and season, for Continue Watching.
@@ -849,8 +854,14 @@ func TestMetaAndEpisodes(t *testing.T) {
 			t.Fatalf("episode's series %q %q %v", e.SeriesID, e.SeriesTitle, e.Season)
 		}
 	}
+	// The browse preview: numbered seasons (no specials) and the end year
+	// from releaseInfo; Stremio metas name no network.
+	sr, err := s.Detail(ctx, v, "series:tt0903747")
+	if err != nil || sr.SeasonCount != 2 || sr.EndYear != 2013 || sr.Network != "" || !slices.Equal(sr.Genres, []string{"Crime", "Drama"}) {
+		t.Fatalf("series detail %+v, %v", sr, err)
+	}
 	se, err := s.Detail(ctx, v, "season:tt0903747/2")
-	if err != nil || se.Kind != source.KindSeason || se.Number != 2 || se.ParentID != "series:tt0903747" {
+	if err != nil || se.Logo != "https://img.test/bb-logo.png" || se.Kind != source.KindSeason || se.Number != 2 || se.ParentID != "series:tt0903747" {
 		t.Fatalf("season detail %+v, %v", se, err)
 	}
 	if n := f.count("/meta/series/tt0903747.json"); n != 1 {
@@ -1013,4 +1024,58 @@ func TestTimeout(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 	noURL(t, err, srv.URL)
+}
+
+// A series' end year is the second year of an ended run's releaseInfo;
+// a running one, a bare year, a missing releaseInfo or a backwards span
+// has none.
+func TestEndYear(t *testing.T) {
+	for _, c := range []struct {
+		info  string
+		start int
+		want  int
+	}{
+		{"2008–2013", 2008, 2013}, {"2008-2013", 0, 2013}, {" 2011 – 2019 ", 2011, 2019},
+		{"2008\u20112013", 0, 2013}, {"2008\u00a0\u2212\u00a02013", 0, 2013}, {"2018–", 2018, 0}, {"2018", 2018, 0}, {"", 0, 0}, {"2013–2008", 0, 0}, {"2008–2013", 2015, 0}, {"abc", 0, 0},
+	} {
+		if got := endYear(c.info, c.start); got != c.want {
+			t.Errorf("endYear(%q, %d) = %d, want %d", c.info, c.start, got, c.want)
+		}
+	}
+	// A meta with no releaseInfo and no videos: no season count, no end
+	// year, no genres.
+	if d := (metaDTO{ID: "tt1", Type: "series", Name: "Bare"}).detail(source.KindSeries); d.SeasonCount != 0 || d.EndYear != 0 || d.Genres != nil {
+		t.Errorf("bare meta %+v", d)
+	}
+	if got := uniqueGenres([]string{"Sci-Fi", "Drama"}, []string{"science fiction", " drama ", ""}); !slices.Equal(got, []string{"Sci-Fi", "Drama"}) {
+		t.Errorf("genres %v", got)
+	}
+	// A film has neither, whatever its releaseInfo says.
+	if d := (metaDTO{ID: "tt2", Type: "movie", Name: "Film", ReleaseInfo: "1995–1996"}).detail(source.KindMovie); d.EndYear != 0 {
+		t.Errorf("film end year %d", d.EndYear)
+	}
+}
+
+// A raw meta shows nothing of the manifest URL: not the base, its path or
+// a long segment, plain or escaped; short segments and the host stay.
+func TestRawMetaRedact(t *testing.T) {
+	base := "https://aio.example/stremio/5f1e-uuid-0000/eyJjb25maWciOiJ4In0%3D"
+	in := map[string]any{
+		"a":                           base + "/poster.jpg",
+		"b":                           "x?u=" + url.QueryEscape(base+"/manifest.json"),
+		"c":                           []any{"/stremio/5f1e-uuid-0000/eyJjb25maWciOiJ4In0%3D", "eyJjb25maWciOiJ4In0=", json.Number("7")},
+		"5f1e-uuid-0000":              "https://aio.example/other",
+		"stremio short segment stays": "stremio",
+	}
+	b, _ := json.Marshal(redact(in, secrets(base)))
+	for _, bad := range []string{"5f1e-uuid-0000", "eyJjb25maWciOiJ4In0", "%2Fstremio%2F"} {
+		if strings.Contains(string(b), bad) {
+			t.Fatalf("%s shows %q", b, bad)
+		}
+	}
+	for _, want := range []string{`"a":"[redacted]/poster.jpg"`, `"[redacted]":"https://aio.example/other"`, `"stremio"`, `7]`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("%s lacks %s", b, want)
+		}
+	}
 }

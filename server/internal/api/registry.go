@@ -228,29 +228,32 @@ func scanSource(row interface{ Scan(...any) error }) (sourceRow, error) {
 	return r, err
 }
 
-func (g *registry) reload(ctx context.Context) error {
+// reload loads the enabled sources again and reports whether anything
+// changed: a source added, removed, rebuilt, moved or failing anew.
+func (g *registry) reload(ctx context.Context) (bool, error) {
 	g.reloading.Lock()
 	defer g.reloading.Unlock()
 	rows, err := g.s.st.R.QueryContext(ctx, `SELECT `+sourceCols+` FROM sources WHERE enabled = 1 ORDER BY position, name, id`)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var all []sourceRow
 	for rows.Next() {
 		r, err := scanSource(rows)
 		if err != nil {
 			rows.Close()
-			return err
+			return false, err
 		}
 		all = append(all, r)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return err
+		return false, err
 	}
 	g.mu.RLock()
-	old := g.byID
+	old, oldList, oldErrs := g.byID, g.sources, g.errs
 	g.mu.RUnlock()
+	changed := false
 	var list []*loaded
 	byID := map[string]*loaded{}
 	errs := map[string]string{}
@@ -262,10 +265,15 @@ func (g *registry) reload(ctx context.Context) error {
 			if err != nil {
 				msg := redactText(err.Error())
 				errs[r.ID] = msg
-				g.s.log.Warn("source not loaded", "source", r.ID, "kind", r.Kind, "error", msg)
+				if oldErrs[r.ID] != msg {
+					// Said once, not at every reload.
+					g.s.log.Warn("source not loaded", "source", r.ID, "kind", r.Kind, "error", msg)
+					changed = true
+				}
 				continue
 			}
 			l = &loaded{id: r.ID, kind: r.Kind, name: r.Name, src: src, net: n, sig: sig, gen: builds.Add(1)}
+			changed = true
 		}
 		// Position changes don't rebuild.
 		l = &loaded{id: l.id, kind: l.kind, name: l.name, position: r.Position, src: l.src, net: l.net, sig: l.sig, gen: l.gen}
@@ -285,10 +293,19 @@ func (g *registry) reload(ctx context.Context) error {
 			p.SetPeerKinds(slices.Clone(kinds))
 		}
 	}
+	if len(list) != len(oldList) || len(errs) != len(oldErrs) {
+		changed = true
+	} else {
+		for i, l := range list {
+			if oldList[i].id != l.id || oldList[i].position != l.position {
+				changed = true
+			}
+		}
+	}
 	g.mu.Lock()
 	g.sources, g.byID, g.errs = list, byID, errs
 	g.mu.Unlock()
-	return nil
+	return changed, nil
 }
 
 // snapshot returns the loaded sources in position order.

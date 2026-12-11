@@ -93,7 +93,8 @@ func TestSeries(t *testing.T) {
 	if err := rec.AddSeries(ctx, rule); err != nil {
 		t.Fatal(err)
 	}
-	if r := f.Rules(); len(r) != 1 || r[0].Mode != "new" || r[0].ChannelID != 7 || r[0].TVGID != "news.us" {
+	if r := f.Rules(); len(r) != 1 || r[0].Mode != "new" || r[0].ChannelID != 7 || r[0].TVGID != "news.us" ||
+		r[0].EPGSourceID != dispatcharrtest.EPGSource || r[0].TitleMode != "exact" {
 		t.Fatalf("rules %+v", r)
 	}
 	list, err := rec.Recordings(ctx)
@@ -105,6 +106,78 @@ func TestSeries(t *testing.T) {
 	}
 	if err := rec.AddSeries(ctx, source.SeriesRule{ChannelID: "live:7"}); !errors.Is(err, source.ErrRecordRefused) {
 		t.Errorf("series without a title: %v", err)
+	}
+}
+
+// A rule created, whose evaluation fails, is kept: it is there, and the
+// failure only delays its airings.
+func TestSeriesEvaluateBestEffort(t *testing.T) {
+	f, rec := fakeRecorder(t, dispatcharrtest.Key)
+	f.FailEvaluate(true)
+	rule := source.SeriesRule{ChannelID: "live:7", EPGID: "news.us", Title: "Evening"}
+	if err := rec.AddSeries(ctx, rule); err != nil {
+		t.Fatalf("evaluate failure failed AddSeries: %v", err)
+	}
+	if r := f.Rules(); len(r) != 1 || r[0].Title != "Evening" {
+		t.Fatalf("rule lost: %+v", r)
+	}
+	if list := f.Recordings(); len(list) != 0 {
+		t.Fatalf("evaluated anyway: %+v", list)
+	}
+	f.FailEvaluate(false)
+	if err := rec.RemoveSeries(ctx, rule); err != nil || len(f.Rules()) != 0 {
+		t.Fatalf("remove %v %+v", err, f.Rules())
+	}
+}
+
+// A channel override's EPG data is what Dispatcharr matches a rule against.
+func TestSeriesOverride(t *testing.T) {
+	f, rec := fakeRecorder(t, dispatcharrtest.Key)
+	f.Overrides = map[int]string{7: "news.override"}
+	rule := source.SeriesRule{ChannelID: "live:7", EPGID: "news.us", Title: "Evening"}
+	if err := rec.AddSeries(ctx, rule); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.Rules(); len(r) != 1 || r[0].TVGID != "news.override" {
+		t.Fatalf("rules %+v", r)
+	}
+	if err := rec.RemoveSeries(ctx, rule); err != nil || len(f.Rules()) != 0 {
+		t.Fatalf("remove %v %+v", err, f.Rules())
+	}
+}
+
+// A rule made under a mapping that has changed since (the channel was
+// overridden after the rule was made) is under neither the source's
+// guide ID nor the channel's EPG tvg_id now; it still goes, found by its
+// pinned channel and title. Other titles, other channels' rules and
+// pattern rules stay.
+func TestSeriesRemoveRemapped(t *testing.T) {
+	f, rec := fakeRecorder(t, dispatcharrtest.Key)
+	rule := source.SeriesRule{ChannelID: "live:7", EPGID: "news.us", Title: "Evening"}
+	if err := rec.AddSeries(ctx, rule); err != nil {
+		t.Fatal(err)
+	}
+	f.Overrides = map[int]string{7: "news.override"}
+	f.AddRule(dispatcharrtest.Rule{TVGID: "news.old", Title: "Evening", TitleMode: "exact", Mode: "all", ChannelID: 7})
+	keep := []dispatcharrtest.Rule{
+		{TVGID: "news.old", Title: "Morning", TitleMode: "exact", Mode: "all", ChannelID: 7},
+		{TVGID: "sports.us", Title: "Evening", TitleMode: "exact", Mode: "all", ChannelID: 8},
+		{TVGID: "news.any", Title: "Evening", TitleMode: "regex", Mode: "all", ChannelID: 7},
+	}
+	for _, x := range keep {
+		f.AddRule(x)
+	}
+	if err := rec.RemoveSeries(ctx, rule); err != nil {
+		t.Fatal(err)
+	}
+	got := f.Rules()
+	if len(got) != len(keep) {
+		t.Fatalf("rules left %+v, want %+v", got, keep)
+	}
+	for i := range keep {
+		if got[i] != keep[i] {
+			t.Errorf("rule %d = %+v, want %+v", i, got[i], keep[i])
+		}
 	}
 }
 
@@ -157,5 +230,44 @@ func TestChannelFromStreamURL(t *testing.T) {
 		if id != want.id || uuid != want.uuid || ok != want.ok {
 			t.Errorf("%s: %d %q %v", raw, id, uuid, ok)
 		}
+	}
+}
+
+// TestChannelAddedSinceCached: a channel added in Dispatcharr after the
+// channel list was cached is found by uuid and by ID at once, while lookups
+// that keep missing within channelsMissAfter don't fetch the list again.
+func TestChannelAddedSinceCached(t *testing.T) {
+	f, rec := fakeRecorder(t, dispatcharrtest.Key)
+	c := rec.Client()
+	summaries := func() int {
+		n := 0
+		for _, r := range f.Requests() {
+			if strings.Contains(r, "/api/channels/channels/summary/") {
+				n++
+			}
+		}
+		return n
+	}
+	if id, err := c.ChannelByUUID(ctx, "u-7"); err != nil || id != 7 {
+		t.Fatalf("u-7: %d %v", id, err)
+	}
+	f.AddChannel(dispatcharrtest.Channel{ID: 9, UUID: "u-9", Name: "Sports", Number: 2})
+	defer dispatcharr.SetChannelsMissAfter(0)()
+	if id, err := c.ChannelByUUID(ctx, "u-9"); err != nil || id != 9 {
+		t.Fatalf("added channel by uuid: %d %v", id, err)
+	}
+	f.AddChannel(dispatcharrtest.Channel{ID: 10, UUID: "u-10", Name: "Movies", Number: 3})
+	if got := c.ChannelUUID(ctx, 10); got != "u-10" {
+		t.Fatalf("added channel by ID: %q", got)
+	}
+	dispatcharr.SetChannelsMissAfter(time.Hour)
+	before := summaries()
+	for range 3 {
+		if _, err := c.ChannelByUUID(ctx, "u-missing"); !errors.Is(err, source.ErrNotFound) {
+			t.Fatalf("missing: %v", err)
+		}
+	}
+	if n := summaries() - before; n != 0 {
+		t.Errorf("misses fetched the list %d times within channelsMissAfter", n)
 	}
 }

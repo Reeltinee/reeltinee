@@ -55,8 +55,9 @@ func TestLoginDisabled(t *testing.T) {
 	e := newEnv(t)
 	uid := e.user("ana", "pw-pw-pw", false)
 	e.exec(`UPDATE users SET disabled = 1 WHERE id = ?`, uid)
-	expect(t, e.do(req{method: "POST", path: "/api/v1/auth/login", body: LoginRequest{Username: "ana", Password: "pw-pw-pw"}}), 403, "account_disabled")
-	// The wrong password still says only "wrong", not "disabled".
+	// The right password answers as the wrong one does, so a guess at a
+	// disabled account's password learns nothing, and costs as much.
+	expect(t, e.do(req{method: "POST", path: "/api/v1/auth/login", body: LoginRequest{Username: "ana", Password: "pw-pw-pw"}}), 401, "invalid_credentials")
 	expect(t, e.do(req{method: "POST", path: "/api/v1/auth/login", body: LoginRequest{Username: "ana", Password: "x"}}), 401, "invalid_credentials")
 }
 

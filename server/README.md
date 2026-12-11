@@ -14,7 +14,8 @@ cd server
 go test ./...
 REELTINEE_DATA_DIR=/tmp/reeltinee REELTINEE_LISTEN=:8080 \
   REELTINEE_ADMIN_USERNAME=admin REELTINEE_ADMIN_PASSWORD='change me now' go run ./cmd/reeltinee
-curl localhost:8080/healthz
+curl localhost:8080/healthz   # liveness: the process (and a SQLite database) answers
+curl localhost:8080/readyz    # readiness: the database answers; 503 draining once it starts shutting down
 curl -s localhost:8080/api/v1/auth/login -d '{"username":"admin","password":"change me now"}'
 ```
 
@@ -38,7 +39,7 @@ rm -rf server/internal/webui/dist && cp -r web/dist server/internal/webui/dist
 (cd server && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=v0.0.0" -o reeltinee ./cmd/reeltinee)
 ```
 
-`reeltinee` with no arguments runs the server. Two subcommands do something else
+`reeltinee` with no arguments runs the server. Three subcommands do something else
 and exit:
 
 - `reeltinee version` prints the version the binary was built with (`dev`
@@ -52,6 +53,8 @@ and exit:
   user's sign-in is left alone, for someone who signs in through OIDC. It
   reads the same `REELTINEE_*` settings as the server and can run while the
   server does, e.g. `kubectl exec -i <pod> -- reeltinee reset-admin --no-password ana`.
+- `reeltinee db copy [--from …] [--to …]` copies the database into an empty
+  one, SQLite to Postgres or back (see [Database](#database)).
 
 ## Layout
 
@@ -59,8 +62,8 @@ and exit:
 |---|---|
 | `cmd/reeltinee` | the server binary and its subcommands |
 | `internal/config` | settings from `REELTINEE_*` environment variables |
-| `internal/store` | SQLite (pure Go, WAL), with numbered migrations in `migrations/`, applied at startup; the server logs `database ready` with the schema version and the migrations it just applied |
-| `internal/httpapi` | HTTP routing, JSON helpers, `/healthz`, `/api/v1/server` |
+| `internal/store` | the database: SQLite (pure Go, WAL) by default, or Postgres (`REELTINEE_DATABASE_URL`), with numbered migrations for each in `migrations/sqlite` and `migrations/postgres`, applied at startup; the server logs `database ready` with the backend, schema version and the migrations it just applied |
+| `internal/httpapi` | HTTP routing, JSON helpers, `/healthz`, `/readyz`, `/api/v1/server` |
 | `internal/auth` | sign-in (passwords, OIDC, TV pairing), device sessions, `/api/v1/auth/*`, `/api/v1/me`, `/me/password`, `/me/devices` |
 | `internal/source` | the source contract every adapter implements, refs, the stream-URL check |
 | `internal/catalog` | the SQLite index of every source's channels, films and series, and its scheduler |
@@ -75,10 +78,11 @@ Home Screen in Safari, Install in Chrome or Edge), where it opens in its own win
 browser's bars. It registers no service worker, so it never serves an old build and needs the
 server to open.
 
-Its player has one gear menu (Source video, when the item has several versions or streamed
-copies, which come last under their own heading, Audio, Subtitles,
-**Low data** (Off, Auto, On; a "Low data" badge shows while it is on) and the **New player** switch) and, where the browser can, Cast, AirPlay and
-picture-in-picture buttons. For Cast the player page loads Google's sender SDK from
+Its player has two buttons at the right of the controls, Subtitles and Settings, which open one
+menu: Audio and Subtitles first, then Quality, **Save data** (Off, Auto, On; a "Save data" badge
+shows while it holds the quality down), Play on (this device, Cast, AirPlay), Source video (when
+the item has several versions or streamed copies, which come last under their own heading) and the
+playback engine's switch. Where the browser can, there is also a picture-in-picture button. For Cast the player page loads Google's sender SDK from
 `https://www.gstatic.com`, in Chromium browsers only: the one request the web app makes to
 another host. AirPlay sends the usual player's video, so it asks for the new player to be
 turned off first, as Cast does for a ticket with no URL a receiver can fetch. Picture-in-picture
@@ -106,11 +110,12 @@ published `ghcr.io/reeltinee/reeltinee-ffmpeg:latest`; pass another with
 `RUN_IMAGE`, such as one you built from `ffmpeg/` (see its README):
 
 ```sh
-docker buildx build --platform linux/amd64 -f server/Dockerfile \
+docker buildx build --platform linux/amd64,linux/arm64 -f server/Dockerfile \
   --build-arg VERSION=v0.0.0 -t reeltinee .
 ```
 
-The FFmpeg image is built for amd64, so this one is too. The image runs as
+The FFmpeg image is built for amd64 and arm64, and so is this one (pass one
+`--platform` to build only that). The image runs as
 user 65532 (`USER 65532:65532`), listens on port 8080 (`REELTINEE_LISTEN=:8080`)
 and writes only under `/data` (`REELTINEE_DATA_DIR=/data`): mount a volume there,
 writable by the user the container runs as. The root filesystem can be
@@ -141,7 +146,10 @@ logging it as deprecated, and adopts a data directory's `klieg.db` as
 | Variable | Default | |
 |---|---|---|
 | `REELTINEE_LISTEN` | `:8080` | listen address |
+| `REELTINEE_METRICS_LISTEN` | (off) | private address for usage metrics at `/metrics` (Prometheus text): `reeltinee_plays_total{client,live}`, `reeltinee_active_people_7d`, `reeltinee_people_without_library`. Counts only, no names, no authentication: bind it to loopback or the pod address, or guard it with a NetworkPolicy, never the public port or ingress. A bad address stops startup. With several servers, sum the counter (per server, reset on restart) and take the max of the two gauges (the same on every server). |
 | `REELTINEE_DATA_DIR` | `/data` | the database, the server key (`secret.key`, made on first start) and anything else written; the only writable path |
+| `REELTINEE_DATABASE_URL` | | a `postgres://user:password@host/db` URL: keep the database in Postgres instead of `reeltinee.db` (see [Database](#database)); never logged |
+| `REELTINEE_SECRET_KEY_FILE` | | a file holding the server key (64 hex digits, as in `secret.key`), such as a mounted Kubernetes Secret, instead of `secret.key` on the data volume: every server sharing a Postgres database needs the same key (see [More than one server](#more-than-one-server)). The server refuses to start if the file is missing or malformed |
 | `REELTINEE_BASE_URL` | `http://localhost:8080` | the public URL people use, `https://…` in any real deployment (even behind a TLS-terminating proxy): it sets the OIDC redirect, and with https the sign-in cookies are `Secure` and named `__Host-…`. Anything but https or a loopback address logs a warning at startup |
 | `REELTINEE_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `REELTINEE_OIDC_ISSUER` | | OpenID Connect issuer, e.g. Pocket ID |
@@ -169,6 +177,7 @@ logging it as deprecated, and adopts a data directory's `klieg.db` as
 | `REELTINEE_IMAGE_CACHE_MB` | `512` | the most that directory holds, in MiB; past it the images used longest ago go. `0` is no limit |
 | `REELTINEE_RECOMMENDATIONS` | `true` | "More like this" (`GET /api/v1/items/{ref}/similar`) and Home's "Because you watched" rows; `false` turns both off (the list is empty, and Home has no such rows) |
 | `REELTINEE_RECOMMENDATION_ROWS` | `1` | how many "Because you watched" rows Home shows, `0` to `5` |
+| `REELTINEE_LOG_KEEP_DAYS` | `14` | how long a log a member's app sent (Settings, About, Send Log) is kept, `1` to `90` days |
 | `REELTINEE_HWACCEL` | `none` | video encoder: `none` (libx264/libx265), `nvenc`, `vaapi` or `qsv` |
 | `REELTINEE_VAAPI_DEVICE` | `/dev/dri/renderD128` | the render node for `vaapi` |
 | `REELTINEE_LIBPLACEBO` | `auto` | HDR tone mapping with `nvenc`: `auto` tone maps on the GPU with FFmpeg's libplacebo filter (Vulkan) if a check at startup finds it working, else on the CPU, and logs which and why. It keeps frames on the GPU when Vulkan and CUDA can share them; otherwise they pass through system memory at no more than 1080p. `host` never shares frames between them; `off` always tone maps on the CPU. If Vulkan fails later, a play that was starting or seeking starts again on the CPU, a live channel restarts on the CPU, and every play after it tone maps on the CPU until the server restarts. Vulkan needs the NVIDIA driver's ICD manifest (`/etc/vulkan/icd.d` or `/usr/share/vulkan/icd.d`) in the container. `vaapi` and `qsv` tone map with their own filters |
@@ -176,7 +185,9 @@ logging it as deprecated, and adopts a data directory's `klieg.db` as
 | `REELTINEE_MAX_HEIGHT` | `1080` with `REELTINEE_HWACCEL=none`, else `0` | the tallest picture a conversion writes (it scales down, never up); `0` is no limit. On the CPU, libx264 can't convert 2160p in real time and needs several GiB to try. HDR tone mapping on the CPU (and libplacebo through system memory) also works at no more than 1080p |
 | `REELTINEE_MAX_HEIGHT_APPLIES_TO` | `conversions` | what `REELTINEE_MAX_HEIGHT` limits. `conversions`: only the picture a conversion writes, so a device that plays a taller picture as it is (4K HEVC HDR10 on a 4K TV, say) is given the original, copied or direct, and only a video converted for some other reason (codec, tone mapping, a burned-in subtitle, the player's retry) is scaled down. The device's own limit, and the play's `max_height`, still refuse a copy. `all`: every play, so a picture taller than the limit is converted even for a device that plays it; this was the only behavior before this setting |
 | `REELTINEE_PREFER_STREAMED` | `false` | prefer a streamed copy to avoid a conversion: a library film or episode whose owned copy would need its video converted for the device plays a streamed copy instead when one plays without a video conversion and is at least as good (see Streamed copies). `false` (the default): the owned copy always wins. Low data mode's streamed choice follows it too. The Server page shows it only once an AIOStreams source exists, or while it is on |
+| `REELTINEE_AUTO_SKIP_INTROS` | `false` | skip intros automatically, for everyone who hasn't chosen otherwise in their own settings (the `auto_skip_intros` preference): players skip an episode's intro when playback reaches it and offer Undo, instead of a Skip intro button (see the ticket's `auto_skip`). Intros come from the source's segments, so on Jellyfin they need the Intro Skipper plugin |
 | `REELTINEE_PASSTHROUGH` | `on` | pass channels through: a channel whose provider sends HLS the device plays as it is is relayed with no FFmpeg (see Passed through). `off` (or `false`): every channel is read by FFmpeg, as before passthrough. Turn it off if passed-through channels stall where converted ones don't |
+| `REELTINEE_LIVE_WARM` | `limited` | probe the channels beside the one playing, ahead of a channel change, when the player names them (`next_channels`), so a change to one starts without a probe. `limited`: only on a source that knows its stream limit (an HDHomeRun's tuners), with two free, so one stays free for a viewer. `on`: on every source, which takes one of the provider's connections for a second or two per channel (a proxy such as Dispatcharr may hold it longer). `off`: never. One warm runs at a time on the server |
 | `CUDA_CACHE_PATH` | `$REELTINEE_DATA_DIR/cuda-cache` with `nvenc` | the NVIDIA driver's cache of compiled CUDA kernels, passed on to FFmpeg. Without a writable one, every conversion that scales on the GPU waits 7 to 10 s for the driver to compile them again. It holds a few MiB and needs no backup |
 | `REELTINEE_LIVE_WINDOW` | `3m` | how far back viewers can pause and rewind live TV: how much of a channel FFmpeg's live playlist keeps, as a Go duration from `1m` to `6h` (`30m`, `2h`). Each live session keeps that much of its channel in `REELTINEE_TRANSCODE_DIR`, at the channel's bitrate: about 2.5 GB an hour for a 5 Mbps channel. A passed-through channel keeps the provider's window instead |
 | `REELTINEE_SUBTITLE_LANGUAGES` | all | the only subtitle languages offered, as ISO 639 codes separated by commas (`en,es,fr`). Each text track is converted alongside the picture, and a film with dozens of them starts slowly. A track that names no language is always offered |
@@ -184,6 +195,10 @@ logging it as deprecated, and adopts a data directory's `klieg.db` as
 | `REELTINEE_MDBLIST_API_KEY` | | an [MDBList](https://mdblist.com) API key (a free account's is enough): films' and series' IMDb, Rotten Tomatoes and TMDb scores are fetched in the background and kept (see Ratings). Without it, items have only the scores their sources give. Never logged |
 | `REELTINEE_SEERR_URL` | | only in a build with the `seerr` tag: the base URL of a proxy in front of Seerr that makes each request as the member (see Keep in the library); off unless `REELTINEE_SEERR_TOKEN_FILE` is set too |
 | `REELTINEE_SEERR_TOKEN_FILE` | | a file holding Reeltinee's credential for that proxy, sent as `X-Api-Key`; read on each call, so it can be rotated in place. Never logged |
+| `REELTINEE_APNS_KEY_FILE` | | an APNs signing key (`.p8`) from the Apple Developer account, for "Ready for you" push to iPhones and iPads (see Ready for you); read once at start, never logged. Push is off unless `REELTINEE_APNS_KEY_ID` and `REELTINEE_APNS_TEAM_ID` are set too |
+| `REELTINEE_APNS_KEY_ID` | | that key's ID |
+| `REELTINEE_APNS_TEAM_ID` | | the Apple Developer team's ID |
+| `REELTINEE_APNS_TOPIC` | `io.github.reeltinee.app` | the iPhone app's bundle ID |
 | `REELTINEE_MAX_SESSIONS_PER_USER` | `3` | plays per user, direct and live ones included: one more ends their oldest once it has started (a play that fails to start ends nothing), and while this many of theirs are still starting another is a 429 `busy`. `0` is no limit |
 | `REELTINEE_DVR_ENABLED` | `true` | the DVR (see DVR); it records once a source has a Dispatcharr `dvr_api_key`, or with `REELTINEE_DVR_STORAGE` set |
 | `REELTINEE_DVR_RECORD` | `everyone` | who may record: `everyone`, `admins` or `per_user` |
@@ -205,14 +220,18 @@ logging it as deprecated, and adopts a data directory's `klieg.db` as
 | `REELTINEE_DVR_S3_ACCESS_KEY_ID`, `REELTINEE_DVR_S3_SECRET_ACCESS_KEY` | | with `s3`: the key. It needs get, put, delete and list on the bucket, nothing more. Never logged |
 | `REELTINEE_DVR_S3_PREFIX` | `recordings/` | with `s3`: what every key starts with |
 | `REELTINEE_DVR_S3_PATH_STYLE` | `false` | with `s3`: `true` puts the bucket in the URL's path (`endpoint/bucket/key`), as MinIO wants; `false` in its host name (`bucket.endpoint/key`) |
+| `REELTINEE_DOWNLOADS_ENABLED` | `true` | members may save films and episodes from their own library for offline in the iPhone and iPad app (see Offline downloads); off, every device's copies are revoked at its next sync |
+| `REELTINEE_DOWNLOADS_MAX_HEIGHT` | `1080` | the tallest offline copy: `720` or `1080` |
+| `REELTINEE_DOWNLOADS_KEEP_DAYS` | `7` | days the server keeps a ready copy for devices to fetch, 1 to 30 |
+| `REELTINEE_DOWNLOADS_PATH` | `$REELTINEE_DATA_DIR/downloads` | where copies are kept when the DVR records with Dispatcharr; with `REELTINEE_DVR_STORAGE` set they go in its storage, under the DVR's prefix (`REELTINEE_DVR_S3_PREFIX`, so `recordings/downloads/` by default) |
 
 The `REELTINEE_DVR_*` settings, all but the storage ones, can be changed by an admin under Settings, DVR
-(`PUT /api/v1/admin/settings/dvr`; see DVR), the same way. Eight of the
+(`PUT /api/v1/admin/settings/dvr`; see DVR), the same way. Nine of the
 others can also be changed while the server runs, by an admin under the
 web app's Settings, Server (`PUT /api/v1/admin/settings/playback`):
 `REELTINEE_MAX_TRANSCODES`, `REELTINEE_MAX_SESSIONS`, `REELTINEE_MAX_SESSIONS_PER_USER`,
 `REELTINEE_MAX_HEIGHT`, `REELTINEE_MAX_HEIGHT_APPLIES_TO`, `REELTINEE_PREFER_STREAMED`,
-`REELTINEE_PASSTHROUGH` and `REELTINEE_SUBTITLE_LANGUAGES`. A value saved there is kept
+`REELTINEE_AUTO_SKIP_INTROS`, `REELTINEE_PASSTHROUGH` and `REELTINEE_SUBTITLE_LANGUAGES`. A value saved there is kept
 in the database and wins over the environment variable, across restarts, until
 it is reset there; it holds the plays that start from then on and ends none
 already running. The ffprobe bound that follows `REELTINEE_MAX_TRANSCODES` is set at
@@ -220,8 +239,8 @@ startup, from whichever value is in force then.
 
 The body names the limits to change, as `max_transcodes`, `max_sessions`,
 `max_sessions_per_user` (0 to 64 each), `max_height` (0 to 4320),
-`max_height_applies_to` (`"conversions"` or `"all"`), `prefer_streamed` and
-`passthrough` (`true` or `false`) and `subtitle_languages` (at most 20 codes of 2 or 3 letters), with `null` to go
+`max_height_applies_to` (`"conversions"` or `"all"`), `prefer_streamed`,
+`auto_skip_intros` and `passthrough` (`true` or `false`) and `subtitle_languages` (at most 20 codes of 2 or 3 letters), with `null` to go
 back to the environment's value. The answer is `{settings, defaults,
 overridden}`: the limits in force, the environment's, and the names of
 those overridden. `GET /api/v1/admin/server`, the Server page, has the same
@@ -259,6 +278,107 @@ password and paired-device sessions are re-checked with the provider every
 every admitting group) all their sessions end and only an OIDC sign-in lets them
 back in.
 
+## Database
+
+SQLite is the default: one file, `reeltinee.db` in `REELTINEE_DATA_DIR`,
+and nothing else to run. Set `REELTINEE_DATABASE_URL` to a `postgres://`
+URL to keep the database in Postgres instead, the groundwork for running
+more than one server. Both backends hold the same schema and pass the same
+tests; the server migrates either at startup.
+
+Postgres must be 16 or newer and built with ICU (the official images and
+CloudNativePG's are). Give Reeltinee a database of its own, owned by its
+user: its first start creates the `unaccent` extension (trusted, so the
+owner may), a case-insensitive `nocase` collation for usernames and group
+names, and a few functions standing in for SQLite's. Text sorts bytewise
+whatever the database's locale.
+
+To move an existing server's data, stop it, back up `/data`, then run the
+copy with the same image and settings, `REELTINEE_DATABASE_URL` included:
+
+```sh
+reeltinee db copy                      # reeltinee.db -> REELTINEE_DATABASE_URL
+reeltinee db copy --from /backup/reeltinee.db --to postgres://…
+```
+
+The destination must be empty; the copy runs in one transaction, checks
+every table's row count and prints them. It migrates the source to this
+version first. It also copies Postgres back to a new SQLite file (`--from`
+a URL, `--to` a path). `secret.key` stays on the data volume either way.
+
+### More than one server
+
+On Postgres, servers sharing the database coordinate. A server on SQLite
+is always the only one and behaves as it always has.
+
+- **One leads the background work.** Catalog indexing, MDBList ratings,
+  the DVR sync and retention, Reeltinee's recorder, writing fetched guides
+  and matching channels, agent token upkeep and the sweeps of expired
+  sign-ins run on one server at a time: the one holding a Postgres advisory
+  lock on a connection of its own. When it stops or its process dies,
+  another server takes over within seconds. When it loses Postgres (a
+  network partition), it stops that work within about 10 seconds, and
+  Postgres frees the lock after 2 minutes idle, so the two never overlap. The log says `cluster: leading background work`. A
+  request another server takes ("index this source now", "record this")
+  wakes the leader through `LISTEN`/`NOTIFY`. Every server still fetches
+  the guides added by URL for itself, since it serves them from memory.
+  Each takeover starts a new term (the `cluster_lease` table), and the
+  recorder's writes carry the term they began in: a leader that lost the
+  lock without noticing yet stops recording at its next write rather than
+  writing over the new leader's. While a server older than 1.16 shares
+  the database (a rolling upgrade from 1.15), its recorder doesn't check
+  terms, so finish the upgrade before relying on this.
+- **Limits count every server.** `REELTINEE_MAX_SESSIONS`,
+  `REELTINEE_MAX_SESSIONS_PER_USER` and a source's stream limit (its
+  tuners) count the plays of every server, through the `cluster_plays`
+  table and an advisory lock that admissions take turns on. A user's new
+  play on one server ends their oldest on another, which tells its player
+  `409 ticket_ended`. A server that stops refreshing its rows (it died)
+  stops counting after 30 seconds. A play refused as busy ends the same
+  user's silent plays on any server, as it does on one. The admin's
+  sessions list shows every server's plays (each names its server), and
+  Stop ends a play wherever it runs. `REELTINEE_MAX_TRANSCODES` stays per
+  server: it is the GPU limit of the machine the server runs on. If the
+  database doesn't answer, a server admits plays on its own counts and
+  logs a warning.
+- **Sign-in limits are shared** through the `rate_limits` table, keyed by
+  an HMAC under the server key, so guessing passwords gets no more tries
+  for there being more servers. While the database doesn't answer, each
+  server counts on its own.
+- **The server key must be the same everywhere.** Put the existing
+  `secret.key` in a Secret and point `REELTINEE_SECRET_KEY_FILE` at it on
+  every server. Without it, each server makes its own key, and sign-ins,
+  pairing codes and signed media URLs from one fail on another. A server on
+  Postgres without the setting logs a warning.
+- **Recordings need shared storage.** Whichever server leads records, and
+  a new leader resumes a recording where the last one stopped, so every
+  server needs the same `REELTINEE_DVR_STORAGE`: the same S3 bucket and
+  prefix, or the same shared directory, with rights to read, write and
+  delete.
+- **Offline copies need shared storage too.** The leading server makes
+  them and any server serves them, so with Dispatcharr recording, set
+  `REELTINEE_DOWNLOADS_PATH` to a directory every server shares; with
+  `REELTINEE_DVR_STORAGE` set, copies share the DVR's storage.
+- **Settings reach every server.** A change to the sources, the playback
+  or agents settings, or the lineup's guides wakes the other servers,
+  which load it at once, and every server re-reads the sources and
+  playback settings each minute in case a wake was lost. A change to who
+  may play what (accounts, groups, users, the default policy, a hidden
+  channel) has every server check its plays again.
+- **Health:** `/readyz` fails while the database doesn't answer and from
+  shutdown on. `/healthz` doesn't check a Postgres database, so a failover
+  doesn't restart every server.
+- **Connections:** at most 22 per server (1 writing, 16 reading, 4
+  coordinating, 1 for the lock). The URL must reach Postgres itself or a
+  session-mode pooler: a transaction-mode pooler (PgBouncer's default)
+  breaks advisory locks and `LISTEN`.
+
+Not yet: a play ticket lives in the memory of the server that made it, so
+two servers can't take turns serving one play behind a plain load balancer.
+Pod-addressed tickets and the handoff between servers come in a
+later release. Until then, run
+one server that takes requests.
+
 ## API
 
 The HTTP API is described by an OpenAPI 3.1 document, served at
@@ -284,9 +404,10 @@ must send `X-Reeltinee-CSRF: 1`.
   user}` (`user` is `{id, username, display_name, email, is_admin}`); with
   `"cookie": true` the tokens are set as cookies and left out of the body. A
   wrong username or password is a 401 `invalid_credentials`, too many
-  attempts a 429 `rate_limited` with `Retry-After`, a disabled account a 403
-  `account_disabled`, and a user the OIDC provider has refused a 403
-  `oidc_reauth_required`.
+  attempts a 429 `rate_limited` with `Retry-After`, and a user the OIDC
+  provider has refused a 403 `oidc_reauth_required`. A disabled account
+  answers as a wrong password does (401 `invalid_credentials`), so a guess
+  never learns its password is right.
 - `POST /api/v1/auth/refresh` with `{"refresh_token"}` (or no body, for the
   cookie) answers the same without `user`. A refresh token used a second
   time, past 30 seconds' grace, ends the session (401 `token_reused`).
@@ -329,16 +450,26 @@ its own settings.
 The signed-in user's own account:
 
 - `GET /api/v1/me` is `{id, username, display_name, email, is_admin, groups,
-  has_password, session, kids}`: `groups` their groups' names, `session` this
+  has_password, pin_set, session, kids}`: `groups` their groups' names, `session` this
   sign-in's `{id, method, signed_in_at}` (`method` is `password`, `pairing`
   or `oidc`), `kids` true (and left out otherwise) for a user with a kids
-  profile.
+  profile, `pin_set` whether they have a TV PIN.
 - `POST /api/v1/me/password` with `{"current_password", "new_password"}`
   (204) changes the password and signs out the user's other sessions. An
   account without a password is a 400 `no_password`, a wrong current
   password a 403 `invalid_credentials` (counted like a failed sign-in), and
   a host where password sign-in isn't offered a 403
   `password_login_disabled`.
+- `PUT /api/v1/me/pin` with `{"pin", "current_pin"}` (204) sets, changes or
+  (with `"pin": null`) turns off the 4-digit PIN a shared TV asks for before
+  switching to the person ("Who's watching?"). It is hashed like a password
+  and works on every TV. Once one is set, a paired device must send the
+  current PIN to change it (403 `wrong_pin`); a password or provider sign-in
+  doesn't, which is how a forgotten PIN is reset. A kids profile can't have
+  one (403 `kids_no_pin`). `POST /api/v1/me/pin/verify` with `{"pin"}` is 204
+  when it's right or none is set, else 403 `wrong_pin`. Wrong guesses count
+  per person: 5, then one every 5 minutes (429 `rate_limited`), shared across
+  servers on Postgres.
 - `GET /api/v1/me/devices` is `{"items": [{id, name, kind, method,
   created_at, last_seen_at, expires_at, current}]}`, the user's sessions,
   most recently used first; `DELETE /api/v1/me/devices/{id}` (204) signs
@@ -353,6 +484,7 @@ The signed-in user's own account:
   | `audio_language`, `subtitle_language` | a language code of 2 or 3 letters, or `""` | `""` |
   | `subtitles` | `"off"`, `"on"` | `"off"` |
   | `autoplay_next` | true, false | true |
+  | `auto_skip_intros` | `"default"` (the server's `REELTINEE_AUTO_SKIP_INTROS`), `"on"`, `"off"` | `"default"` |
   | `skip_seconds` | 5, 10, 15, 30 (kept for old clients; no current client reads it) | 10 |
   | `max_height` | 0 (whatever suits the device), 480, 720, 1080 | 0 |
   | `data_saver` | true, false | false |
@@ -363,9 +495,25 @@ The signed-in user's own account:
   | `start_page` | `"home"`, `"guide"`, `"movies"`, `"series"` | `"home"` |
   | `new_player` | true, false: the new player | true |
   | `home_rows` | the Home rows in the person's order: `[{"id": "continue_watching", "hidden": false}, ...]` | every row, in Home's order, none hidden |
+  | `guide_categories` | the guide's channel categories in the person's order: `[{"id": "<category ref>", "hidden": false}, ...]`, at most 2000 | `[]` (the sources' order, none hidden) |
 
-  `home_rows` ids are `continue_watching`, `unfinished_series`,
-  `your_channels`, `favorites`, `top_rated`, `new_films` and `new_episodes`.
+  `guide_categories` ids are the refs `GET /api/v1/categories?kind=channel`
+  gives. The server keeps the list as sent, since a source's categories come
+  and go, and drops repeats. `GET /api/v1/categories` applies it: channel
+  categories come in the person's order, with the hidden ones left out, and
+  one the list doesn't name keeps its default place beside its neighbors.
+  `?all=true` lists every channel category with `hidden`, for an editor.
+  Hiding a category only takes it out of the category list: its channels stay
+  in All channels, Search and favorites. Clients show their editor only when
+  `GET /me/preferences` has the key (1.17.1 and later).
+
+  `home_rows` ids are `ready_for_you`, `continue_watching`,
+  `unfinished_series`, `your_channels`, `favorites`, `top_rated`,
+  `new_films`, `new_episodes`,
+  `because_you_watched` (where Home shows the "Because you watched" rows; a
+  person who hides it gets no such rows from `GET /api/v1/home`, which then
+  doesn't build them) and `todays_pick` (the web app's Today's pick card), the
+  last two last by default.
   A PATCH may send any part of the list: ids the server doesn't know and
   repeats are dropped (not an error), and a row left out keeps its default
   place beside its neighbors, visible. GET always answers the resolved list,
@@ -624,11 +772,17 @@ sources, as `[{ref, source}]`), and for a channel `now` and `catchup`;
   source's own played marks for Jellyfin and Emby, kept 2 minutes and
   forgotten when the caller marks something). A cursor made for another
   sort is a 400 `bad_cursor`.
+- `GET /api/v1/favorites?kind=&limit=&cursor=` is every favorite of the
+  caller as a `Page`, in the favorites row's order (Reeltinee's newest
+  first, then each per-user source's own), not only the row's twenty:
+  `kind` is `movie`, `series` or `channel` (every kind without it), `limit`
+  1 to 500 (100 without it). A favorite the caller no longer sees is left
+  out.
 - `GET /api/v1/library/landing?kind=` (`movie` or `series`; both without
   it) is what the caller has, with no recommendations:
   `{"genres": [{name, count, image}], "decades": [{decade, label, count}],
   "collections": [...], "favorites_count": N, "coming_soon": {id, title,
-  items}}`, `coming_soon` being Home's row of that name with only the
+  items}, "stream_now": [{id, title, items}]}`, `coming_soon` being Home's row of that name with only the
   landing's kind in it, and absent when that is empty. Genres are every genre,
   most common first, each with the poster of its best-rated item (one with
   a poster, owned first); decades are newest first, then `Older` (`decade`
@@ -641,9 +795,28 @@ sources, as `[{ref, source}]`), and for a channel `now` and `catchup`;
   items' posters. A source's collections are kept 5 minutes per account (a
   minute after a failure), fetched once at a time and waited for at most 3
   seconds: a fetch that takes longer finishes for the next request.
+  `stream_now`, absent when the caller sees nothing a media library streams
+  rather than holds (a STRM catalog such as Discover: films, and series
+  whose episodes are all STRM files), is shelves of those titles, less every copy of what the caller has finished (and started,
+  where Reeltinee keeps the watch state; a Jellyfin or Emby account says
+  only what is played) or owns another copy of: `stream_top_rated`
+  (Top rated to stream), then `stream_source_<n>` for each BoxSet tagged
+  `reeltinee-stream-now` (any case) in the server's sort order, named after
+  it and holding its streamed titles in its order (one per source of the
+  catalog, such as "Popular on Netflix"; at least 3 titles, or it is left
+  out), then `stream_genre_<n>` for the genres with the most streamed titles
+  (6 less the source shelves, at least 4 titles each). A tagged BoxSet is
+  never in `collections`. A series in a tagged BoxSet counts as streamed when
+  the index does (its episodes are), so a show catalog's BoxSets become
+  shelves too. Only a viewer who sees some of a BoxSet's items
+  gets it, so the shelves follow the media library's own grants.
 - `GET /api/v1/collections/{ref}` is that collection with `items`, its
   films and series in the source's order, each as the index lists it when
-  it holds it. An unknown collection, or a source with none, is a 404.
+  it holds it, plus `backdrop` (wide artwork for the page's hero band: the
+  BoxSet's own, or else its first listed title's, left out for a kids
+  profile when that title is one they can't see) and `overview` (the
+  BoxSet's description), each absent when there is none. An unknown
+  collection, or a source with none, is a 404.
 - `GET /api/v1/categories?kind=` (`channel`, `movie` or `series`; all
   without it) is `{"categories": [{id, kind, name, items, source}]}`, and
   `GET /api/v1/genres?kind=` (`movie` or `series`, required) is `{"genres":
@@ -714,8 +887,9 @@ or `--build-arg GO_TAGS=seerr` to `server/Dockerfile`): it needs a proxy of your
 (described below), so the published image leaves it out. Without the tag the routes below don't
 exist, details omit `keep` and `report_issue`, and `REELTINEE_SEERR_URL` is only warned about.
 
-A streamed film or series (from a source that isn't a media library, such as
-AIOStreams) with a TMDB ID can be asked for through Seerr, so it is kept in
+A streamed film or series (from a streaming source such as AIOStreams, or
+one a media library streams rather than holds, such as a Discover catalog's
+STRM file) with a TMDB ID can be asked for through Seerr, so it is kept in
 the library. Its detail has `keep: true` when `REELTINEE_SEERR_URL` and
 `REELTINEE_SEERR_TOKEN_FILE` are set and the caller signed in through OIDC;
 `GET /api/v1/items/{ref}/keep` says where it stands (`none`, `requested`,
@@ -749,6 +923,45 @@ For a report, Reeltinee reads `mediaInfo.id` from the movie or TV lookup
 and sends it as `mediaId` to `POST /api/v1/issue` with `message` and
 `issueType` (1 for video, 2 for audio, 3 for subtitles, and 4 for other).
 The proxy attributes the report to the member using the same headers.
+
+### Ready for you
+
+Home's `ready_for_you` row and the apps' badge show what became ready for a
+person since they last looked:
+
+- **A title they asked for is in the library.** A Keep request made through
+  Reeltinee (see Keep in the library) is checked at Seerr, as the member,
+  every 15 minutes until Seerr says it's available; the item links to the
+  library's copy once it is indexed (after a day without one, it comes
+  without a link). Watched for 180 days.
+- **A recording they scheduled finished** with something to play (not one
+  that failed, and not one they stopped themselves).
+- **A series they follow has a new episode.** Following is favoriting the
+  series. The series people seen in the last 30 days follow are checked every
+  30 minutes; the first check only notes the newest episode, and several new
+  episodes at once are one item.
+
+`GET /api/v1/me/notifications` answers `{"unseen": 2, "items": [...], "push":
+true}`: the items of the last 14 days not dismissed, newest first, each with
+`id`, `kind` (`requested`, `recording`, `episode`), `title` (what is ready),
+`body` (why), `ref` (what to open, when there is one), `created_at` and
+`seen`. `push` says the server can send to iPhones. Apps show `unseen` as a
+badge on Home and `POST /api/v1/me/notifications/seen` when Home opens;
+`DELETE /api/v1/me/notifications/{id}` takes an item off the row. In
+`GET /api/v1/home`, the `ready_for_you` row's items carry
+`ready: {"id", "kind", "body"}`. Items are deleted after 30 days.
+
+**Push.** With `REELTINEE_APNS_KEY_FILE`, `REELTINEE_APNS_KEY_ID` and
+`REELTINEE_APNS_TEAM_ID` set, each new item also goes, through APNs, to the
+person's iPhones and iPads that allowed notifications, with their unseen
+count as the app's badge. The app registers its device token with
+`PUT /api/v1/me/push-devices/{token}` (`{"platform": "ios", "sandbox":
+false}`; `sandbox` for a development build) and removes it with `DELETE` when
+notifications are turned off or it signs out. A token APNs says is no longer
+valid is forgotten, as is one not registered again for 180 days. The server
+needs to reach `api.push.apple.com` (and `api.sandbox.push.apple.com` for
+development builds) on port 443. Apple TV has no notifications: it shows the
+row only.
 
 ### Trailers
 
@@ -809,6 +1022,17 @@ markers; a source that takes more than 5 seconds to answer gives none, and
 a stretch under a second is left out. Stretches of one type that overlap
 (a source listing the same intro twice) are given once, spanning both.
 
+`auto_skip` lists the segment types the player skips by itself for this
+viewer: `["intro"]` when the item has an intro and the viewer's
+`auto_skip_intros` preference is `"on"`, or `"default"` with the server's
+auto-skip setting on (`REELTINEE_AUTO_SKIP_INTROS`, or the admin's
+override), except on a series' first episode (season 1, episode 1), whose
+intro someone starting the show sees once. A player skips such a segment
+when playback plays into it, or starts at its start, never when the viewer
+seeks into it; it skips each one once a play and offers Undo for a few
+seconds. `GET /api/v1/me/preferences` answers `auto_skip_intros_default`,
+the server's setting, so a settings screen can name what `"default"` means.
+
 `trickplay`, when the source made preview thumbnails for the version
 playing (Jellyfin 10.9+, read as the viewer with `fields=Trickplay`), is
 `{"width", "height", "tile_width", "tile_height", "count", "interval_ms",
@@ -820,9 +1044,16 @@ else its largest. `GET /api/v1/playback/{id}/trickplay/{n}.jpg` (n from 0 to
 `sheets` - 1) is a sheet, for the ticket's own user only: it is fetched with
 the image proxy's limits (5 MiB, `image/*` only, the source's address
 guard), cache and `ETag`, and neither Jellyfin's address nor its key leave the
-server. It is 404 for another user's ticket, a ticket without `trickplay`
-(any other source, a streamed copy, a title Jellyfin made none for) and an
-index past the last sheet. The web player shows the picture for the time
+server. A streamed copy has no sheets of its own, so it shows those of
+the owned version whose length is within 2 seconds of the copy's (the
+version's own length, else the item's runtime), the closest one, if its
+sheets are listed under that version's ID. A copy further off gets none.
+The same length doesn't prove the same edit, so a copy with a longer intro
+and shorter credits can still show previews a little early or late. It
+is 410 `ticket_gone` for another user's ticket or one the server no longer has
+(409 `ticket_ended` for one it ended on purpose; see below), and 404 for a ticket without `trickplay` (any other
+source, a streamed copy with no owned version as long, a title Jellyfin
+made none for) and an index past the last sheet. The web player shows the picture for the time
 under the pointer, or a key's, above its seek bar.
 
 `tracks` lists `audio` (`{index, language, label, codec, channels,
@@ -1131,9 +1362,16 @@ Every media URL is on this server and signed: `?exp=&sig=` is an HMAC over
 the ticket, its user, the file name and the expiry, so players that send no
 cookie (AVPlayer, hls.js segment loads, a Chromecast) can fetch it, and
 playlists sign each name in them as they are served. Without a signature
-the request must be signed in. A ticket that isn't the caller's, a bad or
-expired signature, a disabled user, or a ticket whose sign-in has ended
-(signed out, the device removed) is a 404. A ticket also ends when its
+the request must be signed in. A bad or expired signature, a disabled
+user, or a ticket whose sign-in has ended (signed out, the device removed)
+is a 404. A ticket the server doesn't have, or that isn't the caller's, is
+`410 ticket_gone`, on every `/api/v1/playback/{id}` route: the server
+restarted, the ticket went idle or ended at shutdown. Players start a new
+play at their position. A ticket ended on purpose answers
+`409 ticket_ended` for 6 hours instead, with a message to show, and players
+don't start again: the same user's newer play replaced it, an admin stopped
+it, or the user lost access. From shutdown on, `POST /api/v1/playback`
+answers `503 draining` with `Retry-After`. A ticket also ends when its
 user is disabled or signed out of the sign-in it was made in (checked
 every 15 seconds), or may no longer see its source (checked at once after
 an admin changes sources, accounts, groups, users or the default policy, and
@@ -1266,6 +1504,30 @@ Text tracks are not offered on a channel (a growing WebVTT file has no live wind
 teletext. Captions survive a copy and a software (libx264), NVENC or QSV
 H.264 encode, which carry A/53 captions from the decoded frames; VAAPI and
 HEVC encodes may drop them.
+
+A channel starts as fast as its stream allows. The relay reads a channel's
+MPEG-TS once for the probe and the ingest after it: both start at the first
+picture that carries the codec's parameter sets (an MPEG-2 sequence header,
+an H.264 or HEVC SPS), with the program tables put first, and the ingest
+carries on with the probe's connection, given what the probe already read.
+A third reader, one more than 10 s after the probe, and an ingest started
+again get a read of their own, still from such a picture; a stream with a
+length, or where no such picture shows within 3 s, is handed on from its
+start. An encoder that falls 24 MB behind holds the provider back rather
+than the server keeping all it hasn't read. So the probe
+of a channel analyzes half a second and decodes 30 packets for captions; one
+that leaves the picture's size or the default sound's format unknown runs
+again for 2 s. The ingest probes half a second too, and so does the raw
+segmenter that reads the ingest's copy from its start (a keyframe); one
+that joins later probes FFmpeg's default 5 s. The `live ticket` line logs
+`took`, the start as the viewer waited for it.
+
+A channel probed in the last 30 minutes starts without a probe. So a player
+names, with a channel's play, the channels before and after it in its lineup
+(`next_channels`), and the server probes those not running or probed lately,
+one at a time, as `REELTINEE_LIVE_WARM` allows (`playback: channel warmed`).
+A viewer's own start of a channel being warmed waits for that probe and
+starts from it.
 
 Each live session runs two FFmpeg processes. An ingest, the only one that
 reads the channel (through the relay as above), copies the video, the
@@ -1578,7 +1840,8 @@ back, so older archive is out of reach). To play one, `POST
 start>", "stop": "<its stop>"}` (`stop` optional, checked when given) and,
 optionally, `start_ms` into the program. The program must be in the
 guide at that start (a 503 `guide_unavailable` while the guide is still
-loading), have ended (a 409 `not_ended` while it is on: play the channel),
+loading), have ended (a 409 `not_ended` while it is on: play the channel,
+or start it over, below),
 and be in the archive; anything else is a 404, as is a channel on a source
 the caller can't see.
 
@@ -1611,6 +1874,29 @@ channel's does. It takes no conversion slot. A seek past what is written
 is a new ticket at the position; a player that can't play it asks for a
 new ticket without `raw`. Anything else plays as without `raw`.
 
+**Start over.** A program that hasn't ended, on a channel with an archive,
+is `"start_over": true` in the guide, in `/channels/{ref}/now` and in a
+search's `now` while its start is in the archive; while it is on, it can
+start over. Clients offer Start over
+once it has aired 2½ minutes, by their own clock; before that, playback
+refuses it with 409 `not_aired`. `POST /api/v1/playback` with `"catchup": {"start": ..., "start_over":
+true}` plays it from its start (or `start_ms`) as a catch-up program that is
+still airing: `duration_ms` is the whole program, and the ticket adds
+`"start_over": true` and `aired_ms`, how much of it the archive holds at
+the answer (the time since its start, less 90 s, as an archive is written
+a little behind the channel). A player counts `aired_ms` on with its own
+clock as the end of what it can play, and switches to the channel on
+reaching it. A `start_ms` or a seek more than 30 s past it is a 409
+`not_aired` ("play the channel"), as is a program that has only just
+started; a start near the edge begins a minute short of it. The archive
+is asked for only up to now (rounded up to the minute), so a run ends
+where the archive did: a player that reaches that end short of `aired_ms`
+seeks to where it is, and the run starts again from that minute with what
+was written since (the Reeltinee engine's copy asks for a new ticket
+there). Without `start_over`, a program still on stays a 409 `not_ended`,
+so older players never get one that grows. Once the program has ended,
+`start_over` is ignored and it is an ordinary catch-up.
+
 ### Guide
 
 `GET /api/v1/guide?from=&to=&category=&limit=&cursor=` lists the channels
@@ -1632,9 +1918,10 @@ ago to six hours ahead, one given alone makes a 7-hour window, and a window
 of more than 24 hours, an empty one, or one reaching past 7 days back or
 ahead is a 400. `category` is a channel category ref (one of a source the
 caller can't see gives no channels). `subtitle`, `description`,
-`categories`, `catchup`, `next` and `incomplete` are left out when empty.
-`catchup` marks a program that can be played from the channel's archive
-(see Catch-up). `image` and `backdrop` are the program's artwork (see
+`categories`, `catchup`, `start_over`, `next` and `incomplete` are left out
+when empty. `catchup` marks a program that can be played from the channel's
+archive, and `start_over` one that can be played from its start while it
+is on (see Catch-up). `image` and `backdrop` are the program's artwork (see
 Program artwork), left out when there is none.
 `GET /api/v1/channels/{ref}/now` is one channel's
 `{"channel": {...}, "now": {programme} | null, "next": {programme} | null}`, with `incomplete` too; a
@@ -1746,12 +2033,43 @@ that named it, never raw. AIOStreams, which keeps no index, isn't asked.
 The same artwork is on `GET /api/v1/channels/{ref}/now`, a search's `now`
 and a catch-up ticket's `programme`.
 
+### Sports
+
+The Sports page (`GET /api/v1/sports`) lists the games on a person's own
+channels, found in the guide: a program whose title or episode title names
+two teams ("NFL Football" / "Chicago Bears at Green Bay Packers", "NBA:
+Lakers vs. Celtics", "Arsenal v Chelsea"), with a sport from its words or
+categories. Programs about a game rather than the game (highlights,
+pregame, replays, talk shows) are left out. The channels that show the same
+two teams within three hours of each other are one game, sharpest picture
+first, and the channels a person hid are left out. It needs no outside
+service.
+
+Scores are off by default. An admin can turn on a scores source in
+Settings > Server (`PUT /api/v1/admin/settings/sports`): today that is
+ESPN's public scoreboards, free and with no key or account, but unofficial
+and undocumented, so they can change or stop without notice. Pick the
+leagues to read (NFL, college football, NBA, NHL, MLB, MLS, the Premier
+League and the Champions League unless chosen otherwise). Each league's
+scoreboard is read at most every 30 seconds while one of its games is on
+and every 5 minutes otherwise, and only while someone has the Sports page
+or the "Games on now" Home row open. A game the source knows gets its score,
+clock and up to four quick stats (`GET /api/v1/sports/stats`, cached 30
+seconds); the others still show, from the guide. The server needs to reach
+`site.api.espn.com` for scores. No paid source is offered.
+
+Each person's followed teams (`sports_teams`) and no-spoiler switch
+(`sports_hide_scores`, which has clients hide scores, stats and final
+results) are preferences, the same on every device.
+
 ### DVR
 
-Reeltinee records from the guide through a source's recorder. Recording happens in
-the recorder, which today is always [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr)'s
-DVR. Reeltinee drives it through Dispatcharr's REST API (`/api/channels/recordings/`,
-`series-rules/`, `recordings/<id>/file/`, `recordings/<id>/comskip/`). The
+Reeltinee records from the guide through a source's recorder: Reeltinee's own
+(see [Reeltinee's recorder](#reeltinees-recorder), with `REELTINEE_DVR_STORAGE`
+set) or [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr)'s DVR.
+Reeltinee drives Dispatcharr's through its REST API (`/api/channels/recordings/`,
+`series-rules/`, `recordings/<id>/file/`, `recordings/<id>/stop/`,
+`recordings/<id>/comskip/`). The
 interface is `source.Recorder` in `internal/source/record.go`, so other
 recorders can be added later.
 
@@ -1783,11 +2101,11 @@ and an admin can override it under Settings, DVR:
 
 Clients read only `GET /api/v1/dvr`: `{enabled, can_record, series,
 visibility, choose_visibility, padding_before_min, padding_after_min,
-retention_days, quota_recordings, scheduled}`.
+retention_days, quota_recordings, scheduled, stop}`.
 
 | Key | Env | Default | |
 |---|---|---|---|
-| `enabled` | `REELTINEE_DVR_ENABLED` | `true` | on/off. Nothing records until a source has a `dvr_api_key`. While off, Reeltinee leaves the recorders alone: nothing syncs and nothing expires |
+| `enabled` | `REELTINEE_DVR_ENABLED` | `true` | on/off. Nothing records until a source has a `dvr_api_key` or `REELTINEE_DVR_STORAGE` is set. While off, Reeltinee leaves the recorders alone: nothing syncs and nothing expires |
 | `record` | `REELTINEE_DVR_RECORD` | `everyone` | `everyone`, `admins` or `per_user`. Admins always may |
 | `visibility` | `REELTINEE_DVR_VISIBILITY` | `shared` | `shared` (everyone who can see the channel's source), `private` (the recorder's owner and admins) or `per_recording` (each recording's `shared`, true unless it says otherwise) |
 | `retention_days` | `REELTINEE_DVR_RETENTION_DAYS` | `14` | delete a finished recording this many days after it finished; `0` keeps it |
@@ -1821,7 +2139,9 @@ retention_days, quota_recordings, scheduled}`.
     - `source_unavailable` (502)
 - `GET /api/v1/recordings?state=scheduled|finished|all` lists the recordings
   the caller can see. Upcoming ones come first, soonest first, then finished
-  ones, newest first. Each is a `Recording`:
+  ones, newest first. A list older than 20 seconds syncs with the recorders
+  first; `stored=1` answers from what the server has now instead (the
+  players' quick look for a recording under way). Each is a `Recording`:
   - `id`, `item`: the ref to play, once finished
   - `channel`, `channel_name`, `channel_image`, `source`
   - `title`, `subtitle`, `description`
@@ -1836,6 +2156,15 @@ retention_days, quota_recordings, scheduled}`.
   `GET /api/v1/recordings/{id}` is one recording.
   `DELETE /api/v1/recordings/{id}` cancels, stops or deletes it, file
   included. Only its owner or an admin may delete; anyone else gets 403.
+- `POST /api/v1/recordings/{id}/stop` ends a recording in progress and keeps
+  what was recorded: it becomes `stopped` (`failed` if nothing was) and
+  plays like a finished recording. Who may delete it may stop it. 409
+  `not_recording` when it isn't in progress, `stop_unsupported` when its
+  recorder can't stop early. Dispatcharr's DVR stops through its own
+  `recordings/<id>/stop/`; Reeltinee's recorder finishes its playlist with
+  what it has (a recording run by another server sharing the database stops
+  there within moments). `GET /api/v1/dvr` says `stop: true`; clients
+  without it offer only Delete.
 - `GET /api/v1/recording-series` lists the series rules.
   `DELETE /api/v1/recording-series/{id}` removes a rule, and Dispatcharr
   drops its upcoming airings; finished ones stay.
@@ -1855,7 +2184,8 @@ recording, who asked for it and whether it is shared (tables `recordings`,
 `recording_series`, `dvr_recorders`, migration `0011_dvr.sql`). Reeltinee lists,
 plays and deletes only recordings it scheduled itself, or that its own series
 rules made. Reeltinee adopts a recording made by one of its rules when it matches
-the rule's source, guide ID and title. A recording made in Dispatcharr's own
+the rule's source, channel and title (not the guide ID, which Dispatcharr's
+output may send differently). A recording made in Dispatcharr's own
 UI is left alone, retention included.
 
 **Sync and retention: Reeltinee deletes, not Dispatcharr.** Dispatcharr has no
@@ -1894,7 +2224,10 @@ down is retried at the next sync, so no file is left that nobody can see.
   default 0) on top of Reeltinee's padding. A series rule's airings get only
   Dispatcharr's offsets, so set those to taste (for example 1 and 2 minutes).
 - *Series rules* match Dispatcharr's guide by EPG channel and exact title,
-  with "new only" as Dispatcharr judges it. Reeltinee keeps each rule on its
+  with "new only" as Dispatcharr judges it. A rule is sent with the `tvg_id`
+  of the EPG data Dispatcharr maps the channel to (`channels/<id>/`, then
+  `/api/epg/epgdata/<id>/`), which Dispatcharr can resolve; the source's own
+  guide ID only when the channel has none. Reeltinee keeps each rule on its
   channel (the source's own ID for it), not on the channel's guide ID, which
   a source can change under the same channel: Dispatcharr's Xtream output
   sends the channel's number as the guide ID. The guide marks an airing a
@@ -1959,6 +2292,79 @@ record, with or without a `dvr_api_key`:
   can be removed once Dispatcharr's recordings are gone.
 - Commercial skip is Dispatcharr's only; Reeltinee's recordings have none.
 
+### Offline downloads
+
+Members save films and episodes from their own library to watch without a
+connection in the iPhone and iPad app ("Save for offline"). Reeltinee
+supplies no content: only a film or episode of a Jellyfin or Emby source
+whose media is a file the library holds can be saved, and the server
+refuses everything else, not only the app: live TV, catch-up, recordings,
+Xtream and M3U films, AIOStreams, a library's streamed titles (STRM files,
+Gelato's, Discover's) and trailers. Item detail and episode lists mark the
+titles that may be saved (`downloadable`).
+
+- `POST /api/v1/downloads` (`{"item": ref, "height": 720 or 1080}`) queues
+  a copy; `GET /api/v1/downloads` lists the caller's, with `enabled` (the
+  server's switch) and `allowed` (theirs). The leading server makes one
+  copy at a time: it opens the member's own view of the title (their access
+  is checked again), probes it, and FFmpeg writes H.264 and stereo AAC in
+  fragmented-MP4 HLS, at most the height asked for and 3 Mb/s (720p) or
+  6 Mb/s (1080p), copying what already fits, with the playback encoder
+  (NVENC and GPU tone mapping where the server has them). Subtitles aren't
+  carried. Each segment goes to storage as FFmpeg finishes it, and
+  `progress` is the share of the copy uploaded. FFmpeg waits while 30
+  finished segments wait to upload, so a GPU that converts faster than the
+  server uploads doesn't fill the scratch disk. A copy whose conversion
+  writes nothing and whose uploads don't move for 5 minutes, or whose
+  segment upload takes over 2 minutes, fails that try; after three tries it
+  is `failed`, with `error`.
+- A copy that converts the video takes one of `REELTINEE_MAX_TRANSCODES`'
+  slots, and gives it back to any play that needs it: the copy starts over
+  once a slot is free.
+- A ready download has `playlist_url`, a signed HLS playlist (24 hours;
+  its files are signed URLs, or presigned ones on S3) that the app
+  downloads into its own sandbox: no Files export, no share sheet. The
+  server deletes its copy `keep_days` after it is ready.
+- The device's copy plays until `expires_at`, 30 days after it was saved
+  or last synced. `POST /api/v1/downloads/sync` (the IDs the device holds,
+  and where the member got to in each offline) renews each one, or answers
+  it revoked: `downloads_off`, `not_allowed`, `gone` (deleted) or
+  `unavailable` (the member no longer sees the title); the app deletes those.
+  A position watched offline is saved unless the title was played since.
+  Signing out deletes every copy on the device.
+- Admins set the switch, the best quality and `keep_days` under Settings,
+  Downloads (`GET`/`PUT /api/v1/admin/settings/downloads`), and turn a member
+  off there (`PUT /api/v1/admin/downloads/users/{id}`,
+  `{"may_download": false}`). Turning downloads off takes every copy off
+  every device at its next sync, with no app release.
+
+### Send Log
+
+A member's app sends its setup and recent log to their own server from
+Settings, About, Send Log, so an admin can see what went wrong on a device
+without screenshots. Nothing is sent unless the member taps it, and only to
+this server.
+
+- `POST /api/v1/diagnostics/logs` (signed in): `{"platform": "web" | "ios" |
+  "tvos" | "android", "device", "app_version", "note", "log"}`. `log` is text,
+  at most 512 KiB (`413 too_large` past it); `note` is what the member says
+  happened. The answer (`201`) has the log's `id`, a short `code` such as
+  `K7QM-4ZTX` that the app shows for the member to quote, and `expires_at`.
+  A member sends 3 at once, then one every 10 minutes (`429 rate_limited`
+  with `Retry-After`), and only their newest 20 are kept.
+- The app takes out tokens, signed URLs' queries, passwords, `Authorization`
+  and `Cookie` headers, credentials in URLs and Xtream paths before it sends
+  (the web's `web/src/lib/sendLog.ts`). The server takes out what still looks
+  like one as it stores the log.
+- Each log is deleted after `REELTINEE_LOG_KEEP_DAYS` (14 by default), and
+  with its member.
+- Admins see the logs under Settings, About, Sent logs:
+  `GET /api/v1/admin/diagnostics/logs` (newest first, without the text;
+  `?code=` or `?user=` to narrow), `GET /api/v1/admin/diagnostics/logs/{id}`
+  (with `body`), `GET /api/v1/admin/diagnostics/logs/{id}/download` (a text
+  file) and `DELETE /api/v1/admin/diagnostics/logs/{id}`. `{id}` is the log's
+  ID or its code, typed in any case, with or without the dash.
+
 ## Agents
 
 Assistants (AI agents) use Reeltinee as one person each, over
@@ -1993,9 +2399,9 @@ no session: a disabled user, or one the OIDC provider no longer admits (the same
   a recording that hasn't started: it deletes through
   `DELETE /api/v1/recordings/{id}?only=scheduled`, which asks the recorder
   first and refuses (409 `recording_started`) unless it still has the airing
-  scheduled more than two minutes out. The recorder can't stop a running
-  recording without deleting what it wrote, so stopping or deleting stays the
-  person's own decision, in their app.
+  scheduled more than two minutes out. Stopping a recording under way
+  (`POST /api/v1/recordings/{id}/stop`, which keeps it) or deleting it stays
+  the person's own decision, in their app.
 - **Tokens:** from the environment (`REELTINEE_AGENT_TOKEN_<NAME>` with
   `REELTINEE_AGENT_USER_<NAME>`, see [Settings](#settings)), or made by an admin
   under Settings, Agents (`POST /api/v1/admin/agents`, the token shown once).
@@ -2112,8 +2518,15 @@ When indexing a library, Reeltinee asks for each item's `Path` and
 its `LocationType` is `Remote` or its path is a URL or a `.strm` file. The
 path is never stored or logged. A remote copy loses dedup to a local copy
 of the same title, so a film the household owns is listed (and opened) as
-its file, not Gelato's stream. A series is a folder, so a Gelato series is
-seldom recognized this way.
+its file, not Gelato's stream. A series is a folder, so its episodes tell
+instead: for each TV library, one episode is read first, and when it is a
+stream (a library of STRM files, such as a Discover show catalog), every
+episode's path is read, and a series is remote when all its episodes are
+(missing episodes don't count). Such a library's series with no episode yet
+is left out: it has nothing to play. A library whose first episode is a
+file is read no further, so a TV library mixing files and STRM files is
+read as its first episode is. Its seasons and episodes are marked as
+streams too (`streams`), and Keep offers a streamed series to Seerr.
 
 Plex support is untested by the maintainers, who run Jellyfin: it is built
 to Plex's API documentation, and reports and pull requests from Plex users
@@ -2241,8 +2654,15 @@ Kind `m3u` (`internal/source/m3u`) takes
 
 Every entry is a channel: its name, `tvg-logo`, `tvg-chno` as the channel
 number, and `group-title` as its category. A channel's guide ID is its
-`tvg-id`, else its `tvg-name`. Its own ID is the `tvg-id` when that is
-unique in the playlist, else a hash of its stream URL. `#EXTVLCOPT:http-user-agent=` and
+`tvg-id`, else its `tvg-name`. Its own ID, which favorites, recordings
+and lineup edits are kept by, is the first of these that no other channel
+in the playlist shares: the stream's ID in its URL (Dispatcharr's
+`/proxy/ts/stream/<uuid>`, or an Xtream `/live/<user>/<pass>/<id>`, which a
+rotated token or password keeps), the `tvg-id`, the `tvg-name` (else the
+name) with the `group-title`, and last a hash of its stream URL. Channels
+indexed before this scheme had the `tvg-id` or the URL hash; the first
+index after the upgrade moves what was stored under those once (table
+`item_moves`). `#EXTVLCOPT:http-user-agent=` and
 `http-referrer=` before a channel set those headers for its stream, the
 first in place of `user_agent`. The playlist is reused for 10 minutes and
 may be 64 MiB at most. A channel with a `catchup` attribute (`default`,

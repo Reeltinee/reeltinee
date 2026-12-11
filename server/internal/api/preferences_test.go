@@ -18,8 +18,9 @@ func TestPreferences(t *testing.T) {
 		expect(t, w, http.StatusOK, "")
 		return decode[Preferences](t, w)
 	}
-	def := Preferences{Subtitles: "off", AutoplayNext: true, SkipSeconds: 10, FavoritesFirst: true,
-		HiddenChannels: []string{}, StartPage: "home", NewPlayer: true, HomeRows: resolveHomeRows(nil)}
+	def := Preferences{Subtitles: "off", AutoplayNext: true, AutoSkipIntros: "default", SkipSeconds: 10, FavoritesFirst: true,
+		HiddenChannels: []string{}, StartPage: "home", NewPlayer: true, HomeRows: resolveHomeRows(nil),
+		SportsTeams: []FollowedTeam{}, GuideCategories: []CategoryPref{}}
 
 	expect(t, e.do("GET", path, "", nil), http.StatusUnauthorized, "unauthenticated")
 	expect(t, e.do("PATCH", path, "", map[string]any{"clock": "24"}), http.StatusUnauthorized, "unauthenticated")
@@ -30,9 +31,11 @@ func TestPreferences(t *testing.T) {
 	if got := decode[Preferences](t, w); !reflect.DeepEqual(got, def) {
 		t.Errorf("defaults %+v, want %+v", got, def)
 	}
-	if want := `{"audio_language":"","subtitles":"off","subtitle_language":"","autoplay_next":true,"skip_seconds":10,` +
+	if want := `{"audio_language":"","subtitles":"off","subtitle_language":"","autoplay_next":true,"auto_skip_intros":"default",` +
+		`"auto_skip_intros_default":false,"skip_seconds":10,` +
 		`"max_height":0,"data_saver":false,"favorites_first":true,"hidden_channels":[],"guide_category":"","clock":"",` +
-		`"start_page":"home","new_player":true,"home_rows":` + defaultHomeRowsJSON + `}`; strings.TrimSpace(w.Body.String()) != want {
+		`"start_page":"home","new_player":true,"home_rows":` + defaultHomeRowsJSON +
+		`,"sports_teams":[],"sports_hide_scores":false,"first_run_done":false,"guide_categories":[]}`; strings.TrimSpace(w.Body.String()) != want {
 		t.Errorf("defaults as JSON:\n%s\nwant\n%s", w.Body, want)
 	}
 
@@ -47,10 +50,10 @@ func TestPreferences(t *testing.T) {
 		t.Errorf("after a change %+v, want %+v", got, want)
 	}
 	w = e.do("PATCH", path, ann, `{"start_page": "guide", "max_height": 720, "data_saver": true, "favorites_first": false,
-		"guide_category": "Sports", "subtitle_language": "es", "new_player": false}`)
+		"guide_category": "Sports", "subtitle_language": "es", "new_player": false, "auto_skip_intros": "off"}`)
 	expect(t, w, http.StatusOK, "")
 	want.StartPage, want.MaxHeight, want.DataSaver, want.FavoritesFirst = "guide", 720, true, false
-	want.GuideCategory, want.SubtitleLanguage, want.NewPlayer = "Sports", "es", false
+	want.GuideCategory, want.SubtitleLanguage, want.NewPlayer, want.AutoSkipIntros = "Sports", "es", false, "off"
 	if got := decode[Preferences](t, w); !reflect.DeepEqual(got, want) {
 		t.Errorf("after a second change %+v, want %+v", got, want)
 	}
@@ -86,6 +89,8 @@ func TestPreferences(t *testing.T) {
 		"category too long":  `{"guide_category": "` + strings.Repeat("x", 201) + `"}`,
 		"clock":              `{"clock": "13"}`,
 		"start page":         `{"start_page": "settings"}`,
+		"auto-skip":          `{"auto_skip_intros": true}`,
+		"auto-skip default":  `{"auto_skip_intros_default": true}`,
 		"one bad of two":     `{"data_saver": false, "clock": "25"}`,
 		"not an object":      `["clock"]`,
 	} {
@@ -106,7 +111,7 @@ func TestPreferences(t *testing.T) {
 	// the defaults is stored.
 	w = e.do("PATCH", path, ann, `{"audio_language": null, "autoplay_next": null, "skip_seconds": null, "hidden_channels": null,
 		"start_page": null, "subtitles": null, "max_height": null, "data_saver": null, "favorites_first": null,
-		"guide_category": null, "subtitle_language": null, "new_player": null}`)
+		"guide_category": null, "subtitle_language": null, "new_player": null, "auto_skip_intros": null}`)
 	expect(t, w, http.StatusOK, "")
 	want = def
 	want.Clock = "24"

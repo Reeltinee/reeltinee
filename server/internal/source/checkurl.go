@@ -95,8 +95,47 @@ var metadataAddrs = []netip.Addr{
 	netip.MustParseAddr("fd00:ec2::254"),   // AWS over IPv6
 }
 
-func blocked(a netip.Addr) string {
+// EmbeddedIPv4 is the IPv4 address an IPv6 one reaches, for the forms that
+// carry one: IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d),
+// NAT64 (64:ff9b::/96, and 64:ff9b:1::/48 with a /96 or /48 layout) and
+// 6to4 (2002::/16). Any other address is returned as it is. A NAT64
+// gateway or 6to4 relay turns such an address into a connection to the
+// IPv4 one, so the guards check that.
+func EmbeddedIPv4(a netip.Addr) netip.Addr {
 	a = a.Unmap()
+	if !a.Is6() {
+		return a
+	}
+	b := a.As16()
+	v4 := func(i, j, k, l int) netip.Addr { return netip.AddrFrom4([4]byte{b[i], b[j], b[k], b[l]}) }
+	zero := func(from, to int) bool {
+		for _, x := range b[from:to] {
+			if x != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	switch {
+	case b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0 && b[5] == 0:
+		if zero(6, 12) { // 64:ff9b::/96
+			return v4(12, 13, 14, 15)
+		}
+	case b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0 && b[5] == 1:
+		if zero(6, 12) { // 64:ff9b:1::/96
+			return v4(12, 13, 14, 15)
+		}
+		return v4(6, 7, 9, 10) // 64:ff9b:1::/48 (RFC 6052: bits 64-71 are zero)
+	case b[0] == 0x20 && b[1] == 0x02: // 6to4
+		return v4(2, 3, 4, 5)
+	case zero(0, 12) && !zero(12, 14): // ::a.b.c.d, never :: or ::1
+		return v4(12, 13, 14, 15)
+	}
+	return a
+}
+
+func blocked(a netip.Addr) string {
+	a = EmbeddedIPv4(a)
 	switch {
 	case a.IsLoopback():
 		return "a loopback address"

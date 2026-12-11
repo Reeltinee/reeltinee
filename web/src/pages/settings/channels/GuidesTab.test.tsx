@@ -40,4 +40,26 @@ describe('the Guides tab', () => {
     fireEvent.change(sel, { target: { value: 's1:sports' } });
     await waitFor(() => expect(calls.some((c) => c.url.startsWith('/api/v1/admin/channels?') && c.url.includes('group=s1%3Asports'))).toBe(true));
   });
+
+  it('dismisses a suggestion', async () => {
+    let list = [{ ref: 's1:ch2', name: 'Fox News', source: 'Provider', guide_id: 'gs1', guide_name: 'Listings', channel_id: 'fox.us', channel_name: 'Fox News Channel', score: 72 }];
+    const r = routedFetch({
+      'GET /api/v1/admin/guide/suggestions': () => json(200, { suggestions: list }),
+      'POST /api/v1/admin/guide/suggestions/dismiss': () => {
+        list = [];
+        return json(200, { changed: 1 });
+      },
+      'GET /api/v1/admin/channels': () => json(200, { channels: [], counts: {}, total: 0 }),
+      'GET /api/v1/admin/channel-groups': () => json(200, { groups: [] }),
+      'GET /api/v1/admin/channel-groups/source': () => json(200, { groups: [] }),
+      'GET /api/v1/admin/guide-sources': () => json(200, { guides: [] }),
+      'GET /api/v1/admin/*': () => json(404, { error: { code: 'not_found', message: 'not here' } }),
+    });
+    vi.stubGlobal('fetch', r.fetch);
+    renderAsAdmin(<GuidesTab query={new URLSearchParams()} sources={[{ id: 's1', name: 'Provider', kind: 'xtream' } as never]} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Dismiss Fox News Channel for Fox News' }));
+    expect(await screen.findByText('No suggestions.')).toBeTruthy();
+    expect(r.calls.find((c) => c.url === '/api/v1/admin/guide/suggestions/dismiss')!.body).toEqual({ refs: ['s1:ch2'] });
+    expect(screen.getByText('Dismissed Fox News Channel for Fox News.')).toBeTruthy();
+  });
 });

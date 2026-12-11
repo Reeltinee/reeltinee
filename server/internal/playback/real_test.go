@@ -3,6 +3,7 @@
 package playback
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/binary"
@@ -15,9 +16,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -108,6 +111,49 @@ type liveChannel struct {
 	data  []byte
 	dur   time.Duration
 	start time.Time // when it began to air
+	// keyframe joins as the server's relay hands a channel on (api's
+	// tsJoin): the program tables first, then from the next video
+	// keyframe. Without it a request joins on any packet, and the ingest
+	// copies up to a GOP of sound ahead of the first picture, which an
+	// encoder's half-second probe can end on: whether it does depends on
+	// when, in the GOP, the test happened to tune in.
+	keyframe bool
+}
+
+// videoKeyframeAt reports whether the MPEG-TS packet p starts a video PES
+// at a random access point.
+func videoKeyframeAt(p []byte) bool {
+	if len(p) < tsPacket || p[0] != 0x47 || p[1]&0x40 == 0 || p[3]&0x20 == 0 || p[4] == 0 || p[5]&0x40 == 0 {
+		return false
+	}
+	off := 5 + int(p[4])
+	return off+4 <= len(p) && p[off] == 0 && p[off+1] == 0 && p[off+2] == 1 && p[off+3]&0xF0 == 0xE0
+}
+
+// tables is the clip's first PAT packet and the first packet of the PMT
+// it names.
+func (c *liveChannel) tables() []byte {
+	pid := func(p []byte) int { return int(p[1]&0x1f)<<8 | int(p[2]) }
+	var pat []byte
+	pmt := -1
+	for at := 0; at+tsPacket <= len(c.data); at += tsPacket {
+		p := c.data[at : at+tsPacket]
+		switch {
+		case pat == nil && pid(p) == 0 && p[1]&0x40 != 0:
+			sec := 5 + int(p[4])
+			// Programs start 8 bytes into the section; the first one
+			// numbered other than 0 names the PMT.
+			for e := sec + 8; e+4 <= tsPacket; e += 4 {
+				if p[e] != 0 || p[e+1] != 0 {
+					pat, pmt = p, int(p[e+2]&0x1f)<<8|int(p[e+3])
+					break
+				}
+			}
+		case pat != nil && pid(p) == pmt && p[1]&0x40 != 0:
+			return append(append([]byte{}, pat...), p...)
+		}
+	}
+	return nil
 }
 
 func (c *liveChannel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -119,6 +165,25 @@ func (c *liveChannel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "video/mp2t")
 	fl, _ := w.(http.Flusher)
 	at := pos()
+	if c.keyframe {
+		// Wait for the next keyframe to air, then send the tables and it.
+		for {
+			end := pos()
+			for ; at+tsPacket <= end && !videoKeyframeAt(c.data[at:at+tsPacket]); at += tsPacket {
+			}
+			if at+tsPacket <= end || end >= len(c.data) {
+				break
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		if _, err := w.Write(c.tables()); err != nil {
+			return
+		}
+	}
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -273,7 +338,7 @@ func runReal(t *testing.T, c realCase) {
 		// only at the start.)
 		start = start.Add(-7300 * time.Millisecond)
 	}
-	ch := &liveChannel{data: data, dur: total, start: start}
+	ch := &liveChannel{data: data, dur: total, start: start, keyframe: !c.sync}
 	srv := httptest.NewServer(ch)
 	defer srv.Close()
 	u, _ := url.Parse(srv.URL)
@@ -724,4 +789,57 @@ func emptyEdits(b []byte) int {
 func TestRealLiveRungAAC(t *testing.T) {
 	runReal(t, realCase{kind: h264Progressive, clip: 30 * time.Second, method: Remux, rung: true,
 		want: []string{"video:h264", "audio:aac"}})
+}
+
+// TestRealProbeSequentialArchive probes a catch-up archive the way a
+// provider (through Dispatcharr) answers one: a whole MPEG-TS file with
+// Content-Length and Accept-Ranges. Seekable, ffprobe opens it again for
+// its end and its start (three to eight opens of a second or more each
+// on production, 2026-12-10); a source.Stream.Sequential probe opens it
+// once, from its start with no Range, which the relay's held read answers.
+func TestRealProbeSequentialArchive(t *testing.T) {
+	ffmpeg, ffprobe := realTools(t)
+	data, err := os.ReadFile(makeChannel(t, ffmpeg, t.TempDir(), h264Progressive, 40*time.Second, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) <= 5000000 {
+		t.Fatalf("the archive (%d bytes) must be more than the probe reads", len(data))
+	}
+	var mu sync.Mutex
+	var ranges []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ranges = append(ranges, r.Header.Get("Range"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "video/mp2t")
+		http.ServeContent(w, r, "archive.ts", time.Time{}, bytes.NewReader(data))
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	p := &Prober{FFprobe: ffprobe, Policy: source.URLPolicy{AllowHosts: []string{u.Hostname()}}}
+	probe := func(sequential bool) []string {
+		t.Helper()
+		mu.Lock()
+		ranges = nil
+		mu.Unlock()
+		m, err := p.Probe(context.Background(), source.Stream{URL: srv.URL + "/archive.ts", Container: "ts", Sequential: sequential})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Video == nil || m.Video.Codec != "h264" || m.Video.Height != 720 || len(m.Audio) != 1 {
+			t.Errorf("sequential %v: probed %+v", sequential, m)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(ranges)
+	}
+	seekable := probe(false)
+	t.Logf("seekable probe's requests (Range): %q", seekable)
+	if len(seekable) < 2 {
+		t.Errorf("a seekable probe opened the archive %d times: this test no longer shows the reopen it guards against", len(seekable))
+	}
+	if got := probe(true); len(got) != 1 || (got[0] != "" && got[0] != "bytes=0-") {
+		t.Errorf("a sequential probe's requests (Range): %q, want one from the start", got)
+	}
 }

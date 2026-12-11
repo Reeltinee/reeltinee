@@ -211,17 +211,44 @@ type Category struct {
 	Name string
 }
 
+// Person is someone who worked on an item, as a media server lists them:
+// an actor with the character they play, or a director.
+type Person struct {
+	Name string
+	// Role is the character an actor plays, "" if unknown.
+	Role string
+	// Kind is "actor" or "director".
+	Kind string
+	// Image is a source's image URL like Backdrop, "" if none.
+	Image string
+}
+
 // Detail is the full description of one item.
 type Detail struct {
 	Item
 	Overview  string
 	Directors []string
 	Cast      []string
-	Runtime   time.Duration
+	// People are the item's cast and directors in the source's order,
+	// with each one's role and photo. Cast and Directors stay for older
+	// clients that read only names.
+	People  []Person
+	Runtime time.Duration
 	// OriginalLanguage is the language the item was made in (an ISO 639
 	// code), if the source knows it.
 	OriginalLanguage string
 	Backdrop         string
+	// Logo is the title's logo artwork (a transparent wordmark), a
+	// source's image URL like Backdrop; for a season or episode, its
+	// series'. "" if the source has none.
+	Logo string
+	// Network is the network or studio that made a series or film, as
+	// the source names it (Jellyfin's first Studio, Plex's studio).
+	Network string
+	// SeasonCount is how many seasons a series has, 0 if unknown.
+	SeasonCount int
+	// EndYear is the year a series ended, 0 while it runs or if unknown.
+	EndYear int
 	// Trailer is a link to the item's trailer on the web (a YouTube
 	// URL), as the source names it.
 	Trailer string
@@ -234,6 +261,19 @@ type Detail struct {
 	Favorite bool
 }
 
+// NumberedSeasons counts the seasons that have a number above zero, leaving
+// out specials (season 0), which media servers count among a series'
+// children.
+func NumberedSeasons(seasons []Item) int {
+	n := 0
+	for _, s := range seasons {
+		if s.Number > 0 {
+			n++
+		}
+	}
+	return n
+}
+
 // Catalog is everything a Lister returns for one viewer.
 type Catalog struct {
 	Categories []Category
@@ -244,6 +284,15 @@ type Catalog struct {
 // are wanted (the indexer asks only for declared capabilities).
 type Lister interface {
 	List(ctx context.Context, v Viewer, kinds []ItemKind) (Catalog, error)
+}
+
+// ItemMover is a source whose item IDs changed once (a new scheme): what
+// people stored under an item's old ID (favorites, recordings, lineup
+// edits) belongs to its new ID. MovedItems names the scheme and maps old
+// IDs to new ones from what the source lists now; the catalog moves them
+// once per source and scheme, before it writes the listing.
+type ItemMover interface {
+	MovedItems(ctx context.Context) (scheme string, moves map[string]string, err error)
 }
 
 // Detailer describes one item as the viewer may see it. It returns
@@ -299,6 +348,15 @@ type Stream struct {
 	Duration time.Duration
 	// Live is true for channels: no seeking, no end.
 	Live bool
+	// Sequential is true when FFmpeg and ffprobe must read URL once from
+	// its start and never seek it with another request (-seekable 0),
+	// whatever its answer's Accept-Ranges and Content-Length say: a
+	// catch-up archive, which a provider answers as a whole file of the
+	// window asked for. A probe of a seekable one reads its end for the
+	// duration and its start again, three to eight opens of a second or
+	// more each (production, 2026-12-10), and the reopen can take the
+	// read the relay holds for FFmpeg.
+	Sequential bool
 	// DirectOK is true when a device may read URL directly (no secret in it).
 	DirectOK bool
 	// Remote is true when URL is the source relaying a stream it fetches
@@ -792,13 +850,29 @@ type NextUpper interface {
 // as a franchise (Jellyfin's and Emby's collections, BoxSets). Image is
 // its own poster, if it has one; Items are the films and series in it as
 // the viewer may see them, in the source's order (Remote marks one whose
-// media the source relays from elsewhere rather than holds).
+// media the source relays from elsewhere rather than holds). Backdrop is
+// wide artwork for the collection page's hero band: its own, or else the
+// first of its items' that has one, BackdropItem naming that item (empty
+// for its own), so a list cut for a kids profile can drop it with the
+// item. Overview is its description, if the source keeps one.
 type Collection struct {
-	ID    string
-	Title string
-	Image string
-	Items []Item
+	ID           string
+	Title        string
+	Image        string
+	Backdrop     string
+	BackdropItem string
+	Overview     string
+	Items        []Item
+	// StreamNow marks a collection kept as one of the Library's "Stream
+	// now" shelves rather than an ordinary collection: one per source of
+	// a streamed catalog such as Discover ("Popular on Netflix"), which
+	// the media server tags StreamNowTag.
+	StreamNow bool
 }
+
+// StreamNowTag is the media server tag (on a Jellyfin BoxSet) that marks a
+// collection as a "Stream now" shelf (Collection.StreamNow).
+const StreamNowTag = "reeltinee-stream-now"
 
 // Collectioner is implemented by a source that keeps collections, listed
 // as the viewer may see them.

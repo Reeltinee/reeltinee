@@ -23,7 +23,8 @@ func TestCollections(t *testing.T) {
 		t.Fatalf("collections %+v", cs)
 	}
 	c := cs[0]
-	if c.ID != boxSet1 || c.Title != "Heat Collection" || !strings.Contains(c.Image, "/Items/"+boxSet1+"/Images/Primary?tag=set") {
+	// Tagged as a "Stream now" shelf, in any case.
+	if c.ID != boxSet1 || c.Title != "Heat Collection" || !c.StreamNow || !strings.Contains(c.Image, "/Items/"+boxSet1+"/Images/Primary?tag=set") {
 		t.Errorf("collection %+v", c)
 	}
 	var got []string
@@ -33,6 +34,12 @@ func TestCollections(t *testing.T) {
 	// Films and series only, not Gelato's stub.
 	if want := []string{"movie:" + movie1, "movie:" + gelato1, "series:" + series1}; !slices.Equal(got, want) {
 		t.Errorf("items %v", got)
+	}
+	// No backdrop of its own: the first listed title's that has one (not
+	// the stub's, which isn't listed).
+	if c.Overview != "Michael Mann's crime films." || c.BackdropItem != series1 ||
+		!strings.Contains(c.Backdrop, "/Items/"+series1+"/Images/Backdrop?tag=wirewide") {
+		t.Errorf("hero %q %q %q", c.Overview, c.Backdrop, c.BackdropItem)
 	}
 	if c.Items[0].Remote || !c.Items[1].Remote || c.Items[0].Image == "" || c.Items[0].Year != 1995 {
 		t.Errorf("mapping %+v", c.Items)
@@ -74,5 +81,19 @@ func TestNextUp(t *testing.T) {
 	}
 	if list, err := s.NextUp(context.Background(), viewer, 0); err != nil || len(list) != 0 {
 		t.Errorf("limit 0: %v %v", list, err)
+	}
+}
+
+// Over the limit, a collection tagged as a shelf is kept before ordinary
+// ones, and the order stays the server's.
+func TestPickCollections(t *testing.T) {
+	sets := []itemDTO{{Name: "A"}, {Name: "B"}, {Name: "bad"}, {Name: "C"}, {Name: "Popular on Netflix", Tags: []string{source.StreamNowTag}}}
+	got := pickCollections(sets, func(d itemDTO) bool { return d.Name != "bad" }, 3)
+	var names []string
+	for _, d := range got {
+		names = append(names, d.Name)
+	}
+	if want := []string{"A", "B", "Popular on Netflix"}; !slices.Equal(names, want) {
+		t.Errorf("picked %v, want %v", names, want)
 	}
 }

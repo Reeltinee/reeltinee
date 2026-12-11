@@ -79,7 +79,7 @@ func TestKidsChildListsDropRatedAbove(t *testing.T) {
 		{ID: "x/3", Kind: source.KindEpisode, Title: "Mature", ContentRating: "TV-MA-L"},
 	}
 	w := httptest.NewRecorder()
-	e.svc.writeChildren(w, a, v, items)
+	e.svc.writeChildren(w, a, v, items, false, false)
 	if got := titles(decode[Items](t, w).Items); !slices.Equal(got, []string{"Fine", "Unrated"}) {
 		t.Errorf("kid children %v", got)
 	}
@@ -88,7 +88,7 @@ func TestKidsChildListsDropRatedAbove(t *testing.T) {
 		t.Fatal(err)
 	}
 	w = httptest.NewRecorder()
-	e.svc.writeChildren(w, ra, ra.sources[e.src], items)
+	e.svc.writeChildren(w, ra, ra.sources[e.src], items, false, false)
 	if got := titles(decode[Items](t, w).Items); len(got) != 3 {
 		t.Errorf("adult children %v", got)
 	}

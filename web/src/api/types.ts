@@ -22,6 +22,14 @@ export interface Me {
   session?: { id: string; method: string; signed_in_at: string };
   /** They have a password here to change (absent from a server before preferences). */
   has_password?: boolean;
+  /** A kids profile (absent otherwise). */
+  kids?: boolean;
+  /** They have a PIN for switching to them on a shared TV (absent from a server before 1.16). */
+  pin_set?: boolean;
+  /** Whether their media server library is linked; absent when the server has none. */
+  library?: 'connected' | 'not_connected';
+  /** They have watched nothing yet: the first run is offered only then. */
+  new_member?: boolean;
 }
 
 /**
@@ -34,6 +42,10 @@ export interface Preferences {
   subtitles: 'off' | 'on';
   subtitle_language: string;
   autoplay_next: boolean;
+  /** Skip intros by themselves: "default" follows the server's setting (auto_skip_intros_default). */
+  auto_skip_intros: AutoSkipPref;
+  /** The server's auto-skip setting, which "default" follows. Read-only; an older server doesn't say. */
+  auto_skip_intros_default?: boolean;
   /** 0 for the best there is, or 480, 720, 1080. */
   max_height: number;
   data_saver: boolean;
@@ -48,6 +60,132 @@ export interface Preferences {
   new_player: boolean;
   /** Every Home row once, in the person's order, with which they hid (lib/homeRows.ts). */
   home_rows: HomeRowPref[];
+  /** Teams followed in the sports view, in the order added. */
+  sports_teams: FollowedTeam[];
+  /** The sports view's no-spoiler switch: scores and stats are hidden. */
+  sports_hide_scores: boolean;
+  /** They finished or skipped the first run (favorite channels, subtitle language) on any device. */
+  first_run_done: boolean;
+  /**
+   * The guide's channel categories in the person's order, with which they hid
+   * (lib/guideCategories.ts); undefined from a server before 1.17.1.
+   */
+  guide_categories?: CategoryPref[];
+}
+
+/** A team a person follows (sports_teams). */
+export interface FollowedTeam {
+  name: string;
+  abbr?: string;
+  /** "#rrggbb". */
+  color?: string;
+  sport?: Sport;
+}
+
+export type Sport = 'football' | 'basketball' | 'hockey' | 'baseball' | 'soccer' | 'other';
+
+/** One side of a game (GET /sports). */
+export interface SportsTeam {
+  name: string;
+  short?: string;
+  abbr: string;
+  color?: string;
+  /** Absent when no scores source covers the game, or before it starts. */
+  score?: string;
+  winner?: boolean;
+  followed?: boolean;
+}
+
+/** A channel of the person's that shows a game, with the guide's program. */
+export interface SportsChannel {
+  channel: Item;
+  title: string;
+  subtitle?: string;
+  start: string;
+  stop: string;
+  /** The program is on now. */
+  live?: boolean;
+  catchup?: boolean;
+  live_mark?: boolean;
+  recording?: ProgrammeRecording;
+}
+
+/** A game on the person's channels. teams are away then home when home_known. */
+export interface SportsGame {
+  id: string;
+  sport: Sport;
+  league: string;
+  start: string;
+  stop: string;
+  state: 'pre' | 'live' | 'post';
+  /** The scores source's status ("4:12 - 3rd", "Final"). */
+  detail?: string;
+  clock?: string;
+  period?: number;
+  home_known?: boolean;
+  teams: [SportsTeam, SportsTeam];
+  /** A scores source covers the game. */
+  scored?: boolean;
+  /** For GET /sports/stats. */
+  event?: string;
+  followed?: boolean;
+  /** Best first; none for a followed team's game no channel shows. */
+  channels: SportsChannel[];
+}
+
+/** GET /sports. */
+export interface SportsView {
+  /** "" when the admin hasn't turned scores on. */
+  scores_source: '' | 'espn';
+  scores_error?: boolean;
+  sports: Sport[];
+  games: SportsGame[];
+  incomplete?: boolean;
+}
+
+/** A team to follow (GET /sports/teams). */
+export interface SportsTeamEntry {
+  name: string;
+  abbr: string;
+  color?: string;
+  sport: Sport;
+  league?: string;
+  followed?: boolean;
+}
+
+/** One quick stat: away_share is the away team's part of the bar, 0 to 1. */
+export interface SportsStat {
+  label: string;
+  away: string;
+  home: string;
+  away_share: number;
+}
+
+/** GET and PUT /admin/settings/sports. */
+export interface SportsSettingsBody {
+  settings: { scores_source: '' | 'espn'; leagues: string[] };
+  sources: { id: string; name: string; note: string }[];
+  leagues: { key: string; name: string; sport: Sport }[];
+  error?: string;
+  /** How each picked league was last read: from ESPN, or its own feed when ESPN failed (server 1.18+). */
+  status?: SportsLeagueStatus[];
+}
+
+/** Where a league's scores last came from. */
+export interface SportsLeagueStatus {
+  league: string;
+  /** 'espn', or a league's own feed ('nhle', 'mlbam'); missing when not read yet. */
+  source?: string;
+  source_name?: string;
+  read_at?: string;
+  /** The last read's failure: ESPN's when the league's own feed took over. */
+  error?: string;
+}
+
+/** One of a person's guide categories: its id (GET /categories) and whether they hid it. */
+export interface CategoryPref {
+  id: string;
+  hidden: boolean;
 }
 
 /** One of a person's Home rows: its id and whether they hid it. */
@@ -57,7 +195,9 @@ export interface HomeRowPref {
 }
 
 /** What PATCH /me/preferences takes: any of the keys, null to put one back to its default. */
-export type PreferencesPatch = { [K in keyof Preferences]?: Preferences[K] | null };
+export type PreferencesPatch = { [K in Exclude<keyof Preferences, 'auto_skip_intros_default'>]?: Preferences[K] | null };
+
+export type AutoSkipPref = 'default' | 'on' | 'off';
 
 /** One of a person's signed-in or paired devices (GET /me/devices). */
 export interface Device {
@@ -209,6 +349,8 @@ export interface Category {
   name: string;
   items: number;
   source: SourceBrief;
+  /** Whether the person hid this channel category; only with ?all=true. */
+  hidden?: boolean;
 }
 
 export type Sort = 'title' | 'added' | 'year' | 'rating' | 'number';
@@ -232,7 +374,7 @@ export interface Landing {
   favorites_count: number;
   /** Home's coming_soon row, of the landing's kind; absent when there is nothing coming. */
   coming_soon?: HomeRow;
-  /** Shelves of what the caller's libraries stream rather than hold (Top rated to stream, then by genre); absent when none. */
+  /** Shelves of what the caller's libraries stream rather than hold (Top rated to stream, then one per source of the catalog, then by genre); absent when none. */
   stream_now?: HomeRow[];
 }
 
@@ -264,6 +406,10 @@ export interface Collection {
 
 /** GET /api/v1/collections/{ref}. */
 export interface CollectionDetail extends Collection {
+  /** Wide artwork for the hero band (the collection's own or one of its titles'); older servers send none. */
+  backdrop?: string;
+  /** Its description, if the source keeps one. */
+  overview?: string;
   items: Item[];
 }
 
@@ -388,6 +534,11 @@ export interface PlaybackSettings {
    */
   prefer_streamed: boolean;
   /**
+   * Skip intros automatically, for everyone who hasn't chosen in their own
+   * settings. An older server doesn't say.
+   */
+  auto_skip_intros?: boolean;
+  /**
    * Pass channels through: a channel whose provider serves HLS the device
    * plays as it is is relayed with no FFmpeg. Off, every channel
    * is converted or repackaged. An older server doesn't say.
@@ -447,6 +598,8 @@ export interface AdminSession {
   last_active_at: string;
   position_ms: number;
   paused?: boolean;
+  /** The server holding the play, when servers share a Postgres database. */
+  server?: string;
 }
 
 export interface AdminSessions {
@@ -498,6 +651,9 @@ export interface DeviceProfile {
 export interface PlayRequest {
   /** The item's ref. */
   item: string;
+  /** The app asking ("web" here) and its version: logged and counted by the server, never stored with the person. */
+  client?: string;
+  app_version?: string;
   /** The item is a local trailer: the server keeps no watch state for it. */
   trailer?: boolean;
   start_ms: number;
@@ -539,6 +695,12 @@ export interface PlayRequest {
    * raw_url. Ignored for anything else.
    */
   raw?: boolean;
+  /**
+   * On a channel: the channels before and after it in the guide's order,
+   * where a channel change goes. The server probes them ahead, with a
+   * connection to spare, so a change to one starts sooner.
+   */
+  next_channels?: string[];
   /**
    * With raw: what the new player's decoder keeps up with on this device
    * (lib/deviceProfile.ts rawDecodeLimit). A film or episode past it is
@@ -586,6 +748,8 @@ export interface PlayRequest {
 export interface CatchupRequest {
   start: string;
   stop?: string;
+  /** The program on now, from its start (Start over): the ticket is start_over. */
+  start_over?: boolean;
 }
 
 export type PlayMethod = 'direct' | 'remux' | 'transcode';
@@ -673,6 +837,15 @@ export interface Ticket {
   live?: boolean;
   /** A catch-up ticket's program: a finite, seekable session of its length. */
   programme?: Programme;
+  /**
+   * A catch-up ticket for the program on now (Start over): duration_ms is
+   * the whole program, aired_ms how much of it had aired at this answer.
+   * The player counts aired_ms on with its own clock as the end of its
+   * seek bar and switches to the channel on reaching it; a seek past it is
+   * 409 not_aired.
+   */
+  start_over?: boolean;
+  aired_ms?: number;
   /** The item's versions when it has more than one; the selected one is playing. Streamed copies come last. */
   versions?: MediaVersion[];
   /** The ticket plays a streamed copy of the owned item (the selected version is streamed): label it so. */
@@ -695,6 +868,12 @@ export interface Ticket {
    * start_offset_ms). Absent when the source knows none.
    */
   segments?: Segment[];
+  /**
+   * The kinds of segments the player skips by itself for this viewer
+   * ("intro" with their auto-skip setting on), when playback enters one,
+   * not when the viewer seeks into it. Absent: none.
+   */
+  auto_skip?: string[];
   /**
    * Preview thumbnails for the seek bar, when the source made them for the
    * version playing (Jellyfin 10.9+). In item time, like segments.
@@ -778,6 +957,34 @@ export interface HomeItem extends Item {
   series?: string;
   series_title?: string;
   season?: number;
+  /** In ready_for_you: the notification it comes from (dismiss it by id) and why it's there. */
+  ready?: ReadyNote;
+}
+
+export type NotificationKind = 'requested' | 'recording' | 'episode';
+
+export interface ReadyNote {
+  id: string;
+  kind: NotificationKind;
+  body?: string;
+}
+
+/** One item of GET /me/notifications: title is what's ready, body why. */
+export interface Notification {
+  id: string;
+  kind: NotificationKind;
+  title: string;
+  body?: string;
+  ref?: string;
+  created_at: string;
+  seen: boolean;
+}
+
+export interface Notifications {
+  unseen: number;
+  items: Notification[];
+  /** The server can send to iPhones. */
+  push: boolean;
 }
 
 export interface HomeRow {
@@ -805,6 +1012,8 @@ export interface Programme {
   categories?: string[];
   /** It has ended and is in the channel's archive: POST /playback can play it (PlayRequest.catchup). */
   catchup?: boolean;
+  /** It is on now and can be played from its start from the channel's archive (PlayRequest.catchup.start_over). */
+  start_over?: boolean;
   /** The caller's recording of it, or the series rule that will record it, when the DVR is on. */
   recording?: ProgrammeRecording;
   /** Its poster or the guide's own picture, an image-proxy path; absent, show the channel's image. */
@@ -867,6 +1076,8 @@ export interface DVRInfo {
   retention_days: number;
   quota_recordings: number;
   scheduled: number;
+  /** POST /recordings/{id}/stop is there: stop a recording under way and keep it. Absent on older servers. */
+  stop?: boolean;
 }
 
 export type DVRVisibility = 'shared' | 'private' | 'per_recording';

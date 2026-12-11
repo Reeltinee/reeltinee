@@ -14,6 +14,7 @@ import { createSandboxSession, type SandboxClosedCaptions } from 'sandbox/sessio
 import { createStore } from 'sandbox/ui/Store';
 
 import { type CaptionTimeline, createCaptionTimeline } from './CaptionTimeline';
+import { createLiveWindow, type LivePlaylist, type LiveWindow, type LiveWindowSeconds, parseLivePlaylist } from './LiveWindow';
 import { setProbeEndpoint } from './ServerFFprobeTool';
 
 export { rawAudio } from './AudioSupport';
@@ -36,6 +37,8 @@ const FAILURES_REPORTED = 4;
 const PRIMED_AUDIO_MILLISECONDS = 60_000;
 // How often the closed captions shown are matched to the clock
 const CAPTION_TICK_MILLISECONDS = 100;
+// How often a live stream's playlist is read again, for the window it can seek in
+const LIVE_WINDOW_REFRESH_MILLISECONDS = 5000;
 
 /** A file's playback ends ('ended'); a live stream's never does. */
 export type ReeltineeWebGPUStatus = 'ended' | 'failed' | 'loading' | 'paused' | 'playing';
@@ -87,6 +90,11 @@ export type ReeltineeWebGPUPlayer = Readonly<{
     currentTime: () => number
     /** The media's duration in seconds, null when unknown (a live stream's) */
     duration: () => number | null
+    /**
+     * A live stream's: the stretch it can seek in, in seconds of the same time as currentTime(), its end where it
+     * joins live (a few seconds short of the newest segment). Null for a file, and before the playlist is read.
+     */
+    liveWindow: () => LiveWindowSeconds | null
 }>;
 
 type BuildInfo = Readonly<{ assetKey: string }>;
@@ -257,24 +265,35 @@ function waitForPlaying(store: SessionStore): Promise<void> {
     });
 }
 
+/** Where a live playlist just opened goes once it plays, on its own clock: null for the live edge. */
+type LiveTarget = (playlist: LivePlaylist, window: LiveWindowSeconds) => number | null;
+
 /**
- * Once a live playlist plays, seeks it near its newest segment. Playback starts at the oldest listed segment, at media
- * time 0, so the live edge is the listed segments' total plus the time since the playlist was read.
+ * Once a live playlist plays, seeks it near its newest segment, or to target. Playback starts at the oldest listed
+ * segment, at media time 0, so the live edge is the listed segments' total plus the time since the playlist was read.
  */
-async function joinLiveEdge(session: Session, store: SessionStore, playlistURL: string, isCurrent: () => boolean): Promise<void> {
-    const playlist = await (await fetch(playlistURL, { cache: 'no-store' })).text();
-    if (playlist.includes('#EXT-X-ENDLIST')) {
+async function joinLiveEdge(
+    session: Session, store: SessionStore, playlistURL: string, isCurrent: () => boolean, liveWindow: LiveWindow,
+    target: LiveTarget | null = null
+): Promise<void> {
+    const playlist = parseLivePlaylist(await (await fetch(playlistURL, { cache: 'no-store' })).text());
+    if (playlist.ended) {
         return;
     }
     const readAt = performance.now();
+    liveWindow.read(playlist, readAt);
     await waitForPlaying(store);
     // A rejoin since this join read the playlist makes its edge stale
     if (!isCurrent()) {
         return;
     }
-    const windowSeconds = [ ...playlist.matchAll(/#EXTINF:([\d.]+)/g) ]
-        .reduce((total: number, match: RegExpMatchArray): number => total + Number(match[1]), 0);
-    const edgeSeconds = windowSeconds + (performance.now() - readAt) / 1000 - LIVE_EDGE_OFFSET_SECONDS;
+    const bounds = liveWindow.get(performance.now(), LIVE_EDGE_OFFSET_SECONDS);
+    const at = bounds && target ? target(playlist, bounds) : null;
+    if (bounds && at !== null) {
+        session.seek(secondsToMicroseconds(Math.min(bounds.end, Math.max(bounds.start, at))));
+        return;
+    }
+    const edgeSeconds = bounds?.end ?? 0;
     if (edgeSeconds > LIVE_EDGE_OFFSET_SECONDS) {
         session.seek(secondsToMicroseconds(edgeSeconds));
     }
@@ -382,7 +401,8 @@ function controls(engine: Engine, stop: () => void): ReeltineeWebGPUPlayer {
         duration: (): number | null => {
             const duration = store.getState().playback.durationMicroseconds;
             return duration === null ? null : microsecondsToSeconds(duration);
-        }
+        },
+        liveWindow: (): null => null
     };
 }
 
@@ -447,6 +467,9 @@ async function startLive(options: ReeltineeWebGPULiveOptions): Promise<Reeltinee
     let stopped = false;
     let opening = 0;
     let rejoinTimer: number | undefined;
+    // Each opening of the playlist starts the clock again at its oldest segment, so each has its own window
+    let liveWindow = createLiveWindow();
+    const windowNow = (): LiveWindowSeconds | null => liveWindow.get(performance.now(), LIVE_EDGE_OFFSET_SECONDS);
     store.subscribe((state: SandboxState, previousState: SandboxState): void => {
         const status = state.playback.status;
         if (stopped || status === previousState.playback.status) {
@@ -482,22 +505,71 @@ async function startLive(options: ReeltineeWebGPULiveOptions): Promise<Reeltinee
 
     // The probe runs on the server, so the media file is only a name
     const media = { file: new File([], 'live.ts'), path: options.playlistURL, playURL: options.playlistURL, subtitleFiles: [] };
-    const open = async (): Promise<void> => {
+    // While the playlist opens again for a seek, the page sees the old window, with the target as the position, and
+    // further seeks move the target: the new clock starts over at its oldest segment until the seek lands
+    let reopening: { from: LiveWindow; target: number } | null = null;
+    const open = async (target: LiveTarget | null = null): Promise<void> => {
         if (stopped) {
             return;
         }
         const attempt = ++opening;
         // A rejoin's clock starts again from its playlist's oldest segment
         engine.captions?.clear();
+        liveWindow = createLiveWindow();
+        const opened = liveWindow;
         await session.openMedia(media);
-        await joinLiveEdge(session, store, options.playlistURL, (): boolean => !stopped && attempt === opening);
+        await joinLiveEdge(session, store, options.playlistURL, (): boolean => !stopped && attempt === opening, opened, target);
     };
+    /**
+     * Seeks a session older than the window (every segment it was opened on is gone) by opening the playlist again, at
+     * the same moment on the new clock (the edge when it can't be placed). Its own seek read nothing older and waited
+     * until the page gave up, or read a dropped segment and failed.
+     */
+    const reopenAt = async (seconds: number, paused: boolean): Promise<void> => {
+        const pending = { from: liveWindow, target: seconds };
+        reopening = pending;
+        options.onStatus?.('loading', null);
+        try {
+            await open((playlist: LivePlaylist): number | null => {
+                const shift = pending.from.startOf(playlist.sequence);
+                return shift === null ? null : pending.target - shift;
+            });
+            if (paused) {
+                session.pause();
+            }
+        } catch (error: unknown) {
+            console.warn('[WEBGPU] Opening again for a seek failed:', error);
+        } finally {
+            reopening = null;
+        }
+    };
+    // The playlist is read again now and then, so the window follows the server's. A read that fails leaves the last
+    // window, whose edge moves on with the clock for a little while.
+    let refreshing = false;
+    const refreshTimer = window.setInterval((): void => {
+        if (stopped || refreshing) {
+            return;
+        }
+        refreshing = true;
+        const reading = liveWindow;
+        void fetch(options.playlistURL, { cache: 'no-store' })
+            .then(async (response: Response): Promise<void> => {
+                if (response.ok) {
+                    reading.read(parseLivePlaylist(await response.text()), performance.now());
+                }
+            })
+            .catch((): void => undefined)
+            .finally((): void => {
+                refreshing = false;
+            });
+    }, LIVE_WINDOW_REFRESH_MILLISECONDS);
     const stop = (): void => {
         if (stopped) {
             return;
         }
         stopped = true;
         window.clearTimeout(rejoinTimer);
+        window.clearInterval(refreshTimer);
         engine.captions?.stop();
         session.pause();
         session.setMuted(true);
@@ -511,5 +583,43 @@ async function startLive(options: ReeltineeWebGPULiveOptions): Promise<Reeltinee
     } finally {
         releasePrimedAudio();
     }
-    return controls(engine, stop);
+    const shared = controls(engine, stop);
+    // A live seek stays inside the window: before its start the segments are gone, past its end they aren't written
+    const oldWindowNow = (from: LiveWindow): LiveWindowSeconds | null => from.get(performance.now(), LIVE_EDGE_OFFSET_SECONDS);
+    const seekLive = (seconds: number, paused: boolean): Promise<void> | null => {
+        if (reopening) {
+            const old = oldWindowNow(reopening.from);
+            reopening.target = old ? Math.min(old.end, Math.max(old.start, seconds)) : seconds;
+            return null;
+        }
+        const now = windowNow();
+        if (!now) {
+            return null;
+        }
+        const at = Math.min(now.end, Math.max(now.start, seconds));
+        if (!liveWindow.firstReadListed()) {
+            return reopenAt(at, paused);
+        }
+        shared.seek(at);
+        return null;
+    };
+    return {
+        ...shared,
+        seek: (seconds: number): void => {
+            void seekLive(seconds, store.getState().playback.status === 'paused');
+        },
+        // A pause that outlasted the window resumes live, as the browser's player does
+        play: (): Promise<void> => {
+            const now = windowNow();
+            if (now && shared.currentTime() < now.start) {
+                const reopened = seekLive(now.end, false);
+                if (reopened) {
+                    return reopened;
+                }
+            }
+            return shared.play();
+        },
+        currentTime: (): number => reopening ? reopening.target : shared.currentTime(),
+        liveWindow: (): LiveWindowSeconds | null => reopening ? oldWindowNow(reopening.from) : windowNow()
+    };
 }

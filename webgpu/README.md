@@ -87,6 +87,18 @@ ticket (`server/README.md` describes them):
   on the third newest listed segment), so the page loads no ffmpeg.
 - Playback starts about 6 s behind the newest segment. A stream that falls behind the playlist's
   window rejoins at the live edge.
+- It rewinds within the playlist's window (`liveWindow()`): the page shows the same skips, scrub
+  bar, behind time and Jump to live as for the browser player. The engine's clock starts at 0 on the
+  oldest segment listed when it opened the playlist, and segments are named by their media sequence
+  number, so the host reads the playlist again every 5 s and maps each segment to where it starts on
+  that clock (`host/LiveWindow.ts`). The window runs from 8 s after the oldest listed segment (the
+  server drops it within a segment or two) to where playback joins live, 6 s short of the newest
+  segment's end; between reads its edge moves on with the clock. A seek stays inside it, and a play
+  after a pause that outlasted it resumes live, as the browser's player does. Once the session is older than the
+  window (no segment it opened on is still listed), the engine's own seek no longer lands: it read nothing older and
+  waited, or read a dropped segment and failed. So such a seek opens the playlist again, as a rejoin does, and seeks
+  to the same moment on the new clock; meanwhile the page sees the old window with the target as the position, and
+  further skips move the target. A rejoin opens the playlist again too, and its window starts afresh.
 - Closed captions (`delivery: "captions"`) are the engine's own: it reads CEA-608 CC1 from the
   video's ATSC A/53 user data (an H.264 or HEVC SEI, an MPEG-2 picture's user data) as it plays and
   tells the page the text of the moment (`onCaptions`), which the page draws over the picture as it
@@ -194,7 +206,9 @@ gives the usual ticket, so the page plays it the usual way without a word.
   `primeAudio()` and `diagnostics()`. `onCaptions(text)` is called whenever the closed captions
   shown at the player's clock change ('' for none, rows on their own lines). The player it answers with plays, pauses, sets the volume,
   seeks (`seek(seconds)`) and tells `currentTime()` and `duration()`; a file's reports `'ended'`
-  at its end.
+  at its end. A channel's also tells `liveWindow()`, the `{start, end}` it can seek in, in
+  seconds of `currentTime()`'s time (null for a file, and before the playlist is read).
+- `host/LiveWindow.ts`: a live playlist's window on the engine's clock (Channels, above).
 - `host/ServerFFprobeTool.ts`: stands in for the sandbox's `FFmpegTool`.
 - `host/AudioSupport.ts`: `rawAudio()`, what the engine decodes in this browser beyond the server's
   table (HE-AAC, above), which `host/main.ts` exports. One 2 s deadline holds the whole probe: a raw
@@ -202,7 +216,7 @@ gives the usual ticket, so the page plays it the usual way without a word.
 - `host/CaptionTimeline.ts`: the closed captions the engine read, shown as the clock reaches them,
   with two minutes of history behind the clock. A seek clears it; the seek's scan then says what
   shows at the target as soon as it decodes there, an empty caption too.
-  `host/AudioSupport.ts` and this need no engine: `host/host.test.ts` tests them with the web app's
+  `host/AudioSupport.ts`, `host/LiveWindow.ts` and this need no engine: `host/host.test.ts` tests them with the web app's
   vitest (`cd web && npx vitest run --root ../webgpu/host --environment jsdom`).
 - `host/surface.css`: the host's style for the element the picture fills.
 - `vite.config.mjs`: builds the host from an engine checkout.

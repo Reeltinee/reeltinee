@@ -8,9 +8,18 @@ import type { Home, KeepState, NextEpisode, PlayRequest, SeekResult, Ticket } fr
 const ticketPath = (id: string) => '/playback/' + encodeURIComponent(id);
 const itemPath = (ref: string) => '/items/' + encodeURIComponent(ref);
 
-/** Opens an item for playing: POST /playback. */
+/** The web app's version for play requests: the server's, which serves it (set at start-up). */
+let webVersion = '';
+
+export function setWebVersion(v: string) {
+  webVersion = v;
+}
+
+/** Opens an item for playing: POST /playback. It says the web app asks, for the server's usage counts. */
 export function startPlayback(req: PlayRequest, c: Client = api, signal?: AbortSignal): Promise<Ticket> {
-  return c.post<Ticket>('/playback', req, { signal });
+  const body: PlayRequest = { client: 'web', ...req };
+  if (webVersion && !body.app_version) body.app_version = webVersion;
+  return c.post<Ticket>('/playback', body, { signal });
 }
 
 /**

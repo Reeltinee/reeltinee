@@ -174,6 +174,10 @@ type DVRInfo struct {
 	// none; Scheduled is how many they have.
 	QuotaRecordings int `json:"quota_recordings"`
 	Scheduled       int `json:"scheduled"`
+	// Stop: POST /api/v1/recordings/{id}/stop is there, which ends a
+	// recording in progress and keeps what was recorded. Clients without
+	// it offer only DELETE, which deletes what was recorded too.
+	Stop bool `json:"stop"`
 }
 
 // ProgrammeRecording marks a guide program the caller sees a recording
@@ -514,7 +518,7 @@ func (s *Service) dvrInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	out := DVRInfo{Enabled: d.active, CanRecord: d.active && d.record, Series: d.set.Series, Visibility: d.set.Visibility,
 		ChooseVisibility: d.set.Visibility == visibilityPerRecording, PaddingBeforeMin: d.set.PaddingBeforeMin,
-		PaddingAfterMin: d.set.PaddingAfterMin, RetentionDays: d.set.RetentionDays}
+		PaddingAfterMin: d.set.PaddingAfterMin, RetentionDays: d.set.RetentionDays, Stop: true}
 	if !d.a.admin {
 		out.QuotaRecordings = d.set.QuotaRecordings
 	}
@@ -528,7 +532,9 @@ func (s *Service) dvrInfo(w http.ResponseWriter, r *http.Request) {
 
 // listRecordings is GET /api/v1/recordings; ?state=scheduled lists those
 // not over yet (scheduled and recording), ?state=finished those with
-// something to play.
+// something to play. A stale list syncs with the recorders first, unless
+// ?stored=1 asks for what is stored now (a player's quick look for a
+// recording under way, which mustn't hold up the start).
 func (s *Service) listRecordings(w http.ResponseWriter, r *http.Request) {
 	var keep func(recRow) bool
 	switch r.URL.Query().Get("state") {
@@ -545,7 +551,9 @@ func (s *Service) listRecordings(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.syncDVRIfStale(r.Context())
+	if r.URL.Query().Get("stored") != "1" {
+		s.syncDVRIfStale(r.Context())
+	}
 	list, err := s.visibleRecs(r.Context(), d, keep)
 	if err != nil {
 		s.internalError(w, r, err)
@@ -696,6 +704,17 @@ func (s *Service) createRecording(w http.ResponseWriter, r *http.Request) {
 		s.createSeries(w, r, d, v, ref, e, *prog, req, shared)
 		return
 	}
+	// A sync must not see the recording before Reeltinee has it, and two
+	// requests (on any server) mustn't both pass the checks below before
+	// either schedules.
+	unlock, err := s.lockDVR(r.Context())
+	if err != nil {
+		w.Header().Set("Retry-After", "5")
+		httpapi.Error(w, http.StatusServiceUnavailable, "busy", "the DVR is busy; try again in a moment")
+		s.log.Warn("DVR: scheduling refused", "err", err)
+		return
+	}
+	defer unlock()
 	// The same airing asked for twice is the one recording.
 	if same, err := s.queryRecs(r.Context(), `WHERE r.source_id = ? AND r.channel_item = ? AND r.programme_start = ?
 		AND r.state IN ('scheduled', 'recording')`, v.id, ref.Item, prog.Start.Unix()); err != nil {
@@ -735,9 +754,6 @@ func (s *Service) createRecording(w http.ResponseWriter, r *http.Request) {
 			len(over), d.titlesOf(over), limit))
 		return
 	}
-	// A sync must not see the recording before Reeltinee has it.
-	s.dvr.mu.Lock()
-	defer s.dvr.mu.Unlock()
 	ctx, cancel := sourceCtx(r)
 	got, err := rec.Schedule(ctx, source.RecordRequest{ChannelID: ref.Item, Start: want.Start, Stop: want.Stop, Programme: *prog})
 	cancel()
@@ -873,6 +889,21 @@ func (s *Service) createSeries(w http.ResponseWriter, r *http.Request, d *dvrVie
 		return
 	}
 	srcEPG := s.sourceEPGID(r.Context(), v, ref.Item, e.EPGID)
+	// A sync must not see the rule half made, and two requests for the same
+	// series mustn't both add it at the recorder.
+	unlock, err := s.lockDVR(r.Context())
+	if err != nil {
+		w.Header().Set("Retry-After", "5")
+		httpapi.Error(w, http.StatusServiceUnavailable, "busy", "the DVR is busy; try again in a moment")
+		s.log.Warn("DVR: creating a series rule refused", "err", err)
+		return
+	}
+	release := unlock
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	existing, err := s.querySeries(r.Context(), `WHERE x.source_id = ? AND x.channel_item = ? AND x.title = ?`,
 		v.id, ref.Item, prog.Title)
 	if err != nil {
@@ -912,8 +943,11 @@ func (s *Service) createSeries(w http.ResponseWriter, r *http.Request, d *dvrVie
 		return
 	}
 	s.log.Info("series rule added", "series", x.ID, "source", v.id, "user", x.Owner, "title", x.Title, "new_only", x.NewOnly)
+	// The sync takes the lock itself; the rule is complete now.
+	release()
+	release = nil
 	// Adopt the airings the recorder scheduled for it.
-	s.syncDVRNow(r.Context())
+	s.syncDVRHere(r.Context())
 	j := s.seriesJSON(r.Context(), d, x)
 	if list, err := s.querySeries(r.Context(), `WHERE x.id = ?`, x.ID); err == nil && len(list) > 0 {
 		j = s.seriesJSON(r.Context(), d, list[0])
@@ -994,7 +1028,7 @@ func (s *Service) deleteSeries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("series rule removed", "series", x.ID, "by", currentUser(r).Username, "title", x.Title)
-	s.dvr.poke()
+	s.pokeDVR()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1033,6 +1067,79 @@ func (s *Service) deleteRecording(w http.ResponseWriter, r *http.Request) {
 	s.log.Info("recording deleted", "recording", x.ID, "by", currentUser(r).Username, "title", x.Title, "state", x.State)
 	w.WriteHeader(http.StatusNoContent)
 }
+
+// stopRecording is POST /api/v1/recordings/{id}/stop: it ends a recording
+// in progress now and keeps what was recorded, which then plays like any
+// finished recording ("stopped"). Who may delete a recording may stop it.
+func (s *Service) stopRecording(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.dvrViewOf(w, r)
+	if !ok {
+		return
+	}
+	x, ok := s.recFor(w, r, d)
+	if !ok {
+		return
+	}
+	if !d.mayDelete(x.UserID) {
+		httpapi.Error(w, http.StatusForbidden, "forbidden", "only whoever recorded this, or an admin, can stop it")
+		return
+	}
+	if x.State != source.RecordingActive {
+		httpapi.Error(w, http.StatusConflict, "not_recording", "the recording isn't in progress")
+		return
+	}
+	rec := s.recorderOf(s.reg.get(x.SourceID))
+	if rec == nil {
+		s.recorderError(w, r, x.SourceID, errNoRecorder)
+		return
+	}
+	st, ok := rec.(source.RecordingStopper)
+	if !ok {
+		st = noStopper{}
+	}
+	rctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+	err := st.StopRecording(rctx, x.UpstreamID)
+	cancel()
+	switch {
+	case errors.Is(err, source.ErrNotRecording):
+		httpapi.Error(w, http.StatusConflict, "not_recording", "the recording isn't in progress")
+		return
+	case errors.Is(err, source.ErrNotFound):
+		s.pokeDVR() // the recorder lost it: the next sync settles the row
+		httpapi.Error(w, http.StatusNotFound, "not_found", "recording not found")
+		return
+	case errors.Is(err, errNoStop):
+		httpapi.Error(w, http.StatusConflict, "stop_unsupported", "this recorder can't stop a recording early; delete it instead")
+		return
+	case err != nil:
+		s.recorderError(w, r, x.SourceID, err)
+		return
+	}
+	s.log.Info("recording stopped", "recording", x.ID, "by", currentUser(r).Username, "title", x.Title)
+	s.syncDVRHere(r.Context())
+	list, err := s.queryRecs(r.Context(), `WHERE r.id = ?`, x.ID)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	if len(list) > 0 {
+		x = list[0]
+	}
+	keeps, err := s.keepLasts(r.Context())
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	httpapi.JSON(w, http.StatusOK, s.recJSON(r.Context(), d, x, 0, keeps[x.SeriesID]))
+}
+
+// errNoStop: the recording's recorder can't stop one early.
+var errNoStop = errors.New("the recorder can't stop a recording early")
+
+// noStopper stands in for a recorder without StopRecording.
+type noStopper struct{}
+
+func (noStopper) StopRecording(context.Context, string) error { return errNoStop }
 
 // errStarted: a cancel that may only touch scheduled recordings found one
 // that has started, or is about to.
@@ -1268,13 +1375,29 @@ type guideMarks struct {
 }
 
 func (s *Service) guideMarksFor(ctx context.Context, a *access, from, to time.Time) (*guideMarks, error) {
+	return s.guideMarksWhere(ctx, a, from, to, "", "")
+}
+
+// channelMarksFor is guideMarksFor for one channel, item of source sourceID:
+// only its recordings and series rules are read.
+func (s *Service) channelMarksFor(ctx context.Context, a *access, from, to time.Time, sourceID, item string) (*guideMarks, error) {
+	return s.guideMarksWhere(ctx, a, from, to, sourceID, item)
+}
+
+func (s *Service) guideMarksWhere(ctx context.Context, a *access, from, to time.Time, sourceID, item string) (*guideMarks, error) {
 	d, err := s.dvrViewFor(ctx, a)
 	if err != nil || !d.active {
 		return nil, err
 	}
 	g := &guideMarks{recs: map[recAiring]ProgrammeRecording{}, series: map[seriesKey]string{}, view: d}
-	list, err := s.queryRecs(ctx, `WHERE r.programme_start < ? AND r.programme_stop > ? AND r.state != 'failed'`,
-		to.Unix(), from.Unix())
+	recWhere, recArgs := `WHERE r.programme_start < ? AND r.programme_stop > ? AND r.state != 'failed'`, []any{to.Unix(), from.Unix()}
+	seriesWhere, seriesArgs := ``, []any(nil)
+	if sourceID != "" {
+		recWhere += ` AND r.source_id = ? AND r.channel_item = ?`
+		recArgs = append(recArgs, sourceID, item)
+		seriesWhere, seriesArgs = `WHERE x.source_id = ? AND x.channel_item = ?`, []any{sourceID, item}
+	}
+	list, err := s.queryRecs(ctx, recWhere, recArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -1283,7 +1406,7 @@ func (s *Service) guideMarksFor(ctx context.Context, a *access, from, to time.Ti
 			g.recs[recAiring{x.SourceID, x.ChannelItem, x.ProgStart.Unix()}] = ProgrammeRecording{ID: x.ID, State: string(x.State), Series: x.SeriesID}
 		}
 	}
-	series, err := s.querySeries(ctx, ``)
+	series, err := s.querySeries(ctx, seriesWhere, seriesArgs...)
 	if err != nil {
 		return nil, err
 	}

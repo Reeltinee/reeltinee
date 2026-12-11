@@ -94,7 +94,7 @@ func (s *Service) rate(ctx context.Context, want bool, items ...*Item) {
 		it.Ratings = ratingsJSON(r.Or(it.Ratings.source()))
 	}
 	if want {
-		s.ratings.Want(missing...)
+		s.wantRatings(missing...)
 	}
 }
 

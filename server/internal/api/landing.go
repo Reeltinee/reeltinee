@@ -108,7 +108,9 @@ type Landing struct {
 	// StreamNow are shelves of the films and series the caller's media
 	// libraries relay from elsewhere rather than hold (Item.Streams: a
 	// STRM catalog such as Discover), when there are any: stream_top_rated
-	// ("Top rated to stream"), then stream_genre_<n> for the genres with
+	// ("Top rated to stream"), then stream_source_<n>, one for each
+	// source of the catalog ("Popular on Netflix", a collection the media
+	// server tags as a shelf), then stream_genre_<n> for the genres with
 	// the most of them (see streamNow). Absent for a caller who sees
 	// none, so only those a library was shared with get it.
 	StreamNow []HomeRow `json:"stream_now,omitempty"`
@@ -118,7 +120,12 @@ type Landing struct {
 // its items, each as the index lists it when it holds the item.
 type CollectionDetail struct {
 	CollectionJSON
-	Items []Item `json:"items"`
+	// Backdrop is wide artwork for the page's hero band (the collection's
+	// own, or one of its titles'), and Overview its description; both
+	// absent when the source has none.
+	Backdrop string `json:"backdrop,omitempty"`
+	Overview string `json:"overview,omitempty"`
+	Items    []Item `json:"items"`
 }
 
 // landingKinds reads ?kind=, movie or series; absent is both.
@@ -263,14 +270,19 @@ const (
 	// streamGenreMin the fewest titles a genre's shelf has.
 	streamGenres   = 6
 	streamGenreMin = 4
+	// streamSourceMin is the fewest titles a source's shelf has.
+	streamSourceMin = 3
 )
 
 // streamNow is the landing's stream_now: the streams the caller's media
 // libraries relay (catalog ListOptions.Remote) of kinds, best rated
 // first, less what the caller has started or finished. First all of
 // them ("Top rated to stream", rated titles only), then one shelf for
-// each of the streamGenres genres with the most of them, those with at
-// least streamGenreMin. Nil when the caller sees none.
+// each source of the catalog (see streamSourceRows), then one for each
+// of the genres with the most of them, those with at least
+// streamGenreMin: streamGenres less the source shelves, so a catalog
+// with six sources or more has no genre shelves. Nil when the caller
+// sees none.
 func (s *Service) streamNow(ctx context.Context, a *access, kinds []source.ItemKind) ([]HomeRow, error) {
 	remote := true
 	counts := map[string]int{}
@@ -309,6 +321,12 @@ func (s *Service) streamNow(ctx context.Context, a *access, kinds []source.ItemK
 	if r := ratedOnly(top); len(r) > 0 {
 		rows = append(rows, HomeRow{ID: "stream_top_rated", Title: "Top rated to stream", Items: r})
 	}
+	sources, err := s.streamSourceRows(ctx, a, kinds, mine)
+	if err != nil {
+		return nil, err
+	}
+	rows = append(rows, sources...)
+	genres := max(0, streamGenres-len(sources))
 	names := make([]string, 0, len(counts))
 	for g, n := range counts {
 		if n >= streamGenreMin {
@@ -316,13 +334,75 @@ func (s *Service) streamNow(ctx context.Context, a *access, kinds []source.ItemK
 		}
 	}
 	slices.SortFunc(names, func(x, y string) int { return cmp.Or(cmp.Compare(counts[y], counts[x]), strings.Compare(x, y)) })
-	for i, g := range names[:min(len(names), streamGenres)] {
+	for i, g := range names[:min(len(names), genres)] {
 		items, err := list(g)
 		if err != nil {
 			return nil, err
 		}
 		if len(items) >= streamGenreMin {
 			rows = append(rows, HomeRow{ID: "stream_genre_" + strconv.Itoa(i+1), Title: g + " to stream", Items: homeItems(items)})
+		}
+	}
+	return rows, nil
+}
+
+// streamSourceRows are stream_now's shelves of a streamed catalog's
+// sources, stream_source_<n>: each collection the media server tags as a
+// "Stream now" shelf (source.Collection.StreamNow), named after it, in the
+// server's order. A shelf holds the collection's streams of kinds as the
+// caller sees them, in the collection's order, less those in mine (what
+// the caller has started or finished, every copy of it), and only one with
+// at least streamSourceMin is kept. Each title is as the index lists it
+// for the caller: one it doesn't list, or hides behind a better copy (the
+// household's own file of it), is left out. A collection is listed
+// only when the caller sees some of its items, so a member without the
+// catalog gets none.
+func (s *Service) streamSourceRows(ctx context.Context, a *access, kinds []source.ItemKind, mine []source.Ref) ([]HomeRow, error) {
+	remote := true
+	vs, lists := s.allCollections(ctx, a)
+	var rows []HomeRow
+	for i, v := range vs {
+		for _, c := range lists[i] {
+			if !c.StreamNow {
+				continue
+			}
+			// Every title of kinds: whether it streams is the index's to
+			// say (Remote below), since a series' own listing in the
+			// collection can't tell (only its episodes are STRM files).
+			var refs []source.Ref
+			for _, it := range c.Items {
+				if slices.Contains(kinds, it.Kind) {
+					refs = append(refs, source.Ref{Source: v.id, Item: it.ID})
+				}
+			}
+			if len(refs) < streamSourceMin {
+				continue
+			}
+			// As the other shelves list them: indexed streams the caller
+			// may see, not hidden behind a better copy of the title (the
+			// household's own file wins), less every copy of what the
+			// caller started or finished.
+			var all []catalog.Entry
+			for _, k := range kinds {
+				p, err := s.cat.List(ctx, k, catalog.ListOptions{Access: a.catalog, Sort: catalog.SortRating, Limit: 500,
+					Exclude: mine, Remote: &remote, Only: refs})
+				if err != nil {
+					return nil, err
+				}
+				all = append(all, p.Items...)
+			}
+			at := make(map[source.Ref]int, len(refs))
+			for n, r := range refs {
+				if _, ok := at[r]; !ok {
+					at[r] = n
+				}
+			}
+			slices.SortStableFunc(all, func(x, y catalog.Entry) int { return cmp.Compare(at[x.Key.Ref()], at[y.Key.Ref()]) })
+			items := s.entriesJSON(a, all)
+			items = items[:min(len(items), homeRow)]
+			if len(items) >= streamSourceMin {
+				rows = append(rows, HomeRow{ID: "stream_source_" + strconv.Itoa(len(rows)+1), Title: c.Title, Items: homeItems(items)})
+			}
 		}
 	}
 	return rows, nil
@@ -398,10 +478,19 @@ func (s *Service) kidsCollections(ctx context.Context, a *access, v visible, lis
 			return !s.kidsAllowsSource(ctx, a, v, it)
 		})
 		if len(c.Items) > 0 {
-			out = append(out, c)
+			out = append(out, keepVisibleBackdrop(c))
 		}
 	}
 	return out
+}
+
+// keepVisibleBackdrop is c without its backdrop when that is the artwork
+// of a title no longer in its items (one a kids profile can't see).
+func keepVisibleBackdrop(c source.Collection) source.Collection {
+	if c.BackdropItem != "" && !slices.ContainsFunc(c.Items, func(it source.Item) bool { return it.ID == c.BackdropItem }) {
+		c.Backdrop, c.BackdropItem = "", ""
+	}
+	return c
 }
 
 // collectionJSON describes c, counting only its items of kinds; ok is
@@ -428,9 +517,9 @@ func (s *Service) collectionJSON(v visible, c source.Collection, kinds []source.
 	return out, items, out.Count > 0
 }
 
-// collectionsJSON are the collections of every source the caller sees
-// that keeps them, by name.
-func (s *Service) collectionsJSON(ctx context.Context, a *access, kinds []source.ItemKind) []CollectionJSON {
+// allCollections are the sources the caller sees that keep collections,
+// and each one's collections (see collections).
+func (s *Service) allCollections(ctx context.Context, a *access) ([]visible, [][]source.Collection) {
 	var vs []visible
 	for _, v := range a.sortedSources() {
 		if _, ok := v.src.(source.Collectioner); ok {
@@ -443,9 +532,20 @@ func (s *Service) collectionsJSON(ctx context.Context, a *access, kinds []source
 		wg.Go(func() { lists[i] = s.collections(ctx, a, v) })
 	}
 	wg.Wait()
+	return vs, lists
+}
+
+// collectionsJSON are the collections of every source the caller sees
+// that keeps them, by name, less the stream_now shelves
+// (Collection.StreamNow).
+func (s *Service) collectionsJSON(ctx context.Context, a *access, kinds []source.ItemKind) []CollectionJSON {
+	vs, lists := s.allCollections(ctx, a)
 	out := []CollectionJSON{}
 	for i, v := range vs {
 		for _, c := range lists[i] {
+			if c.StreamNow {
+				continue // a stream_now shelf instead (see streamNow)
+			}
 			if cj, _, ok := s.collectionJSON(v, c, kinds); ok {
 				out = append(out, cj)
 			}
@@ -479,7 +579,7 @@ func (s *Service) collection(w http.ResponseWriter, r *http.Request) {
 	}
 	c := list[i]
 	cj, items, _ := s.collectionJSON(v, c, []source.ItemKind{source.KindMovie, source.KindSeries})
-	out := CollectionDetail{CollectionJSON: cj, Items: []Item{}}
+	out := CollectionDetail{CollectionJSON: cj, Backdrop: s.img.path(v.id, c.Backdrop), Overview: c.Overview, Items: []Item{}}
 	for _, it := range items {
 		e, err := s.cat.Get(r.Context(), a.catalog, catalogKey(v, source.Ref{Source: v.id, Item: it.ID}))
 		switch {

@@ -15,14 +15,13 @@ import { pageTitle } from '../brand/theme';
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { api, type Client } from '../api/client';
 import { type Kind, listPath } from '../api/catalog';
-import type { Category, Collection, Genres, Home, Landing, LandingDecade, LandingGenre, Page, Sort } from '../api/types';
+import type { Category, Collection, Genres, Landing, LandingDecade, LandingGenre, Page, Sort } from '../api/types';
 import { Chip, GUTTER, PosterShelf, Shelf } from '../components/Shelf';
 import { PhoneHeader } from '../components/Shell';
 import { Artwork, BTN_SECONDARY, ErrorBox, INPUT, NAV, PageTitle, POSTER_GRID, PosterCard, SELECT, tint } from '../components/ui';
 import { useCursorList, useGet } from '../lib/hooks';
 import { Link, navigate } from '../lib/router';
 import { arrowNav } from '../lib/spatial';
-import { rowOf } from './Watch';
 
 export const SORTS: { value: Sort; label: string }[] = [
   { value: 'title', label: 'A-Z' },
@@ -433,21 +432,18 @@ function FavoritesLink({ n, show, kind }: { n: number; show: Show; kind: Kind | 
   );
 }
 
-/** The favorites, as Home's favorites row lists them, of the kind chosen. */
+/** Every favorite film or series (GET /favorites), of the kind chosen, more as the end scrolls into view. */
 function FavoritesGrid({ kind, client }: { kind: Kind | undefined; client: Client }) {
-  const home = useGet<Home>('/home', undefined, client);
-  const items = rowOf(home.data, 'favorites').filter((it) => !kind || it.kind === kind);
+  const list = useCursorList('/favorites', { kind }, 60, client);
+  // Under All, the films and series: favorite channels are the guide's.
+  const items = kind ? list.items : list.items.filter((it) => it.kind === 'movie' || it.kind === 'series');
   return (
     <section aria-labelledby="favorites-title" class={GUTTER}>
       <h2 id="favorites-title" class={SECTION_TITLE}>
         Favorites
       </h2>
-      <ErrorBox class="mb-4" retry={home.reload}>{home.error}</ErrorBox>
-      {home.loading ? (
-        <p class="text-gray-400 py-8" role="status">
-          Loading…
-        </p>
-      ) : items.length ? (
+      <ErrorBox class="mb-4" retry={list.retry}>{list.error}</ErrorBox>
+      {items.length ? (
         <ul class={POSTER_GRID}>
           {items.map((it) => (
             <li key={it.ref}>
@@ -455,9 +451,19 @@ function FavoritesGrid({ kind, client }: { kind: Kind | undefined; client: Clien
             </li>
           ))}
         </ul>
+      ) : list.loading || !list.done ? (
+        <p class="text-gray-400 py-8" role="status">
+          Loading…
+        </p>
       ) : (
-        !home.error && <p class="text-gray-400 py-8">No favorites yet. Favorite a film or series on its page and it shows up here.</p>
+        !list.error && <p class="text-gray-400 py-8">No favorites yet. Favorite a film or series on its page and it shows up here.</p>
       )}
+      {items.length > 0 && list.loading && (
+        <p class="text-center text-gray-400 py-4" role="status">
+          Loading more…
+        </p>
+      )}
+      <div ref={list.sentinel} aria-hidden="true" class="h-px" />
     </section>
   );
 }

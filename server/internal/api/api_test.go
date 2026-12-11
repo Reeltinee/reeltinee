@@ -281,13 +281,35 @@ func TestScoping(t *testing.T) {
 
 func TestDetailAndSeries(t *testing.T) {
 	e := newScopeEnv(t)
+	fakeMu.Lock()
+	fakeExtras["jadult-m001"] = source.Detail{People: []source.Person{
+		{Name: "Al Pacino", Role: "Vincent Hanna", Kind: "actor",
+			Image: "http://192.0.2.1/people/al.jpg?token=s3cret"},
+		{Name: "Michael Mann", Kind: "director",
+			Image: "http://192.0.2.1/people/mm.jpg?token=s3cret"},
+	}}
+	fakeMu.Unlock()
+	t.Cleanup(func() {
+		fakeMu.Lock()
+		delete(fakeExtras, "jadult-m001")
+		fakeMu.Unlock()
+	})
 	jRef := source.Ref{Source: e.j, Item: "jadult-m001"}.String()
 	w := e.do("GET", "/api/v1/items/"+jRef, e.adult, nil)
 	expect(t, w, http.StatusOK, "")
 	d := decode[Detail](t, w)
 	if d.Overview != "about jadult film 001" || d.RuntimeSeconds != 5400 || d.Partial || d.Ref != jRef ||
-		!strings.HasPrefix(d.Backdrop, "/api/v1/images/") || d.Category == "" {
+		!strings.HasPrefix(d.Backdrop, "/api/v1/images/") || d.Category == "" ||
+		!strings.HasPrefix(d.Logo, "/api/v1/images/") || d.Logo == d.Backdrop ||
+		d.Network != "HBO" || d.SeasonCount != 5 || d.EndYear != 2008 {
 		t.Fatalf("detail %+v", d)
+	}
+	if len(d.People) != 2 ||
+		d.People[0].Name != "Al Pacino" || d.People[0].Role != "Vincent Hanna" || d.People[0].Kind != "actor" ||
+		!strings.HasPrefix(d.People[0].Image, "/api/v1/images/") ||
+		d.People[1].Name != "Michael Mann" || d.People[1].Role != "" || d.People[1].Kind != "director" ||
+		!strings.HasPrefix(d.People[1].Image, "/api/v1/images/") {
+		t.Fatalf("people %+v", d.People)
 	}
 	assertNoSecrets(t, w.Body.String(), "192.0.2.1", "s3cret")
 	fakeMu.Lock()
@@ -625,5 +647,77 @@ func TestLandingOverviewFollowsAccess(t *testing.T) {
 	expect(t, e.do("PUT", "/api/v1/admin/settings/default-policy", e.root, map[string]any{"policy": map[string]any{"sources": []string{}}}), http.StatusOK, "")
 	if after := landing(); after == before {
 		t.Errorf("landing unchanged after the user lost every source: %s", after)
+	}
+}
+
+// GET /favorites pages through every favorite, beyond the favorites row's
+// twenty, and narrows them by kind.
+func TestFavoritesList(t *testing.T) {
+	e := newEnv(t)
+	_, root := e.user("root", true)
+	setCatalog("Favs", "", movies(30, "fav"))
+	e.source(root, "fake", "Favs", map[string]any{"url": "http://192.0.2.1/favs"})
+	e.index()
+	list := decode[Page](t, e.do("GET", "/api/v1/movies?limit=30&sort=title", root, nil)).Items
+	if len(list) != 30 {
+		t.Fatalf("movies %d", len(list))
+	}
+	for _, it := range list[:25] {
+		expect(t, e.do("PUT", "/api/v1/items/"+it.Ref+"/favorite", root, nil), http.StatusNoContent, "")
+	}
+	var got []string
+	cursor, pages := "", 0
+	for {
+		w := e.do("GET", "/api/v1/favorites?kind=movie&limit=10&cursor="+cursor, root, nil)
+		expect(t, w, http.StatusOK, "")
+		p := decode[Page](t, w)
+		for _, it := range p.Items {
+			got = append(got, it.Ref)
+		}
+		pages++
+		if p.Next == "" {
+			break
+		}
+		cursor = p.Next
+	}
+	slices.Sort(got)
+	if pages != 3 || len(slices.Compact(got)) != 25 {
+		t.Fatalf("%d pages, %d favorites", pages, len(got))
+	}
+	if all := decode[Page](t, e.do("GET", "/api/v1/favorites", root, nil)); len(all.Items) != 25 || all.Next != "" {
+		t.Fatalf("one page: %d, next %q", len(all.Items), all.Next)
+	}
+	if s := decode[Page](t, e.do("GET", "/api/v1/favorites?kind=series", root, nil)); len(s.Items) != 0 || s.Items == nil {
+		t.Fatalf("series %+v", s)
+	}
+	expect(t, e.do("GET", "/api/v1/favorites?kind=book", root, nil), http.StatusBadRequest, "bad_request")
+	expect(t, e.do("GET", "/api/v1/favorites?cursor=nope", root, nil), http.StatusBadRequest, "bad_cursor")
+	expect(t, e.do("GET", "/api/v1/favorites?limit=501", root, nil), http.StatusBadRequest, "bad_request")
+}
+
+// A /home's rows read the favorites once (withFavoritesOnce); elsewhere
+// each reading is fresh.
+func TestFavoritesReadOncePerHome(t *testing.T) {
+	e := newEnv(t)
+	uid, root := e.user("root", true)
+	setCatalog("Once", "", movies(3, "once"))
+	e.source(root, "fake", "Once", map[string]any{"url": "http://192.0.2.1/once"})
+	e.index()
+	list := decode[Page](t, e.do("GET", "/api/v1/movies?limit=3&sort=title", root, nil)).Items
+	a, err := e.svc.accessFor(context.Background(), uid, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := withFavoritesOnce(context.Background())
+	expect(t, e.do("PUT", "/api/v1/items/"+list[0].Ref+"/favorite", root, nil), http.StatusNoContent, "")
+	if refs, _ := e.svc.favoriteRefs(ctx, a); len(refs) != 1 {
+		t.Fatalf("first reading %v", refs)
+	}
+	expect(t, e.do("PUT", "/api/v1/items/"+list[1].Ref+"/favorite", root, nil), http.StatusNoContent, "")
+	if refs, _ := e.svc.favoriteRefs(ctx, a); len(refs) != 1 {
+		t.Fatalf("read again under the same /home: %v", refs)
+	}
+	if refs, _ := e.svc.favoriteRefs(context.Background(), a); len(refs) != 2 {
+		t.Fatalf("fresh reading %v", refs)
 	}
 }

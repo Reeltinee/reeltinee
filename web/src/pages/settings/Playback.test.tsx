@@ -5,6 +5,7 @@ import { DEFAULTS, forgetPrefs, prefs } from '../../lib/prefs';
 import { newPlayerWanted } from '../../lib/webgpu';
 import { givePrefs } from '../../test/prefs';
 import { PlaybackSection } from './Playback';
+import { AXE_TIMEOUT, expectAccessible } from '../../test/axe';
 
 beforeEach(() => {
   localStorage.clear();
@@ -35,6 +36,13 @@ describe('Settings, Playback', () => {
     // Member text never says "transcode".
     expect(document.body.textContent).not.toMatch(/transcod/i);
   });
+
+  it('has no accessibility violations axe can find, subtitles on', async () => {
+    await givePrefs({ subtitles: 'on', subtitle_language: 'eng' });
+    render(<PlaybackSection />);
+    await screen.findByLabelText('Subtitle language');
+    await expectAccessible();
+  }, AXE_TIMEOUT);
 
   it('saves a change as it is made, and says so', async () => {
     await givePrefs();
@@ -94,5 +102,37 @@ describe('Settings, Playback', () => {
     fireEvent.click(toggle);
     expect(patch).toHaveBeenCalledWith('/me/preferences', { new_player: false });
     expect(newPlayerWanted()).toBe(false);
+  });
+});
+
+describe('Settings, Playback, how subtitles look', () => {
+  it("keeps this browser's subtitle size and background, and previews them", async () => {
+    await givePrefs();
+    const patch = keeps();
+    render(<PlaybackSection />);
+    const size = screen.getByLabelText('Subtitle size') as HTMLSelectElement;
+    const bg = screen.getByLabelText('Subtitle background') as HTMLSelectElement;
+    expect(size.value).toBe('medium');
+    expect(bg.value).toBe('translucent');
+    expect(Array.from(size.options, (o) => o.text)).toEqual(['Small', 'Medium', 'Large', 'Extra large']);
+    expect(Array.from(bg.options, (o) => o.text)).toEqual(['None, with a shadow', 'Translucent box', 'Solid box']);
+    const sample = () => screen.getByTestId('subtitle-preview').querySelector('p')!;
+    expect(sample().getAttribute('data-sub-size')).toBe('medium');
+
+    fireEvent.change(size, { target: { value: 'large' } });
+    fireEvent.change(bg, { target: { value: 'shadow' } });
+    expect(JSON.parse(localStorage.getItem('reeltinee.subtitleStyle')!)).toEqual({ size: 'large', background: 'shadow' });
+    expect(sample().getAttribute('data-sub-size')).toBe('large');
+    expect(sample().getAttribute('data-sub-bg')).toBe('shadow');
+    // It is this browser's, not the account's.
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it('shows what this browser kept', async () => {
+    localStorage.setItem('reeltinee.subtitleStyle', '{"size":"small","background":"solid"}');
+    await givePrefs();
+    render(<PlaybackSection />);
+    expect((screen.getByLabelText('Subtitle size') as HTMLSelectElement).value).toBe('small');
+    expect((screen.getByLabelText('Subtitle background') as HTMLSelectElement).value).toBe('solid');
   });
 });

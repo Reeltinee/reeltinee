@@ -70,7 +70,7 @@ func (s *Service) warnNoAdmin(ctx context.Context) error {
 	var admins int
 	err := s.st.R.QueryRowContext(ctx, `SELECT count(*) FROM users u WHERE u.disabled = 0 AND (u.is_admin = 1 OR EXISTS (
 		SELECT 1 FROM group_members gm JOIN groups g ON g.id = gm.group_id
-		WHERE gm.user_id = u.id AND json_extract(g.policy, '$.admin') = 1))`).Scan(&admins)
+		WHERE gm.user_id = u.id AND CAST(json_extract(g.policy, '$.admin') AS INTEGER) = 1))`).Scan(&admins)
 	if err != nil {
 		return err
 	}

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { api, url } from './api/client';
+import { setWebVersion } from './api/playback';
 import type { CatchupRequest, Me, ServerInfo } from './api/types';
 import { LaunchIntro } from './components/LaunchIntro';
 import { Shell } from './components/Shell';
@@ -12,17 +13,15 @@ import { Library, LibraryLanding } from './pages/Library';
 import { Login } from './pages/Login';
 import { Pair } from './pages/Pair';
 import { Recordings } from './pages/Recordings';
-import { PlayerPage } from './pages/Player';
 import { Search } from './pages/Search';
-import { ChannelEditPage } from './pages/settings/channels/ChannelEdit';
-import { ChannelsPage } from './pages/settings/channels/ChannelsPage';
-import { Settings, settingsTab } from './pages/settings/Settings';
+import { SportsPage } from './pages/Sports';
 import { guidePlayHref, setLastChannel, stepChannel } from './lib/guide';
 import { clearCache } from './lib/hooks';
 import { introWanted, markIntroReady, noteIntroShown } from './lib/intro';
+import { lazyPage, whenIdle } from './lib/lazy';
 import { forgetPrefs, loadPrefs, usePrefs, usePrefsStatus } from './lib/prefs';
-import { Link, match, navigate, safeNext, takeScroll, useLocation } from './lib/router';
-import { loginURL, restoreSession, type Session, SessionContext } from './lib/session';
+import { Link, match, navigate, safeNext, scrollAfter, useLocation } from './lib/router';
+import { loginURL, logoutFromServer, restoreSession, type Session, SessionContext } from './lib/session';
 
 function NotFound() {
   return (
@@ -43,6 +42,13 @@ export function oldLibraryHref(path: string, query: URLSearchParams): string | n
   return path === '/' && (query.has('show') || query.has('genre')) ? '/library?' + query.toString() : null;
 }
 
+// The player and the settings pages are their own chunks: members open
+// Home, the guide and the library first, and only admins open most of
+// settings. The player's chunk is fetched once the first page is idle, so
+// pressing play doesn't wait for it.
+const PlayerPage = lazyPage(() => import('./pages/Player').then((m) => m.PlayerPage));
+const SettingsRoutes = lazyPage(() => import('./pages/settings/routes').then((m) => m.SettingsRoutes));
+
 function Routes({ path, query }: { path: string; query: URLSearchParams }) {
   let m: Record<string, string> | null;
   const old = oldLibraryHref(path, query);
@@ -54,16 +60,14 @@ function Routes({ path, query }: { path: string; query: URLSearchParams }) {
   if (path === '/library') return <LibraryLanding query={query} />;
   if (path === '/channels') return <Guide query={query} />;
   if (path === '/recordings') return <Recordings />;
+  if (path === '/sports') return <SportsPage />;
   if (path === '/movies') return <Library kind="movie" query={query} />;
   if (path === '/series') return <Library kind="series" query={query} />;
   if ((m = match('/movies/:ref', path))) return <MovieDetail key={m.ref} ref_={m.ref!} />;
   if ((m = match('/series/:ref', path))) return <SeriesDetail key={m.ref} ref_={m.ref!} />;
   if ((m = match('/collections/:ref', path))) return <CollectionPage key={m.ref} ref_={m.ref!} />;
   if (path === '/search') return <Search query={query} />;
-  if (path === '/settings/channels') return <ChannelsPage query={query} />;
-  if ((m = match('/settings/channels/:ref', path))) return <ChannelEditPage key={m.ref} ref_={m.ref!} />;
-  const tab = settingsTab(path);
-  if (tab) return <Settings tab={tab} />;
+  if (path === '/settings' || path.startsWith('/settings/')) return <SettingsRoutes path={path} query={query} notFound={<NotFound />} />;
   if (path === '/pair') return <Pair initialCode={query.get('code') ?? ''} />;
   return <NotFound />;
 }
@@ -81,7 +85,9 @@ function catchupParam(q: URLSearchParams): CatchupRequest | undefined {
   const start = q.get('catchup');
   if (!start) return undefined;
   const stop = q.get('stop');
-  return stop ? { start, stop } : { start };
+  const c: CatchupRequest = stop ? { start, stop } : { start };
+  if (q.get('start_over') === '1') c.start_over = true;
+  return c;
 }
 
 /** Channel up and down in a player the guide opened: the next channel replaces this one in history. */
@@ -133,6 +139,7 @@ export function App() {
     ])
       .then(([s, m]) => {
         if (!s) setBootError('The Reeltinee server could not be reached.');
+        if (s?.version) setWebVersion(s.version);
         setServer(s);
         setMe(m);
       })
@@ -177,11 +184,8 @@ export function App() {
       me,
       setMe,
       signOut: async (next?: string) => {
-        try {
-          await api.logout();
-        } catch {
-          // Signed out either way: the cookies are cleared or already gone.
-        }
+        // Signed out here either way; a logout the server didn't get is asked again at the next start.
+        await logoutFromServer();
         setMe(null);
         navigate(next ? loginURL(next) : '/login', { replace: true });
       },
@@ -207,23 +211,31 @@ export function App() {
   useEffect(() => {
     if (needsLogin) navigate(loginURL(here), { replace: true });
   }, [needsLogin, here]);
+  // Signed in: fetch the player's chunk while nothing else is going on.
+  const signedIn = !!me;
+  useEffect(() => {
+    if (signedIn) whenIdle(() => void PlayerPage.preload().catch(() => {}));
+  }, [signedIn]);
   // Signed in: the sign-in page moves on.
   useEffect(() => {
     if (ready && me && loc.path === '/login') navigate(safeNext(loc.query.get('next')), { replace: true });
   }, [ready, me, loc.path, loc.query]);
 
-  // Each page starts at the top, and focus moves to its main area.
-  const main = useRef<string>('');
+  // Each page starts at the top (or where it was, after Back), and focus
+  // moves to its main area. A pushed query on the same page (a chip, a
+  // filter) scrolls the same way, without moving the focus.
+  const main = useRef<{ path: string; search: string } | null>(null);
+  const search = loc.query.toString();
   useEffect(() => {
-    if (main.current && main.current !== loc.path) {
-      const el = document.getElementById('main');
-      if (el) {
-        el.scrollTop = takeScroll();
-        el.focus({ preventScroll: true });
-      }
-    }
-    main.current = loc.path;
-  }, [loc.path]);
+    const was = main.current;
+    main.current = { path: loc.path, search };
+    if (!was) return;
+    const top = scrollAfter(was.path, was.search, loc.path, search);
+    const el = document.getElementById('main');
+    if (top === null || !el) return;
+    el.scrollTop = top;
+    if (was.path !== loc.path) el.focus({ preventScroll: true });
+  }, [loc.path, search]);
 
   let body;
   let play: Record<string, string> | null;
@@ -239,6 +251,7 @@ export function App() {
         start={startParam(loc.query)}
         catchup={catchup}
         trailer={loc.query.get('trailer') === '1'}
+        live={loc.query.get('live') === '1'}
         onClose={closePlayer}
         onChannelStep={loc.query.get('from') === 'guide' && !catchup ? channelStepper(play.ref!) : undefined}
       />

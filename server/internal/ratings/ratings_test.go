@@ -5,7 +5,6 @@ import (
 
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/reeltinee/reeltinee/internal/source"
 	"github.com/reeltinee/reeltinee/internal/store"
+	"github.com/reeltinee/reeltinee/internal/store/storetest"
 )
 
 const testKey = "mdb-secret-key"
@@ -67,7 +67,7 @@ func (f *fakeMDBList) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func newTest(t *testing.T) (*Service, *fakeMDBList, *store.Store) {
 	t.Helper()
 	ctx := context.Background()
-	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "reeltinee.db"))
+	st, err := store.Open(ctx, storetest.Path(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +241,7 @@ func TestRun(t *testing.T) {
 }
 
 func TestNoKey(t *testing.T) {
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "reeltinee.db"))
+	st, err := store.Open(context.Background(), storetest.Path(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import type { ServerInfo } from '../api/types';
 import { SessionContext } from '../lib/session';
 import { Login } from './Login';
+import { AXE_TIMEOUT, expectAccessible } from '../test/axe';
 
 function renderLogin(sign_in: string[], next = '/movies', oidc_name?: string) {
   const server: ServerInfo = { name: 'Reeltinee', version: 'dev', api_version: '1', sign_in, oidc_name };
@@ -33,6 +34,11 @@ describe('Login', () => {
     renderLogin(['oidc']);
     expect(screen.getByText('Sign in with SSO')).toBeTruthy();
   });
+
+  it('has no accessibility violations axe can find, with a password and a provider', async () => {
+    renderLogin(['password', 'oidc'], '/movies', 'Pocket ID');
+    await expectAccessible();
+  }, AXE_TIMEOUT);
 
   it('shows the wrong-password message', async () => {
     const { ApiError } = await import('../api/client');

@@ -11,7 +11,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +20,7 @@ import (
 	"github.com/reeltinee/reeltinee/internal/httpapi"
 	"github.com/reeltinee/reeltinee/internal/id"
 	"github.com/reeltinee/reeltinee/internal/store"
+	"github.com/reeltinee/reeltinee/internal/store/storetest"
 )
 
 func TestMain(m *testing.M) {
@@ -85,7 +85,7 @@ func newEnv(t *testing.T, edit ...func(*config.Config)) *env {
 func buildEnv(t *testing.T, c *clock, edit ...func(*config.Config)) *env {
 	t.Helper()
 	ctx := context.Background()
-	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "k.db"))
+	st, err := store.Open(ctx, storetest.Path(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,6 +100,7 @@ func buildEnv(t *testing.T, c *clock, edit ...func(*config.Config)) *env {
 		f(&cfg)
 	}
 	logs := &syncBuffer{}
+	storetest.ErrorLogs(t, logs)
 	log := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	key := bytes.Repeat([]byte{7}, KeySize)
 	svc, err := New(st, log, Options{Config: cfg, Key: key, Now: c.Now})

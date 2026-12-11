@@ -131,8 +131,11 @@ func SplitAudio(j Job) bool {
 // only process that opens the channel's URL. It copies the video, the
 // chosen audio track and a subtitle track to burn in, nothing else, to
 // MPEG-TS on stdout, in that order. The probe is short because nothing is
-// decoded (fast_start.ingest_command). Closed captions ride in the
-// copied video.
+// decoded (fast_start.ingest_command), and after the channel's probe the
+// relay has most of it waiting already (api's liveTap). It stays at a
+// second, a margin for a channel read without the relay's join (which
+// starts it at a picture with its parameter sets). Closed captions ride
+// in the copied video.
 func IngestArgs(j Job) ([]string, error) {
 	if !j.Live {
 		return nil, errors.New("playback: no ingest for a run that isn't live")

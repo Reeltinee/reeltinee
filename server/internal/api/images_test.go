@@ -270,3 +270,17 @@ func TestImageCacheEviction(t *testing.T) {
 		t.Errorf("broken file left: %v", err)
 	}
 }
+
+// An extra guide's logos share one strict guard and client, so their
+// connections are reused rather than a transport made per logo.
+func TestGuideImagesClientMadeOnce(t *testing.T) {
+	s := &Service{}
+	g1, c1 := s.guideImages()
+	g2, c2 := s.guideImages()
+	if g1 != g2 || c1 != c2 {
+		t.Fatal("guideImages made a second guard or client")
+	}
+	if !g1.strict || g1.maxRedirects != 3 || !g1.ownHeaders {
+		t.Fatalf("guide image guard = %+v, want strict, 3 redirects, own headers", g1)
+	}
+}

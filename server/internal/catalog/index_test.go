@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/reeltinee/reeltinee/internal/source"
+	"github.com/reeltinee/reeltinee/internal/store"
 )
 
 func TestIndexListsDeclaredKinds(t *testing.T) {
@@ -118,8 +119,14 @@ func TestFailureKeepsPreviousIndex(t *testing.T) {
 	// "a" and "b" were deleted and others inserted.
 	x.fail(nil)
 	x.set("", source.Catalog{Items: []source.Item{movie("c", "Gamma", 2000), movie("d", "Delta", 2000), movie("boom", "Boom", 2000)}})
-	if _, err := st.W.Exec(`CREATE TRIGGER boom BEFORE INSERT ON catalog_items WHEN new.item_id = 'boom'
-		BEGIN SELECT RAISE(ABORT, 'boom'); END`); err != nil {
+	boom := `CREATE TRIGGER boom BEFORE INSERT ON catalog_items WHEN new.item_id = 'boom'
+		BEGIN SELECT RAISE(ABORT, 'boom'); END`
+	if st.Postgres {
+		boom = `/* reeltinee:raw */ CREATE FUNCTION boom() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN IF NEW.item_id = 'boom' THEN RAISE EXCEPTION 'boom'; END IF; RETURN NEW; END $$;
+			CREATE TRIGGER boom BEFORE INSERT ON catalog_items FOR EACH ROW EXECUTE FUNCTION boom()`
+	}
+	if _, err := st.W.Exec(boom); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Index(ctx, x, nil); err == nil {
@@ -214,7 +221,7 @@ func TestViewsAreSeparate(t *testing.T) {
 	if n != 0 {
 		t.Errorf("%d items left in a dropped view", n)
 	}
-	st.R.QueryRow(`SELECT count(*) FROM catalog_fts WHERE catalog_fts MATCH 'toy'`).Scan(&n)
+	n = searchRows(t, st, "toy")
 	if n != 1 {
 		t.Errorf("%d search rows for Toy Story, want 1", n)
 	}
@@ -244,7 +251,7 @@ func TestDropAndSourceDeletion(t *testing.T) {
 	}
 	var items, fts int
 	st.R.QueryRow(`SELECT count(*) FROM catalog_items`).Scan(&items)
-	st.R.QueryRow(`SELECT count(*) FROM catalog_fts WHERE catalog_fts MATCH 'alien'`).Scan(&fts)
+	fts = searchRows(t, st, "alien")
 	if items != 0 || fts != 0 {
 		t.Errorf("%d items and %d search rows left", items, fts)
 	}
@@ -261,6 +268,8 @@ func TestRedact(t *testing.T) {
 		"GET http://h/movie/alice/s3cret/9.mkv: 404":                          "GET http://h/movie/…/…/9.mkv: 404",
 		"GET https://cdn.example/p/AbCdEfGhIjKlMnOpQrStUv_-12/list.m3u8: 403": "GET https://cdn.example/p/…/list.m3u8: 403",
 		"GET http://h/series/12: 404":                                         "GET http://h/series/12: 404",
+		// Xtream catch-up: /timeshift/USER/PASS/<minutes>/<start>/<id>.ts.
+		`Get "http://h:8080/timeshift/alice/s3cret/120/2026-12-10:08-00/7.ts": dial tcp: refused`: `Get "http://h:8080/timeshift/…/…/120/2026-12-10:08-00/7.ts": dial tcp: refused`,
 	} {
 		if got := Redact(in); got != want {
 			t.Errorf("redact(%q) = %q, want %q", in, got, want)
@@ -281,4 +290,18 @@ func TestIndexRecordsCancellation(t *testing.T) {
 	if len(runs) != 1 || runs[0].Error == "" {
 		t.Errorf("runs %+v", runs)
 	}
+}
+
+// searchRows counts the search index's rows for a word.
+func searchRows(t *testing.T, st *store.Store, word string) int {
+	t.Helper()
+	q := `SELECT count(*) FROM catalog_fts WHERE catalog_fts MATCH ?`
+	if st.Postgres {
+		q = `SELECT count(*) FROM catalog_fts WHERE tsv @@ to_tsquery('simple', ?)`
+	}
+	var n int
+	if err := st.R.QueryRow(q, word).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }

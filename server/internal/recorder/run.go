@@ -3,8 +3,10 @@ package recorder
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/reeltinee/reeltinee/internal/source"
+	"github.com/reeltinee/reeltinee/internal/store"
 )
 
 // tick is how often Run looks for recordings to start; a Schedule wakes
@@ -34,6 +37,10 @@ const (
 // uploaded is skipped, and the next one starts with a discontinuity.
 const uploadTries = 6
 
+// ffmpegQuitGrace is how long FFmpeg has to flush its last segment and
+// playlist after it is asked to quit before it is killed.
+const ffmpegQuitGrace = 5 * time.Second
+
 // recording is a recording being written: its FFmpeg runs one after the
 // other and its uploader.
 type recording struct {
@@ -47,6 +54,28 @@ type recording struct {
 	endState source.RecordingState
 	// deleting: the recording is being deleted; nothing more is written.
 	deleting bool
+	// fenced: another server took the lead and records it now (see
+	// Options.Term); nothing more is written here.
+	fenced bool
+	// term is the lead it records in: its writes are fenced with it.
+	term store.Term
+}
+
+// lost stops rec without writing more if err says another server leads
+// now, and reports whether it did.
+func (r *Recorder) lost(rec *recording, err error) bool {
+	if !errors.Is(err, store.ErrFenced) {
+		return false
+	}
+	rec.mu.Lock()
+	first := !rec.fenced
+	rec.fenced = true
+	rec.mu.Unlock()
+	if first {
+		r.log.Warn("recorder: another server leads now; stopping without writing more", "recording", rec.id)
+	}
+	rec.cancel()
+	return true
 }
 
 // Run records until ctx ends: it starts each scheduled recording at its
@@ -54,10 +83,12 @@ type recording struct {
 // time passed while the server was down. On return every recording it
 // ran has stopped writing.
 func (r *Recorder) Run(ctx context.Context) {
+	// The lead this Run records in: what it starts keeps it.
+	term := r.currentTerm()
 	t := time.NewTicker(tick)
 	defer t.Stop()
 	for {
-		r.startDue(ctx)
+		r.startDue(ctx, term)
 		select {
 		case <-ctx.Done():
 			r.mu.Lock()
@@ -76,8 +107,75 @@ func (r *Recorder) Run(ctx context.Context) {
 	}
 }
 
+// running reports whether recording id runs here.
+func (r *Recorder) running(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.runs[id]
+	return ok
+}
+
+// dropDeleted finishes the deletes another server sharing the database
+// asked for: DeleteRecording there marks the row being deleted and leaves
+// a recording running here to this server, which stops it, deletes its
+// objects, then its row. It also finishes a marked row whose delete was cut
+// short (that server died). A row that is simply gone (its source was
+// removed) is left alone, as with one server. With one server (no Changed
+// hook) it does nothing.
+func (r *Recorder) dropDeleted(ctx context.Context, term store.Term) {
+	if r.changed == nil {
+		return
+	}
+	rows, err := r.st.R.QueryContext(ctx, `SELECT id FROM native_recordings WHERE state = 'failed' AND error = 'being deleted'`)
+	if err != nil {
+		return
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	for _, id := range ids {
+		r.mu.Lock()
+		mine := r.deleting[id] // DeleteRecording here is on it
+		r.mu.Unlock()
+		if mine {
+			continue
+		}
+		if r.running(id) {
+			// Signal it and let its uploads drain without holding up the
+			// schedule; the next look deletes its objects and row once it
+			// has stopped writing.
+			r.log.Info("recorder: deleted on another server; stopping", "recording", id)
+			r.stopSignal(id, source.RecordingStopped, true)
+			continue
+		}
+		r.dropDeletedFinish(ctx, term, id)
+	}
+}
+
+// dropDeletedFinish removes a deleted recording's objects, then its row.
+func (r *Recorder) dropDeletedFinish(ctx context.Context, term store.Term, id string) {
+	if _, err := r.storage.DeletePrefix(ctx, r.key(id, "")); err != nil {
+		r.log.Warn("recorder: deleting a deleted recording's objects; retried", "recording", id, "err", err)
+		return
+	}
+	n, err := r.execN(ctx, term, `DELETE FROM native_recordings WHERE id = ? AND state = 'failed' AND error = 'being deleted'`, id)
+	if err != nil {
+		r.log.Warn("recorder: forgetting a deleted recording; retried", "recording", id, "err", err)
+		return
+	}
+	if n > 0 {
+		r.log.Info("recorder: deleted", "recording", id)
+	}
+}
+
 // startDue starts what is due and settles what was missed.
-func (r *Recorder) startDue(ctx context.Context) {
+func (r *Recorder) startDue(ctx context.Context, term store.Term) {
+	r.dropDeleted(ctx, term)
 	now := r.now()
 	rows, err := r.rows(ctx, `WHERE state IN ('scheduled', 'recording') AND start <= ? ORDER BY start`, now.Unix())
 	if err != nil {
@@ -90,6 +188,19 @@ func (r *Recorder) startDue(ctx context.Context) {
 		r.mu.Lock()
 		_, running := r.runs[x.ID]
 		r.mu.Unlock()
+		if x.Err == stopRequested {
+			// A stop asked for on a server that doesn't run it.
+			if running {
+				if r.stopping(x.ID) {
+					continue // a stop is draining it
+				}
+				r.log.Info("recorder: stopping on another server's request", "recording", x.ID)
+				go r.stop(x.ID, source.RecordingStopped, false) // its uploads drain without holding the loop
+			} else {
+				r.finishStopped(ctx, term, x)
+			}
+			continue
+		}
 		if running {
 			continue
 		}
@@ -100,16 +211,16 @@ func (r *Recorder) startDue(ctx context.Context) {
 			if x.Bytes > 0 {
 				state = source.RecordingInterrupted
 			}
-			r.finish(ctx, x.ID, state, "the server wasn't running at the recording's time")
+			r.finish(ctx, term, x.ID, state, "the server wasn't running at the recording's time")
 			continue
 		}
-		r.launch(ctx, x)
+		r.launch(ctx, x, term)
 	}
 }
 
-func (r *Recorder) launch(ctx context.Context, x row) {
+func (r *Recorder) launch(ctx context.Context, x row, term store.Term) {
 	rctx, cancel := context.WithCancel(ctx)
-	rec := &recording{id: x.ID, cancel: cancel, done: make(chan struct{})}
+	rec := &recording{id: x.ID, cancel: cancel, done: make(chan struct{}), term: term}
 	r.mu.Lock()
 	if r.deleting[x.ID] {
 		r.mu.Unlock()
@@ -118,10 +229,25 @@ func (r *Recorder) launch(ctx context.Context, x row) {
 	}
 	r.runs[x.ID] = rec
 	r.mu.Unlock()
-	if x.State != source.RecordingActive {
-		if _, err := r.st.W.ExecContext(ctx, `UPDATE native_recordings SET state = 'recording' WHERE id = ?`, x.ID); err != nil {
-			r.log.Warn("recorder: marking a recording started", "recording", x.ID, "err", err)
+	// Started only if it is still what was read: a delete or a stop from
+	// another server since then wins, as does another server's lead.
+	q := `UPDATE native_recordings SET state = 'recording' WHERE id = ? AND state = 'scheduled'`
+	if x.State == source.RecordingActive {
+		q = `UPDATE native_recordings SET state = 'recording' WHERE id = ? AND state = 'recording' AND COALESCE(error, '') <> 'stop requested'`
+	}
+	n, err := r.execN(ctx, term, q, x.ID)
+	if err != nil {
+		r.log.Warn("recorder: marking a recording started", "recording", x.ID, "err", err)
+	}
+	if n == 0 {
+		r.mu.Lock()
+		delete(r.runs, x.ID)
+		r.mu.Unlock()
+		cancel()
+		if err == nil {
+			r.Poke() // it looks again: a stop or a delete is settled there
 		}
+		return
 	}
 	r.log.Info("recorder: recording", "recording", x.ID, "source", x.SourceID, "channel", x.ChannelItem,
 		"title", x.Title, "stop", x.Stop.UTC(), "resumed", x.Runs > 0)
@@ -136,36 +262,134 @@ func (r *Recorder) launch(ctx context.Context, x row) {
 	}()
 }
 
-// stop ends a running recording with state (deleting: nothing more is
-// written, not even its playlist) and waits until it has.
-func (r *Recorder) stop(id string, state source.RecordingState, deleting bool) {
+// stopSignal asks a running recording to stop with state (deleting: nothing
+// more is written, not even its playlist) and returns its done channel, or
+// nil if it isn't running here. It doesn't wait.
+func (r *Recorder) stopSignal(id string, state source.RecordingState, deleting bool) <-chan struct{} {
 	r.mu.Lock()
 	rec := r.runs[id]
 	r.mu.Unlock()
 	if rec == nil {
-		return
+		return nil
 	}
 	rec.mu.Lock()
-	rec.endState, rec.deleting = state, deleting
+	rec.endState = state
+	// A delete is never undone by a later stop.
+	rec.deleting = rec.deleting || deleting
 	rec.mu.Unlock()
 	rec.cancel()
-	<-rec.done
+	return rec.done
 }
 
-// finish settles a recording's state.
-func (r *Recorder) finish(ctx context.Context, id string, state source.RecordingState, why string) {
-	if _, err := r.st.W.ExecContext(ctx, `UPDATE native_recordings SET state = ?, error = ? WHERE id = ?`,
-		string(state), why, id); err != nil {
-		r.log.Warn("recorder: settling a recording", "recording", id, "err", err)
+// stop ends a running recording with state (deleting: nothing more is
+// written, not even its playlist) and waits until it has.
+func (r *Recorder) stop(id string, state source.RecordingState, deleting bool) {
+	if done := r.stopSignal(id, state, deleting); done != nil {
+		<-done
+	}
+}
+
+// stopWithin is stop, giving up its wait when ctx ends; the stop itself
+// stays requested.
+func (r *Recorder) stopWithin(ctx context.Context, id string, state source.RecordingState, deleting bool) error {
+	done := r.stopSignal(id, state, deleting)
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// stopping reports whether a stop is ending recording id here.
+func (r *Recorder) stopping(id string) bool {
+	r.mu.Lock()
+	rec := r.runs[id]
+	r.mu.Unlock()
+	if rec == nil {
+		return false
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	return rec.endState != ""
+}
+
+// finishStopped settles a recording asked to stop that nothing is writing:
+// stopped, with what it has, or failed if it has nothing. Its stored
+// playlist gets its end, so the folder plays on its own.
+func (r *Recorder) finishStopped(ctx context.Context, term store.Term, x row) {
+	if x.Bytes == 0 {
+		r.finish(ctx, term, x.ID, source.RecordingFailed, "stopped before anything was recorded")
 		return
 	}
+	if r.finish(ctx, term, x.ID, source.RecordingStopped, "") == nil {
+		r.writeFinalPlaylist(ctx, x.ID)
+	}
+}
+
+// writeFinalPlaylist writes a recording's ended playlist to the bucket.
+func (r *Recorder) writeFinalPlaylist(ctx context.Context, id string) {
+	segs, err := r.segments(ctx, id)
+	if err != nil || len(segs) == 0 {
+		return
+	}
+	body := buildPlaylist(segs, true, func(name string) string { return name })
+	pctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if err := r.storage.Put(pctx, r.key(id, playlistName), []byte(body), "application/vnd.apple.mpegurl"); err != nil {
+		r.log.Warn("recorder: writing the playlist", "recording", id, "err", err)
+	}
+}
+
+// execN runs one statement on the writer in a transaction fenced by term,
+// and says how many rows it changed.
+func (r *Recorder) execN(ctx context.Context, term store.Term, query string, args ...any) (int64, error) {
+	var n int64
+	err := r.st.Tx(ctx, func(tx *sql.Tx) error {
+		if err := term.Check(ctx, tx); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		n, _ = res.RowsAffected()
+		return nil
+	})
+	return n, err
+}
+
+// errNotSettled: finish found no recording still to come or being written
+// (marked for deletion, or settled already).
+var errNotSettled = errors.New("recorder: nothing to settle")
+
+// finish settles a recording's state, in term. Only one still to come or
+// being written is settled: a row marked for deletion (failed, being
+// deleted) stays as it is, for the delete (errNotSettled).
+func (r *Recorder) finish(ctx context.Context, term store.Term, id string, state source.RecordingState, why string) error {
+	n, err := r.execN(ctx, term, `UPDATE native_recordings SET state = ?, error = ? WHERE id = ? AND state IN ('scheduled', 'recording')`,
+		string(state), why, id)
+	if err != nil {
+		r.log.Warn("recorder: settling a recording", "recording", id, "err", err)
+		return err
+	}
+	if n == 0 {
+		return errNotSettled
+	}
+	if r.settled != nil {
+		r.settled()
+	}
 	r.log.Info("recorder: finished", "recording", id, "state", state, "why", why)
+	return nil
 }
 
 // record writes x until its stop time, opening the stream again after
 // each break, then settles its state and writes its final playlist.
 func (r *Recorder) record(ctx context.Context, rec *recording, x row) {
-	up := newUploader(r, x)
+	up := newUploader(r, x, rec)
 	runs := x.Runs
 	var lastErr string
 	for ctx.Err() == nil {
@@ -174,8 +398,11 @@ func (r *Recorder) record(ctx context.Context, rec *recording, x row) {
 			break
 		}
 		runs++
-		if _, err := r.st.W.ExecContext(context.WithoutCancel(ctx), `UPDATE native_recordings SET runs = ? WHERE id = ?`,
+		if err := rec.term.Exec(context.WithoutCancel(ctx), r.st, `UPDATE native_recordings SET runs = ? WHERE id = ?`,
 			runs, x.ID); err != nil {
+			if r.lost(rec, err) {
+				break
+			}
 			r.log.Warn("recorder: counting a run", "recording", x.ID, "err", err)
 		}
 		// A run after the first follows a break (or a restart): its first
@@ -203,11 +430,13 @@ func (r *Recorder) record(ctx context.Context, rec *recording, x row) {
 		case <-time.After(r.retry):
 		}
 	}
+	// ended: it ran to its stop time (or its source went), not cut short.
+	ended := ctx.Err() == nil
 	rec.mu.Lock()
-	endState, deleting := rec.endState, rec.deleting
+	endState, deleting, fenced := rec.endState, rec.deleting, rec.fenced
 	rec.mu.Unlock()
 	bg := context.WithoutCancel(ctx)
-	if deleting {
+	if deleting || fenced {
 		up.abandon()
 		return
 	}
@@ -222,7 +451,17 @@ func (r *Recorder) record(ctx context.Context, rec *recording, x row) {
 		up.drain(dctx)
 		cancel()
 	}
-	if endState == "" && ctx.Err() != nil {
+	// A delete, a stop or another server's lead may have come in during
+	// the drain: a delete or a lost lead writes nothing more; a stop
+	// settles it as stopped.
+	rec.mu.Lock()
+	endState, deleting, fenced = rec.endState, rec.deleting, rec.fenced
+	rec.mu.Unlock()
+	if fenced || deleting {
+		// Another server took the lead, or it is being deleted.
+		return
+	}
+	if endState == "" && !ended {
 		// Shutting down: it stays "recording", and resumes at the next
 		// start if its time hasn't passed.
 		up.writePlaylist(bg, false)
@@ -238,8 +477,16 @@ func (r *Recorder) record(ctx context.Context, rec *recording, x row) {
 	case up.gaps() > 0:
 		state, why = source.RecordingInterrupted, fmt.Sprintf("the stream broke off %d times", up.gaps())
 	}
+	// Settled first: a server that lost the lead meanwhile is refused
+	// there and leaves the playlist unended to the one recording now.
+	if err := r.finish(bg, rec.term, x.ID, state, why); errors.Is(err, store.ErrFenced) {
+		r.lost(rec, err)
+		return
+	} else if errors.Is(err, errNotSettled) {
+		// Marked for deletion meanwhile: the delete has it.
+		return
+	}
 	up.writePlaylist(bg, true)
-	r.finish(bg, x.ID, state, why)
 }
 
 func cmpStr(a, b string) string {
@@ -249,15 +496,24 @@ func cmpStr(a, b string) string {
 	return b
 }
 
+// formatWhitelist is the demuxers FFmpeg may use on a channel: playback's
+// (internal/playback), without DASH, concat or images.
+const formatWhitelist = "hls,mpegts,mov,matroska,avi,flv,live_flv,mpeg,asf,ogg,aac,mp3,ac3,eac3,webvtt"
+
 // ffmpegArgs is the command for one run: copy the channel's first video
 // and every audio track into MPEG-TS HLS segments, PUT to base, for at
 // most d.
 func (r *Recorder) ffmpegArgs(input, base string, run, startNumber int, d time.Duration) []string {
 	secs := strconv.FormatFloat(d.Seconds(), 'f', 3, 64)
 	return []string{
-		"-hide_banner", "-nostdin", "-loglevel", "error",
+		"-hide_banner", "-loglevel", "error",
 		// A stream that stalls ends the run (microseconds).
 		"-rw_timeout", "20000000",
+		// The input is the relay's http URL: nothing an upstream body names
+		// (a file:, a DASH manifest's own URLs, which would skip the relay
+		// and its address guard) may open another protocol or demuxer.
+		// The same lists as playback's (internal/playback inputArgs).
+		"-protocol_whitelist", "http,tcp,crypto", "-format_whitelist", formatWhitelist,
 		"-i", input,
 		"-map", "0:v:0?", "-map", "0:a?", "-sn", "-dn", "-c", "copy",
 		"-t", secs,
@@ -286,7 +542,19 @@ func (r *Recorder) ffmpegRun(ctx context.Context, x row, run int, d time.Duratio
 	fctx, fcancel := context.WithTimeout(ctx, d+r.stopGrace)
 	defer fcancel()
 	cmd := exec.CommandContext(fctx, r.ffmpeg, r.ffmpegArgs(input, base, run, 0, d)...)
-	cmd.WaitDelay = 5 * time.Second
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("opening ffmpeg's input: %w", err)
+	}
+	// Canceling asks FFmpeg to quit, so it flushes the segment it is
+	// writing and its playlist; past the grace it is killed.
+	cmd.Cancel = func() error {
+		if _, err := io.WriteString(stdin, "q\n"); err != nil {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	cmd.WaitDelay = ffmpegQuitGrace
 	var stderr bytes.Buffer
 	cmd.Stderr = &limitedBuffer{b: &stderr, n: 8 << 10}
 	err = cmd.Run()

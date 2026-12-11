@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strconv"
@@ -29,14 +30,22 @@ func init() {
 var (
 	fakeGuides     = map[string][]source.Programme{}
 	fakeGuideCalls = map[string]int{}
+	// fakeGuideHolds holds a source's guide fetch until its channel closes.
+	fakeGuideHolds = map[string]chan struct{}{}
 )
 
 type fakeGuide struct{ *fake }
 
 func (g *fakeGuide) Guide(_ context.Context, _ source.Viewer, from, to time.Time) ([]source.Programme, error) {
 	fakeMu.Lock()
-	defer fakeMu.Unlock()
 	fakeGuideCalls[g.name]++
+	hold := fakeGuideHolds[g.name]
+	fakeMu.Unlock()
+	if hold != nil {
+		<-hold
+	}
+	fakeMu.Lock()
+	defer fakeMu.Unlock()
 	var out []source.Programme
 	for _, p := range fakeGuides[g.name] {
 		if p.Stop.After(from) && p.Start.Before(to) {
@@ -189,6 +198,45 @@ func TestGuide(t *testing.T) {
 		t.Errorf("hidden category: %+v", g.Channels)
 	}
 	expect(t, e.do("GET", "/api/v1/channels/"+ch1+"/now", ann, nil), http.StatusNotFound, "not_found")
+}
+
+// A cold guide page starts every source's guide fetch before waiting for
+// any, so two slow sources take as long as the slower, not the sum.
+func TestGuideColdFetchesTogether(t *testing.T) {
+	e := newEnv(t)
+	_, admin := e.user("root", true)
+	e.source(admin, "fakeguide", "slowa", map[string]any{"url": "http://192.0.2.1"})
+	e.source(admin, "fakeguide", "slowb", map[string]any{"url": "http://192.0.2.2"})
+	setCatalog("slowa", "", source.Catalog{Items: []source.Item{{ID: "a1", Kind: source.KindChannel, Title: "A One", Number: 1, EPGID: "a.uk"}}})
+	setCatalog("slowb", "", source.Catalog{Items: []source.Item{{ID: "b1", Kind: source.KindChannel, Title: "B One", Number: 2, EPGID: "b.uk"}}})
+	holdA, holdB := make(chan struct{}), make(chan struct{})
+	fakeMu.Lock()
+	fakeGuideHolds["slowa"], fakeGuideHolds["slowb"] = holdA, holdB
+	fakeMu.Unlock()
+	t.Cleanup(func() {
+		fakeMu.Lock()
+		delete(fakeGuideHolds, "slowa")
+		delete(fakeGuideHolds, "slowb")
+		fakeMu.Unlock()
+	})
+	e.index()
+	done := make(chan *httptest.ResponseRecorder)
+	go func() { done <- e.do("GET", "/api/v1/guide", admin, nil) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for guideCalls("slowa") == 0 || guideCalls("slowb") == 0 {
+		if time.Now().After(deadline) {
+			close(holdA)
+			close(holdB)
+			<-done
+			t.Fatalf("one fetch waited for the other: a %d, b %d", guideCalls("slowa"), guideCalls("slowb"))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(holdA)
+	close(holdB)
+	w := <-done
+	expect(t, w, http.StatusOK, "")
+	e.svc.guides.fetchWG.Wait()
 }
 
 func TestSearchLiveChannels(t *testing.T) {

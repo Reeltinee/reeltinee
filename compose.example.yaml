@@ -6,7 +6,7 @@
 
 services:
   reeltinee:
-    image: ghcr.io/reeltinee/reeltinee:1.6.0
+    image: ghcr.io/reeltinee/reeltinee:1.18.0
     restart: unless-stopped
     read_only: true
     ports:

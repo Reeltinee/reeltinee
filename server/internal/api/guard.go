@@ -106,7 +106,7 @@ func (g *guard) allowed(host, port string) bool {
 var cgnat = netip.MustParsePrefix("100.64.0.0/10")
 
 func isPrivate(a netip.Addr) bool {
-	a = a.Unmap()
+	a = source.EmbeddedIPv4(a)
 	return a.IsPrivate() || cgnat.Contains(a)
 }
 

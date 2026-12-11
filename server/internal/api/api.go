@@ -22,6 +22,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/reeltinee/reeltinee/internal/auth"
@@ -103,12 +104,43 @@ type Options struct {
 	// which skip the auth middleware, stop with a provider revocation
 	// rather than at their expiry. Nil skips it.
 	RecheckSignIn func(ctx context.Context, userID string) error
+	// Downloads are the offline downloads' settings from the environment
+	// (REELTINEE_DOWNLOADS_*), the defaults an admin's changes override
+	// (see downloads.go); nil for DefaultDownloadSettings.
+	Downloads *DownloadSettings
+	// DownloadStorage is where offline copies are kept (the DVR's storage
+	// when it has one, else a directory); nil and nothing can be saved.
+	// DownloadPrefix starts its keys.
+	DownloadStorage recorder.Storage
+	DownloadPrefix  string
+	// Push sends "Ready for you" items to iPhones and iPads through APNs
+	// (see notify.go); nil for none.
+	Push Pusher
+	// LogKeep is how long a log an app sent is kept (see diagnostics.go);
+	// DefaultLogKeep if 0.
+	LogKeep time.Duration
+	// Cluster coordinates the servers sharing a Postgres database: which
+	// one leads background work, and their wakes (see cluster.go). Nil for
+	// one server that always leads.
+	Cluster *store.Cluster
 }
 
 // Service is the library API.
 type Service struct {
+	// sports is the sports view's caches and scores reader (sports.go);
+	// sportsErr the scores source's last error.
+	sports    sportsState
+	logos     logoState
+	sportsErr lastError
+
 	st  *store.Store
 	log *slog.Logger
+	// draining is set at shutdown: see Drain.
+	draining atomic.Bool
+	// cluster and fleet: the servers sharing a Postgres database (see
+	// cluster.go, fleet.go); fleet is nil on SQLite.
+	cluster *store.Cluster
+	fleet   *fleet
 	// late keeps the sources' searches that outlast a request (sourcesearch.go).
 	late lateSearches
 	// recheckSignIn: see Options.RecheckSignIn.
@@ -118,11 +150,18 @@ type Service struct {
 	res           Resolver
 	reg           *registry
 	img           *imageProxy
-	watch         *watch.Store
+	// guideImg: the guard and client for extra guides' logos, made once (guideImages).
+	guideImgOnce   sync.Once
+	guideImg       *guard
+	guideImgClient *http.Client
+	watch          *watch.Store
 	// ratings: see Options.Ratings.
 	ratings *ratings.Service
 	// seerr: see Options.Seerr.
 	seerr *Keeper
+	// push and notifyS: see notify.go.
+	push    Pusher
+	notifyS notifyState
 
 	// telemetry limits each user's player-reports, -fallbacks and -plays.
 	telemetry *userLimiter
@@ -132,13 +171,22 @@ type Service struct {
 	keeps *userLimiter
 	// subtitles limits each user's subtitle searches and downloads (see subtitles.go).
 	subtitles *userLimiter
+	// downloadAsks: POST /downloads, which reads the source twice.
+	downloadAsks *userLimiter
+	// searches limits each user's searches (see sourcesearch.go).
+	searches *userLimiter
+	// logSends: POST /diagnostics/logs; logKeep is Options.LogKeep.
+	logSends *userLimiter
+	logKeep  time.Duration
 
-	pb      *Playback
-	media   *mediaSigner
-	plays   plays
-	guides  guideCache
-	art     liveArt
-	baseURL string
+	pb    *Playback
+	media *mediaSigner
+	plays plays
+	// playCounts: see usage.go.
+	playCounts playCounts
+	guides     guideCache
+	art        liveArt
+	baseURL    string
 	// reportDir: see Options.ReportDir.
 	reportDir string
 	// fallbacks are the new player's last fallbacks (see fallback.go).
@@ -161,6 +209,8 @@ type Service struct {
 	// native is Reeltinee's own recorder, nil when the DVR records only
 	// through Dispatcharr (see dvr_native.go).
 	native *recorder.Recorder
+	// dl is the offline downloads' state (see downloads.go).
+	dl downloadState
 	// guideHook, if set, is told when the guide's settings change.
 	guideHook func()
 	// gm manages extra guides, matching and resolving lineup guide keys.
@@ -219,15 +269,35 @@ func New(st *store.Store, log *slog.Logger, opts Options) (*Service, error) {
 	if s.info.StartedAt.IsZero() {
 		s.info.StartedAt = time.Now()
 	}
+	s.cluster = opts.Cluster
+	if s.cluster.Shared() {
+		s.fleet = newFleet(st.C, s.cluster.Instance, log)
+	}
 	s.dvrDefaults = DefaultDVRSettings()
 	if opts.DVR != nil {
 		s.dvrDefaults = opts.DVR.valid()
 	}
 	s.dvr.wake = make(chan struct{}, 1)
+	s.dl.defaults = DefaultDownloadSettings()
+	if opts.Downloads != nil {
+		s.dl.defaults = opts.Downloads.valid()
+	}
+	s.dl.storage, s.dl.prefix, s.dl.wake = opts.DownloadStorage, opts.DownloadPrefix, make(chan struct{}, 1)
+	s.notifyS.wake = make(chan struct{}, 1)
+	if opts.Push != nil {
+		s.push = opts.Push
+	}
 	s.telemetry = newUserLimiter(telemetryBurst, telemetryEvery)
 	s.starts = newUserLimiter(playStartBurst, playStartEvery)
 	s.keeps = newUserLimiter(keepBurst, keepEvery)
 	s.subtitles = newUserLimiter(subtitleBurst, subtitleEvery)
+	s.downloadAsks = newUserLimiter(downloadAskBurst, downloadAskEvery)
+	s.searches = newUserLimiter(searchBurst, searchEvery)
+	s.logSends = newUserLimiter(logBurst, logEvery)
+	s.logKeep = opts.LogKeep
+	if s.logKeep <= 0 {
+		s.logKeep = DefaultLogKeep
+	}
 	s.recs.on, s.recs.rows = opts.Recommendations, min(max(opts.RecommendationRows, 0), MaxRecommendationRows)
 	s.overviews.max, s.colls.max, s.watched.max = cacheEntries, cacheEntries, cacheEntries
 	s.reg = &registry{s: s}
@@ -242,12 +312,14 @@ func New(st *store.Store, log *slog.Logger, opts Options) (*Service, error) {
 			ff = s.pb.Manager.FFmpegPath()
 		}
 		rec, err := recorder.New(recorder.Options{Store: st, Storage: opts.DVRStorage, Prefix: opts.DVRPrefix,
-			FFmpeg: ff, Open: s.openForRecording, Log: log})
+			FFmpeg: ff, Open: s.openForRecording, Log: log, Changed: func() { s.cluster.Wake(wakeRecorder, "") },
+			Term: s.cluster.Term, Settled: func() { s.pokeDVR() }})
 		if err != nil {
 			return nil, err
 		}
 		s.native = rec
 	}
+	s.handleWakes()
 	return s, nil
 }
 
@@ -260,6 +332,8 @@ func (s *Service) Register(api *httpapi.Server, g Guard) {
 		admin(pattern, func(w http.ResponseWriter, r *http.Request) {
 			h(w, r)
 			s.Recheck()
+			// The other servers' plays too.
+			s.cluster.Wake(wakeConfig, configRecheck)
 		})
 	}
 
@@ -273,10 +347,11 @@ func (s *Service) Register(api *httpapi.Server, g Guard) {
 	user("GET /api/v1/channels", s.listHandler(source.KindChannel))
 	user("GET /api/v1/channels/{ref}/now", s.channelNow)
 	user("GET /api/v1/guide", s.guide)
-	user("GET /api/v1/search", s.search)
+	user("GET /api/v1/search", limited(s.searches, s.search))
 	user("GET /api/v1/categories", s.categories)
 	user("GET /api/v1/genres", s.genres)
 	user("GET /api/v1/library/landing", s.landing)
+	user("GET /api/v1/favorites", s.listFavorites)
 	user("GET /api/v1/collections/{ref}", s.collection)
 	user("GET /api/v1/items/{ref}", s.item)
 	user("GET /api/v1/items/{ref}/next", s.nextEpisode)
@@ -295,12 +370,23 @@ func (s *Service) Register(api *httpapi.Server, g Guard) {
 	user("GET /api/v1/dvr", s.dvrInfo)
 	user("GET /api/v1/recordings", s.listRecordings)
 	user("POST /api/v1/recordings", s.createRecording)
+	user("GET /api/v1/downloads", s.listDownloads)
+	user("POST /api/v1/downloads", limited(s.downloadAsks, s.createDownload))
+	user("POST /api/v1/downloads/sync", s.syncDownloads)
+	user("GET /api/v1/downloads/{id}", s.getDownload)
+	user("DELETE /api/v1/downloads/{id}", s.deleteDownload)
+	// Signed: the app's background download sends no sign-in.
+	api.HandleFunc("GET /api/v1/downloads/{id}/files/{name}", s.serveDownloadFile)
 	user("GET /api/v1/recordings/{id}", s.getRecording)
 	user("DELETE /api/v1/recordings/{id}", s.deleteRecording)
+	user("POST /api/v1/recordings/{id}/stop", s.stopRecording)
 	user("GET /api/v1/recording-series", s.listSeries)
 	user("DELETE /api/v1/recording-series/{id}", s.deleteSeries)
+	s.registerNotify(user)
 	user("GET /api/v1/me/preferences", s.getPreferences)
 	user("PATCH /api/v1/me/preferences", s.patchPreferences)
+	s.registerSports(user, admin)
+	s.registerDiagnostics(user, admin)
 
 	user("POST /api/v1/player-reports", limited(s.telemetry, s.playerReport))
 	user("POST /api/v1/player-fallbacks", limited(s.telemetry, s.playerFallback))
@@ -328,6 +414,7 @@ func (s *Service) Register(api *httpapi.Server, g Guard) {
 	change("POST /api/v1/admin/sources/{id}/disable", s.enableSource(false))
 	admin("POST /api/v1/admin/sources/{id}/refresh", s.refreshSource)
 	admin("GET /api/v1/admin/sources/{id}/runs", s.sourceRuns)
+	admin("GET /api/v1/admin/sources/{id}/raw", s.sourceRawMeta)
 	admin("GET /api/v1/admin/sources/{id}/accounts", s.listAccounts)
 	change("PUT /api/v1/admin/sources/{id}/accounts/{user}", s.setAccount)
 	change("DELETE /api/v1/admin/sources/{id}/accounts/{user}", s.deleteAccount)
@@ -348,6 +435,10 @@ func (s *Service) Register(api *httpapi.Server, g Guard) {
 	admin("PUT /api/v1/admin/settings/playback", s.putPlaybackSettings)
 	admin("GET /api/v1/admin/settings/dvr", s.getDVRSettings)
 	change("PUT /api/v1/admin/settings/dvr", s.putDVRSettings)
+	admin("GET /api/v1/admin/settings/downloads", s.getDownloadSettings)
+	admin("PUT /api/v1/admin/settings/downloads", s.putDownloadSettings)
+	admin("GET /api/v1/admin/downloads/users", s.listDownloadUsers)
+	admin("PUT /api/v1/admin/downloads/users/{id}", s.putDownloadUser)
 	admin("GET /api/v1/admin/dvr/users", s.listDVRUsers)
 	admin("PUT /api/v1/admin/dvr/users/{id}", s.putDVRUser)
 
@@ -364,7 +455,7 @@ func (s *Service) Register(api *httpapi.Server, g Guard) {
 // whose settings changed. A source whose settings no longer build is left
 // out (and its error shown to admins) rather than failing the rest.
 func (s *Service) Reload(ctx context.Context) error {
-	err := s.reg.reload(ctx)
+	_, err := s.reg.reload(ctx)
 	// Plays of sources rebuilt or removed end.
 	s.Recheck()
 	return err

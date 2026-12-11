@@ -311,10 +311,7 @@ func TestLiveRestartsOnSourceJump(t *testing.T) {
 	if !strings.Contains(logs, "live source timestamps jumped") || !strings.Contains(logs, "live pipeline restarted") {
 		t.Errorf("logs:\n%s", logs)
 	}
-	for deadline := time.Now().Add(3 * time.Second); len(fakeLines(t, tm.fake, "pipes")) < 2 && time.Now().Before(deadline); {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if p := fakeLines(t, tm.fake, "pipes"); !slices.Contains(p, "video") || !slices.Contains(p, "audio") {
+	if p := fedPipes(t, tm.fake, s.dir, "video", "audio"); len(p) != 2 {
 		t.Errorf("pipes fed: %q", p)
 	}
 	assertNoSecrets(t, "logs", logs)

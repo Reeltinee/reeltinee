@@ -113,6 +113,17 @@ describe('Library landing', () => {
     expect(f.calls.map((c) => c.url)).toEqual(['/api/v1/library/landing']);
   });
 
+  it("lists every favorite from GET /favorites, page after page, not Home's row of twenty", async () => {
+    const film = (n: number) => ({ ref: `src:f${n}`, kind: 'movie', title: `Fav Film ${n}`, source });
+    const f = routes({
+      'GET /api/v1/favorites': () => json(200, { items: Array.from({ length: 25 }, (_, i) => film(i + 1)), next: '25' }),
+    });
+    render(<LibraryLanding query={new URLSearchParams('show=movies&favorites=1')} client={f.client} />);
+    await screen.findByRole('link', { name: 'Fav Film 25' });
+    expect(f.calls.find((c) => c.url.startsWith('/api/v1/favorites'))!.url).toBe('/api/v1/favorites?kind=movie&limit=60');
+    expect(f.calls.some((c) => c.url.startsWith('/api/v1/home'))).toBe(false);
+  });
+
   it('shows what is coming soon, each poster with its date', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date(2026, 10, 18, 12));
@@ -231,6 +242,40 @@ describe('Collection', () => {
     expect(screen.getByText('3 films · 2 owned · Home source')).toBeTruthy();
     expect(screen.getByRole('link', { name: 'Aliens' }).getAttribute('href')).toBe('/movies/src:m2');
     expect(f.calls[0]!.url).toBe('/api/v1/collections/src%3Abs1');
+  });
+
+  it('opens on a hero band when the server sends artwork', async () => {
+    const f = routedFetch({
+      'GET /api/v1/collections/*': () =>
+        json(200, {
+          ...LANDING.collections[0],
+          backdrop: '/api/v1/images/wide',
+          overview: 'The crew of the Nostromo and what came after.',
+          items: [{ ref: 'src:m1', kind: 'movie', title: 'Alien', source }],
+        }),
+    });
+    render(<CollectionPage ref_="src:bs1" client={f.client} />);
+
+    const hero = await screen.findByTestId('collection-hero');
+    expect(within(hero).getByRole('heading', { level: 1, name: 'Alien Collection' })).toBeTruthy();
+    expect(within(hero).getByText('3 films · 2 owned · Home source')).toBeTruthy();
+    expect(within(hero).getByText('The crew of the Nostromo and what came after.')).toBeTruthy();
+    expect(within(hero).getByRole('link', { name: 'Library' })).toBeTruthy();
+    expect(hero.querySelector('img')!.getAttribute('src')).toBe('/api/v1/images/wide');
+    // Artwork that fails to load leaves the plain header.
+    fireEvent.error(hero.querySelector('img')!);
+    expect(screen.queryByTestId('collection-hero')).toBeNull();
+    expect(screen.getByRole('heading', { level: 1, name: 'Alien Collection' })).toBeTruthy();
+    expect(screen.getByText('The crew of the Nostromo and what came after.')).toBeTruthy();
+  });
+
+  it('keeps the plain header without artwork', async () => {
+    const f = routedFetch({
+      'GET /api/v1/collections/*': () => json(200, { ...LANDING.collections[0], items: [] }),
+    });
+    render(<CollectionPage ref_="src:bs1" client={f.client} />);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Alien Collection' })).toBeTruthy();
+    expect(screen.queryByTestId('collection-hero')).toBeNull();
   });
 
   it('says so when the collection is gone', async () => {

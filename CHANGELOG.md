@@ -5,6 +5,774 @@ Reeltinee's releases, newest first. Versions follow
 settings, the API or the database in ways that need attention, and says so here
 under **Upgrading**.
 
+## Unreleased
+
+## 1.18.0 (2026-12-11)
+
+Team logos and finals in Sports, Send Log, Channels & guide follow-ups, an
+arm64 image, the security review's fixes and Go 1.27.5.
+
+**Upgrading:** migrations 24, 25 and 26 are additive (new tables only), so
+1.17.2 runs on a database 1.18.0 migrated, and the release rolls back by
+digest to 1.17.2. New optional setting: `REELTINEE_LOG_KEEP_DAYS` (14 days by
+default). Team logos are fetched from `a.espncdn.com` over HTTPS; where the
+server can't reach it, the apps show the team's initials instead.
+
+- **Collection pages open on a hero band.** A Jellyfin or Emby collection's page
+  now shows its wide artwork behind the name, the count and the collection's
+  description, the way a title's page does. A collection without artwork of
+  its own borrows its first title's; one with none keeps the plain header.
+  `GET /api/v1/collections/{ref}` gains `backdrop` and `overview` (absent
+  when there is none), so the apps can show the same.
+
+- **Web: consistent with the apps' design spec (reeltinee-ios `docs/design.md`).** On a phone,
+  Live TV's segments wrap under the title instead of cutting it to "L…". Home's first row is
+  "Continue watching" in sentence case, as the server and every other row spell it. An error's
+  Try again is at least 24 px tall.
+
+- **Team logos in Sports.** Games the scores source covers now carry each
+  team's logo (`logo` on a team in `GET /api/v1/sports` and
+  `/api/v1/sports/teams`), served by the new member endpoint
+  `GET /api/v1/sports/logos/{dir}/{name}.png?size=64|128|256`. The server
+  fetches logos itself from ESPN's image CDN (`a.espncdn.com`, https), only
+  at its team-logo path for the leagues it reads; no address from a request
+  is ever fetched, redirects off that pattern are refused, and a logo must
+  be a PNG of at most 1 MiB and 2048 pixels a side. Logos are scaled to the
+  size asked for and kept in the image cache for a week; one that can't be
+  had is a 404 with a transparent placeholder (the apps draw the team's
+  initials). **Production:** the server needs egress to `a.espncdn.com:443`.
+
+- **Finals in Sports.** `GET /api/v1/sports?finals=1` adds `finals`: the
+  games over in the last 24 hours, most recent first (at most 40), those
+  your channels showed (with each channel's catch-up when the game can be
+  played from the start) and your followed teams' finished games. Without
+  `finals=1` the response is unchanged.
+
+- **Sports sits under Live TV on a computer too.** The web app's top bar no
+  longer has a Sports tab; Sports is the third part of Live TV beside Guide
+  and Recordings on every screen size, as it already was on a phone.
+  `/sports` still opens it.
+
+- **New Dispatcharr channels can be recorded at once.** A channel added in
+  Dispatcharr after Reeltinee last read its channel list (kept 10 minutes)
+  couldn't be recorded, and its recordings showed no channel, until that
+  list expired. A lookup that misses now reads the list again (at most every
+  30 seconds).
+
+- **A corrected guide address takes effect right away.** Changing an
+  extra guide's address while a download from the old one was still running
+  installed the old address's guide as fresh when that download finished,
+  so the new address wasn't read until the guide's next refresh (hours). The
+  old download is now dropped and the new address is read at the next
+  check.
+
+- **Search finds your titles in a large household.** A search whose word
+  matches more than 2,000 titles across the whole server (often because of a
+  big IPTV catalog someone else has) could return only the titles that start
+  with that word, leaving out a person's own matches elsewhere in a title
+  ("Big Love" for "love"). Only the titles a person may see now count, and
+  the wider search looks only among them.
+
+- **Faster Home and channel groups on large libraries.** A person's watched
+  list (used to hide watched titles on Home) reads only their own history
+  instead of every user's (119 ms to 3 ms with 20 users of 5,000 entries),
+  and Settings' channel groups count every group's channels in one pass over
+  the catalog instead of one pass per group (about 500 ms to 20 ms with 40
+  groups over 20,000 channels; 5 s before with 100,000).
+
+- **Raw AIOStreams metas for admins.** `GET /api/v1/admin/sources/{id}/raw?ref=…`
+  shows the addon's Stremio meta for one of an AIOStreams source's items
+  (a season's or episode's is its series'), fetched fresh and as sent, with
+  the manifest URL's base, path and its UUID and configuration segments
+  replaced by `[redacted]` wherever they appear. It lets an admin check
+  which keys AIOStreams sends (`releaseInfo`, `status`, `links`, per-video
+  `season`). Admins only; other source kinds answer `not_supported`.
+
+- **Send Log.** Settings has a new About page with Send Log: the web app
+  sends this device's setup and recent log to the member's own server, with
+  an optional note, and shows a short code (such as `K7QM-4ZTX`) to tell the
+  admin. Tokens, signed URLs, passwords and credentials in URLs are taken out
+  on the device before sending, and again on the server. Admins find, read,
+  download and delete the logs under Settings, About, Sent logs
+  (`/api/v1/admin/diagnostics/logs`). A log is at most 512 KiB, a member
+  sends 3 at once and then one every 10 minutes, and each is kept for
+  `REELTINEE_LOG_KEEP_DAYS` (new, 14 days by default). Migration 0025
+  (additive) adds `diagnostic_logs`. The Apple TV, iPhone and Android apps
+  follow.
+
+- **arm64 image.** The container image is now multi-arch: the same tag
+  pulls a linux/arm64 image on a Raspberry Pi 4 or 5 (64-bit OS) or an ARM
+  NAS, and linux/amd64 elsewhere. On arm64, FFmpeg keeps VAAPI and every
+  software encoder Reeltinee uses but has no NVIDIA, Intel Quick Sync, AMD
+  AMF or libplacebo support, so conversions run on the CPU. CI starts the
+  arm64 image as an unprivileged user, serving the web app and running
+  FFmpeg, before a release publishes it. The FFmpeg image is rebuilt from
+  the current `ffmpeg/` tree for both architectures; FFmpeg's version
+  (9.0.2) and configuration on amd64 are unchanged, and its Debian
+  libraries are trixie's current ones.
+
+- **M3U channels keep their favorites and recordings when a provider
+  rotates its tokens.** An M3U channel's ID now comes first from the
+  stream's own ID in its URL (Dispatcharr's stream uuid, or an Xtream live
+  stream's number), then its `tvg-id`, then its `tvg-name` and
+  `group-title`, and only last from a hash of its URL. A rotated token or
+  password, or a new guide assignment in Dispatcharr (which changes the
+  `tvg-id`), used to give channels new IDs and orphan their favorites, views,
+  resume points, hidden choices, lineup edits, guide matches, recordings
+  and series rules. The first index of each M3U source after the upgrade
+  moves all of those from the old IDs to the new ones, once (logged as
+  `catalog moved item IDs`); migration 0024 (additive) records it. Rolling
+  back past this release leaves those choices under the new IDs, where the
+  older server can't see them.
+
+- **Channels & guide follow-ups.** In Match channels, a guide suggestion
+  can be dismissed (`POST /admin/guide/suggestions/dismiss`), and it stays
+  dismissed when the matcher runs again; a different guide channel
+  suggested later for the same channel still shows. Migration 0026
+  (additive) adds the table. The Source groups table gains a Decided by
+  column (the rule, the source's default, review, channel edits, or
+  several). A channel's page offers the matched guide channel's logo for
+  every matched guide, the source's own included, from the channel itself
+  (`guide.icon`). A per-source index schedule now applies as soon as it's
+  saved, counted from the source's last run, instead of after its next run.
+
+- **Cast photos.** Title details list the cast and directors with their roles
+  and photos (`people`), from Jellyfin and Emby, for the apps' round cast
+  photos; `cast` and `directors` stay as they were.
+- **Channel and trending Home rows.** A person's Home rows (`home_rows`)
+  now include Recent channels, Favorite channels, Trending movies and
+  Trending shows, after Continue watching, for the Apple TV and iPhone apps;
+  the web app doesn't draw them yet.
+- **Web: saving Home rows keeps the other devices' choices.** The web app
+  left out the rows it doesn't draw (the four above, or any a newer server
+  adds) when it read the list. Saving it in Settings then put them back,
+  shown, at their default places, losing what was chosen for them on Apple
+  TV or iPhone. It now keeps every row the server lists and saves the list
+  whole. Settings lists the four apps' rows, marked "On Apple TV and
+  iPhone", to order or hide here too.
+- **Dependencies:** the web app type-checks with TypeScript 7.0.2, the native
+  compiler (`@typescript/native`). typescript-eslint has no TypeScript 7
+  support yet, so `typescript` is TypeScript's side-by-side package
+  `@typescript/typescript6` 6.0.2 for lint only.
+- **Web: typing in Follow teams no longer closes it.** Backspace in the
+  sheet's "Find a team" search closed the sheet, and Left and Right moved
+  the focus instead of the caret; they edit the text now, and Escape still
+  closes it.
+- **The web app's first load is smaller.** The player and the settings
+  pages are now their own chunks: the code every page loads drops from
+  505 kB to 205 kB (152 kB to 67 kB gzipped). The player's chunk is fetched
+  once the first page is idle, so pressing play doesn't wait for it. A tab
+  left open across an upgrade, whose old chunks are gone, offers a reload
+  instead of a blank page.
+
+- **Security review fixes.** A disabled account's sign-in with the right
+  password now answers as a wrong one does (401 `invalid_credentials`, not
+  403 `account_disabled`), so a guess no longer learns the password is right.
+  A member the OIDC provider has refused can no longer fetch offline-download
+  files by an earlier signed URL.
+
+- **Xtream catch-up URLs are redacted in logs.** An Xtream archive URL
+  (`/timeshift/USER/PASS/...`) quoted in an error, when a provider refused
+  or timed out a catch-up play, logged the account's username and password;
+  they are now hidden like `/live/` URLs' are.
+
+- **Tighter outbound address checks.** The recorder's FFmpeg now reads only
+  over http from the relay, with the same protocol and demuxer lists as
+  playback, so a channel's stream can't make it open files or other URLs
+  past the relay. IPv6 addresses that carry an IPv4 one (NAT64
+  `64:ff9b::/96`, 6to4, IPv4-compatible) are checked as that IPv4 address,
+  so they can't reach loopback, link-local, metadata or private addresses.
+  An extra guide's server can no longer redirect a guide fetch into the
+  LAN: a private address is allowed only where the guide's own URL points.
+
+- **Built with Go 1.27.5.** Fixes GO-2026-6859, an HTTP/1 server crash
+  from a race in `net/http`'s `MaxBytesReader`, which the server uses for
+  every request body (fixed in 1.27.4), and GO-2026-7038, GO-2026-7049,
+  GO-2026-7051 and GO-2026-7052 in `net/http`, HTTP/2 and `encoding/json`
+  (fixed in 1.27.5). Server CI now runs `govulncheck`.
+
+- **Request bodies have 30 seconds to arrive.** A JSON body sent a byte at
+  a time (no sign-in needed for `POST /api/v1/auth/login`) could hold a
+  handler and its connection open indefinitely; it now fails after 30
+  seconds with a 400. Media streams and uploads are unaffected.
+
+- **Search is rate limited, and kids profiles see less past their rules.**
+  Each member may search about once a second, with a burst of 60 for search
+  as you type (then 429 `rate_limited` with `Retry-After`), and at most 64
+  sources' searches run at once server-wide, so a script can't flood the
+  household's Jellyfin, Emby or AIOStreams accounts. A kids profile's live
+  failover no longer plays a backup channel outside its live categories, and
+  its Up next no longer shows an episode rated above it (as season lists
+  already didn't).
+
+## 1.17.2 (2026-12-10)
+
+No migration and no new setting; rolls back by digest to 1.17.1 (or 1.17.0).
+
+- **Rewind live TV in the Reeltinee engine.** On a channel, the web's
+  Reeltinee engine now rewinds within what the server keeps of the channel
+  (its raw ingest's last 120 segments: about two minutes, up to four on
+  channels with a keyframe every 2 seconds), as the browser's player and the
+  apps already do: back 10 s and forward 30 s, the scrub bar over that window,
+  the "behind" time and Jump to live, and ←/→ on the keyboard. Forward
+  stops where the engine plays live, a few seconds short of the newest
+  segment. A pause longer than the window resumes live. The engine reads
+  the raw playlist every 5 seconds to follow the window; the server is not
+  asked to seek. An engine build from before this plays live at its edge,
+  as before.
+
+- **The Reeltinee engine plays on a mono output.** A browser whose sound
+  goes to a single speaker, or to a Bluetooth headset in call mode, refused
+  the engine's stereo ("Audio destination exposes 1 channels, not 2") and
+  fell back to the browser's player; the engine now sends stereo there and
+  the browser mixes it down. 5.1 and wider still fall to stereo first, as
+  before.
+
+- **Streamed shows are marked and shelved like streamed films.** A series
+  in a Jellyfin or Emby TV library of STRM files (such as the Discover
+  Shows catalog) now carries the STREAM mark, as do its seasons and
+  episodes, and appears in the Library's Stream now shelves, including a
+  tagged source BoxSet's shelf: a series' own folder isn't a STRM file, so
+  Reeltinee reads its episodes' paths when indexing, and a series counts as
+  streamed when every episode is. It stays out of Recently added, isn't
+  offered for offline, and Keep in the library asks Seerr for the show.
+  Such a library's series with no episode yet is left out until it has
+  one. Indexing reads one episode of every other TV library to tell it is
+  a library of files.
+
+- **Catch-up opens more reliably, and a program started over opens
+  sooner.** An archive minute that begins with pictures nothing can decode
+  yet (H.264 without its SPS and PPS until long after) used to fail every
+  time after 30 s; the server now checks the start of each archive request
+  as it opens and, for such a minute, asks for the minute before instead,
+  once, on a first open and on a seek alike. A program started over begins
+  at a whole minute of the channel's clock, a minute or two short of the
+  edge, so the server no longer reads up to a minute of archive before the
+  first picture, and its first run always reuses the archive request the
+  probe opened. An archive the provider (or Dispatcharr) has no connection
+  free for (503) is now answered 503 `busy`, not 502. Each open logs
+  `playback: catch-up archive opened` with how long the archive took to
+  answer and to send its first bytes.
+- **An intro auto-skip no longer plays the intro first:** in the web app's
+  built-in player, a converted episode whose intro is skipped by itself
+  still played up to a second and a half of the intro, with its sound,
+  under "Seeking..." (longer on a slow server). The skip comes as the play
+  starts, before the video is playing, and the hold waited for it to play;
+  and on some runs hls.js's interstitials controller (the server sends no
+  interstitials) played the video again just after the hold paused it. The
+  picture now holds from the skip itself until the jump lands, that
+  controller is off, and a play from elsewhere during the wait is paused
+  again. Pausing during the wait keeps the video paused after the jump.
+- **Catch-up and start over open in about 3 s, not about 15.** A provider's
+  archive (through Dispatcharr) is answered as a whole file with a length
+  and byte ranges, so the probe treated it as seekable: it read the end for
+  the duration and the start again, opening the archive three to eight
+  times at a second or more each, and FFmpeg did the same as it started,
+  its extra requests going to the provider beside the one the server held
+  for it. Both now read an archive once, from its start.
+
+- **Sports scores fall back to the leagues' own feeds.** When ESPN's
+  scoreboard can't be read for the NHL or MLB, Reeltinee reads that
+  league's own free public feed instead (api-web.nhle.com for the NHL,
+  statsapi.mlb.com for MLB; no key, for personal, non-commercial use), and
+  matches its games to the guide the same way. Each fallback is logged as a
+  warning. Settings › Server › Sports scores now has a Last read list that
+  says where each league's scores came from, and when. Quick stats stay
+  ESPN's, so a game scored from a league's own feed shows none. NBA has no
+  fallback: its own scoreboard serves only today's games and refuses
+  clients that aren't browsers. API: `status` in
+  `GET /api/v1/admin/settings/sports`. A server that limits outbound hosts
+  needs api-web.nhle.com and statsapi.mlb.com allowed.
+- **Offline copies show their real progress:** on a server whose GPU
+  converts faster than it uploads to S3, a copy's progress sat at a few
+  percent for many minutes while the rest of the film uploaded, and a copy
+  deleted meanwhile kept uploading until it was all up. Progress now moves
+  with the uploads (written at least every 2 seconds), and a deleted copy
+  stops within seconds. The conversion waits when 30 finished segments are
+  waiting to upload, so the scratch disk holds a few minutes of the copy, not
+  the whole film.
+- **A stuck copy fails instead of hanging:** a copy whose conversion writes
+  nothing and whose uploads don't move for 5 minutes stops. A segment upload
+  that takes more than 2 minutes also stops the copy. After three tries, the
+  member sees the copy as failed, with a reason, and can try again. The
+  server logs FFmpeg's last lines with the failure.
+
+- **Reconnecting after a server restart no longer stops on a streamed copy
+  that won't open again.** When the player asks again for a streamed copy
+  the server chose for it (prefer streamed copies) and that copy is no
+  longer listed or its source doesn't answer, the server now chooses again
+  instead of answering 404 or 502: the next streamed copy that plays
+  without a conversion, else the owned copy. A streamed copy the player fell
+  back on tries the next streamed copy. In the browser, a play request the
+  server fails while reconnecting (a 404 or 5xx) is asked again on the same
+  schedule (0, 3, 5, 10, 20 and 30 seconds, for up to 5 minutes, then
+  **Try again**), and a streamed copy the server chose is let go of so it
+  chooses again; a refusal (403, say) is still the error at once.
+- **A play that takes an offline copy's conversion slot waits for that
+  conversion's FFmpeg to exit** (at most 3 seconds) before starting its own
+  encoder, so the GPU never holds both encoder sessions at once. This
+  matters on a GPU whose encoder session limit equals the server's
+  conversion limit.
+
+- **Removing a series rule recorded by Dispatcharr's DVR removes it there
+  even after the channel's guide mapping changed.** Reeltinee now lists
+  Dispatcharr's series rules and also removes an exact-title rule for the
+  series pinned to the channel, whatever guide ID it was made under; before,
+  a rule made before the channel was remapped or overridden stayed in
+  Dispatcharr and kept recording. New rules also name the guide source of
+  the channel's EPG data (`epg_source_id`), so a guide ID that two sources
+  share picks the channel's own. Servers recording with Reeltinee's own
+  recorder are unaffected.
+
+## 1.17.1 (2026-12-10)
+
+No migration and no new setting; rolls back by digest to 1.17.0.
+
+- **Sports scores work again.** ESPN's scoreboards stopped answering a
+  range of days, so with ESPN scores on, every league showed "the last read
+  failed". Reeltinee now asks for one day at a time (yesterday to tomorrow,
+  in UTC) and joins them; a day that fails leaves the others, and a failed
+  read is logged as a warning naming the league.
+- **Seeking in a converted play holds the picture:** in the browser, while a
+  seek waits for the server (an intro auto-skip early in a conversion, say),
+  the picture now pauses behind a spinner instead of playing on, with its
+  sound, under "Seeking...", and plays on once the jump lands. A video you
+  paused stays paused. The controls and Up next count the wait as playing.
+- **No extra wait after the conversion:** the server answers a seek a little
+  ahead of the conversion once it has written the target, and the player
+  reads the playlist again at once, rather than on the browser player's
+  4-second schedule. The wait is now the conversion's own. Apps that jump as
+  soon as the server answers now land there too.
+- **Hide and reorder the guide's categories, for each person, on every
+  device.** Settings › Live TV › Guide categories moves a category up,
+  down or to the top and hides it; the guide's category row has an Edit
+  categories link to it. The order and the hidden ones follow the person to
+  every device: the server applies them to the category list, so the apps
+  show them too. Hiding a category only takes it out of the category list;
+  its channels stay in All channels and Search. API: the `guide_categories`
+  preference and `GET /api/v1/categories?all=true`.
+- Settings, Playback, How subtitles look: a size (Small, Medium, Large or
+  Extra large) and a background (none with a shadow, a translucent box or a
+  solid box) for text subtitles and closed captions, with a preview. Each
+  browser keeps its own, so a TV and a phone can differ. It applies in
+  Reeltinee's engine and in the browser's player; picture subtitles keep their
+  size. Medium on a translucent box is how they looked before.
+- The web app's tests check Home, the guide, the player's controls, Settings
+  and Sign in for accessibility problems with axe, so a new one fails the
+  build.
+- In the Live TV guide, each channel's name is a row header holding its play
+  button, the way screen readers expect a grid.
+
+## 1.17.0 (2026-12-09)
+
+The sports view, Start over, Ready for you, offline downloads for the iPhone
+and iPad, Because you watched and Today's pick on Home, DVR stop-and-keep,
+live channels start sooner, usage signals and a first run for new members.
+
+**Upgrading:** migrations 22 and 23 are additive (new tables only), so 1.16.1
+runs on a database 1.17.0 migrated, and the release rolls back by digest to
+1.16.1. New optional settings: `REELTINEE_LIVE_WARM`, `REELTINEE_METRICS_LISTEN`
+(off by default), `REELTINEE_DOWNLOADS_*` (downloads on by default) and the
+APNs keys for Ready for you pushes (`REELTINEE_APNS_KEY_FILE`,
+`REELTINEE_APNS_KEY_ID`, `REELTINEE_APNS_TEAM_ID`; push stays off without
+them).
+
+- A Sports page lists the games on your channels, found in the guide with no
+  outside service: what's on now, with every channel of yours that shows it,
+  sharpest picture first, and what starts later today. Filter by live games,
+  your teams or sport. On a phone it is Live TV's third tab.
+- Follow teams (All teams…), and their games are starred and have a filter of
+  their own. Hide scores is a no-spoiler switch: scores, stats and final
+  results stay hidden, on every device, until you hold a game to reveal it.
+- A "Games on now" Home row, after Your channels, when a game is on.
+- Scores are off unless an admin turns on a scores source in Settings >
+  Server: ESPN's public scoreboards, free and with no key, for the leagues
+  picked. A game it covers shows its score, clock and quick stats.
+- API: `GET /api/v1/sports`, `/sports/teams` and `/sports/stats`; the
+  `sports_teams` and `sports_hide_scores` preferences; the `sports_now` Home
+  row; `GET` and `PUT /api/v1/admin/settings/sports`. The sports view needs
+  no migration.
+- **Start over**: the program on now, on a channel whose
+  provider keeps an archive, can be played from its start. The guide marks
+  it `start_over`; once it has aired 2½ minutes, the web guide's details
+  and the live player offer **Start over**. It plays like catch-up (pause,
+  skip, seek) up to what has aired, and **Jump to live**, or reaching the
+  end of what has aired, goes back to the channel. The server asks the
+  provider's archive only up to now and asks again as the program goes on;
+  a seek past what has aired is a 409 `not_aired`. Older players are
+  unaffected (no migration).
+- **Because you watched on Home:** Home shows the "Because you
+  watched" rows again, last by default, on the web and in the apps. Each
+  person can hide or move them in Settings, Home rows (the new
+  `because_you_watched` row id); a hidden row isn't built. The rows now
+  leave out films and series the viewer has finished, not only what they
+  played lately.
+- **Today's pick is back on Home** in the web app, as a wide card at the
+  bottom by default: its backdrop, title, year, a line of the story and Play,
+  without the old "changes daily" heading. Hide or move it in Settings, Home
+  rows (the new `todays_pick` row id). A hidden Today's pick isn't built.
+- **Settings changes on more than one server:** when Reeltinee runs as
+  several servers on Postgres, two quick changes to the same person's
+  settings (two Move up clicks in Settings, Home rows, say) could reach
+  different servers at once, and one of them was lost. A change now holds
+  that person's settings until it's saved. SQLite was never affected.
+
+DVR: stop a recording and keep it (no migration).
+
+- `POST /api/v1/recordings/{id}/stop` ends a recording in progress and keeps
+  what was recorded, which then plays as "Recorded (stopped early)". It works
+  with Reeltinee's recorder and with Dispatcharr's DVR. `GET /api/v1/dvr`
+  says `stop: true`.
+- Web Recordings: a recording in progress has Stop, which keeps it, and
+  Delete, which asks first. It shows "Stopping…" until the server that
+  records it has stopped. Against an older server it keeps the single Stop,
+  which deletes.
+- Guide (web): Stop recording on a recording under way keeps it, on a server
+  that can stop. On an older server, its message now says the recording was
+  deleted, as it was.
+- Reeltinee's recorder, with several servers: a recording deleted while it is
+  being stopped stays deleted, a delete or stop from another server wins over
+  a start, a stop that arrives as a recording ends still settles it as
+  stopped, and a recording stopped while nothing records it gets a finished
+  playlist. Lists refresh as soon as a recording is settled.
+- Stopping a recording the recorder no longer has answers 404.
+- DVR stop-and-keep fixes: series rules are created under the DVR lock; a
+  Dispatcharr rule is kept when its evaluation fails; stops honor the request's
+  deadline; Reeltinee's recorder lets FFmpeg flush its last segment, and a
+  delete on another server no longer holds up the schedule.
+- Series rules recorded through Dispatcharr's DVR record again where the
+  source sends channel numbers as guide IDs (Dispatcharr's Xtream output): a
+  rule now carries the `tvg_id` of the channel's EPG data (after a channel
+  override, where Dispatcharr has them), which Dispatcharr can resolve.
+
+Live channels start sooner. In production, an Apple TV waited a median
+6 s for a channel nobody was watching, 3.3 s of it in the server's probe.
+
+- The relay reads a channel once for its probe and the ingest after it, from
+  the first picture that carries the codec's parameter sets. The ingest no
+  longer opens the channel a second time (2.9 s at p90), and starts with what
+  the probe read.
+- The channel's probe analyzes half a second instead of two, and decodes 30
+  packets for captions instead of 120. One that leaves the picture's size or
+  the sound's format unknown runs again for two seconds.
+- The raw segmenter reading the ingest's copy from its start probes half a
+  second instead of FFmpeg's default 5 seconds.
+- The `playback: live ticket` line logs `took`, how long the start took.
+- The next channel can be kept warm: the web app names the channels before
+  and after the one playing, and the server probes them ahead of a channel
+  change where a connection is free to spare (`REELTINEE_LIVE_WARM`: by
+  default only on a source that knows its stream limit, such as an
+  HDHomeRun).
+
+Usage signals and a first run for new members (no migration).
+
+- Apps say which app asks for each play (`client`, `app_version` on
+  `POST /playback`), and the server logs both on every ticket. The web app
+  sends `web` and the server's version.
+- `REELTINEE_METRICS_LISTEN` serves usage metrics on a private port: plays by
+  app and live or not, people who watched in the last 7 days, and people with
+  no linked library. Counts only, no names. Off by default.
+- A member whose media server account isn't linked sees "Your library isn't
+  connected yet" on Home, and the server logs a line for the admin when they
+  sign in. `GET /me` has a new `library` field.
+- A new member gets a short first run on Home: pick favorite channels, pick a
+  subtitle language, done. It shows once per person, on any device, only to
+  someone who has watched nothing yet and has no favorite channels; Skip setup
+  ends it. New preference `first_run_done` and `GET /me` field `new_member`.
+
+**Ready for you** (migration 22, additive: four new tables an older server
+ignores). Home has a new row after Continue Watching, Ready for you, and the
+Home tab shows a badge with how many things are new:
+
+- a title you asked for with Keep is now in the library (checked at Seerr, as
+  you, every 15 minutes);
+- a recording you scheduled finished (not one that failed or that you stopped
+  yourself);
+- a series you follow, meaning one you favorited, has a new episode (checked
+  every 30 minutes; several at once are one item).
+
+Opening Home clears the badge, and each item can be dismissed. Items stay for
+14 days. The row can be hidden or moved like the other Home rows. With an APNs
+key set (`REELTINEE_APNS_KEY_FILE`, `REELTINEE_APNS_KEY_ID`,
+`REELTINEE_APNS_TEAM_ID`), each new item is also pushed to the iPhones and
+iPads that allowed notifications. New API: `GET /api/v1/me/notifications`,
+`POST /api/v1/me/notifications/seen`, `DELETE /api/v1/me/notifications/{id}`,
+and `PUT`/`DELETE /api/v1/me/push-devices/{token}`; `GET /api/v1/home` ends with
+a `ready_for_you` row.
+
+Offline downloads for the iPhone and iPad app. Migration 23 adds the
+`downloads`, `download_files` and `download_denied` tables on both backends
+(additive, so 1.16.1 runs on it too).
+
+- Members save films and episodes from their own Jellyfin or Emby library for
+  offline ("Save for offline"): the server makes a lighter 720p or 1080p copy
+  on the GPU, the app keeps it in its own sandbox for 30 days after it last
+  connects, and positions watched offline come back with it. Live TV, IPTV
+  and streamed titles can never be saved. Admins turn downloads off, or off
+  for one member, under Settings, Downloads; either takes the copies off
+  devices at their next connection. A copy being made gives its GPU slot to
+  anyone who starts watching.
+
+New settings: `REELTINEE_DOWNLOADS_*` (on by default; see the README).
+
+Smaller fixes:
+
+- **Picture subtitles use less memory in the browser:** a PGS, DVD or DVB
+  subtitle's cues were held about three times over (the cue's text, its
+  picture and the key that spots a cue read twice). Each picture is now
+  kept once.
+- The first play in a browser measures the device's profile while the new
+  player loads, instead of after it.
+- The guide's Record buttons no longer ask for the whole recordings and
+  series lists each time the hero moves to another program: one answer
+  serves for 30 seconds, and scheduling or canceling a recording (here or on
+  the Recordings page) asks again.
+- The server reuses one HTTP client for an extra guide's channel logos,
+  instead of making a new connection pool for each logo it fetches.
+
+## 1.16.1 (2026-12-09)
+
+No migration and no new setting; rolls back by digest to 1.16.0.
+
+- **Auto-skip on a converted play:** in the browser, an intro that started
+  converting (an E-AC-3 episode in Chrome, say) is now really skipped. The
+  skip came half a second in, before the conversion had written the intro's
+  end, so the jump stopped at 0:08, the rest of the intro played, and the
+  "Skipped intro" notice showed anyway. A jump to a place the server is about
+  to write now waits for it (up to 20 seconds), and the notice shows only
+  once the jump has landed. This also fixes the Skip intro button and short
+  seeks just ahead early in a converted play.
+
+## 1.16.0 (2026-12-09)
+
+Ready for more than one server on Postgres. Migration 20 adds the
+`cluster_lease` table and a column to `cluster_plays` on both backends
+(additive, so 1.15 runs on it too). Migration 21 adds the profile PIN
+column (additive). Both roll back by digest to 1.15.0.
+
+New setting: `REELTINEE_AUTO_SKIP_INTROS` (default `false`).
+
+- **Auto-skip intros:** a new server setting, Skip intros automatically
+  (`REELTINEE_AUTO_SKIP_INTROS`, also under Settings → Server), makes the
+  players skip an episode's intro when playback reaches it, with a short
+  "Skipped intro · Undo" notice, instead of the Skip intro button. Each
+  person can turn it on or off for themselves in Settings → Playback, or
+  follow the server. Seeking into an intro never skips it, and a series'
+  first episode keeps its intro. The ticket says what to skip (`auto_skip`),
+  so the iOS, tvOS and Android apps can follow the same setting.
+- Seeking during a converted play in the browser's built-in player (an
+  E-AC-3 episode in Chrome, say) no longer fails with "media sequence
+  mismatch" or a 404 for the old run's segment: the player stops loading
+  while the server restarts FFmpeg, and reloads the new run's playlist even
+  when a second quick seek lands in it.
+- A stopped play's last position is the one kept: a regular progress write
+  still waiting on a slow library no longer lands after it and takes the
+  viewer back, or undoes "played".
+- Servers sharing a Postgres database: a server that lost the lead without
+  noticing stops recording at its next write instead of writing over the new
+  leader's; a change to the sources, the playback or agents settings or the
+  lineup's guides reaches every server at once (and within a minute if the
+  wake is lost); the admin's sessions list shows every server's plays, and
+  Stop ends one wherever it runs; a play refused as busy ends the same user's
+  silent plays on other servers too.
+- **"Who's watching?" PINs:** each person can set an optional 4-digit PIN in
+  Settings → Account (TV profile PIN). The Apple TV and Android TV apps,
+  which can now hold several people's accounts on one TV, ask for it before
+  switching to that person. The same PIN works on every TV, and setting it
+  again here resets a forgotten one. A kids profile has no PIN and is never
+  asked. The API adds `PUT /api/v1/me/pin`, `POST /api/v1/me/pin/verify` and
+  `pin_set` in `GET /api/v1/me` (migration 21, additive).
+
+Fixes from a three-model review of the web app (no migration).
+
+- Signing out while the server can't be reached no longer leaves the session
+  open behind the sign-in page: the next start ends it on the server before
+  restoring anything.
+- A list page that arrives after sign-out is no longer kept for the next person
+  signed in on that browser.
+- Seeking twice quickly in a converted film goes to the second place; an
+  earlier seek's answer no longer cancels it.
+- A downloaded subtitle file is read once, not again every 10 seconds.
+- The subtitle search keeps the focus while it searches, so Back closes the
+  search, not the player.
+- The guide's Try again asks again for a later page that failed.
+- A film's Favorite and Mark played show the latest answer on a revisit.
+- The top bar starts clear on Home after passing through Live TV.
+- The player draws again once a second rather than four times.
+- Now and next builds only the two programs it returns.
+- The README's limitations name Reeltinee's own recorder, Chrome's measured
+  HEVC and the Android app.
+- The Reeltinee engine no longer falls back to the browser's player after a
+  channel change on an iPhone because the previous channel still held the
+  page's sound. A new play waits up to 5 seconds for the sound to be handed
+  over, then takes it (engine archive `5e1534e`).
+- A past program (catch-up) starts in about half the time: the provider's
+  archive is opened once, not twice, as a play starts. The server's first
+  look at the archive is handed on to the play, which used to open it
+  again and wait as long a second time (a slow archive took 20 to 50
+  seconds to start, and sometimes failed).
+- Settings' "Use the browser's built-in player" now switches a past program
+  (catch-up) as it plays, at the same position, both ways. It used to change
+  the setting and leave the play where it was.
+- Library's Favorites lists every favorite, page after page, and the guide
+  stars and filters every favorite channel. Both used to read Home's
+  favorites row, which holds only the newest twenty of any kind. New
+  `GET /api/v1/favorites` (`kind`, `limit`, `cursor`).
+- Recent channels are kept for each person signed in on a browser, not for
+  the browser, and Home's remembered now-and-next and backdrops end at
+  sign-out.
+- Home shows each channel's live card as soon as that channel answers, in
+  row order, instead of waiting for the slowest.
+- Starting a channel no longer waits up to 2 seconds while the server syncs
+  with the recorder to offer Watch from the start: the lookup reads what is
+  stored (`GET /api/v1/recordings?stored=1`).
+- Coming back from the player to the guide finds the channel that was
+  playing on a later page (up to 10 more pages).
+- The phone's channel list draws only the rows on screen.
+- A media request whose sign-in check fails at the database is a 503 to try
+  again, not a 404 that ends the play.
+- `/home` reads the favorites once rather than twice.
+- A timed sign-in refresh that can't reach the server is tried again every
+  30 seconds, rather than waiting for a request to fail.
+- Preference changes made quickly one after another are saved in that
+  order, so the server keeps the last one.
+- The guide's grid follows window size changes when it first appears after
+  a failed or empty answer.
+- Going back to a Library filter or chip returns to where its page was
+  scrolled, and a new one starts at the top.
+- A guide page from several sources whose guides aren't loaded yet waits for
+  the slowest source, not for each one in turn.
+- Now and next reads only that channel's recordings and series rules.
+- Home's cards asking for the same title's backdrop share one search, and a
+  search that failed is tried again later rather than remembered as none.
+
+## 1.15.0 (2026-12-08)
+
+Migration 19 is additive (two new tables, `cluster_plays` and
+`rate_limits`): older servers start on the migrated database and ignore
+them. On SQLite this rolls back by digest as far as 1.12.1; on Postgres to
+1.14.0, the first release that opens it. 1.14.0 reads the server key only
+from `secret.key` on the data volume, so a server that moved its key to
+`REELTINEE_SECRET_KEY_FILE` needs that file back in place before rolling
+back. Nothing changes for a server on SQLite.
+
+- **Servers sharing a Postgres database coordinate**
+  (phase 2 of high availability). One leads the background work (catalog indexing, ratings, the
+  DVR sync, Reeltinee's recorder, guide writes and matching, sweeps),
+  holding a Postgres advisory lock, and another takes over within seconds
+  when it stops. Requests on the others wake it. The stream, per-user and
+  tuner limits, and the sign-in rate limits, count every server's. A
+  user's new play on one server ends their oldest on another
+  (`409 ticket_ended`). `REELTINEE_MAX_TRANSCODES` stays per server. One
+  play can't move between servers yet, so keep running one server that
+  takes requests. See [More than one server](server/README.md#more-than-one-server).
+- **`REELTINEE_SECRET_KEY_FILE`:** the server key can come from a file,
+  such as a mounted Secret, instead of `secret.key` on the data volume.
+  Every server sharing a database needs the same key: copy the existing
+  `secret.key` into the Secret, so sign-ins and signed URLs carry over.
+- **Health:** on Postgres, `/healthz` (liveness) no longer checks the
+  database, so a database failover doesn't restart the server and end its
+  plays. `/readyz` now fails while the database doesn't answer, on either
+  backend. On SQLite `/healthz` checks the database file as before.
+- A recording deleted on one server while another records it stops there
+  too, and what it wrote after the delete goes.
+
+## 1.14.0 (2026-12-08)
+
+No migration: SQLite stays at schema 18, so this rolls back to 1.13.0 by
+digest. A Postgres database starts at the same version (18) and is migrated
+alike from here on. Nothing changes unless `REELTINEE_DATABASE_URL` is set.
+
+- **Postgres:** `REELTINEE_DATABASE_URL` keeps the database in Postgres 16+
+  instead of SQLite, groundwork for running more than one server. SQLite
+  stays the default and works as before. `reeltinee db copy` moves a
+  database into an empty one (SQLite to Postgres, or back) in one
+  transaction. CI runs every database test against both.
+- Catalog dedup keys now separate their parts with U+001F rather than NUL,
+  which Postgres text can't hold; the first index after upgrading rewrites
+  those keys once.
+- Releasing: database changes now follow expand, then contract. From
+  migration 19 on, every migration is marked additive or contract, and a
+  test refuses one that is neither, or one marked additive that drops or
+  renames. A drop or rename lands a release after the code stopped
+  using it, so the previous release can always run on the database.
+
+## 1.13.0 (2026-12-08)
+
+No migration: rolls back to 1.12.1 by digest.
+
+- **Playback picks itself back up after a server restart** (web): when
+  the server restarts, or a node fails over, the web player keeps the last
+  frame up with "Reconnecting..." and starts again where it was, waiting
+  0, 3, 5, 10, 20 and then 30 seconds between tries for up to 5 minutes.
+  Before, it showed an error card with Try again. The same happens when a
+  segment, the file or a progress report fails once the video has played
+  and the server confirms it lost the play, and when the server is
+  restarting as a play starts. A paused play the server lost waits for
+  play, as after a long pause. The iPhone, Apple TV and Android apps
+  recover the same way in their next releases.
+- **API:** a playback ticket the server doesn't know (it restarted, or
+  the ticket went idle) answers `410 ticket_gone` on every
+  `/api/v1/playback/{id}` route, instead of `404 not_found`. Players start
+  a new play at their position. A ticket ended on purpose answers
+  `409 ticket_ended` for 6 hours, with a message to show, and players
+  don't start again: the same account's newer play replaced it, an admin
+  stopped it, or the viewer lost access. From shutdown on, the play
+  request answers `503 draining` with `Retry-After`. A bad or expired
+  signature is still `404`.
+- **`/readyz`:** a readiness probe that answers 503 from the moment the
+  server starts shutting down. `/healthz` stays the liveness probe. On
+  Kubernetes, point readiness at `/readyz` and liveness at `/healthz`. Give
+  the pod `terminationGracePeriodSeconds: 75`, since shutdown can take
+  about 50 seconds while it writes the last positions and stops FFmpeg.
+- **Seek bar previews on streamed copies:** a streamed copy of an owned
+  film or episode shows the owned version's preview thumbnails when the
+  two are as long, within 2 seconds. Until now a streamed copy, which
+  "Prefer streamed" often picks, showed none. A copy whose length is
+  further off gets none. The same length doesn't prove the same edit, so
+  a release with a longer intro and shorter credits can still show
+  previews a little early or late.
+
+## 1.12.1 (2026-12-08)
+
+No migration: rolls back to 1.12.0 by digest.
+
+- The browse preview's `season_count` and `end_year` were missing for every
+  show from AIOStreams (Discover), the source most series come from: they
+  were only read from Jellyfin and Plex. A Stremio meta now gives the
+  numbered seasons from its episode list and the end year from an ended
+  run's `releaseInfo` ("2008–2013"). Stremio metas name no network, so
+  `network` stays absent for them.
+- AIOStreams genres no longer repeat: its metas send both `genres` and
+  `genre` with the same names, and the item listed each twice.
+
+## 1.12.0 (2026-12-08)
+
+**Rollback:** migration 0018 runs (additive: it records which migrations
+only add things). 1.11.x refuses a database with a newer migration, so
+going back from 1.12.0 to 1.11.x means restoring the database from before
+the upgrade as well as the old digest. Later releases with only additive
+migrations roll back to 1.12.0 by digest.
+
+- **A Stream now shelf for each source:** the Library's Stream now shelves
+  add one for each source of a streamed catalog, such as Popular on
+  Netflix or Trending, after Top rated to stream. Each is a media server
+  collection tagged `reeltinee-stream-now`, shown in the server's order
+  and kept out of Collections; the genre shelves make room. Only viewers
+  the streamed library is shared with see them. The API adds
+  `stream_source_<n>` rows to `stream_now`.
+- The item detail adds what the Apple TV browse preview shows: `logo`, the
+  title's logo artwork through the image proxy (Jellyfin's Logo image,
+  Plex's clearLogo, a Stremio meta's logo; from Jellyfin and AIOStreams a
+  season or episode takes its series'), `network` (Jellyfin's first Studio,
+  Plex's studio), and, for a series, `season_count` (numbered seasons, not
+  specials) and `end_year` (Jellyfin only, once the series has ended). All
+  come from the media server; nothing calls TVDB.
+- A server now starts, with a warning, on a database whose newer migrations
+  are all marked additive, so rolling back past an additive-only migration
+  works. Rolling back from 1.11.x to 1.10.x still doesn't work, because
+  1.10.x predates this change.
+
 ## 1.11.1 (2026-12-07)
 
 - Seek bar previews showed on no title with Jellyfin 12.4: its one-item
@@ -73,6 +841,10 @@ catalog. It runs on start and needs nothing from you; titles indexed before it
 count as unrated until their source is indexed again (libraries are indexed
 every hour, or use Refresh now on the source in Settings), so a kids profile
 without "Allow titles without a rating" sees few titles until then.
+
+Rollback is forward-only: once 0017 has run, 1.10.x and earlier refuse to
+start on the database ("newer than this server"), so go back to 1.11.0 or
+later, not 1.10.x.
 
 ## 1.10.0 (2026-12-07)
 

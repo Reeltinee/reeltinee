@@ -45,7 +45,7 @@ func TestRealRawOpenGOPParameterSets(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.Command(ffmpeg, RawArgs(1, 1, 0, c.codec)...)
+		cmd := exec.Command(ffmpeg, RawArgs(1, 1, 0, c.codec, true)...)
 		cmd.Dir, cmd.Stdin = out, in
 		b, err := cmd.CombinedOutput()
 		in.Close()

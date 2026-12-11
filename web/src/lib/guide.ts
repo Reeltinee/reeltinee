@@ -185,6 +185,17 @@ export function stepChannel(ref: string, dir: 1 | -1, refs = channelOrder()): st
   return refs[(i + dir + refs.length) % refs.length]!;
 }
 
+/**
+ * next_channels for a play of ref: the channels before and after it in the
+ * guide's order, where Previous and Next channel go; none if ref isn't a
+ * channel in it.
+ */
+export function besideChannel(ref: string, refs = channelOrder()): { next_channels?: string[] } {
+  const next = [stepChannel(ref, -1, refs), stepChannel(ref, 1, refs)].filter((r): r is string => !!r && r !== ref);
+  const unique = [...new Set(next)];
+  return unique.length > 0 ? { next_channels: unique } : {};
+}
+
 /** The channel last played from the guide, so the guide can come back to it. */
 export function setLastChannel(ref: string | null): void {
   lastChannel = ref;
@@ -203,6 +214,33 @@ export function isCatchup(p: Programme, b: { stop: number }, now: number): boole
 export function catchupPlayHref(ref: string, p: Programme): string {
   const q = new URLSearchParams({ start: '0', catchup: p.start, stop: p.stop });
   return '/play/' + encodeURIComponent(ref) + '?' + q.toString();
+}
+
+/** How long a program has to have aired before Start over is offered (the server's archive lag and a minute). */
+export const START_OVER_MIN_AIRED_MS = 150_000;
+
+/** Whether p, on now, can start over: the guide says so, it has aired START_OVER_MIN_AIRED_MS and it hasn't ended. */
+export function canStartOver(p: Programme | null | undefined, now: number): boolean {
+  return !!p?.start_over && Date.parse(p.stop) > now && now >= Date.parse(p.start) + START_OVER_MIN_AIRED_MS;
+}
+
+/**
+ * Where Start over opens the program on now: the player, from its start,
+ * from the archive. fromGuide carries on to the channel it goes back to.
+ */
+export function startOverPlayHref(ref: string, p: Programme, fromGuide = false): string {
+  const q = new URLSearchParams({ start: '0', catchup: p.start, stop: p.stop, start_over: '1' });
+  if (fromGuide) q.set('from', 'guide');
+  return '/play/' + encodeURIComponent(ref) + '?' + q.toString();
+}
+
+/**
+ * Where a started-over program goes back to live: its channel, without
+ * asking again whether to watch a recording from the start (live=1), and
+ * with channel up and down if it came from the guide.
+ */
+export function livePlayHref(ref: string, fromGuide = false): string {
+  return '/play/' + encodeURIComponent(ref) + '?start=0' + (fromGuide ? '&from=guide' : '') + '&live=1';
 }
 
 /** Where the guide opens a channel: the player, told it came from the guide (for channel up and down). */

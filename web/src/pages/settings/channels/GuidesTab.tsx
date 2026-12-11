@@ -7,6 +7,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   acceptSuggestions,
+  dismissSuggestions,
   createGuideSource,
   deleteGuideSource,
   getGuideSettings,
@@ -631,6 +632,16 @@ function Suggestions() {
       setErr(e);
     }
   }
+  async function dismiss(s: GuideSuggestion) {
+    setErr(null);
+    try {
+      await dismissSuggestions([s.ref]);
+      setNote(`Dismissed ${s.channel_name} for ${s.name}.`);
+      void load();
+    } catch (e) {
+      setErr(e);
+    }
+  }
   const high = (list ?? []).filter((s) => s.score >= 90).length;
   return (
     <section class={SECTION}>
@@ -642,13 +653,13 @@ function Suggestions() {
           </button>
         )}
       </div>
-      <p class="text-sm text-gray-400 mb-3">Close name matches, not close enough to use without you.</p>
+      <p class="text-sm text-gray-400 mb-3">Close name matches, not close enough to use without you. A dismissed one stays dismissed.</p>
       <AdminError err={err} />
       <Notice class="mb-3">{note}</Notice>
       {list?.length === 0 && <p class="text-gray-400">No suggestions.</p>}
       <ul class="divide-y divide-white/8">
         {(list ?? []).map((s) => (
-          <li key={s.ref} class="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_auto] items-center gap-3 py-2 text-sm">
+          <li key={s.ref} class="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_auto_auto] items-center gap-3 py-2 text-sm">
             <span class="min-w-0 truncate text-right">
               <span class="font-medium">{s.name}</span> <span class="text-gray-400">· {s.source}</span>
             </span>
@@ -659,6 +670,9 @@ function Suggestions() {
             <Badge tone={s.score >= 90 ? 'green' : 'yellow'}>{s.score}%</Badge>
             <button type="button" class={BTN_SMALL} onClick={() => void accept({ refs: [s.ref] })} aria-label={`Accept ${s.channel_name} for ${s.name}`}>
               Accept
+            </button>
+            <button type="button" class={BTN_SMALL} onClick={() => void dismiss(s)} aria-label={`Dismiss ${s.channel_name} for ${s.name}`}>
+              Dismiss
             </button>
           </li>
         ))}

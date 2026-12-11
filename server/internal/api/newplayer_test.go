@@ -140,7 +140,7 @@ func TestNewPlayerVOD(t *testing.T) {
 	expect(t, f.get("/api/v1/playback/"+tk.ID+"/probe?kind=streams&"+fq.Encode(), "", nil), http.StatusNotFound, "not_found")
 	expect(t, f.get("/api/v1/playback/"+tk.ID+"/text2.vtt?"+fq.Encode(), "", nil), http.StatusNotFound, "not_found")
 	expect(t, f.get("/api/v1/playback/"+tk.ID+"/probe?kind=streams", "", nil), http.StatusUnauthorized, "")
-	expect(t, f.get("/api/v1/playback/"+tk.ID+"/probe?kind=streams", bob, nil), http.StatusNotFound, "not_found")
+	expect(t, f.get("/api/v1/playback/"+tk.ID+"/probe?kind=streams", bob, nil), http.StatusGone, "ticket_gone")
 	expect(t, f.get("/api/v1/playback/"+tk.ID+"/probe?kind=streams", ann, nil), http.StatusOK, "")
 
 	// No transcode slot taken: bob's transcode still starts.
@@ -153,7 +153,7 @@ func TestNewPlayerVOD(t *testing.T) {
 	// Stopping ends its URLs and the relay token.
 	expect(t, f.do("DELETE", "/api/v1/playback/"+tk.ID, ann, nil), http.StatusNoContent, "")
 	for _, u := range []string{tk.RawURL, tk.ProbeURL + "&kind=frame", sub} {
-		expect(t, f.get(u, "", nil), http.StatusNotFound, "not_found")
+		expect(t, f.get(u, "", nil), http.StatusGone, "ticket_gone")
 	}
 	f.relay.mu.Lock()
 	left := len(f.relay.entries)

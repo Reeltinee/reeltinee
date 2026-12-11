@@ -33,7 +33,7 @@ func TestDVR(t *testing.T) {
 	for _, c := range []struct {
 		item string
 		want int
-	}{{"news", 7}, {"sports", 8}} {
+	}{{"stream-u-7", 7}, {"live-8", 8}} {
 		item, want := c.item, c.want
 		got, err := s.Schedule(ctx, source.RecordRequest{ChannelID: item, Start: start, Stop: start.Add(time.Hour)})
 		if err != nil || got.ChannelID != item {
@@ -45,7 +45,7 @@ func TestDVR(t *testing.T) {
 		}
 	}
 	list, err := s.Recordings(ctx)
-	if err != nil || len(list) != 2 || list[0].ChannelID != "news" || list[1].ChannelID != "sports" {
+	if err != nil || len(list) != 2 || list[0].ChannelID != "stream-u-7" || list[1].ChannelID != "live-8" {
 		t.Fatalf("list %+v %v", list, err)
 	}
 	if _, err := s.Schedule(ctx, source.RecordRequest{ChannelID: "other", Start: start, Stop: start.Add(time.Hour)}); !errors.Is(err, source.ErrNotFound) ||

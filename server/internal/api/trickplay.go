@@ -49,11 +49,13 @@ var trickplayWait = 5 * time.Second
 // trickplayOf asks the item's source, in the background, for the sheets
 // of each of its versions. The returned function waits for the answer and
 // gives those of the version, nil for a source without trickplay, one that
-// fails or is slow, or a version with none.
-func (s *Service) trickplayOf(r *http.Request, v visible, ref source.Ref, viewer source.Viewer) func(version string) *source.Trickplay {
+// fails or is slow, or a version with none. exact refuses the fallback to
+// the sheets of an item's only version listed under another ID: a
+// streamed copy borrows only the sheets of the version it matched.
+func (s *Service) trickplayOf(r *http.Request, v visible, ref source.Ref, viewer source.Viewer) func(version string, exact bool) *source.Trickplay {
 	tp, ok := v.src.(source.Trickplayer)
 	if !ok {
-		return func(string) *source.Trickplay { return nil }
+		return func(string, bool) *source.Trickplay { return nil }
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), trickplayWait)
 	done := make(chan map[string]source.Trickplay, 1)
@@ -65,10 +67,13 @@ func (s *Service) trickplayOf(r *http.Request, v visible, ref source.Ref, viewer
 		}
 		done <- m
 	}()
-	return func(version string) *source.Trickplay {
+	return func(version string, exact bool) *source.Trickplay {
 		m := <-done
 		if t, ok := m[version]; ok && version != "" && t.Sheets() > 0 {
 			return &t
+		}
+		if exact {
+			return nil
 		}
 		// A server that names the version differently from the one
 		// playing: an item with sheets for one version only (each
@@ -95,14 +100,14 @@ func (s *Service) trickplayOf(r *http.Request, v visible, ref source.Ref, viewer
 
 // trickplaySheet serves GET /api/v1/playback/{id}/trickplay/{name}, name
 // being "{index}.jpg": one sheet of the ticket's version. Another user's
-// ticket, a ticket without sheets and an index past the last are 404.
+// ticket is 410 ticket_gone (ownTicket); a ticket without sheets and an
+// index past the last are 404.
 func (s *Service) trickplaySheet(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.ownTicket(w, r)
 	if !ok {
 		return
 	}
-	if current, _ := s.signInCurrent(r.Context(), t); !current {
-		httpapi.Error(w, http.StatusNotFound, "not_found", "no such playback session")
+	if !s.mediaAllowed(w, r, t) {
 		return
 	}
 	idx, ok := strings.CutSuffix(r.PathValue("name"), ".jpg")

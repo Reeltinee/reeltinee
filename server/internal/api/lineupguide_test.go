@@ -102,9 +102,67 @@ func TestLineupGuides(t *testing.T) {
 	}
 	w = e.do("GET", "/api/v1/admin/channels/"+ref("3"), admin, nil)
 	expect(t, w, http.StatusOK, "")
-	if ch := decode[AdminChannel](t, w); ch.Guide.Method != "name" || ch.Now == nil || ch.Now.Title != "Game Night" {
+	if ch := decode[AdminChannel](t, w); ch.Guide.Method != "name" || ch.Now == nil || ch.Now.Title != "Game Night" ||
+		!strings.Contains(ch.Guide.Icon, "/images/") {
 		t.Errorf("admin channel %+v now %+v", ch.Guide, ch.Now)
 	}
+
+	// A dismissed suggestion stays off the list when the matcher suggests
+	// it again; another guide channel for the same channel shows.
+	suggest := func(ch string) {
+		t.Helper()
+		if _, err := e.svc.st.W.ExecContext(ctx, `INSERT INTO guide_suggestions (source_id, item_id, guide_id, channel_id, score)
+			VALUES (?, ?, ?, ?, 70) ON CONFLICT (source_id, item_id) DO UPDATE SET guide_id = excluded.guide_id, channel_id = excluded.channel_id`,
+			src, "2", alt.ID, ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	suggestions := func() []GuideSuggestion {
+		t.Helper()
+		w := e.do("GET", "/api/v1/admin/guide/suggestions", admin, nil)
+		expect(t, w, http.StatusOK, "")
+		return decode[GuideSuggestionList](t, w).Suggestions
+	}
+	before := len(suggestions())
+	suggest("FoxNewsChannel.alt")
+	if sug := suggestions(); len(sug) != before+1 {
+		t.Fatalf("seeded suggestion missing: %+v", sug)
+	}
+	expect(t, e.do("POST", "/api/v1/admin/guide/suggestions/dismiss", admin, map[string]any{}), http.StatusBadRequest, "bad_request")
+	expect(t, e.do("POST", "/api/v1/admin/guide/suggestions/dismiss", ann, map[string]any{"refs": []string{ref("2")}}), http.StatusForbidden, "")
+	w = e.do("POST", "/api/v1/admin/guide/suggestions/dismiss", admin, map[string]any{"refs": []string{ref("2"), ref("nope")}})
+	expect(t, w, http.StatusOK, "")
+	if n := decode[BulkResult](t, w).Changed; n != 1 {
+		t.Errorf("dismissed %d, want 1", n)
+	}
+	if err := e.svc.runMatch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	settle(e)
+	suggest("FoxNewsChannel.alt")
+	for _, x := range suggestions() {
+		if x.Ref == ref("2") {
+			t.Fatalf("dismissed suggestion listed again: %+v", x)
+		}
+	}
+	w = e.do("POST", "/api/v1/admin/guide/suggestions/accept", admin, map[string]any{"refs": []string{ref("2")}})
+	if n := decode[BulkResult](t, w).Changed; n != 0 {
+		t.Errorf("accepted a dismissed suggestion: %d", n)
+	}
+	suggest("SportsOne.alt")
+	if sug := suggestions(); !slices.ContainsFunc(sug, func(x GuideSuggestion) bool { return x.Ref == ref("2") && x.ChannelID == "SportsOne.alt" }) {
+		t.Errorf("a different suggestion is hidden too: %+v", sug)
+	}
+	// Leave the matcher's own suggestions for what follows.
+	for _, q := range []string{`DELETE FROM guide_suggestion_dismissals`, `DELETE FROM guide_suggestions`} {
+		if _, err := e.svc.st.W.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.svc.runMatch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	settle(e)
 
 	// Fox's similar name is a suggestion, accepted by hand.
 	if sim := lineup.Similarity("fox news", "fox news channel"); sim >= matchFuzzyMin {
@@ -192,4 +250,22 @@ func TestLineupGuides(t *testing.T) {
 		t.Errorf("after delete %v", got)
 	}
 	_ = hits
+}
+
+// An extra guide reaches a private address only where its own URL points:
+// its server's redirect into the LAN is refused, as a source's is.
+func TestExtraGuideRedirectStaysOffLAN(t *testing.T) {
+	e := newEnv(t)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://lan.test:8080/admin", http.StatusFound)
+	}))
+	defer up.Close()
+	e.dns.set("guide.test", "127.0.0.1")
+	e.dns.set("lan.test", "10.0.0.9")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, _, err := e.svc.readXMLTV(ctx, "http://guide.test:"+port(t, up.URL)+"/guide.xml", []string{"guide.test"})
+	if err == nil || !strings.Contains(err.Error(), "private address") {
+		t.Fatalf("redirect into the LAN: %v", err)
+	}
 }

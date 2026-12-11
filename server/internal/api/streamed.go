@@ -341,6 +341,9 @@ type streamedSearch struct {
 	mu       sync.Mutex
 	got      []streamedVersion
 	over     bool
+	// skip are streamed version IDs wait leaves out: ones that failed to
+	// open for this request (withoutStreamed).
+	skip []string
 }
 
 // streamedOf starts findStreamed in the background, for at most
@@ -370,7 +373,7 @@ func (x *streamedSearch) wait(limit time.Duration) []streamedVersion {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if x.over {
-		return x.got
+		return x.kept()
 	}
 	limit = min(limit, time.Until(x.deadline))
 	timer := time.NewTimer(max(limit, 0))
@@ -385,7 +388,21 @@ func (x *streamedSearch) wait(limit time.Duration) []streamedVersion {
 		default:
 		}
 	}
-	return x.got
+	return x.kept()
+}
+
+// kept is x.got without the versions in x.skip. x.mu is held.
+func (x *streamedSearch) kept() []streamedVersion {
+	if len(x.skip) == 0 {
+		return x.got
+	}
+	var out []streamedVersion
+	for _, sv := range x.got {
+		if !slices.Contains(x.skip, sv.id) {
+			out = append(out, sv)
+		}
+	}
+	return out
 }
 
 // streamedPick is the streamed version a request names, checked against

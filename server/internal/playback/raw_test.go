@@ -18,7 +18,7 @@ import (
 )
 
 func TestRawArgs(t *testing.T) {
-	args := RawArgs(3, 2, 0, "mpeg2video")
+	args := RawArgs(3, 2, 0, "mpeg2video", false)
 	if !hasSeq(args, "-f", "mpegts", "-i", "pipe:0") || !hasSeq(args, "-c", "copy") ||
 		argAfter(args, "-hls_time") != "1" || argAfter(args, "-hls_list_size") != "120" ||
 		argAfter(args, "-hls_flags") != "delete_segments+temp_file" || argAfter(args, "-hls_segment_type") != "mpegts" ||
@@ -28,10 +28,10 @@ func TestRawArgs(t *testing.T) {
 	}
 	// One that replaces another numbers on and marks the break.
 	// H.264 gets its parameter sets ahead of every keyframe.
-	if args := RawArgs(3, 2, 0, "h264"); !hasSeq(args, "-c", "copy", "-bsf:v", "dump_extra=freq=keyframe", "-f", "hls") {
+	if args := RawArgs(3, 2, 0, "h264", false); !hasSeq(args, "-c", "copy", "-bsf:v", "dump_extra=freq=keyframe", "-f", "hls") {
 		t.Errorf("h264 raw args: %q", args)
 	}
-	args = RawArgs(4, 1, 57, "hevc")
+	args = RawArgs(4, 1, 57, "hevc", false)
 	if argAfter(args, "-start_number") != "57" || argAfter(args, "-hls_flags") != "delete_segments+temp_file+discont_start" ||
 		argAfter(args, "-hls_segment_filename") != "r4_raw1_%06d.ts" {
 		t.Errorf("raw args numbering on: %q", args)

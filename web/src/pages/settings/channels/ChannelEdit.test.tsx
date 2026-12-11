@@ -40,4 +40,18 @@ describe('the channel page', () => {
     expect(put.body).toEqual({ refs: [] });
     expect(r.calls.some((c) => c.method === 'PATCH')).toBe(false);
   });
+
+  it("offers the matched guide channel's logo from the channel itself", async () => {
+    const ch = adminChannel({ guide: { method: 'name', guide_id: 'gs1', guide_name: 'Listings', channel_id: 'harbor.us', offset_min: 0, icon: '/api/v1/images/logo' } });
+    const r = routedFetch({
+      ['GET /api/v1/admin/channels/' + ch.ref]: () => json(200, ch),
+      'GET /api/v1/admin/channel-defaults/s1': () => json(200, {}),
+    });
+    vi.stubGlobal('fetch', r.fetch);
+    renderAsAdmin(<ChannelEditPage ref_={ch.ref} />);
+    fireEvent.click(await screen.findByRole('button', { name: "Use the guide's" }));
+    expect((screen.getByLabelText('Logo URL') as HTMLInputElement).value).toBe('/api/v1/images/logo');
+    expect(screen.queryByRole('button', { name: "Use the guide's" })).toBeNull();
+    expect(r.calls.some((c) => c.url.includes('guide-candidates'))).toBe(false);
+  });
 });

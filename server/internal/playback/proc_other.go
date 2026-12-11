@@ -17,3 +17,10 @@ func terminateGroup(p *os.Process) error {
 }
 
 func killGroup(*os.Process) {}
+
+// PauseGroup does nothing here: a background conversion runs ahead of its
+// uploads.
+func PauseGroup(*os.Process) error { return nil }
+
+// ResumeGroup does nothing here.
+func ResumeGroup(*os.Process) error { return nil }
