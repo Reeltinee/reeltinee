@@ -37,6 +37,26 @@ export function WatchIcon({ class: cls }: { class?: string }) {
   );
 }
 
+/** Movies: a film frame with sprocket holes. */
+export function MoviesIcon({ class: cls }: { class?: string }) {
+  return (
+    <Line class={cls}>
+      <rect x="4" y="3" width="16" height="18" rx="2" />
+      <path d="M8 3v18M16 3v18M4 8h4M4 12h4M4 16h4M16 8h4M16 12h4M16 16h4" />
+    </Line>
+  );
+}
+
+/** Shows: stacked episodes. */
+export function ShowsIcon({ class: cls }: { class?: string }) {
+  return (
+    <Line class={cls}>
+      <rect x="3" y="8" width="18" height="12" rx="2" />
+      <path d="M6 5h12M8.5 2.5h7" />
+    </Line>
+  );
+}
+
 export function LiveTVIcon({ class: cls }: { class?: string }) {
   return (
     <Line class={cls}>
@@ -274,6 +294,25 @@ export function StarIcon({ class: cls = 'w-5 h-5', on }: { class?: string; on?: 
         d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"
         fill={on ? 'currentColor' : 'none'}
       />
+    </Line>
+  );
+}
+
+/** A padlock: picking this profile asks for its PIN. */
+export function LockIcon({ class: cls }: { class?: string }) {
+  return (
+    <Line class={cls}>
+      <rect x="5" y="11" width="14" height="10" rx="2" />
+      <path d="M8 11V8a4 4 0 0 1 8 0v3" />
+    </Line>
+  );
+}
+
+/** A pencil: changing a profile. */
+export function PencilIcon({ class: cls }: { class?: string }) {
+  return (
+    <Line class={cls}>
+      <path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4" />
     </Line>
   );
 }

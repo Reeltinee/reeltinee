@@ -10,6 +10,8 @@ export interface ServerInfo {
   sign_in: string[];
   /** What to call the OIDC provider; present with "oidc". */
   oidc_name?: string;
+  /** Optional features this server has switched on, such as "profiles"; absent from an older server (none). */
+  capabilities?: string[];
 }
 
 export interface Me {
@@ -30,6 +32,78 @@ export interface Me {
   library?: 'connected' | 'not_connected';
   /** They have watched nothing yet: the first run is offered only then. */
   new_member?: boolean;
+  /** With the profiles capability: the login's household (server/docs/profiles.md). */
+  household?: Household;
+  /** With the profiles capability: the session's active profile. `kids` and `pin_set` above follow it. */
+  profile?: Profile;
+  /** With the profiles capability: what this session may do now. */
+  permissions?: ProfilePermissions;
+  /** A paired device's grant; absent in a browser. */
+  grant?: ProfileGrant;
+}
+
+export type ProfileKind = 'grown_up' | 'kids';
+export type ProfileGrant = 'household' | 'kids';
+
+export interface Household {
+  id: string;
+  name: string;
+}
+
+/** A kids profile's limits: the rules of a group's kids policy, but an empty live_categories means no live TV. */
+export interface KidsLimits {
+  max_age: number;
+  allow_unrated: boolean;
+  live_categories: string[];
+}
+
+/** A person watching (server/docs/profiles.md, "The profile object"). */
+export interface Profile {
+  id: string;
+  name: string;
+  kind: ProfileKind;
+  /** A preset id, or null for initials. */
+  avatar: string | null;
+  /** A preset color id: the initials' background. */
+  color: string;
+  /** Picking this profile asks for its PIN. Always false on a kids profile. */
+  pin_set: boolean;
+  kids_limits?: KidsLimits;
+  created_at: string;
+}
+
+export interface ProfilePermissions {
+  manage_profiles: boolean;
+  record: boolean;
+  keep: boolean;
+  report_problems: boolean;
+  admin: boolean;
+}
+
+/** GET /profiles. */
+export interface ProfileList {
+  household: Household;
+  /** Oldest first. */
+  profiles: Profile[];
+  active_profile_id: string;
+  grant?: ProfileGrant;
+}
+
+/** POST /profiles. */
+export interface ProfileCreate {
+  name: string;
+  kind: ProfileKind;
+  avatar?: string | null;
+  color?: string;
+  kids_limits?: KidsLimits;
+}
+
+/** PATCH /profiles/{id}: only what is sent changes; avatar "" is initials. */
+export interface ProfilePatch {
+  name?: string;
+  avatar?: string;
+  color?: string;
+  kids_limits?: KidsLimits;
 }
 
 /**
@@ -90,6 +164,8 @@ export interface SportsTeam {
   short?: string;
   abbr: string;
   color?: string;
+  /** The team's logo, a GET /sports/logos path, when the scores source names one; draw abbr without it. */
+  logo?: string;
   /** Absent when no scores source covers the game, or before it starts. */
   score?: string;
   winner?: boolean;
@@ -140,6 +216,8 @@ export interface SportsView {
   scores_error?: boolean;
   sports: Sport[];
   games: SportsGame[];
+  /** With ?finals=1 (servers after 1.17.1): the games over in the last day, most recent first. */
+  finals?: SportsGame[];
   incomplete?: boolean;
 }
 
@@ -148,6 +226,7 @@ export interface SportsTeamEntry {
   name: string;
   abbr: string;
   color?: string;
+  logo?: string;
   sport: Sport;
   league?: string;
   followed?: boolean;

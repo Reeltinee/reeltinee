@@ -24,7 +24,7 @@ describe('home rows', () => {
 
   it('moves a row, and stops at the ends', () => {
     const ids = (r: { id: string }[]) => r.map((x) => x.id);
-    expect(ids(moveHomeRow(DEFAULT_HOME_ROWS, 1, -1)).slice(0, 2)).toEqual(['recent_channels', 'continue_watching']);
+    expect(ids(moveHomeRow(DEFAULT_HOME_ROWS, 1, -1)).slice(0, 2)).toEqual(['favorites', 'continue_watching']);
     const future = [{ id: 'a_future_row', hidden: false }, { id: 'favorites', hidden: false }, { id: 'later_row', hidden: false }, { id: 'new_films', hidden: false }];
     expect(ids(moveHomeRow(future, 1, 1))).toEqual(['a_future_row', 'new_films', 'later_row', 'favorites']);
     expect(moveHomeRow(future, 1, -1)).toEqual(future);
@@ -32,8 +32,11 @@ describe('home rows', () => {
     expect(moveHomeRow(DEFAULT_HOME_ROWS, DEFAULT_HOME_ROWS.length - 1, 1)).toEqual(DEFAULT_HOME_ROWS);
   });
 
-  it("ends the default list with Because you watched then Today's pick, shown, named for Settings", () => {
-    expect(DEFAULT_HOME_ROWS.slice(-2)).toEqual([{ id: 'because_you_watched', hidden: false }, { id: 'todays_pick', hidden: false }]);
+  it("ends the default list with Today's pick, has Because you watched after the new rows, named for Settings", () => {
+    expect(DEFAULT_HOME_ROWS.at(-1)).toEqual({ id: 'todays_pick', hidden: false });
+    expect(DEFAULT_HOME_ROWS.slice(6, 9).map((r) => r.id)).toEqual(['new_films', 'new_episodes', 'because_you_watched']);
+    expect(homeRowLabel('featured_lists')).toBe('Featured lists');
+    expect(homeRowLabel('collections')).toBe('Collections');
     expect(homeRowLabel('todays_pick')).toBe("Today's pick");
     expect(homeRowLabel('because_you_watched')).toBe('Because you watched');
     expect(readHomeRows([{ id: 'because_you_watched', hidden: true }, { id: 'favorites' }])).toEqual([

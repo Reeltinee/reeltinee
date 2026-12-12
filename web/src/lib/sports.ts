@@ -110,6 +110,32 @@ export function startLabel(iso: string, now = Date.now()): string {
   return t.toLocaleDateString('en-US', { weekday: 'short' }) + ' ' + time;
 }
 
+/** When a game that's over started: "21:00" today, "Yesterday 21:00", else "Thu 21:00". */
+export function endedLabel(iso: string, now = Date.now()): string {
+  const t = new Date(iso);
+  const time = timeOfDay(t.getTime());
+  if (sameDay(t, new Date(now))) return time;
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (sameDay(t, yesterday)) return 'Yesterday ' + time;
+  return t.toLocaleDateString('en-US', { weekday: 'short' }) + ' ' + time;
+}
+
+/**
+ * Finals: the games over (GET /sports?finals=1) that the filter keeps,
+ * most recent first as the server sends them; every one under Live now,
+ * none from an older server.
+ */
+export function finalsFor(finals: readonly SportsGame[] | undefined, f: SportsFilter): SportsGame[] {
+  const all = finals ?? [];
+  return f === 'live' ? [...all] : filterGames(all, f);
+}
+
+/** The channels a game that's over can be played on from its start: those whose archive holds it. */
+export function replayable(g: SportsGame): SportsGame['channels'] {
+  return g.channels.filter((c) => c.catchup);
+}
+
 /**
  * The game's status beside LIVE: the source's detail, with what gives the
  * result away left out when scores are hidden ("Final" becomes "Ended").

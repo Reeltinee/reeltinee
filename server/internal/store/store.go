@@ -125,6 +125,24 @@ func (s *Store) Tx(ctx context.Context, fn func(*sql.Tx) error) error {
 	return tx.Commit()
 }
 
+// upToKey, in a context given to Open, stops the migrations after that
+// version: tests build the database an older server left.
+type upToKey struct{}
+
+func upTo(ctx context.Context, all []migration) []migration {
+	v, _ := ctx.Value(upToKey{}).(int)
+	if v == 0 {
+		return all
+	}
+	var out []migration
+	for _, m := range all {
+		if m.version <= v {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 type migration struct {
 	version int
 	name    string
@@ -196,6 +214,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		return s.migratePostgres(ctx)
 	}
 	all, err := loadMigrations()
+	all = upTo(ctx, all)
 	if err != nil {
 		return err
 	}

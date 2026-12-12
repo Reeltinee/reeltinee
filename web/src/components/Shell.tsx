@@ -1,10 +1,13 @@
-// The app shell, one header rule on every root screen:
-// on a computer or TV a top bar (the wordmark, Home, Live TV and Library,
-// search, and the avatar for Settings); on a phone the same wordmark, search
-// and avatar at the top (PhoneHeader) and a bottom tab bar of Home, Live TV
-// and Library. The main area scrolls between them. Home, Library and title
-// pages run full bleed under a see-through top bar, which turns solid once
-// they scroll; Home and Library draw PhoneHeader themselves.
+// The app shell, one header rule on every root screen, as the Apple TV and
+// iPhone apps have it (owner, 2026-12-11): on a computer or TV a top bar
+// (the wordmark, Home, Live TV, Movies and Shows, then search, the person
+// and the gear for Settings on their own at the right; the person, the
+// active profile's avatar and first name, only when the server has profiles
+// switched on); on a phone the same wordmark, search and gear at the top
+// (PhoneHeader) and a bottom tab bar of Home, Live TV, Movies and Shows. The
+// main area scrolls between them. Home, the Movies and Shows landings and
+// title pages run full bleed under a see-through top bar, which turns solid
+// once they scroll; those landings and Home draw PhoneHeader themselves.
 //
 // Installed to a home screen the page also covers the status bar and the
 // notch (viewport-fit=cover), so the shell keeps clear of them with the
@@ -13,13 +16,16 @@
 
 import type { ComponentChildren, JSX } from 'preact';
 import { useState } from 'preact/hooks';
+import { isLanding } from '../lib/browse';
 import { Link, match, rememberScroll, useLocation } from '../lib/router';
 import { useSession } from '../lib/session';
 import { useReadyCount } from '../lib/ready';
 import type { Client } from '../api/client';
 import { APP_NAME, themeOf, useTheme } from '../brand/theme';
-import { HomeIcon, LiveTVIcon, SearchIcon, SettingsIcon, WatchIcon } from './Icons';
-import { GUTTER, tint } from './ui';
+import { profilesOn } from '../lib/profiles';
+import { ProfileMenu } from './Profiles';
+import { HomeIcon, LiveTVIcon, MoviesIcon, SearchIcon, SettingsIcon, ShowsIcon } from './Icons';
+import { GUTTER } from './ui';
 
 interface NavItem {
   href: string;
@@ -28,14 +34,17 @@ interface NavItem {
   active: (path: string) => boolean;
 }
 
-const inLibrary = (p: string) => p === '/library' || p.startsWith('/movies') || p.startsWith('/series') || p.startsWith('/collections/');
+const under = (p: string, root: string) => p === root || p.startsWith(root + '/');
 
-/** The tabs: the top bar's links, and a phone's bottom tab bar. Settings is the avatar. */
+/** The tabs: the top bar's links, and a phone's bottom tab bar. Search and Settings are icons. */
 const NAV: NavItem[] = [
-  { href: '/', title: 'Home', icon: HomeIcon, active: (p) => p === '/' },
+  // Favorites is where Home's row leads.
+  { href: '/', title: 'Home', icon: HomeIcon, active: (p) => p === '/' || p === '/favorites' },
   // Sports is part of Live TV on every screen size, beside Guide and Recordings.
   { href: '/channels', title: 'Live TV', icon: LiveTVIcon, active: (p) => p === '/channels' || p === '/recordings' || p === '/sports' },
-  { href: '/library', title: 'Library', icon: WatchIcon, active: inLibrary },
+  // A collection is a set of films.
+  { href: '/movies', title: 'Movies', icon: MoviesIcon, active: (p) => under(p, '/movies') || p.startsWith('/collections/') },
+  { href: '/series', title: 'Shows', icon: ShowsIcon, active: (p) => under(p, '/series') },
 ];
 
 const SETTINGS = '/settings';
@@ -43,10 +52,14 @@ const inSettings = (p: string) => p.startsWith(SETTINGS) || p === '/pair';
 const SEARCH = '/search';
 
 /** The root screens with no full-bleed picture, which get a phone's header from the shell. */
-const phoneHeader = (p: string) => p === '/channels' || p === '/recordings' || p === '/sports' || p === SEARCH || inSettings(p);
+const phoneHeader = (p: string) => p === '/channels' || p === '/recordings' || p === '/sports' || p === '/favorites' || p === SEARCH || inSettings(p);
 
-/** The avatar (the user's initial on their tint, else a gear), which opens Settings on every screen size. */
-function AccountLink({ path, small = false }: { path: string; small?: boolean }) {
+/**
+ * The gear, which opens Settings on every screen size. The person beside it
+ * (ProfileMenu) comes only with the server's profiles capability; without it
+ * the signed-in name is in the gear's tooltip and in Settings.
+ */
+function SettingsLink({ path, small = false }: { path: string; small?: boolean }) {
   const { me } = useSession();
   const name = me?.display_name || me?.username || '';
   const on = inSettings(path);
@@ -56,19 +69,13 @@ function AccountLink({ path, small = false }: { path: string; small?: boolean })
       aria-label="Settings"
       aria-current={on ? 'page' : undefined}
       title={name ? `Settings (${name})` : 'Settings'}
-      class={'flex items-center justify-center rounded-full ' + (small ? 'w-10 h-10 ' : 'w-11 h-11 ') + (on ? 'ring-2 ring-accent' : '')}
+      class={
+        'flex items-center justify-center rounded-full ' +
+        (small ? 'w-10 h-10 bg-white/16 backdrop-blur-sm ' : 'w-11 h-11 ') +
+        (on ? 'text-accent' + (small ? '' : ' bg-white/10') : small ? 'text-white' : 'text-gray-200 hover:text-white')
+      }
     >
-      {name ? (
-        <span
-          class={'flex items-center justify-center rounded-full font-bold text-white ' + (small ? 'w-8 h-8 text-[13px]' : 'w-[34px] h-[34px] text-sm')}
-          style={{ backgroundColor: tint(name, 38) }}
-          aria-hidden="true"
-        >
-          {name.slice(0, 1).toUpperCase()}
-        </span>
-      ) : (
-        <SettingsIcon class="w-[22px] h-[22px]" />
-      )}
+      <SettingsIcon class={small ? 'w-[20px] h-[20px]' : 'w-[22px] h-[22px]'} />
     </Link>
   );
 }
@@ -92,9 +99,10 @@ function ReadyBadge({ count, class: cls = '' }: { count: number; class?: string 
 /** The Home link's name for assistive tech, with the badge's count. */
 const navLabel = (n: NavItem, count: number) => (n.href === '/' && count > 0 ? `${n.title}, ${count} new for you` : undefined);
 
-/** Pages drawn edge to edge, under the top bar: Home, Library and title pages. */
-export function fullBleed(path: string): boolean {
-  return path === '/' || path === '/library' || !!match('/movies/:ref', path) || !!match('/series/:ref', path);
+/** Pages drawn edge to edge, under the top bar: Home, the Movies and Shows landings, and title pages. */
+export function fullBleed(path: string, query: URLSearchParams = new URLSearchParams()): boolean {
+  if (path === '/movies' || path === '/series') return isLanding(query);
+  return path === '/' || !!match('/movies/:ref', path) || !!match('/series/:ref', path);
 }
 
 /**
@@ -112,6 +120,7 @@ export function Wordmark({ class: cls = 'h-8', large = false }: { class?: string
 /** On a phone, the top of every root screen: the wordmark, then search and the avatar (Settings), which have no tab. */
 export function PhoneHeader({ class: cls = '' }: { class?: string }) {
   const { path } = useLocation();
+  const profiles = profilesOn(useSession().server);
   return (
     <div class={'flex items-center gap-2 ' + cls}>
       <Link href="/" class="rounded-lg mr-auto" aria-label={`${APP_NAME}, Home`}>
@@ -125,7 +134,8 @@ export function PhoneHeader({ class: cls = '' }: { class?: string }) {
       >
         <SearchIcon class="w-[18px] h-[18px]" />
       </Link>
-      <AccountLink path={path} small />
+      {profiles && <ProfileMenu small />}
+      <SettingsLink path={path} small />
     </div>
   );
 }
@@ -136,10 +146,11 @@ const SAFE_TOP_BAR =
 
 function TopBar({ path, overlay, solid, ready }: { path: string; overlay: boolean; solid: boolean; ready: number }) {
   const searching = path === SEARCH;
+  const profiles = profilesOn(useSession().server);
   return (
     <header
       class={
-        'hidden sm:flex items-center gap-9 px-12 flex-shrink-0 z-30 transition-colors duration-200 ' +
+        'hidden sm:flex items-center gap-6 lg:gap-9 px-6 lg:px-12 flex-shrink-0 z-30 transition-colors duration-200 ' +
         (overlay ? 'sticky top-0 ' + SAFE_TOP_BAR + ' ' : 'h-16 ') +
         (solid ? 'bg-ink/95 backdrop-blur border-b border-white/8' : 'bg-gradient-to-b from-ink/70 to-transparent')
       }
@@ -147,7 +158,7 @@ function TopBar({ path, overlay, solid, ready }: { path: string; overlay: boolea
       <Link href="/" class="rounded-lg" aria-label={`${APP_NAME}, Home`}>
         <Wordmark class="h-9" />
       </Link>
-      <nav aria-label="Main" class="flex flex-1 items-center gap-9">
+      <nav aria-label="Main" class="flex flex-1 min-w-0 items-center gap-5 lg:gap-9">
         {NAV.map((n) => {
           const on = n.active(path);
           return (
@@ -157,7 +168,7 @@ function TopBar({ path, overlay, solid, ready }: { path: string; overlay: boolea
               aria-current={on ? 'page' : undefined}
               aria-label={navLabel(n, on ? 0 : ready)}
               class={
-                'inline-flex items-center gap-1.5 text-[15px] font-semibold py-1.5 border-b-2 ' +
+                'inline-flex items-center gap-1.5 text-[15px] font-semibold whitespace-nowrap py-1.5 border-b-2 ' +
                 (on ? 'text-accent border-accent' : 'text-gray-300 border-transparent hover:text-white')
               }
             >
@@ -166,7 +177,7 @@ function TopBar({ path, overlay, solid, ready }: { path: string; overlay: boolea
             </Link>
           );
         })}
-        <span class="ml-auto flex items-center gap-4">
+        <span class="ml-auto flex items-center gap-2 lg:gap-4">
           <Link
             href={SEARCH}
             aria-label="Search"
@@ -175,7 +186,8 @@ function TopBar({ path, overlay, solid, ready }: { path: string; overlay: boolea
           >
             <SearchIcon class="w-[22px] h-[22px]" />
           </Link>
-          <AccountLink path={path} />
+          {profiles && <ProfileMenu />}
+          <SettingsLink path={path} />
         </span>
       </nav>
     </header>
@@ -215,7 +227,8 @@ function TabBar({ path, ready }: { path: string; ready: number }) {
 }
 
 export function Shell({ path, children, client }: { path: string; children: ComponentChildren; client?: Client }) {
-  const bleed = fullBleed(path);
+  const { query } = useLocation();
+  const bleed = fullBleed(path, query);
   const [scrolled, setScrolled] = useState(false);
   const ready = useReadyCount(client);
   return (

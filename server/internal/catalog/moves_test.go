@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/reeltinee/reeltinee/internal/source"
+	"github.com/reeltinee/reeltinee/internal/store"
 )
 
 // moverSource is a fake source whose channels changed ID scheme.
@@ -53,11 +54,16 @@ func TestMoveItemsOnce(t *testing.T) {
 	mustIndex(t, c, f)
 
 	exec(t, st, `INSERT INTO users (id, username) VALUES ('u1', 'alice'), ('u2', 'bob')`)
+	for _, u := range []string{"u1", "u2"} {
+		if err := store.AddLoginHousehold(context.Background(), st.W, u, u); err != nil {
+			t.Fatal(err)
+		}
+	}
 	exec(t, st, `INSERT INTO channel_source_defaults (source_id, hold_new) VALUES ('m', 1)`)
-	exec(t, st, `INSERT INTO favorites (user_id, source_id, item_id, created_at) VALUES ('u1', 'm', 'news.us', 1), ('u1', 'm', 'abc123', 2),
+	exec(t, st, `INSERT INTO favorites (profile_id, source_id, item_id, created_at) VALUES ('u1', 'm', 'news.us', 1), ('u1', 'm', 'abc123', 2),
 		('u2', 'm', 'abc123', 3), ('u2', 'm', 'stream-b', 4)`)
-	exec(t, st, `INSERT INTO live_views (user_id, source_id, item_id, count, last_at) VALUES ('u1', 'm', 'news.us', 7, 1)`)
-	exec(t, st, `INSERT INTO watch_state (user_id, source_id, item_id, position_ms, duration_ms, played, updated_at) VALUES ('u1', 'm', 'abc123', 5, 10, 0, 1)`)
+	exec(t, st, `INSERT INTO live_views (profile_id, source_id, item_id, count, last_at) VALUES ('u1', 'm', 'news.us', 7, 1)`)
+	exec(t, st, `INSERT INTO watch_state (profile_id, source_id, item_id, position_ms, duration_ms, played, updated_at) VALUES ('u1', 'm', 'abc123', 5, 10, 0, 1)`)
 	exec(t, st, `INSERT INTO channel_groups (id, kind, name, position, created_at) VALUES ('l1', 'list', 'Mine', 0, 0)`)
 	exec(t, st, `INSERT INTO channel_list_items (list_id, source_id, item_id, position) VALUES ('l1', 'm', 'news.us', 0)`)
 	exec(t, st, `INSERT INTO channel_edits (source_id, item_id, name, updated_at) VALUES ('m', 'news.us', 'My News', 1)`)
@@ -69,7 +75,7 @@ func TestMoveItemsOnce(t *testing.T) {
 	exec(t, st, `INSERT INTO native_recordings (id, source_id, channel_item, start, stop, state, created_at) VALUES ('n-1', 'm', 'abc123', 1, 2, 'scheduled', 1)`)
 	hidden := []string{source.Ref{Source: "m", Item: "abc123"}.String(), source.Ref{Source: "other", Item: "abc123"}.String()}
 	prefs, _ := json.Marshal(map[string]any{"hidden_channels": hidden, "subtitles": "en"})
-	exec(t, st, `INSERT INTO user_preferences (user_id, value) VALUES ('u1', ?)`, string(prefs))
+	exec(t, st, `INSERT INTO user_preferences (profile_id, value) VALUES ('u1', ?)`, string(prefs))
 
 	// The new scheme: news.us and abc123 get stream IDs; keep keeps its own.
 	// u2 already favorited stream-b under the new ID: their old favorite stays.
@@ -82,9 +88,9 @@ func TestMoveItemsOnce(t *testing.T) {
 		q    string
 		want int
 	}{
-		{`SELECT COUNT(*) FROM favorites WHERE user_id = 'u1' AND item_id IN ('stream-a', 'stream-b')`, 2},
-		{`SELECT COUNT(*) FROM favorites WHERE user_id = 'u2' AND item_id = 'stream-b'`, 1},
-		{`SELECT COUNT(*) FROM favorites WHERE user_id = 'u2' AND item_id = 'abc123'`, 1},
+		{`SELECT COUNT(*) FROM favorites WHERE profile_id = 'u1' AND item_id IN ('stream-a', 'stream-b')`, 2},
+		{`SELECT COUNT(*) FROM favorites WHERE profile_id = 'u2' AND item_id = 'stream-b'`, 1},
+		{`SELECT COUNT(*) FROM favorites WHERE profile_id = 'u2' AND item_id = 'abc123'`, 1},
 		{`SELECT COUNT(*) FROM live_views WHERE item_id = 'stream-a' AND count = 7`, 1},
 		{`SELECT COUNT(*) FROM watch_state WHERE item_id = 'stream-b' AND position_ms = 5`, 1},
 		{`SELECT COUNT(*) FROM channel_list_items WHERE item_id = 'stream-a'`, 1},
@@ -104,7 +110,7 @@ func TestMoveItemsOnce(t *testing.T) {
 		}
 	}
 	var raw string
-	st.R.QueryRow(`SELECT value FROM user_preferences WHERE user_id = 'u1'`).Scan(&raw)
+	st.R.QueryRow(`SELECT value FROM user_preferences WHERE profile_id = 'u1'`).Scan(&raw)
 	var got struct {
 		Hidden    []string `json:"hidden_channels"`
 		Subtitles string   `json:"subtitles"`
@@ -121,7 +127,7 @@ func TestMoveItemsOnce(t *testing.T) {
 	// A token rotation later: the IDs stay and the source still reports
 	// the move (from new old-scheme IDs); nothing moves twice.
 	m.moves = map[string]string{"rotated-hash": "stream-b"}
-	exec(t, st, `INSERT INTO favorites (user_id, source_id, item_id, created_at) VALUES ('u2', 'm', 'rotated-hash', 5)`)
+	exec(t, st, `INSERT INTO favorites (profile_id, source_id, item_id, created_at) VALUES ('u2', 'm', 'rotated-hash', 5)`)
 	mustIndex(t, c, m)
 	if n := count(t, c, `SELECT COUNT(*) FROM favorites WHERE item_id = 'rotated-hash'`); n != 1 {
 		t.Errorf("moved a second time")

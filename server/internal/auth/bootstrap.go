@@ -53,6 +53,9 @@ func (s *Service) Bootstrap(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO users (id, username, is_admin) VALUES (?, ?, 1)`, uid, username); err != nil {
 			return err
 		}
+		if err := store.AddLoginHousehold(ctx, tx, uid, username); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO passwords (user_id, hash, updated_at) VALUES (?, ?, ?)`, uid, hash, s.now().Unix())
 		created = err == nil
 		return err
@@ -113,6 +116,9 @@ func ResetAdmin(ctx context.Context, st *store.Store, username, password string,
 			}
 			uid, created = id.New(), true
 			if _, err := tx.ExecContext(ctx, `INSERT INTO users (id, username, is_admin) VALUES (?, ?, 1)`, uid, username); err != nil {
+				return err
+			}
+			if err := store.AddLoginHousehold(ctx, tx, uid, username); err != nil {
 				return err
 			}
 		case err != nil:

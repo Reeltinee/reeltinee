@@ -113,6 +113,8 @@ type Options struct {
 	// DownloadPrefix starts its keys.
 	DownloadStorage recorder.Storage
 	DownloadPrefix  string
+	// Profiles switches nested profiles on (REELTINEE_PROFILES; profiles.go).
+	Profiles bool
 	// Push sends "Ready for you" items to iPhones and iPads through APNs
 	// (see notify.go); nil for none.
 	Push Pusher
@@ -189,6 +191,8 @@ type Service struct {
 	baseURL    string
 	// reportDir: see Options.ReportDir.
 	reportDir string
+	// profiles: see Options.Profiles.
+	profiles bool
 	// fallbacks are the new player's last fallbacks (see fallback.go).
 	fallbacks fallbackLog
 	// streamed keeps titles' streamed versions a little while (see streamed.go).
@@ -264,6 +268,7 @@ func New(st *store.Store, log *slog.Logger, opts Options) (*Service, error) {
 			liveFailed: map[string]liveFailure{}, liveProbed: map[string]liveProbe{}, startingUser: map[string]int{}, startingLive: map[string]int{}},
 		baseURL:   strings.TrimRight(opts.BaseURL, "/"),
 		reportDir: opts.ReportDir,
+		profiles:  opts.Profiles,
 		info:      opts.Server, imageDir: opts.ImageCacheDir, imageMax: opts.ImageCacheBytes,
 	}
 	if s.info.StartedAt.IsZero() {
@@ -345,6 +350,7 @@ func (s *Service) Register(api *httpapi.Server, g Guard) {
 	user("GET /api/v1/movies", s.listHandler(source.KindMovie))
 	user("GET /api/v1/series", s.listHandler(source.KindSeries))
 	user("GET /api/v1/channels", s.listHandler(source.KindChannel))
+	user("GET /api/v1/channels/now", s.channelsNow)
 	user("GET /api/v1/channels/{ref}/now", s.channelNow)
 	user("GET /api/v1/guide", s.guide)
 	user("GET /api/v1/search", limited(s.searches, s.search))
@@ -369,7 +375,7 @@ func (s *Service) Register(api *httpapi.Server, g Guard) {
 	user("GET /api/v1/home", s.home)
 	user("GET /api/v1/dvr", s.dvrInfo)
 	user("GET /api/v1/recordings", s.listRecordings)
-	user("POST /api/v1/recordings", s.createRecording)
+	user("POST /api/v1/recordings", s.grownUp(s.createRecording))
 	user("GET /api/v1/downloads", s.listDownloads)
 	user("POST /api/v1/downloads", limited(s.downloadAsks, s.createDownload))
 	user("POST /api/v1/downloads/sync", s.syncDownloads)
@@ -378,15 +384,16 @@ func (s *Service) Register(api *httpapi.Server, g Guard) {
 	// Signed: the app's background download sends no sign-in.
 	api.HandleFunc("GET /api/v1/downloads/{id}/files/{name}", s.serveDownloadFile)
 	user("GET /api/v1/recordings/{id}", s.getRecording)
-	user("DELETE /api/v1/recordings/{id}", s.deleteRecording)
-	user("POST /api/v1/recordings/{id}/stop", s.stopRecording)
+	user("DELETE /api/v1/recordings/{id}", s.grownUp(s.deleteRecording))
+	user("POST /api/v1/recordings/{id}/stop", s.grownUp(s.stopRecording))
 	user("GET /api/v1/recording-series", s.listSeries)
-	user("DELETE /api/v1/recording-series/{id}", s.deleteSeries)
+	user("DELETE /api/v1/recording-series/{id}", s.grownUp(s.deleteSeries))
 	s.registerNotify(user)
 	user("GET /api/v1/me/preferences", s.getPreferences)
 	user("PATCH /api/v1/me/preferences", s.patchPreferences)
 	s.registerSports(user, admin)
 	s.registerDiagnostics(user, admin)
+	s.registerProfiles(admin, change)
 
 	user("POST /api/v1/player-reports", limited(s.telemetry, s.playerReport))
 	user("POST /api/v1/player-fallbacks", limited(s.telemetry, s.playerFallback))
@@ -542,3 +549,8 @@ func badRequest(w http.ResponseWriter, format string, args ...any) {
 
 // currentUser is the signed-in user (RequireUser guarantees one).
 func currentUser(r *http.Request) *auth.User { return auth.UserFrom(r.Context()) }
+
+// currentProfile is the request's active profile (server/docs/profiles.md):
+// the key of everything per person (watch state, favorites, preferences,
+// downloads, notifications, Keep requests).
+func currentProfile(r *http.Request) string { return auth.ProfileFrom(r.Context()) }

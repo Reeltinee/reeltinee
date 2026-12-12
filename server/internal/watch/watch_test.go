@@ -29,6 +29,9 @@ func newStore(t *testing.T) (*store.Store, *clock) {
 	if _, err := st.W.ExecContext(ctx, `INSERT INTO users (id, username) VALUES ('user1', 'ana')`); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.AddLoginHousehold(ctx, st.W, "user1", "ana"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := st.W.ExecContext(ctx, `INSERT INTO sources (id, kind, name) VALUES ('src1', 'xtream', 'iptv')`); err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +240,7 @@ func TestRecordLiveView(t *testing.T) {
 			t.Fatal(err)
 		}
 		var n int
-		if err := st.R.QueryRowContext(ctx, `SELECT count FROM live_views WHERE user_id = 'user1' AND source_id = 'src1' AND item_id = 'live:9'`).Scan(&n); err != nil {
+		if err := st.R.QueryRowContext(ctx, `SELECT count FROM live_views WHERE profile_id = 'user1' AND source_id = 'src1' AND item_id = 'live:9'`).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		if n != i {
@@ -250,6 +253,9 @@ func TestLiveLists(t *testing.T) {
 	st, c := newStore(t)
 	ctx := context.Background()
 	if _, err := st.W.ExecContext(ctx, `INSERT INTO users (id, username) VALUES ('user2', 'bo')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddLoginHousehold(ctx, st.W, "user2", "bo"); err != nil {
 		t.Fatal(err)
 	}
 	w := New(st)

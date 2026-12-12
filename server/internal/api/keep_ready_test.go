@@ -49,7 +49,7 @@ func TestKeepReadyForYou(t *testing.T) {
 
 	expect(t, e.do("POST", "/api/v1/items/"+ref(s, "film")+"/keep", member, nil), http.StatusOK, "")
 	expect(t, e.do("POST", "/api/v1/items/"+ref(s, "late")+"/keep", member, nil), http.StatusOK, "")
-	if n := e.count(`SELECT COUNT(*) FROM keep_requests WHERE user_id = ? AND title = 'Streamed film'`, memberID); n != 1 {
+	if n := e.count(`SELECT COUNT(*) FROM keep_requests WHERE profile_id = ? AND title = 'Streamed film'`, memberID); n != 1 {
 		t.Fatalf("request not remembered")
 	}
 	// Still on its way: nothing yet.

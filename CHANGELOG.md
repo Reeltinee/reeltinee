@@ -7,6 +7,181 @@ under **Upgrading**.
 
 ## Unreleased
 
+## 1.19.0 (2026-12-12)
+
+Households and profiles in the database (switched off), the web app's
+sections matching the apps, Home's new default order with Favorites,
+featured lists and Collections, team logos and finals on the web, progress
+for shared sources, and a server restart that no longer signs anyone out.
+
+**Upgrading:** migration 27 is **not additive** (a contract migration):
+every account becomes its own household with one profile, and what was kept
+per account moves to the profile. Back up first (stop the server and copy
+`reeltinee.db` and `secret.key`, or take a Postgres dump), then restart
+every server into 1.19.0 at once. 1.18.0 and older refuse the migrated
+database, so a rollback means restoring that backup with the previous
+image; it can't roll back by digest. Migration 28 is additive. Profiles
+stay off: `REELTINEE_PROFILES` is unset by default, `GET /api/v1/server`
+lists no capabilities, and members see no change from the schema.
+
+- **Home's live cards in one request.** `GET /api/v1/channels/now?refs=a,b,c`
+  answers several channels' now and next at once (up to 100, keyed by the
+  ref as asked, each source's guide read once; `server/README.md`). The web
+  app's Home asks for Continue Watching's and Your channels' channels with
+  it, instead of one request per channel, on opening and on each timed
+  refresh. Apps can switch to it; the one-channel route stays.
+  - Members: Home's live cards fill in with one request instead of one per
+    channel.
+- **Web Home: channels without guide data are in Your channels.** A channel
+  whose guide has nothing on now was left out of Home, so a Live-only server
+  whose channels have no guide data showed "Nothing to watch yet". Your
+  channels now shows such a channel by its logo and name ("Watch live", or
+  what comes next when the guide knows), and it plays. Continue Watching's
+  live cards are still those with something on.
+  - Members: channels without a TV guide show under Your channels on Home
+    and play from there.
+- **Web: a server restart no longer signs anyone out.** Only the server
+  saying the session is over (a 401) sends the web app to the sign-in page.
+  A refresh that can't reach the server or gets a 5xx is tried again: at
+  start-up a few times, then every 15 seconds behind a notice; during use the
+  request fails as unavailable and the timed refresh tries again.
+  - Members: when the server restarts, the web app says it isn't answering
+    and picks up where they were once it is back, instead of asking them to
+    sign in.
+- **What every play delivered, in the log.** `playback: ticket ended` now
+  says how long the ticket lived (`after`) and what it delivered (`segments`
+  for a stream the server makes, `bytes` for a direct play), so a tune that
+  served one segment and died can be counted apart from a play that ended.
+  Nothing changes for members.
+- **A test that failed now and then.** The followed-series notification test
+  counted an episode as new again when a second passed between two checks,
+  most often on Postgres. Its episode times are now fixed. Nothing changes
+  for members.
+- **Details keep progress for sources without their own.** A film or episode
+  from a source that keeps no watch state (Xtream VOD, M3U and other shared
+  sources) now shows its resume point and played mark on its details page,
+  read from Reeltinee's own watch state, where playback and Mark played write
+  them. The details' Play then resumes where Continue watching does.
+  - Members: a movie Home shows 12 minutes into also resumes at 12 minutes
+    from its page, and Mark played stays marked when you come back.
+- **A show's page offers the episode Home does.** The web app's series page
+  used only Continue watching: with no episode partway it offered the first
+  episode, even when Home offered the next one. It now follows Home's order
+  (the episode partway, then the next episode, then the first episode) and
+  opens on that episode's season.
+  - Members: a show Home offers **Next episode: S1 E2** for offers the same
+    on its page, not episode 1.
+- **Favorite channels no longer crowd out saved titles on Home.** Home's
+  Favorites row held the newest 20 favorites of any kind, so about 20
+  channels starred after a film pushed the film (and the web's **See all**
+  tile) off the row. The row now holds up to 20 films, shows and episodes
+  and, apart from them, up to 20 channels, in the same order.
+  `GET /favorites?kind=` still lists all of them.
+  - Members: a movie you saved stays in Home's Favorites after you star
+    more channels, and See all stays with it.
+- **Web: a removed favorite leaves the Favorites grid at once.** The web app
+  showed a paged list it had loaded in the last 5 minutes without asking the
+  server, and adding or removing a favorite didn't forget the Favorites
+  lists. Now it does (and the Movies and Shows landings' favorites count),
+  so coming back to them asks the server.
+  - Members: remove a movie from Favorites, press Back, and it's gone from
+    the Favorites grid.
+- **Playback fixtures for every client.** For each way the server can deliver
+  a stream (a direct file, copied, audio converted or encoded HLS for the
+  library and for channels, a channel's own HLS passed through, raw ingest,
+  and catch-up copies for the engine), `server/internal/playback/testdata/fixtures`
+  holds what a player gets, made by the server's own sessions and FFmpeg
+  arguments. The web, Android and Apple apps' tests play them through their
+  real players. The server's tests fail when a delivery mode has no fixture,
+  or when the server writes other FFmpeg arguments than a fixture was made
+  with. The session log now names each session's delivery mode. Nothing
+  changes for members.
+- **Households and profiles in the database.** Every account becomes its
+  own household with one profile, and everything kept per person (watch
+  history and progress, favorites, recent channels, preferences, the PIN,
+  downloads, notifications, followed series, Keep requests) now belongs to
+  the profile. Nothing changes for anyone yet: each session runs as its
+  account's one profile (`server/docs/profiles.md`). **Upgrading:** migration
+  27 is not additive. Back up first (stop the server and copy
+  `reeltinee.db` and `secret.key`, or take a Postgres snapshot); restart
+  every server into the new release at once; an older release refuses the
+  upgraded database, so rolling back means restoring that backup with the
+  previous image.
+- **Profiles: switching, PINs and the kids lock, built in and switched off.**
+  The server now answers the nested-profiles endpoints of `docs/profiles.md`
+  (list, switch, add, change and remove profiles, a grown-up's PIN for
+  another, the grown-up PIN check), `GET /me`'s household, profile,
+  permissions and grant, TV pairing for the whole household or kids only,
+  and the kids lock: leaving or signing out of a kids profile takes a
+  grown-up's PIN, and a kids profile can't manage profiles, PINs, devices,
+  pairing, recordings, Keep, problem reports or admin pages. Kids limits
+  follow the profile, recordings belong to the household, a server admin can
+  narrow a household's sources, and only a login's default profile shares
+  watch history with Jellyfin or Emby. All of it stays off, and nothing
+  changes for anyone, until `REELTINEE_PROFILES=true` lists the `profiles`
+  capability in a later release.
+- **Groundwork for profiles in a household.** `GET /api/v1/server` now lists
+  `capabilities`, the optional features a server has switched on (none yet).
+  `server/docs/profiles.md` is the contract for nested profiles (households,
+  profiles, switching, the kids lock and TV grants) that the server and the
+  apps are building against, with example answers in
+  `server/docs/profiles-fixtures/`. Nothing changes for anyone until the
+  `profiles` capability is switched on in a later release.
+- **Profiles in the web app, ready for when profiles are switched on.** With
+  the server's `profiles` capability, the web app asks "Who's watching?" when
+  it opens (once per browser session, and again after about 4 hours away if
+  you turn that on), with a PIN for a grown-up who has one and a grown-up's
+  PIN to leave a kids profile. The header shows your profile's picture and
+  first name, opening Switch profile, Manage profiles and Account. Settings ›
+  Profiles lets any grown-up add a profile, rename it, pick one of twelve
+  pictures and a color, set a kids profile's limits and set another
+  grown-up's forgotten PIN. Switching stops playback and reloads as the new
+  profile, and the browser's other tabs follow. Pairing a TV asks whether it
+  is for the whole household or the kids only. On a kids profile, Settings
+  and signing out need a grown-up's PIN, and Record, Keep and problem
+  reports are hidden. Without the capability nothing changes.
+- **The web app's sections match the Apple TV and iPhone apps.** The top bar
+  (and a phone's bottom bar) is Home, Live TV, Movies and Shows, with search
+  and a Settings gear at the right; there is no person menu, as the web app
+  has one person per sign-in. The Library page is gone: Movies and Shows
+  each open on their own genres, Coming soon, Stream now shelves and
+  decades, with All movies (or All shows), sort, Unwatched, Favorites and
+  decade filters. Old Library addresses lead to Movies or Shows.
+- **Favorites, featured lists and Collections on Home in the web app.**
+  Home's Favorites row shows the first eight and a See all tile that opens a
+  new Favorites page: every favorite film and show, with All, Films and
+  Shows chips. Movies' and Shows' Favorites filter lists every favorite of
+  that kind, not Home's twenty. Home now draws the Featured lists and
+  Collections rows the apps already had, in the order set in Settings ›
+  Home rows.
+
+- **Team logos and Finals in the web app's Sports.** Game cards, the games
+  to come, the game panel and Home's Games on now show each team's logo where
+  the server has one (initials on the team's color where it doesn't), and a
+  Finals row lists the games over in the last day, most recent first. A final
+  plays from the start on a channel whose archive has it. With Hide scores on,
+  a final shows no score and says Ended, not Final.
+
+- **Home leads with what you'd want on opening the app.** The default order of
+  Home's rows is now Continue watching, Favorites, Ready for you, Games on
+  now, your recent and favorite channels, New films, New episodes, Because
+  you watched, the library's featured lists, Trending, then Unfinished
+  series, Your channels, Collections, Top rated and Today's pick. Favorites
+  sits second because the apps' My Library tab goes away: your favorites
+  live on Home, with a See all page, and in Movies' and Shows' Favorites
+  filter. Two new rows,
+  `featured_lists` (curated lists such as an MDBList list a media server
+  tags as a shelf) and `collections` (box sets and franchises), let the Apple
+  TV and iPhone apps show those on Home rather than in the Library, and a
+  person can move or hide them in Settings › Home rows on any device. Anyone
+  who saved their own order keeps it. `docs/client-api.md` lists the ids.
+- **Newer Go modules and build images.** go-oidc 3.22.0, x/crypto 0.61.0,
+  x/text 0.45.0, modernc SQLite 1.64.0 and their dependencies; the Go 1.27.5
+  build image's current digest; Node 26.15.0 (LTS) for the web build.
+- **Newer web app packages.** Preact 11.3.0, hls.js 1.7.5, Vite 8.4.2,
+  ESLint 10.17.0, jsdom 31.2.0, typescript-eslint 8.75.0 and the brand fonts'
+  5.3.1 packages.
+
 ## 1.18.0 (2026-12-11)
 
 Team logos and finals in Sports, Send Log, Channels & guide follow-ups, an

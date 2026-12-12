@@ -1,9 +1,9 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../api/client';
 import { json, routedFetch } from '../test/fakes';
 import { CollectionPage } from './Collection';
-import { decadeParam, gridHref, Library, LibraryLanding, libraryHref } from './Library';
+import { decadeParam, favoritesHref, featuredLists, gridHref, KindPage, Library } from './Library';
 
 afterEach(() => {
   act(() => cleanup());
@@ -64,7 +64,7 @@ describe('Library grid', () => {
     render(<Library kind="series" query={new URLSearchParams('decade=1990&unwatched=true')} client={f.client} />);
 
     await screen.findByRole('link', { name: 'Old Show' });
-    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('1990s · Series');
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('1990s · Shows');
     const list = f.calls.find((c) => c.url.startsWith('/api/v1/series?'))!;
     expect(list.url).toContain('decade=1990');
     expect(list.url).toContain('unwatched=true');
@@ -82,46 +82,70 @@ describe('Library grid', () => {
     expect(decadeParam(new URLSearchParams('decade=older'))).toBe('0');
     expect(decadeParam(new URLSearchParams('decade=nope'))).toBe('');
     expect(gridHref('movie', { genre: 'Sci-Fi & Fantasy', decade: '0', unwatched: true })).toBe('/movies?genre=Sci-Fi+%26+Fantasy&decade=0&unwatched=true');
-    expect(gridHref('all', { genre: 'Comedy' })).toBe('/library?genre=Comedy');
-    expect(libraryHref('series', true)).toBe('/library?show=series&favorites=1');
+    expect(gridHref('series', {})).toBe('/series');
+    expect(favoritesHref('series')).toBe('/series?favorites=1');
   });
 });
 
-describe('Library landing', () => {
-  it('shows genres, collections, decades and favorites from the landing, and no recommendations', async () => {
+describe('Movies and Shows landings', () => {
+  it('shows the kind\'s genres and decades, each opening its grid, with no collections and no recommendations', async () => {
     const f = routes();
-    render(<LibraryLanding query={new URLSearchParams()} client={f.client} />);
+    render(<KindPage kind="movie" query={new URLSearchParams()} client={f.client} />);
 
-    expect(screen.getByRole('heading', { level: 1, name: 'Library' })).toBeTruthy();
+    expect(screen.getByRole('heading', { level: 1, name: 'Movies' })).toBeTruthy();
     const genres = (await screen.findByRole('heading', { name: 'Genres' })).closest('section')!;
-    expect(within(genres).getByRole('link', { name: 'Comedy, 12 titles' }).getAttribute('href')).toBe('/library?genre=Comedy');
-    expect(within(genres).getByRole('link', { name: 'Sci-Fi & Fantasy, 3 titles' })).toBeTruthy();
-
-    const cols = screen.getByRole('heading', { name: 'Collections' }).closest('section')!;
-    const col = within(cols).getByRole('link', { name: 'Alien Collection, 3 films · 2 owned' });
-    expect(col.getAttribute('href')).toBe('/collections/src%3Abs1');
-    expect(within(col).getByText('3 films · 2 owned')).toBeTruthy();
+    expect(within(genres).getByRole('link', { name: 'Comedy, 12 films' }).getAttribute('href')).toBe('/movies?genre=Comedy');
+    expect(within(genres).getByRole('link', { name: 'Sci-Fi & Fantasy, 3 films' })).toBeTruthy();
 
     const decades = screen.getByRole('heading', { name: 'Decades' }).closest('section')!;
-    expect(within(decades).getByRole('link', { name: '1990s, 7 titles' }).getAttribute('href')).toBe('/library?decade=1990');
-    expect(within(decades).getByRole('link', { name: 'Older, 2 titles' }).getAttribute('href')).toBe('/library?decade=0');
+    expect(within(decades).getByRole('link', { name: '1990s, 7 films' }).getAttribute('href')).toBe('/movies?decade=1990');
+    expect(within(decades).getByRole('link', { name: 'Older, 2 films' }).getAttribute('href')).toBe('/movies?decade=0');
 
-    const favs = screen.getByRole('heading', { name: 'Favorites' }).closest('section')!;
-    expect(within(favs).getByRole('link').getAttribute('href')).toBe('/library?favorites=1');
-
+    // Collections are Home's now (owner, 2026-12-11).
+    expect(screen.queryByRole('heading', { name: 'Collections' })).toBeNull();
     expect(screen.queryByText(/Because you watched/)).toBeNull();
-    expect(f.calls.map((c) => c.url)).toEqual(['/api/v1/library/landing']);
+    expect(screen.getByRole('link', { name: 'All movies' }).getAttribute('href')).toBe('/movies?sort=title');
+    const filters = screen.getByRole('group', { name: 'Filters' });
+    expect(within(filters).getByRole('link', { name: 'Unwatched' }).getAttribute('href')).toBe('/movies?unwatched=true');
+    expect(within(filters).getByRole('link', { name: 'Favorites' }).getAttribute('href')).toBe('/movies?favorites=1');
+    expect(f.calls.map((c) => c.url)).toEqual(['/api/v1/library/landing?kind=movie']);
   });
 
-  it("lists every favorite from GET /favorites, page after page, not Home's row of twenty", async () => {
+  it('asks Shows for series, and names them shows', async () => {
+    const f = routes();
+    render(<KindPage kind="series" query={new URLSearchParams()} client={f.client} />);
+    expect(screen.getByRole('heading', { level: 1, name: 'Shows' })).toBeTruthy();
+    expect(await screen.findByRole('link', { name: 'Comedy, 12 shows' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'All shows' }).getAttribute('href')).toBe('/series?sort=title');
+    expect(f.calls[0]!.url).toBe('/api/v1/library/landing?kind=series');
+  });
+
+  it("lists every favorite of the kind from GET /favorites, page after page, not Home's row of twenty", async () => {
     const film = (n: number) => ({ ref: `src:f${n}`, kind: 'movie', title: `Fav Film ${n}`, source });
     const f = routes({
       'GET /api/v1/favorites': () => json(200, { items: Array.from({ length: 25 }, (_, i) => film(i + 1)), next: '25' }),
     });
-    render(<LibraryLanding query={new URLSearchParams('show=movies&favorites=1')} client={f.client} />);
+    render(<KindPage kind="movie" query={new URLSearchParams('favorites=1')} client={f.client} />);
     await screen.findByRole('link', { name: 'Fav Film 25' });
+    expect(screen.getByRole('heading', { name: 'Favorite films' })).toBeTruthy();
     expect(f.calls.find((c) => c.url.startsWith('/api/v1/favorites'))!.url).toBe('/api/v1/favorites?kind=movie&limit=60');
     expect(f.calls.some((c) => c.url.startsWith('/api/v1/home'))).toBe(false);
+    // The chip, on, leads back to the landing.
+    const chip = within(screen.getByRole('group', { name: 'Filters' })).getByRole('link', { name: 'Favorites' });
+    expect(chip.getAttribute('aria-current')).toBe('true');
+    expect(chip.getAttribute('href')).toBe('/movies');
+  });
+
+  it('opens the grid for a filter, with a Favorites chip', async () => {
+    const f = routedFetch({
+      'GET /api/v1/categories': () => json(200, { categories: [] }),
+      'GET /api/v1/genres': () => json(200, { genres: [] }),
+      'GET /api/v1/movies': () => json(200, { items: [{ ref: 'src:m9', kind: 'movie', title: 'Funny Film', source }] }),
+    });
+    render(<KindPage kind="movie" query={new URLSearchParams('genre=Comedy')} client={f.client} />);
+    await screen.findByRole('link', { name: 'Funny Film' });
+    expect(screen.getByRole('link', { name: 'Favorites' }).getAttribute('href')).toBe('/movies?favorites=1');
+    expect(f.calls.some((c) => c.url.startsWith('/api/v1/library/landing'))).toBe(false);
   });
 
   it('shows what is coming soon, each poster with its date', async () => {
@@ -139,7 +163,7 @@ describe('Library landing', () => {
             },
           }),
       });
-      render(<LibraryLanding query={new URLSearchParams()} client={f.client} />);
+      render(<KindPage kind="movie" query={new URLSearchParams()} client={f.client} />);
 
       const soon = (await screen.findByRole('heading', { name: 'Coming soon' })).closest('section')!;
       const film = within(soon).getByRole('link', { name: /Soon Film/ });
@@ -151,73 +175,38 @@ describe('Library landing', () => {
     }
   });
 
-  it('shows Stream now shelves for what the libraries stream, each poster marked Stream', async () => {
+  it('keeps the Stream now shelves and leaves the featured lists to Home', async () => {
     const strm = (n: number) => ({ ref: `jf:d${n}`, kind: 'movie', title: `Streamed ${n}`, source, owned: false, streams: true });
-    const f = routes({
-      'GET /api/v1/library/landing': () =>
-        json(200, {
-          ...LANDING,
-          stream_now: [
-            { id: 'stream_top_rated', title: 'Top rated to stream', items: [strm(1), strm(2)] },
-            { id: 'stream_genre_1', title: 'Science Fiction to stream', items: [strm(3)] },
-          ],
-        }),
-    });
-    render(<LibraryLanding query={new URLSearchParams()} client={f.client} />);
+    const landing = {
+      ...LANDING,
+      stream_now: [
+        { id: 'stream_top_rated', title: 'Top rated to stream', items: [strm(1), strm(2)] },
+        { id: 'stream_source_7', title: 'Staff picks', items: [strm(4)] },
+        { id: 'stream_genre_1', title: 'Science Fiction to stream', items: [strm(3)] },
+      ],
+    };
+    const f = routes({ 'GET /api/v1/library/landing': () => json(200, landing) });
+    render(<KindPage kind="movie" query={new URLSearchParams()} client={f.client} />);
 
     const top = (await screen.findByRole('heading', { name: 'Top rated to stream' })).closest('section')!;
     const film = within(top).getByRole('link', { name: /Streamed 1/ });
     expect(film.getAttribute('href')).toBe('/movies/jf:d1');
     expect(within(film).getByText('Stream')).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'Science Fiction to stream' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Staff picks' })).toBeNull();
+    expect(featuredLists(landing as never).map((r) => r.title)).toEqual(['Staff picks']);
   });
 
   it('has no Coming soon when the landing sends none', async () => {
-    render(<LibraryLanding query={new URLSearchParams()} client={routes().client} />);
+    render(<KindPage kind="movie" query={new URLSearchParams()} client={routes().client} />);
     await screen.findByRole('heading', { name: 'Genres' });
     expect(screen.queryByRole('heading', { name: 'Coming soon' })).toBeNull();
   });
 
-  it('asks for one kind, and its tiles open that kind’s filtered grid', async () => {
+  it('searches its own kind', () => {
     const f = routes();
-    render(<LibraryLanding query={new URLSearchParams('show=movies')} client={f.client} />);
-
-    const tile = await screen.findByRole('link', { name: 'Comedy, 12 films' });
-    expect(tile.getAttribute('href')).toBe('/movies?genre=Comedy');
-    expect(screen.getByRole('link', { name: '1990s, 7 films' }).getAttribute('href')).toBe('/movies?decade=1990');
-    expect(f.calls[0]!.url).toBe('/api/v1/library/landing?kind=movie');
-
-    const kinds = screen.getByRole('navigation', { name: 'Kind' });
-    expect(within(kinds).getByRole('link', { name: 'Movies' }).getAttribute('aria-current')).toBe('true');
-    expect(within(kinds).getByRole('link', { name: 'Shows' }).getAttribute('href')).toBe('/library?show=series');
-    expect(screen.getByRole('link', { name: 'Unwatched' }).getAttribute('href')).toBe('/movies?unwatched=true');
-  });
-
-  it('under All, shows both kinds for a filter with decade and unwatched in the requests', async () => {
-    const f = routes();
-    render(<LibraryLanding query={new URLSearchParams('genre=Comedy&decade=1990&unwatched=true')} client={f.client} />);
-
-    await screen.findByRole('link', { name: 'Funny Film' });
-    await screen.findByRole('link', { name: 'Funny Show' });
-    for (const p of ['/api/v1/movies?', '/api/v1/series?']) {
-      const c = f.calls.find((x) => x.url.startsWith(p))!;
-      expect(c.url).toContain('genre=Comedy');
-      expect(c.url).toContain('decade=1990');
-      expect(c.url).toContain('unwatched=true');
-    }
-    expect(screen.getByRole('link', { name: 'See all movies' }).getAttribute('href')).toBe('/movies?genre=Comedy&decade=1990&unwatched=true');
-  });
-
-  it('sends an older kind-and-genre address to the grid', async () => {
-    const f = routes();
-    render(<LibraryLanding query={new URLSearchParams('show=series&genre=Comedy')} client={f.client} />);
-    await waitFor(() => expect(window.location.pathname + window.location.search).toBe('/series?genre=Comedy'));
-  });
-
-  it('searches the library kinds', () => {
-    const f = routes();
-    render(<LibraryLanding query={new URLSearchParams('show=series')} client={f.client} />);
-    const box = screen.getByRole('searchbox', { name: 'Search the library' });
+    render(<KindPage kind="series" query={new URLSearchParams()} client={f.client} />);
+    const box = screen.getByRole('searchbox', { name: 'Search shows' });
     fireEvent.input(box, { target: { value: 'alien' } });
     fireEvent.submit(box.closest('form')!);
     expect(window.location.pathname + window.location.search).toBe('/search?q=alien&kinds=series');
@@ -260,7 +249,7 @@ describe('Collection', () => {
     expect(within(hero).getByRole('heading', { level: 1, name: 'Alien Collection' })).toBeTruthy();
     expect(within(hero).getByText('3 films · 2 owned · Home source')).toBeTruthy();
     expect(within(hero).getByText('The crew of the Nostromo and what came after.')).toBeTruthy();
-    expect(within(hero).getByRole('link', { name: 'Library' })).toBeTruthy();
+    expect(within(hero).getByRole('link', { name: 'Home' }).getAttribute('href')).toBe('/');
     expect(hero.querySelector('img')!.getAttribute('src')).toBe('/api/v1/images/wide');
     // Artwork that fails to load leaves the plain header.
     fireEvent.error(hero.querySelector('img')!);

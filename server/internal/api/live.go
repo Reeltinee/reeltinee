@@ -335,7 +335,7 @@ func (s *Service) playLive(w http.ResponseWriter, r *http.Request, a *access, re
 	// session first, so it isn't restarted).
 	s.endEvicted(r.Context(), res.commit(t, lim.MaxPerUser))
 	// Python's live view counts, which order a person's usual channels.
-	if err := s.watch.RecordLiveView(r.Context(), a.userID, asked); err != nil {
+	if err := s.watch.RecordLiveView(r.Context(), a.profileID, asked); err != nil {
 		s.log.Warn("playback: recording a live view failed", "err", redactText(err.Error()))
 	}
 	// took is the channel's start as this viewer waited for it: joining,

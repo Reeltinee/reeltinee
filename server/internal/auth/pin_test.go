@@ -62,7 +62,7 @@ func TestPIN(t *testing.T) {
 	if !e.pinSet(phone.AccessToken) || !e.pinSet(tv.AccessToken) {
 		t.Fatal("pin_set false after setting one")
 	}
-	if n := e.count(`SELECT count(*) FROM user_pins WHERE hash LIKE '$argon2id$%'`); n != 1 {
+	if n := e.count(`SELECT count(*) FROM profiles WHERE pin_hash LIKE '$argon2id$%'`); n != 1 {
 		t.Errorf("%d hashed PINs, want 1", n)
 	}
 	expect(t, e.do(e.verifyPIN(tv.AccessToken, "2468")), 204, "")

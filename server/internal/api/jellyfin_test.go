@@ -385,6 +385,16 @@ func TestQuietEndLogged(t *testing.T) {
 		}
 		return out
 	}
+	// Every ticket's end says how long it lived and what it delivered.
+	ended := func(id string) string {
+		for _, l := range strings.Split(f.logs.String(), "\n") {
+			if strings.Contains(l, "playback: ticket ended") && strings.Contains(l, "ticket="+id) {
+				return l
+			}
+		}
+		return ""
+	}
+	has := func(l, kv string) bool { return strings.Contains(l, kv+" ") || strings.HasSuffix(l, kv) }
 
 	// Direct, stopped before the player read anything.
 	m1 := source.Ref{Source: src, Item: "m1"}
@@ -393,6 +403,9 @@ func TestQuietEndLogged(t *testing.T) {
 	if w := warns(m1); len(w) != 1 || !strings.Contains(w[0], "source="+src) || !strings.Contains(w[0], "method=direct") ||
 		!strings.Contains(w[0], "bytes=0") {
 		t.Errorf("direct: %q", w)
+	}
+	if l := ended(tk.ID); !has(l, "bytes=0") || !has(l, "why=stopped") || !strings.Contains(l, " after=") {
+		t.Errorf("direct ended: %q", l)
 	}
 
 	// A remux whose FFmpeg failed: its stderr is in the WARN, redacted.
@@ -408,6 +421,9 @@ func TestQuietEndLogged(t *testing.T) {
 	if len(w) != 1 || !strings.Contains(w[0], "method=remux") || !strings.Contains(w[0], "segments=0") ||
 		!strings.Contains(w[0], "Connection reset") || !strings.Contains(w[0], "/relay/***/0/") {
 		t.Errorf("remux: %q", w)
+	}
+	if l := ended(tk.ID); !has(l, "segments=0") {
+		t.Errorf("remux ended: %q", l)
 	}
 
 	// A remux whose segments were fetched: no WARN.
@@ -433,5 +449,8 @@ func TestQuietEndLogged(t *testing.T) {
 	expect(t, f.do("DELETE", "/api/v1/playback/"+tk.ID, ann, nil), http.StatusNoContent, "")
 	if w := warns(m3); len(w) != 0 {
 		t.Errorf("delivered, yet: %q", w)
+	}
+	if l := ended(tk.ID); !has(l, "segments=1") || !strings.Contains(l, " after=") {
+		t.Errorf("ended: %q", l)
 	}
 }

@@ -114,6 +114,11 @@ func (s *Service) pairCode(w http.ResponseWriter, r *http.Request) (hash []byte,
 	if !httpapi.DecodeJSON(w, r, &req) {
 		return nil, nil, false
 	}
+	return s.pairCodeOf(w, r, req.Code)
+}
+
+// pairCodeOf is pairCode for a code already read.
+func (s *Service) pairCodeOf(w http.ResponseWriter, r *http.Request, typed string) (hash []byte, undo func(), ok bool) {
 	user, addr := UserFrom(r.Context()).ID, addrKey(clientAddr(r, s.cfg.TrustedProxies))
 	if ok, wait := s.pairByAddr.take(addr); !ok {
 		s.rateLimited(w, wait)
@@ -124,7 +129,7 @@ func (s *Service) pairCode(w http.ResponseWriter, r *http.Request) (hash []byte,
 		return nil, nil, false
 	}
 	undo = func() { s.pairByAddr.give(addr); s.pairByUser.give(user) }
-	code := normalizeCode(req.Code)
+	code := normalizeCode(typed)
 	if code == "" {
 		httpapi.Error(w, http.StatusNotFound, "pairing_not_found", "no TV is waiting with that code")
 		return nil, nil, false
@@ -174,7 +179,20 @@ func (s *Service) pairMiss(w http.ResponseWriter, r *http.Request, hash []byte) 
 }
 
 func (s *Service) pairApprove(w http.ResponseWriter, r *http.Request) {
-	hash, undo, ok := s.pairCode(w, r)
+	var req PairApproveProfiles
+	if !httpapi.DecodeJSON(w, r, &req) {
+		return
+	}
+	// Only a grown-up approves a TV; a kids grant names the kids profile
+	// it starts on (server/docs/profiles.md "Pairing").
+	if s.RefuseKids(w, r) {
+		return
+	}
+	grant, startOn, ok := s.pairGrant(w, r, req)
+	if !ok {
+		return
+	}
+	hash, undo, ok := s.pairCodeOf(w, r, req.Code)
 	if !ok {
 		return
 	}
@@ -188,10 +206,12 @@ func (s *Service) pairApprove(w http.ResponseWriter, r *http.Request) {
 	// The approving session must still exist as the row changes: one ended
 	// meanwhile (a password change, a sign-out everywhere) approves nothing,
 	// so a pairing can't outlive the revocation that raced it.
-	err := s.st.W.QueryRowContext(r.Context(), `UPDATE pairings SET status = 'approved', user_id = ?, approved_at = ?, approver_auth_at = ?
+	err := s.st.W.QueryRowContext(r.Context(), `UPDATE pairings SET status = 'approved', user_id = ?, approved_at = ?, approver_auth_at = ?,
+		device_grant = ?, profile_id = ?
 		WHERE code_hash = ? AND status = 'pending' AND expires_at > ?
 		AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND user_id = ?)
-		RETURNING device_name, device_kind, expires_at`, u.ID, s.now().Unix(), approverAuth, hash, s.now().Unix(), sess.ID, u.ID).
+		RETURNING device_name, device_kind, expires_at`, u.ID, s.now().Unix(), approverAuth, nullable(grant), nullable(startOn),
+		hash, s.now().Unix(), sess.ID, u.ID).
 		Scan(&d.DeviceName, &d.DeviceKind, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.pairMiss(w, r, hash)
@@ -203,7 +223,7 @@ func (s *Service) pairApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	undo()
 	d.ExpiresIn = int(expires - s.now().Unix())
-	s.log.Info("pairing approved", "user_id", u.ID, "device_name", d.DeviceName)
+	s.log.Info("pairing approved", "user_id", u.ID, "device_name", d.DeviceName, "grant", grant)
 	httpapi.JSON(w, http.StatusOK, d)
 }
 
@@ -249,13 +269,14 @@ func (s *Service) pairPoll(w http.ResponseWriter, r *http.Request) {
 	err := s.st.Tx(ctx, func(tx *sql.Tx) error {
 		var (
 			pid, deviceName, deviceKind string
-			userID                      sql.NullString
+			userID, grant, startOn      sql.NullString
 			approverAuth                sql.NullInt64
 			expires                     int64
 		)
-		err := tx.QueryRowContext(ctx, `SELECT id, status, user_id, approver_auth_at, device_name, device_kind, expires_at
+		err := tx.QueryRowContext(ctx, `SELECT id, status, user_id, approver_auth_at, device_name, device_kind, expires_at,
+			device_grant, profile_id
 			FROM pairings WHERE secret_hash = ?`, hashToken(req.DeviceSecret)).
-			Scan(&pid, &status, &userID, &approverAuth, &deviceName, &deviceKind, &expires)
+			Scan(&pid, &status, &userID, &approverAuth, &deviceName, &deviceKind, &expires, &grant, &startOn)
 		if err != nil {
 			return err
 		}
@@ -285,9 +306,13 @@ func (s *Service) pairPoll(w http.ResponseWriter, r *http.Request) {
 		if revoked.Valid {
 			return errSessionEnded
 		}
+		profileID, err := s.pairStartProfile(ctx, tx, userID.String, grant.String, startOn.String)
+		if err != nil {
+			return err
+		}
 		t, err = s.createSession(ctx, tx, newSession{
 			userID: userID.String, method: MethodPairing, deviceName: deviceName, deviceKind: deviceKind,
-			authAt: time.Unix(approverAuth.Int64, 0),
+			authAt: time.Unix(approverAuth.Int64, 0), profileID: profileID, grant: grant.String,
 		})
 		if err != nil {
 			return err
@@ -302,6 +327,8 @@ func (s *Service) pairPoll(w http.ResponseWriter, r *http.Request) {
 		httpapi.Error(w, http.StatusGone, "pairing_used", "this pairing has already been used; start again")
 	case errors.Is(err, errPairingExpired):
 		httpapi.Error(w, http.StatusGone, "pairing_expired", "the code expired; start again")
+	case errors.Is(err, errNoKidsLeft):
+		httpapi.Error(w, http.StatusGone, "pairing_expired", "the household has no kids profile any more; start again")
 	case err != nil:
 		s.authError(w, err)
 	case status == "pending":

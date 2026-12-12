@@ -265,9 +265,16 @@ func run() error {
 		DVRStorage: dvrStorage, DVRPrefix: dvrPrefix, Push: pusher, Cluster: cluster,
 		Downloads: &api.DownloadSettings{Enabled: cfg.Downloads.Enabled, MaxHeight: cfg.Downloads.MaxHeight,
 			KeepDays: cfg.Downloads.KeepDays},
-		DownloadStorage: dlStorage, DownloadPrefix: dlPrefix})
+		DownloadStorage: dlStorage, DownloadPrefix: dlPrefix, Profiles: cfg.Profiles})
 	if err != nil {
 		return err
+	}
+	// Once after the upgrade to households: each login's kids limits onto
+	// its profile (server/docs/profiles.md).
+	if n, err := lib.CopyKidsLimits(ctx); err != nil {
+		log.Warn("profiles: copying kids limits", "err", err)
+	} else if n > 0 {
+		log.Info("profiles: copied kids limits", "profiles", n)
 	}
 	// What an admin changed under Settings, Server wins over the
 	// environment from the first play on.
@@ -288,6 +295,8 @@ func run() error {
 	authn.OnRestricted(lib.Restricted)
 	authn.OnLibrary(lib.LibraryState)
 	authn.OnNewMember(lib.NewMember)
+	authn.OnLoginRights(lib.LoginRights)
+	authn.OnSessionReplaced(lib.EndSessionPlays)
 	var background sync.WaitGroup
 	// What runs once among the servers sharing the database, on the
 	// leading one (store.Cluster): catalog indexing, ratings, the DVR sync

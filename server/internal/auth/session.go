@@ -50,6 +50,21 @@ type newSession struct {
 	userID, method         string
 	deviceName, deviceKind string
 	authAt                 time.Time
+	// createdAt is when the device first signed in, kept across profile
+	// switches; zero is now.
+	createdAt time.Time
+	// profileID is the active profile, "" for the login's default; grant a
+	// paired TV's (GrantHousehold, GrantKids), "" for none; lineage the
+	// first session a switch replaced, "" for this one.
+	profileID, grant, lineage string
+}
+
+// nullable is s, or NULL for "".
+func nullable(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 // createSession starts a session in tx and returns its first tokens.
@@ -60,11 +75,17 @@ func (s *Service) createSession(ctx context.Context, tx *sql.Tx, ns newSession) 
 		Refresh:        refreshPrefix + id.Token(32),
 		RefreshExpires: now.Add(RefreshTTL),
 	}
+	created := now
+	if !ns.createdAt.IsZero() {
+		created = ns.createdAt
+	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO sessions
-		(id, user_id, method, device_name, device_kind, created_at, last_seen_at, expires_at, last_auth_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(id, user_id, method, device_name, device_kind, created_at, last_seen_at, expires_at, last_auth_at,
+		active_profile_id, device_grant, lineage_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.SessionID, ns.userID, ns.method, clip(ns.deviceName, 100), clip(ns.deviceKind, 40),
-		now.Unix(), now.Unix(), t.RefreshExpires.Unix(), ns.authAt.Unix())
+		created.Unix(), now.Unix(), t.RefreshExpires.Unix(), ns.authAt.Unix(),
+		nullable(ns.profileID), nullable(ns.grant), nullable(ns.lineage))
 	if err != nil {
 		return Tokens{}, err
 	}
@@ -182,6 +203,17 @@ func (s *Service) isCurrent(ctx context.Context, tx *sql.Tx, sid, refresh string
 	return err == nil && current
 }
 
+// sessionProfileJoin and sessionProfileCols read a session s's active
+// profile (its own, else its login u's default), household, profile kind,
+// device grant and lineage. A login with no household (none before the
+// upgrade has run for it) runs as a grown-up profile with its own id.
+const (
+	sessionProfileJoin = `LEFT JOIN household_logins hl ON hl.user_id = s.user_id
+		LEFT JOIN profiles p ON p.id = COALESCE(s.active_profile_id, hl.default_profile_id)`
+	sessionProfileCols = `COALESCE(p.id, s.user_id), COALESCE(p.household_id, ''), COALESCE(p.kind, 'grown_up'),
+		COALESCE(s.device_grant, ''), COALESCE(s.lineage_id, s.id)`
+)
+
 // authenticate finds the user and session an access token belongs to.
 func (s *Service) authenticate(ctx context.Context, access string) (*User, *Session, error) {
 	now := s.now().Unix()
@@ -195,13 +227,18 @@ func (s *Service) authenticate(ctx context.Context, access string) (*User, *Sess
 	)
 	// oidcChecked: when the provider last vouched for the user, NULL if
 	// they have no OIDC identity.
+	// The session's active profile: the one it switched to, or its login's
+	// default (server/docs/profiles.md).
 	err := s.st.R.QueryRowContext(ctx, `SELECT s.id, s.method, s.last_auth_at, s.last_seen_at,
 		(SELECT min(checked_at) FROM identities WHERE user_id = u.id), u.oidc_revoked_at,
-		u.id, u.username, u.display_name, u.email, u.disabled, `+isAdminSQL+`
+		u.id, u.username, u.display_name, u.email, u.disabled, `+isAdminSQL+`,
+		`+sessionProfileCols+`
 		FROM access_tokens a JOIN sessions s ON s.id = a.session_id JOIN users u ON u.id = s.user_id
+		`+sessionProfileJoin+`
 		WHERE a.hash = ? AND a.expires_at > ? AND s.expires_at > ?`, hashToken(access), now, now).
 		Scan(&sess.ID, &sess.Method, &lastAuth, &lastSeen, &oidcChecked, &revoked,
-			&u.ID, &u.Username, &u.DisplayName, &u.Email, &disabled, &u.IsAdmin)
+			&u.ID, &u.Username, &u.DisplayName, &u.Email, &disabled, &u.IsAdmin,
+			&sess.ProfileID, &sess.HouseholdID, &sess.ProfileKind, &sess.Grant, &sess.Lineage)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, errInvalidToken
 	}

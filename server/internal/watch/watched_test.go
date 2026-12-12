@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/reeltinee/reeltinee/internal/store"
 	"github.com/reeltinee/reeltinee/internal/store/storetest"
 )
 
@@ -27,8 +28,11 @@ func TestWatchedPerUserUsesIndex(t *testing.T) {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO users (id, username) VALUES (?, ?)`, uid, uid); err != nil {
 			t.Fatal(err)
 		}
+		if err := store.AddLoginHousehold(ctx, tx, uid, uid); err != nil {
+			t.Fatal(err)
+		}
 		for i := range per {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO watch_state (user_id, source_id, item_id, position_ms, duration_ms, played, updated_at)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO watch_state (profile_id, source_id, item_id, position_ms, duration_ms, played, updated_at)
 				VALUES (?, 'src1', ?, ?, 7200000, ?, ?)`, uid, fmt.Sprintf("movie:%d.mkv", i), i%7*1000, i%3 == 0, 1000+i); err != nil {
 				t.Fatal(err)
 			}
@@ -97,6 +101,9 @@ func TestWatched(t *testing.T) {
 	if _, err := st.W.ExecContext(ctx, `INSERT INTO users (id, username) VALUES ('user2', 'bo')`); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.AddLoginHousehold(ctx, st.W, "user2", "bo"); err != nil {
+		t.Fatal(err)
+	}
 	for _, r := range []struct {
 		user, item string
 		pos        int
@@ -110,7 +117,7 @@ func TestWatched(t *testing.T) {
 		{"user2", "a", 0, true, 50},
 		{"user2", "e", 0, true, 5},
 	} {
-		if _, err := st.W.ExecContext(ctx, `INSERT INTO watch_state (user_id, source_id, item_id, position_ms, duration_ms, played, updated_at)
+		if _, err := st.W.ExecContext(ctx, `INSERT INTO watch_state (profile_id, source_id, item_id, position_ms, duration_ms, played, updated_at)
 			VALUES (?, 'src1', ?, ?, 7200000, ?, ?)`, r.user, r.item, r.pos, r.played, r.updated); err != nil {
 			t.Fatal(err)
 		}

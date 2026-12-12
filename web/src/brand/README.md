@@ -17,6 +17,16 @@ apart from resizing the icons: the wordmarks from `Branding/assets/logos/`
 `ios-mid-century-small.png`). `src/brand/launchArt.ts`'s `R_BULBS` is the full
 set in `Shared/MarqueeGeometry.generated.swift`.
 
+## Profile avatars
+
+The preset profile pictures (server/docs/profiles.md, "Avatars") are drawn
+here first and shared with the Apple and Android apps: `public/avatars/<id>.svg`
+(96 by 96, transparent, drawn on the profile's color inside a circle) and
+`avatars.json` (the preset ids, the color values and the initials' text
+color, each at least 3:1 against the initials). The apps copy both; a new
+preset or color is additive (an app that doesn't know one draws initials on
+gray).
+
 ## Keeping the tokens in sync
 
 reeltinee-ios is the source of truth. When its tokens change:

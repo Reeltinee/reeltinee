@@ -7,6 +7,7 @@ import { SessionContext } from '../../lib/session';
 import { json, noContent, routedFetch } from '../../test/fakes';
 import { AccountSection, newPasswordProblem, passwordError, pinError } from './Account';
 import { AXE_TIMEOUT, expectAccessible } from '../../test/axe';
+import { fixtures } from '../../test/profiles';
 
 const device = (over: Partial<Device>): Device => ({
   id: 'd1',
@@ -183,5 +184,41 @@ describe('Settings, Account', () => {
     await waitFor(() => expect(signOut).toHaveBeenCalled());
     expect(f.calls.filter((c) => c.method === 'DELETE')).toHaveLength(1);
     expect(screen.getByRole('link', { name: 'Pair a TV' }).getAttribute('href')).toBe('/pair');
+  });
+});
+
+describe('AccountSection with profiles', () => {
+  it('asks a kids profile for a grown-up’s PIN before signing out, and sends it', async () => {
+    const signOut = vi.fn(async (_next?: string, pin?: string) => {
+      if (pin !== '4821') throw new ApiError(403, 'wrong_pin', 'wrong PIN');
+    });
+    const f = routedFetch({ 'GET /api/v1/me/devices': () => json(200, { items: DEVICES }) });
+    render(
+      <SessionContext.Provider value={{ server: fixtures.server(), me: { ...fixtures.meKids(), has_password: false }, setMe: () => {}, signOut }}>
+        <AccountSection client={f.client} />
+      </SessionContext.Provider>,
+    );
+    expect(screen.getByText('Mia')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(signOut).not.toHaveBeenCalled();
+    fireEvent.input(screen.getByLabelText('PIN'), { target: { value: '1234' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(await screen.findByText("That PIN isn't right. Try again.")).toBeTruthy();
+    fireEvent.input(screen.getByLabelText('PIN'), { target: { value: '4821' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => expect(signOut).toHaveBeenLastCalledWith(undefined, '4821'));
+    // A kids profile has no PIN of its own to set.
+    expect(screen.queryByRole('form', { name: /PIN/ })).toBeNull();
+  });
+
+  it('calls a grown-up’s PIN a profile PIN', async () => {
+    const f = routedFetch({ 'GET /api/v1/me/devices': () => json(200, { items: DEVICES }) });
+    render(
+      <SessionContext.Provider value={{ server: fixtures.server(), me: fixtures.meGrownUp(), setMe: () => {}, signOut: async () => {} }}>
+        <AccountSection client={f.client} />
+      </SessionContext.Provider>,
+    );
+    expect(screen.getByRole('heading', { name: 'Profile PIN' })).toBeTruthy();
+    expect(screen.getByText('Sam')).toBeTruthy();
   });
 });

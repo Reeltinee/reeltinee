@@ -21,18 +21,22 @@ import { DvrSection } from './Dvr';
 import { GroupsSection } from './Groups';
 import { LiveSection } from './Live';
 import { PlaybackSection } from './Playback';
+import { ProfilesSection } from './Profiles';
+import { canManageProfiles, profilesOn } from '../../lib/profiles';
 import { ServerSection } from './Server';
 import { SourcesSection } from './Sources';
 import { UsersSection } from './Users';
 
-export type Tab = 'playback' | 'live' | 'appearance' | 'account' | 'server' | 'dvr' | 'downloads' | 'sources' | 'groups' | 'users' | 'agents' | 'about';
+export type Tab = 'profiles' | 'playback' | 'live' | 'appearance' | 'account' | 'server' | 'dvr' | 'downloads' | 'sources' | 'groups' | 'users' | 'agents' | 'about';
 type AdminTab = 'sources' | 'groups' | 'users';
 
-export const TABS: { tab: Tab; href: string; label: string; admin: boolean }[] = [
+export const TABS: { tab: Tab; href: string; label: string; admin: boolean; profiles?: boolean }[] = [
   { tab: 'playback', href: '/settings', label: 'Playback', admin: false },
   { tab: 'live', href: '/settings/live', label: 'Live TV & Home', admin: false },
   { tab: 'appearance', href: '/settings/appearance', label: 'Appearance', admin: false },
   { tab: 'account', href: '/settings/account', label: 'Account', admin: false },
+  // Only with the server's profiles capability, for a grown-up.
+  { tab: 'profiles', href: '/settings/profiles', label: 'Profiles', admin: false, profiles: true },
   { tab: 'about', href: '/settings/about', label: 'About', admin: false },
   { tab: 'server', href: '/settings/server', label: 'Server', admin: true },
   { tab: 'dvr', href: '/settings/dvr', label: 'DVR', admin: true },
@@ -50,10 +54,13 @@ export function settingsTab(path: string): Tab | null {
 }
 
 export function Settings({ tab }: { tab: Tab }) {
-  const { me } = useSession();
+  const { me, server } = useSession();
   const admin = !!me?.is_admin;
-  // An admin's page asked for by someone who isn't one: their own first page.
-  const shown = admin || !TABS.find((t) => t.tab === tab)?.admin ? tab : 'playback';
+  const profiles = profilesOn(server) && canManageProfiles(me);
+  const has = (t: (typeof TABS)[number]) => (admin || !t.admin) && (profiles || !t.profiles);
+  // An admin's page asked for by someone who isn't one, or Profiles without them: their own first page.
+  const asked = TABS.find((t) => t.tab === tab);
+  const shown = !asked || has(asked) ? tab : 'playback';
 
   useEffect(() => {
     document.title = pageTitle('Settings');
@@ -74,7 +81,7 @@ export function Settings({ tab }: { tab: Tab }) {
       <PageTitle class="mb-4">Settings</PageTitle>
       {/* A phone scrolls the row; a wider screen wraps it, so every tab shows. */}
       <nav ref={nav} class="shelf flex gap-2 overflow-x-auto py-1 mb-5 -mx-4 px-4 sm:mx-0 sm:px-0.5 sm:flex-wrap sm:overflow-visible" aria-label="Settings">
-        {TABS.filter((t) => admin || !t.admin).map((t) => (
+        {TABS.filter(has).map((t) => (
           <Fragment key={t.tab}>
             <Link href={t.href} aria-current={shown === t.tab ? 'page' : undefined} class={chip(shown === t.tab)}>
               {t.label}
@@ -92,6 +99,7 @@ export function Settings({ tab }: { tab: Tab }) {
       {shown === 'live' && <LiveSection />}
       {shown === 'appearance' && <AppearanceSection />}
       {shown === 'account' && <AccountSection />}
+      {shown === 'profiles' && <ProfilesSection />}
       {shown === 'server' && <ServerSection />}
       {shown === 'dvr' && <DvrSection />}
       {shown === 'downloads' && <DownloadsSection />}

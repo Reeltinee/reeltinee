@@ -688,7 +688,7 @@ func (s *Service) categories(w http.ResponseWriter, r *http.Request) {
 	}
 	if kind == "" || kind == source.KindChannel {
 		// The person's order of the channel categories, and which they hid.
-		p, err := s.preferences(r.Context(), s.st.R, currentUser(r).ID)
+		p, err := s.preferences(r.Context(), s.st.R, currentProfile(r))
 		if err != nil {
 			s.internalError(w, r, err)
 			return
@@ -740,6 +740,20 @@ func (s *Service) refIn(ctx context.Context, w http.ResponseWriter, a *access, r
 	return ref, v, ok
 }
 
+// refSeen is refIn answering nothing: false for a ref the caller can't
+// see, as refIn's 404 (several refs in one request).
+func (s *Service) refSeen(ctx context.Context, a *access, raw string) (source.Ref, visible, bool) {
+	ref, err := source.ParseRef(raw)
+	if err != nil || len(ref.Item) > 1024 {
+		return ref, visible{}, false
+	}
+	v, ok := a.sources[ref.Source]
+	if !ok || s.channelHidden(v, ref.Item) || !s.kidsAllows(ctx, a, v, ref) {
+		return ref, visible{}, false
+	}
+	return ref, v, true
+}
+
 // refParse is refIn without the kids profile's check, for a ref that
 // isn't an item (a collection's).
 func (s *Service) refParse(w http.ResponseWriter, a *access, raw string) (source.Ref, visible, bool) {
@@ -782,6 +796,23 @@ func (s *Service) sourceError(w http.ResponseWriter, r *http.Request, v visible,
 	}
 }
 
+// ownProgress sets out's resume position and played mark from
+// Reeltinee's watch state when the source doesn't keep them itself (a
+// shared source such as Xtream, or one set to keep state in Reeltinee):
+// that is where playback and Mark played write them (writePosition,
+// setPlayed), so the details agree with Continue watching.
+func (s *Service) ownProgress(ctx context.Context, a *access, v visible, ref source.Ref, out *Detail) error {
+	if _, atSource := tracksProgress(v); atSource {
+		return nil
+	}
+	p, err := s.watch.Get(ctx, a.profileID, ref)
+	if err != nil {
+		return err
+	}
+	out.ResumeSeconds, out.Played = int64(p.At/time.Second), p.Played
+	return nil
+}
+
 // sourceCtx bounds a request to a source.
 func sourceCtx(r *http.Request) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(r.Context(), 30*time.Second)
@@ -814,7 +845,11 @@ func (s *Service) item(w http.ResponseWriter, r *http.Request) {
 		}
 		it, _ := s.entryJSON(a, entry)
 		out := Detail{Item: it}
-		if out.Favorite, err = s.watch.IsFavorite(r.Context(), a.userID, ref); err != nil {
+		if out.Favorite, err = s.watch.IsFavorite(r.Context(), a.profileID, ref); err != nil {
+			s.internalError(w, r, err)
+			return
+		}
+		if err = s.ownProgress(r.Context(), a, v, ref, &out); err != nil {
 			s.internalError(w, r, err)
 			return
 		}
@@ -837,10 +872,14 @@ func (s *Service) item(w http.ResponseWriter, r *http.Request) {
 			// A per-user source keeps favorites itself, so there is nothing
 			// to read while it is down.
 			if _, atSource := tracksFavorites(v); !atSource {
-				if out.Favorite, err = s.watch.IsFavorite(r.Context(), a.userID, ref); err != nil {
+				if out.Favorite, err = s.watch.IsFavorite(r.Context(), a.profileID, ref); err != nil {
 					s.internalError(w, r, err)
 					return
 				}
+			}
+			if err = s.ownProgress(r.Context(), a, v, ref, &out); err != nil {
+				s.internalError(w, r, err)
+				return
 			}
 			s.rate(r.Context(), true, &out.Item)
 			out.ReportIssue = s.issueOffered(r, a, v, entry.Item)
@@ -876,7 +915,11 @@ func (s *Service) item(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, atSource := tracksFavorites(v); atSource {
 		out.Favorite = d.Favorite
-	} else if out.Favorite, err = s.watch.IsFavorite(r.Context(), a.userID, ref); err != nil {
+	} else if out.Favorite, err = s.watch.IsFavorite(r.Context(), a.profileID, ref); err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	if err = s.ownProgress(r.Context(), a, v, ref, &out); err != nil {
 		s.internalError(w, r, err)
 		return
 	}

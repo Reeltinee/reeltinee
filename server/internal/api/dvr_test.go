@@ -134,6 +134,10 @@ func TestDVRRecordAndPlay(t *testing.T) {
 		!r.Stop.Equal(x.evening.Add(62*time.Minute)) || r.Item != "" || len(res.Warnings) != 0 {
 		t.Fatalf("recording %+v", res)
 	}
+	// The household and the profile that made it (server/docs/profiles.md).
+	if n := x.count(`SELECT count(*) FROM recordings WHERE id = ? AND household_id = user_id AND profile_id = user_id`, r.ID); n != 1 {
+		t.Errorf("the recording has no household or profile")
+	}
 	ups := x.d.Recordings()
 	if len(ups) != 1 || ups[0].Channel != 7 || !ups[0].Start.Equal(x.evening.Add(-time.Minute)) {
 		t.Fatalf("dispatcharr %+v", ups)

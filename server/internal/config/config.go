@@ -46,6 +46,11 @@ type Config struct {
 	// PasswordLoginOff is set when no one signs in with a password, at any
 	// host (REELTINEE_PASSWORD_LOGIN=false); only OIDC and pairing remain.
 	PasswordLoginOff bool
+	// Profiles switches nested profiles on (REELTINEE_PROFILES; off by
+	// default until households are merged; server/docs/profiles.md):
+	// GET /api/v1/server lists the "profiles" capability and the
+	// /api/v1/profiles endpoints answer.
+	Profiles bool
 	// PasswordLoginHosts, if set, are the only Host headers (lowercase,
 	// "host" or "host:port") that may sign in with a password; empty is any.
 	PasswordLoginHosts []string
@@ -529,6 +534,7 @@ func Load(getenv func(string) string) (Config, error) {
 		c.DelegateHosts = append(c.DelegateHosts, strings.ToLower(h))
 	}
 	c.PasswordLoginOff = !boolean("REELTINEE_PASSWORD_LOGIN", true)
+	c.Profiles = boolean("REELTINEE_PROFILES", false)
 	if c.PasswordLoginOff && !c.OIDC.Enabled() {
 		// Pairing needs someone already signed in to approve the code.
 		errs = append(errs, errors.New("REELTINEE_PASSWORD_LOGIN=false needs an OIDC provider (REELTINEE_OIDC_ISSUER and REELTINEE_OIDC_CLIENT_ID), or no one could sign in"))

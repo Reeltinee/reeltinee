@@ -4,6 +4,7 @@ import { json, routedFetch } from '../test/fakes';
 import { markReadySeen, resetReady } from '../lib/ready';
 import { SessionContext, type Session } from '../lib/session';
 import { fullBleed, Shell } from './Shell';
+import { fixtures } from '../test/profiles';
 
 afterEach(() => {
   act(() => cleanup());
@@ -28,12 +29,24 @@ function renderShell(path: string) {
 }
 
 describe('Shell', () => {
-  it('has a tab bar of Home, Live TV and Library, Library current on a title page', () => {
+  it('has the apps\' sections, Home, Live TV, Movies and Shows, Movies current on a film page', () => {
     renderShell('/movies/src:m1');
     const [top, tabs] = screen.getAllByRole('navigation', { name: 'Main' });
-    expect(within(tabs!).getAllByRole('link').map((a) => a.textContent)).toEqual(['Home', 'Live TV', 'Library']);
-    expect(within(tabs!).getByRole('link', { name: 'Library' }).getAttribute('aria-current')).toBe('page');
-    expect(within(tabs!).getByRole('link', { name: 'Library' }).getAttribute('href')).toBe('/library');
+    expect(within(tabs!).getAllByRole('link').map((a) => a.textContent)).toEqual(['Home', 'Live TV', 'Movies', 'Shows']);
+    expect(within(top!).getAllByRole('link').map((a) => a.getAttribute('aria-label') ?? a.textContent)).toEqual([
+      'Home',
+      'Live TV',
+      'Movies',
+      'Shows',
+      'Search',
+      'Settings',
+    ]);
+    expect(within(tabs!).getByRole('link', { name: 'Movies' }).getAttribute('aria-current')).toBe('page');
+    expect(within(tabs!).getByRole('link', { name: 'Movies' }).getAttribute('href')).toBe('/movies');
+    expect(within(tabs!).getByRole('link', { name: 'Shows' }).getAttribute('href')).toBe('/series');
+    expect(within(tabs!).getByRole('link', { name: 'Shows' }).getAttribute('aria-current')).toBeNull();
+    // No person: the web has no profiles, so Settings is a gear, not the signed-in person's initial.
+    expect(within(top!).queryByText('A')).toBeNull();
     expect(within(top!).getByRole('link', { name: 'Home' }).getAttribute('href')).toBe('/');
     expect(within(top!).getByRole('link', { name: 'Live TV' }).getAttribute('href')).toBe('/channels');
     expect(within(top!).getByRole('link', { name: 'Settings' }).getAttribute('href')).toBe('/settings');
@@ -45,7 +58,24 @@ describe('Shell', () => {
     renderShell('/');
     const tabs = screen.getAllByRole('navigation', { name: 'Main' }).at(-1)!;
     expect(within(tabs).getByRole('link', { name: 'Home' }).getAttribute('aria-current')).toBe('page');
-    expect(within(tabs).getByRole('link', { name: 'Library' }).getAttribute('aria-current')).toBeNull();
+    expect(within(tabs).getByRole('link', { name: 'Movies' }).getAttribute('aria-current')).toBeNull();
+  });
+
+  it('marks Shows on a series page and its grid, Movies on a collection, Home on Favorites', () => {
+    const current = (path: string) => {
+      renderShell(path);
+      const tabs = screen.getAllByRole('navigation', { name: 'Main' }).at(-1)!;
+      const on = within(tabs)
+        .getAllByRole('link')
+        .filter((a) => a.getAttribute('aria-current') === 'page')
+        .map((a) => a.textContent);
+      act(() => cleanup());
+      return on;
+    };
+    expect(current('/series/src:s1')).toEqual(['Shows']);
+    expect(current('/series')).toEqual(['Shows']);
+    expect(current('/collections/src:bs1')).toEqual(['Movies']);
+    expect(current('/favorites')).toEqual(['Home']);
   });
 
   it('marks Live TV on the guide and draws the top bar solid above the page', () => {
@@ -90,13 +120,13 @@ describe('Shell', () => {
     main = screen.getByRole('main');
     main.scrollTop = 0;
     fireEvent.scroll(main);
-    r.rerender(wrap('/library'));
+    r.rerender(wrap('/movies'));
     const bar = within(screen.getByRole('main')).getByRole('navigation', { name: 'Main' }).closest('header')!;
     expect(bar.className).toContain('from-ink/70');
   });
 
-  it("gives Live TV, Recordings and Settings a phone's header: the wordmark, search and the avatar", () => {
-    for (const path of ['/channels', '/recordings', '/settings/playback']) {
+  it("gives Live TV, Recordings, Favorites and Settings a phone's header: the wordmark, search and the gear", () => {
+    for (const path of ['/channels', '/recordings', '/favorites', '/settings/playback']) {
       renderShell(path);
       const main = screen.getByRole('main');
       // The phone's header sits above the main area, beside the (wide-screen) top bar.
@@ -116,9 +146,13 @@ describe('Shell', () => {
 
   it('knows which pages are full bleed', () => {
     expect(fullBleed('/')).toBe(true);
-    expect(fullBleed('/library')).toBe(true);
     expect(fullBleed('/series/src:s1')).toBe(true);
-    expect(fullBleed('/movies')).toBe(false);
+    // The Movies and Shows landings are; their grids and favorites aren't.
+    expect(fullBleed('/movies')).toBe(true);
+    expect(fullBleed('/series', new URLSearchParams())).toBe(true);
+    expect(fullBleed('/movies', new URLSearchParams('genre=Comedy'))).toBe(false);
+    expect(fullBleed('/series', new URLSearchParams('favorites=1'))).toBe(false);
+    expect(fullBleed('/library')).toBe(false);
     expect(fullBleed('/channels')).toBe(false);
   });
 });
@@ -154,13 +188,37 @@ describe('Shell, Ready for you badge', () => {
     expect(screen.queryByRole('link', { name: /new for you/ })).toBeNull();
     cleanup();
     resetReady();
-    withReady('/library', 0);
+    withReady('/movies', 0);
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.queryByRole('link', { name: /new for you/ })).toBeNull();
     cleanup();
     resetReady();
-    const f = withReady('/library', null);
+    const f = withReady('/movies', null);
     await waitFor(() => expect(f.calls.length).toBe(1));
     expect(screen.queryByRole('link', { name: /new for you/ })).toBeNull();
+  });
+});
+
+describe('Shell with profiles', () => {
+  it('puts the active profile’s avatar and first name beside the gear, only with the capability', async () => {
+    const on: Session = { ...session, server: fixtures.server(), me: fixtures.meGrownUp() };
+    render(
+      <SessionContext.Provider value={on}>
+        <Shell path="/channels">
+          <p>page</p>
+        </Shell>
+      </SessionContext.Provider>,
+    );
+    // The top bar's and the phone header's.
+    expect(screen.getAllByRole('button', { name: 'Sam, profile menu' })).toHaveLength(2);
+    act(() => cleanup());
+    render(
+      <SessionContext.Provider value={{ ...on, server: fixtures.serverOff() }}>
+        <Shell path="/channels">
+          <p>page</p>
+        </Shell>
+      </SessionContext.Provider>,
+    );
+    expect(screen.queryByRole('button', { name: /profile menu/ })).toBeNull();
   });
 });

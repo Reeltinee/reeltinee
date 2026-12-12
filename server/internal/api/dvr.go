@@ -314,6 +314,10 @@ type dvrView struct {
 	// may see; a recording or rule on any other is not theirs to see.
 	// Nil for anyone else.
 	channelOK func(sourceID, channel string) bool
+	// household, with profiles on, is the logins of the viewer's
+	// household: their recordings and rules are the household's, which
+	// every profile sees and any grown-up deletes (profiles.go).
+	household map[string]bool
 }
 
 func (s *Service) dvrViewFor(ctx context.Context, a *access) (*dvrView, error) {
@@ -332,6 +336,26 @@ func (s *Service) dvrViewFor(ctx context.Context, a *access) (*dvrView, error) {
 				seen[k] = ok
 			}
 			return ok
+		}
+	}
+	if s.profiles {
+		rows, err := s.st.R.QueryContext(ctx, `SELECT hl.user_id FROM household_logins hl
+			JOIN profiles p ON p.household_id = hl.household_id WHERE p.id = ?`, a.profileID)
+		if err != nil {
+			return nil, err
+		}
+		d.household = map[string]bool{}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			d.household[id] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 	}
 	if d.active {
@@ -380,11 +404,17 @@ func (d *dvrView) sees(sourceID, channel, owner string, stored bool) bool {
 	if d.channelOK != nil && !d.channelOK(sourceID, channel) {
 		return false
 	}
-	return d.a.admin || (owner != "" && owner == d.a.userID) || d.shared(stored)
+	return d.a.admin || d.ours(owner) || d.shared(stored)
+}
+
+// ours reports whether owner, the login that recorded something, is the
+// viewer or, with profiles on, a login of the viewer's household.
+func (d *dvrView) ours(owner string) bool {
+	return owner != "" && (owner == d.a.userID || d.household[owner])
 }
 
 func (d *dvrView) mayDelete(owner string) bool {
-	return d.a.admin || (owner != "" && owner == d.a.userID)
+	return d.a.admin || d.ours(owner)
 }
 
 // recordable is whether the user may record the channels of v.
@@ -435,7 +465,7 @@ func (s *Service) recJSON(ctx context.Context, d *dvrView, x recRow, overlaps in
 	if watchable(x) {
 		ref := source.Ref{Source: x.SourceID, Item: source.RecordingItem(x.UpstreamID)}
 		out.Item = ref.String()
-		if p, err := s.watch.Get(ctx, d.a.userID, ref); err == nil {
+		if p, err := s.watch.Get(ctx, d.a.profileID, ref); err == nil {
 			out.PositionMs, out.DurationMs, out.Played = p.At.Milliseconds(), p.Duration.Milliseconds(), p.Played
 		}
 	}
@@ -863,10 +893,12 @@ func (s *Service) insertRec(ctx context.Context, x recRow) error {
 	if !x.FinishedAt.IsZero() {
 		fin = x.FinishedAt.Unix()
 	}
-	_, err := s.st.W.ExecContext(ctx, `INSERT INTO recordings (id, source_id, upstream_id, channel_item, user_id, shared,
+	_, err := s.st.W.ExecContext(ctx, `INSERT INTO recordings (id, source_id, upstream_id, channel_item, user_id, household_id, profile_id, shared,
 		series_id, title, subtitle, description, epg_id, programme_start, programme_stop, start, stop, state, bytes,
-		finished_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		x.ID, x.SourceID, x.UpstreamID, x.ChannelItem, user, x.Shared, series, x.Title, x.Subtitle, x.Description,
+		finished_at, created_at) VALUES (?, ?, ?, ?, ?,
+		(SELECT household_id FROM household_logins WHERE user_id = ?), (SELECT default_profile_id FROM household_logins WHERE user_id = ?),
+		?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		x.ID, x.SourceID, x.UpstreamID, x.ChannelItem, user, user, user, x.Shared, series, x.Title, x.Subtitle, x.Description,
 		x.EPGID, x.ProgStart.Unix(), x.ProgStop.Unix(), x.Start.Unix(), x.Stop.Unix(), string(x.State), x.Bytes, fin,
 		x.CreatedAt.Unix())
 	return err
@@ -929,8 +961,9 @@ func (s *Service) createSeries(w http.ResponseWriter, r *http.Request, d *dvrVie
 		NewOnly: req.Series == "new", Shared: shared, KeepLast: req.KeepLast, UserID: d.a.userID,
 		Owner: currentUser(r).Username, CreatedAt: time.Now()}
 	if _, err := s.st.W.ExecContext(r.Context(), `INSERT INTO recording_series (id, source_id, channel_item, epg_id, title,
-		new_only, user_id, shared, keep_last, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		x.ID, x.SourceID, x.ChannelItem, x.EPGID, x.Title, x.NewOnly, x.UserID, x.Shared, x.KeepLast, x.CreatedAt.Unix()); err != nil {
+		new_only, user_id, household_id, profile_id, shared, keep_last, created_at) VALUES (?, ?, ?, ?, ?, ?, ?,
+		(SELECT household_id FROM household_logins WHERE user_id = ?), ?, ?, ?, ?)`,
+		x.ID, x.SourceID, x.ChannelItem, x.EPGID, x.Title, x.NewOnly, x.UserID, x.UserID, d.a.profileID, x.Shared, x.KeepLast, x.CreatedAt.Unix()); err != nil {
 		s.internalError(w, r, err)
 		return
 	}
@@ -1302,7 +1335,7 @@ func (s *Service) recordingItem(ctx context.Context, a *access, ref source.Ref) 
 		out.Image = s.img.path(v.id, e.Image)
 		out.Parent = source.Ref{Source: v.id, Item: x.ChannelItem}.String()
 	}
-	if p, err := s.watch.Get(ctx, a.userID, ref); err == nil {
+	if p, err := s.watch.Get(ctx, a.profileID, ref); err == nil {
 		out.ResumeSeconds, out.Played = int64(p.At/time.Second), p.Played
 	}
 	return out, true, nil

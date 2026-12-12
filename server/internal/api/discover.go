@@ -126,7 +126,7 @@ func (s *Service) upNextRow(ctx context.Context, a *access) ([]HomeItem, error) 
 // of the viewer's latest finished episodes on a shared source, once per
 // series (its latest), unless they have started or finished that one too.
 func (s *Service) sharedUpNext(ctx context.Context, a *access) ([]source.NextUp, []visible, error) {
-	es, err := s.watch.Recent(ctx, a.userID, historyAsk)
+	es, err := s.watch.Recent(ctx, a.profileID, historyAsk)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -185,7 +185,7 @@ func (s *Service) sharedUpNext(ctx context.Context, a *access) ([]source.NextUp,
 		}
 		series[key] = true
 		ref := source.Ref{Source: sd.v.id, Item: n.Item.ID}
-		p, err := s.watch.Get(ctx, a.userID, ref)
+		p, err := s.watch.Get(ctx, a.profileID, ref)
 		if err != nil {
 			return nil, nil, err
 		}

@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SportsGame, SportsView } from '../api/types';
 import { forgetPrefs, prefs } from '../lib/prefs';
+import { forgetLogos } from '../lib/sportsLogos';
 import { json, routedFetch } from '../test/fakes';
 import { givePrefs } from '../test/prefs';
 import { HOLD_MS, SportsPage } from './Sports';
@@ -62,9 +63,34 @@ const later: SportsGame = {
   channels: [ch(31, 'Hoops Central', false)],
 };
 
+const final: SportsGame = {
+  id: 'g9',
+  sport: 'hockey',
+  league: 'Pro Hockey',
+  start: iso(-5 * 3600e3),
+  stop: iso(-2 * 3600e3),
+  state: 'post',
+  scored: true,
+  detail: 'Final/OT',
+  home_known: true,
+  teams: [
+    { name: 'Glacier Bay Wolves', abbr: 'GBW', score: '3', winner: true, logo: '/api/v1/sports/logos/nhl/gbw.png' },
+    { name: 'Pine Ridge Lynx', abbr: 'PRL', score: '2', logo: '/api/v1/sports/logos/nhl/prl.png' },
+  ],
+  channels: [{ ...ch(40, 'Ice Network', false), title: 'NHL Hockey', start: iso(-5 * 3600e3), stop: iso(-2 * 3600e3), catchup: true }],
+};
+
+const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const logos = vi.fn((c: { url: string }) =>
+  c.url.includes('/gbw.png')
+    ? new Response(PNG, { status: 200, headers: { 'Content-Type': 'image/png' } })
+    : new Response(PNG, { status: 404, headers: { 'Content-Type': 'image/png', 'X-Reeltinee-Placeholder': '1' } }),
+);
+
 function setup(view: Partial<SportsView> = {}) {
   const patch = vi.fn();
   const f = routedFetch({
+    'GET /api/v1/sports/logos/*': logos,
     'GET /api/v1/sports': () => json(200, { scores_source: 'espn', sports: ['football', 'basketball', 'soccer'], games: [live, guideOnly, later], ...view }),
     'GET /api/v1/sports/stats': () => json(200, { event: 'nfl/77', stats: [{ label: 'Total yards', away: '312', home: '268', away_share: 0.538 }] }),
     'GET /api/v1/sports/teams': () => json(200, { teams: [{ name: 'Harbor City Gulls', abbr: 'HCG', sport: 'football', followed: true }, { name: 'Summit Elks', abbr: 'SME', sport: 'basketball' }] }),
@@ -81,6 +107,8 @@ function setup(view: Partial<SportsView> = {}) {
 afterEach(() => {
   cleanup();
   forgetPrefs();
+  forgetLogos();
+  logos.mockClear();
   localStorage.clear();
 });
 
@@ -167,5 +195,59 @@ describe('Sports', () => {
     const owls = (await screen.findByRole('button', { name: /^Northgate Owls/ })).closest('li')!;
     expect(within(owls).queryByText(/No score/)).toBeNull();
     expect(screen.getByText('Channels matched from your guide')).toBeTruthy();
+  });
+
+  it('asks for the finals and lists them, most recent first, under Finals', async () => {
+    await givePrefs();
+    const { f } = setup({ finals: [final] });
+    const row = await screen.findByRole('list', { name: 'Finals' });
+    expect(screen.getByRole('heading', { name: 'Finals' })).toBeTruthy();
+    expect(f.calls.some((c) => c.url.startsWith('/api/v1/sports?') && c.url.includes('finals=1'))).toBe(true);
+    const card = within(row).getByRole('button', { name: /^Glacier Bay Wolves at Pine Ridge Lynx, Final\/OT/ });
+    expect(within(card).getByText('3')).toBeTruthy();
+    expect(within(card).getByText('Watch from the start on Ice Network')).toBeTruthy();
+    // Chosen, the panel plays it from the start, from the channel's archive.
+    fireEvent.click(card);
+    const panel = screen.getByRole('complementary', { name: 'The game' });
+    expect(within(panel).getByRole('heading', { name: 'Watch from the start' })).toBeTruthy();
+    fireEvent.click(within(panel).getByRole('button', { name: /Ice Network/ }));
+    const u = new URL(window.location.href);
+    expect(u.pathname).toBe('/play/src%3Ac40');
+    expect(u.searchParams.get('catchup')).toBe(final.start);
+    expect(u.searchParams.get('stop')).toBe(final.stop);
+    // A filter that leaves the sport out leaves its finals out too.
+    fireEvent.click(screen.getByRole('button', { name: 'Basketball' }));
+    expect(screen.queryByRole('heading', { name: 'Finals' })).toBeNull();
+  });
+
+  it('keeps the finals spoiler-free while scores are hidden', async () => {
+    await givePrefs({ sports_hide_scores: true });
+    setup({ finals: [final] });
+    const row = await screen.findByRole('list', { name: 'Finals' });
+    const card = within(row).getByRole('button', { name: /^Glacier Bay Wolves at Pine Ridge Lynx, Ended,/ });
+    expect(within(card).queryByText('3')).toBeNull();
+    expect(within(card).queryByText(/Final/)).toBeNull();
+  });
+
+  it('draws a team logo the server has, and the initials where it sends its placeholder', async () => {
+    const created = vi.fn(() => 'blob:logo-gbw');
+    const was = URL.createObjectURL;
+    URL.createObjectURL = created as unknown as typeof URL.createObjectURL;
+    try {
+      await givePrefs();
+      setup({ games: [], finals: [final] });
+      const row = await screen.findByRole('list', { name: 'Finals' });
+      const card = within(row).getByRole('button', { name: /^Glacier Bay Wolves/ });
+      await waitFor(() => expect(card.querySelector('img[src="blob:logo-gbw"]')).toBeTruthy());
+      // The placeholder's team keeps its letters.
+      expect(within(card).getByText('PRL')).toBeTruthy();
+      expect(within(card).queryByText('GBW')).toBeNull();
+      // Each address is fetched once, at a size the server scales to.
+      const asked = logos.mock.calls.map(([c]) => c.url);
+      expect(asked.every((u) => /\?size=(64|128|256)$/.test(u))).toBe(true);
+      expect(new Set(asked).size).toBe(asked.length);
+    } finally {
+      URL.createObjectURL = was;
+    }
   });
 });

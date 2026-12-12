@@ -267,6 +267,8 @@ func (m *mediaSigner) verify(ticketID, userID, name, exp, sig string, now time.T
 type ticket struct {
 	id     string
 	userID string
+	// profileID is the profile watching, whose watch state the play writes.
+	profileID string
 	// sessionID is the sign-in the ticket was made in.
 	sessionID string
 	ref       source.Ref
@@ -1205,13 +1207,13 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 		streamSrc = sv.src
 	}
 	t := &ticket{
-		userID: a.userID, sessionID: sessionOf(r), ref: ref, src: v, title: s.titleOf(r.Context(), a, v, ref),
+		userID: a.userID, profileID: a.profileID, sessionID: sessionOf(r), ref: ref, src: v, title: s.titleOf(r.Context(), a, v, ref),
 		method: decision.Method, reasons: decision.Reasons, duration: media.Duration,
 		start: start, startAt: start, started: time.Now(), versions: withStreamed(vc, one, streamed.wait(streamedGrace), sv), segments: segments(media.Duration),
 		trailer: req.Trailer, streamed: sv != nil, preferred: preferred,
 	}
 	if !req.Trailer {
-		t.autoSkip = s.autoSkipFor(r.Context(), a.userID, lim, t.segments, detail)
+		t.autoSkip = s.autoSkipFor(r.Context(), a.profileID, lim, t.segments, detail)
 	}
 	if sv != nil && sv.src.loaded != v.loaded {
 		ss := sv.src
@@ -2546,7 +2548,7 @@ func (s *Service) flushProgress(ctx context.Context, t *ticket) {
 		wctx, cancelDL = context.WithDeadline(wctx, dl)
 		defer cancelDL()
 	}
-	if err := s.writePosition(wctx, t.src, t.userID, t.ref, pos); err != nil {
+	if err := s.writePosition(wctx, t.src, t.userID, t.profileID, t.ref, pos); err != nil {
 		s.log.Warn("playback: recording progress failed", "ticket", t.id, "source", t.src.id, "err", redactText(err.Error()))
 	}
 }
@@ -2565,19 +2567,19 @@ func absDuration(d time.Duration) time.Duration {
 // writePosition records a position where the source's watch state lives:
 // at the source for a per-user source that tracks progress, otherwise in
 // Reeltinee. 95% played counts as played.
-func (s *Service) writePosition(ctx context.Context, v visible, userID string, ref source.Ref, p source.Position) error {
+func (s *Service) writePosition(ctx context.Context, v visible, userID, profileID string, ref source.Ref, p source.Position) error {
 	p.At = max(p.At, 0)
 	p.Played = p.Played || (p.Duration > 0 && float64(p.At) >= playedShare*float64(p.Duration))
 	if pt, ok := tracksProgress(v); ok {
 		return pt.ReportProgress(ctx, v.viewer(userID), ref.Item, p)
 	}
-	return s.watch.Put(ctx, userID, ref, p)
+	return s.watch.Put(ctx, profileID, ref, p)
 }
 
 // tracksProgress is v's ProgressTracker if watch state lives at the source.
 func tracksProgress(v visible) (source.ProgressTracker, bool) {
 	pt, ok := v.src.(source.ProgressTracker)
-	return pt, ok && v.src.Identity() == source.PerUser && source.Has(v.src, source.Progress)
+	return pt, ok && !v.localState && v.src.Identity() == source.PerUser && source.Has(v.src, source.Progress)
 }
 
 func (s *Service) stopPlay(w http.ResponseWriter, r *http.Request) {
@@ -2632,7 +2634,21 @@ func (s *Service) endTicket(ctx context.Context, t *ticket, why string) {
 	}
 	s.flushProgress(ctx, t)
 	s.fleet.changed()
-	s.log.Info("playback: ticket ended", "ticket", t.id, "why", why)
+	s.log.Info("playback: ticket ended", endedAttrs(t, why)...)
+}
+
+// endedAttrs are the fields of a ticket's "ticket ended" line: with how
+// long it lived and what it delivered (segments of a session or a native
+// recording, else bytes of a direct play), so a tune that served one
+// segment and died can be told from a play that ended.
+func endedAttrs(t *ticket, why string) []any {
+	attrs := []any{"ticket", t.id, "why", why, "after", time.Since(t.started).Round(time.Millisecond)}
+	if n := t.delivered.Load(); t.session != nil || t.native != nil {
+		attrs = append(attrs, "segments", n)
+	} else {
+		attrs = append(attrs, "bytes", n)
+	}
+	return attrs
 }
 
 const (
@@ -2733,15 +2749,15 @@ func (s *Service) recheck(ctx context.Context, full bool) {
 			continue
 		}
 		if current && full {
-			u, seen := users[t.userID]
+			u, seen := users[t.userID+"\x00"+t.profileID]
 			if !seen {
 				var isAdmin bool
 				err := s.st.R.QueryRowContext(ctx, `SELECT `+auth.IsAdminSQL+` FROM users u WHERE u.id = ?`, t.userID).Scan(&isAdmin)
 				if err == nil {
-					u.a, err = s.accessFor(ctx, t.userID, isAdmin)
+					u.a, err = s.accessForProfile(ctx, t.userID, t.profileID, isAdmin)
 				}
 				u.ok = err == nil
-				users[t.userID] = u
+				users[t.userID+"\x00"+t.profileID] = u
 			}
 			if u.ok {
 				v, visible := u.a.sources[t.src.id]

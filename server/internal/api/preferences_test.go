@@ -119,26 +119,26 @@ func TestPreferences(t *testing.T) {
 		t.Errorf("after resets %+v, want %+v", got, want)
 	}
 	var stored string
-	e.st.R.QueryRow(`SELECT value FROM user_preferences WHERE user_id = ?`, annID).Scan(&stored)
+	e.st.R.QueryRow(`SELECT value FROM user_preferences WHERE profile_id = ?`, annID).Scan(&stored)
 	if stored != `{"clock":"24"}` {
 		t.Errorf("stored %s", stored)
 	}
 
 	// A stored value the rules no longer allow reads as the default, and
 	// the preferences go with the user.
-	e.exec(`UPDATE user_preferences SET value = '{"clock": "24", "skip_seconds": 7, "gone": 1}' WHERE user_id = ?`, annID)
+	e.exec(`UPDATE user_preferences SET value = '{"clock": "24", "skip_seconds": 7, "gone": 1}' WHERE profile_id = ?`, annID)
 	if got := get(ann); !reflect.DeepEqual(got, want) {
 		t.Errorf("with stale values stored %+v, want %+v", got, want)
 	}
 	// The new player is on for a user who never chose: one who turned it on
 	// when it was off by default has that stored, and one who switched it
 	// off since has that.
-	e.exec(`UPDATE user_preferences SET value = '{"new_player": true}' WHERE user_id = ?`, annID)
+	e.exec(`UPDATE user_preferences SET value = '{"new_player": true}' WHERE profile_id = ?`, annID)
 	if got := get(ann); !got.NewPlayer {
 		t.Error("new_player off with true stored")
 	}
 	expect(t, e.do("PATCH", path, ann, `{"new_player": false}`), http.StatusOK, "")
-	e.st.R.QueryRow(`SELECT value FROM user_preferences WHERE user_id = ?`, annID).Scan(&stored)
+	e.st.R.QueryRow(`SELECT value FROM user_preferences WHERE profile_id = ?`, annID).Scan(&stored)
 	if stored != `{"new_player":false}` || get(ann).NewPlayer {
 		t.Errorf("stored %s after switching the new player off", stored)
 	}

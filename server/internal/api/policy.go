@@ -230,6 +230,11 @@ type visible struct {
 	// account is the user's account on a per-user source.
 	account string
 	scope   catalog.Scope
+	// localState: watch state for this viewer stays in Reeltinee even where
+	// the source keeps its own, because the viewer is a profile other than
+	// its login's default (server/docs/profiles.md: upstream history syncs
+	// only for the default profile).
+	localState bool
 }
 
 // viewer is who a source is asked as.
@@ -239,15 +244,25 @@ func (v visible) viewer(userID string) source.Viewer {
 
 // access is what one user may read.
 type access struct {
-	userID  string
-	admin   bool
-	sources map[string]visible
-	catalog catalog.Access
+	// userID is the login: its groups, source access and accounts.
+	userID string
+	// profileID is the active profile (server/docs/profiles.md): whose
+	// watch state, favorites and preferences a request reads and writes.
+	profileID string
+	admin     bool
+	sources   map[string]visible
+	catalog   catalog.Access
 }
 
 // accessFor works out a user's access from their groups, the default
 // policy, their source accounts and the loaded sources.
 func (s *Service) accessFor(ctx context.Context, userID string, isAdmin bool) (*access, error) {
+	return s.accessForProfile(ctx, userID, userID, isAdmin)
+}
+
+// accessForProfile is accessFor with profileID as the active profile; a
+// login's own default profile has its id, which accessFor uses.
+func (s *Service) accessForProfile(ctx context.Context, userID, profileID string, isAdmin bool) (*access, error) {
 	policies, err := s.groupPolicies(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -292,6 +307,27 @@ func (s *Service) accessFor(ctx context.Context, userID string, isAdmin bool) (*
 		}
 	}
 
+	localState := false
+	if s.profiles {
+		// With profiles on (profiles.go): kids limits are the profile's,
+		// even on an admin's login, and every household sees every
+		// source unless the server owner narrowed its household's; group
+		// source limits and group kids limits no longer apply.
+		sc, err := s.scopeOf(ctx, userID, profileID)
+		if err != nil {
+			return nil, err
+		}
+		kids, localState = sc.kids, !sc.isDefault
+		if !isAdmin {
+			all, allowed = sc.sources == nil, map[string]bool{}
+			if sc.sources != nil {
+				for _, id := range *sc.sources {
+					allowed[id] = true
+				}
+			}
+		}
+	}
+
 	accounts := map[string]string{}
 	rows, err := s.st.R.QueryContext(ctx, `SELECT source_id, account_id FROM source_accounts WHERE user_id = ?`, userID)
 	if err != nil {
@@ -311,16 +347,16 @@ func (s *Service) accessFor(ctx context.Context, userID string, isAdmin bool) (*
 	}
 
 	// Copies the user is partway through win the dedup, for them.
-	progress, err := s.progressRefs(ctx, userID)
+	progress, err := s.progressRefs(ctx, profileID)
 	if err != nil {
 		return nil, err
 	}
-	a := &access{userID: userID, admin: isAdmin, sources: map[string]visible{}, catalog: catalog.Access{Prefer: prefer, Progress: progress, Kids: kids}}
+	a := &access{userID: userID, profileID: profileID, admin: isAdmin, sources: map[string]visible{}, catalog: catalog.Access{Prefer: prefer, Progress: progress, Kids: kids}}
 	for _, l := range s.reg.snapshot() {
 		if !all && !allowed[l.id] {
 			continue
 		}
-		v := visible{loaded: l, scope: catalog.Scope{SourceID: l.id}}
+		v := visible{loaded: l, scope: catalog.Scope{SourceID: l.id}, localState: localState}
 		if l.src.Identity() == source.PerUser {
 			acct, ok := accounts[l.id]
 			if !ok {
@@ -400,7 +436,7 @@ func (s *Service) Restricted(ctx context.Context, userID string, isAdmin bool) b
 // access is the signed-in user's access; on failure it has answered.
 func (s *Service) access(w http.ResponseWriter, r *http.Request) (*access, bool) {
 	u := currentUser(r)
-	a, err := s.accessFor(r.Context(), u.ID, u.IsAdmin)
+	a, err := s.accessForProfile(r.Context(), u.ID, currentProfile(r), u.IsAdmin)
 	if err != nil {
 		s.internalError(w, r, err)
 		return nil, false

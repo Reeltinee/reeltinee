@@ -114,7 +114,7 @@ type SentLog struct {
 }
 
 func (s *Service) registerDiagnostics(user, admin func(string, http.HandlerFunc)) {
-	user("POST /api/v1/diagnostics/logs", limited(s.logSends, s.sendLog))
+	user("POST /api/v1/diagnostics/logs", s.grownUp(limited(s.logSends, s.sendLog)))
 	admin("GET /api/v1/admin/diagnostics/logs", s.listLogs)
 	admin("GET /api/v1/admin/diagnostics/logs/{id}", s.getLog)
 	admin("GET /api/v1/admin/diagnostics/logs/{id}/download", s.downloadLog)

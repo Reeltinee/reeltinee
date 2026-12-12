@@ -119,7 +119,7 @@ describe('Settings, Home rows', () => {
   it('lists every row in order with Move and Show/Hide controls, the ends unable to move off the list', async () => {
     await givePrefs();
     setup();
-    expect(names()).toEqual(['Continue watching', 'Recent channels', 'Favorite channels', 'Trending movies', 'Trending shows', 'Ready for you', 'Unfinished series', 'Your channels', 'Games on now', 'Favorites', "Top rated you haven't seen", 'New films', 'New episodes', 'Because you watched', "Today's pick"]);
+    expect(names()).toEqual(['Continue watching', 'Favorites', 'Ready for you', 'Games on now', 'Recent channels', 'Favorite channels', 'New films', 'New episodes', 'Because you watched', 'Featured lists', 'Trending movies', 'Trending shows', 'Unfinished series', 'Your channels', 'Collections', "Top rated you haven't seen", "Today's pick"]);
     expect((screen.getByRole('button', { name: 'Move Continue watching up' }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('button', { name: "Move Today's pick down" }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByRole('switch', { name: 'Favorites: show on Home' }).getAttribute('aria-checked')).toBe('true');
@@ -131,9 +131,9 @@ describe('Settings, Home rows', () => {
     const { patch } = setup();
     fireEvent.click(screen.getByRole('button', { name: 'Move Continue watching down' }));
     const moved = prefs().home_rows.map((r) => r.id);
-    expect(moved.slice(0, 2)).toEqual(['recent_channels', 'continue_watching']);
+    expect(moved.slice(0, 2)).toEqual(['favorites', 'continue_watching']);
     expect(patch).toHaveBeenLastCalledWith('/me/preferences', { home_rows: expect.arrayContaining([{ id: 'continue_watching', hidden: false }]) });
-    await waitFor(() => expect(names().slice(0, 2)).toEqual(['Recent channels', 'Continue watching']));
+    await waitFor(() => expect(names().slice(0, 2)).toEqual(['Favorites', 'Continue watching']));
 
     fireEvent.click(screen.getByRole('switch', { name: 'Favorites: show on Home' }));
     expect(patch.mock.calls.at(-1)![1]).toMatchObject({ home_rows: expect.arrayContaining([{ id: 'favorites', hidden: true }]) });
@@ -146,7 +146,7 @@ describe('Settings, Home rows', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Reset to default' }));
     expect(patch.mock.calls.at(-1)![1]).toMatchObject({ home_rows: expect.arrayContaining([{ id: 'continue_watching', hidden: false }]) });
     await waitFor(() => expect(names()[0]).toBe('Continue watching'));
-    expect(prefs().home_rows).toHaveLength(15);
+    expect(prefs().home_rows).toHaveLength(17);
   });
 
   it("keeps what another device chose for rows this app doesn't draw, saving the list whole", async () => {

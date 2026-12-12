@@ -294,6 +294,57 @@ describe('SeriesDetail', () => {
     expect(screen.getByText('4. Four').closest('a')!.getAttribute('href')).toBe('/play/src%3Ae24');
   });
 
+  it("offers the next episode Home does when nothing is partway, on that episode's season", async () => {
+    answer({
+      ...routes,
+      '/home': {
+        rows: [
+          { id: 'continue_watching', title: 'Continue watching', items: [] },
+          {
+            id: 'up_next',
+            title: 'Up next',
+            items: [
+              { ref: 'src:x1', kind: 'episode', title: 'Other show', number: 3, parent: 'src:other', series: 'src:other', season: 1, source },
+              { ref: 'src:e24', kind: 'episode', title: 'Four', number: 4, parent: 'src:se2', series: 'src:s1', series_title: 'New Girl', season: 2, source },
+            ],
+          },
+        ],
+      },
+    });
+    render(<SeriesDetail ref_="src:s1" />);
+
+    const next = await screen.findByRole('link', { name: 'Next episode: S2 E4' });
+    expect(next.getAttribute('href')).toBe('/play/src%3Ae24');
+    await screen.findByText('4. Four');
+    expect(screen.getByRole('button', { name: 'Season 2' }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByRole('link', { name: /^Play .*episode/ })).toBeNull();
+  });
+
+  it('prefers the episode partway over the next one, as Home does', async () => {
+    const home = routes['/home'] as { rows: object[] };
+    answer({
+      ...routes,
+      '/home': {
+        rows: [
+          ...home.rows,
+          { id: 'up_next', title: 'Up next', items: [{ ref: 'src:e11', kind: 'episode', title: 'Pilot', number: 1, parent: 'src:se1', series: 'src:s1', season: 1, source }] },
+        ],
+      },
+    });
+    render(<SeriesDetail ref_="src:s1" />);
+
+    await screen.findByRole('link', { name: 'Resume E5 from 8m' });
+    expect(screen.queryByRole('link', { name: /^Next episode/ })).toBeNull();
+  });
+
+  it('offers the first episode when nothing is started', async () => {
+    answer({ ...routes, '/home': { rows: [] } });
+    render(<SeriesDetail ref_="src:s1" />);
+
+    const play = await screen.findByRole('link', { name: 'Play Season 1, episode 1' });
+    expect(play.getAttribute('href')).toBe('/play/src%3Ae11?start=0');
+  });
+
   it('switches seasons with the chips', async () => {
     answer(routes);
     render(<SeriesDetail ref_="src:s1" />);

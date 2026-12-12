@@ -1,0 +1,1 @@
+{"name": "Reeltinee", "version": "v1.19.0", "api_version": "1", "sign_in": ["pairing", "password", "oidc"], "oidc_name": "Pocket ID", "capabilities": ["profiles"]}

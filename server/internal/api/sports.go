@@ -449,7 +449,7 @@ func (s *Service) sportsView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	prefs, err := s.preferences(ctx, s.st.R, a.userID)
+	prefs, err := s.preferences(ctx, s.st.R, a.profileID)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -738,7 +738,7 @@ func (s *Service) sportsTeams(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	prefs, err := s.preferences(ctx, s.st.R, a.userID)
+	prefs, err := s.preferences(ctx, s.st.R, a.profileID)
 	if err != nil {
 		s.internalError(w, r, err)
 		return

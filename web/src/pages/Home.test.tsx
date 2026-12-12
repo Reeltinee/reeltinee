@@ -6,7 +6,7 @@ import { AXE_TIMEOUT, expectAccessible } from '../test/axe';
 import { forgetPrefs } from '../lib/prefs';
 import { resetReady } from '../lib/ready';
 import { rememberChannel } from '../lib/home';
-import { artMeasure, findBackdrop, HomePage, liveLine, useLiveBackdrop } from './Home';
+import { artMeasure, FAVORITES_ON_HOME, findBackdrop, HomePage, liveLine, useLiveBackdrop } from './Home';
 import type { LiveCard } from '../lib/home';
 import { readFileSync } from 'node:fs';
 
@@ -59,12 +59,13 @@ const NOW: Record<string, { channel: unknown; now: unknown; next: unknown }> = {
 
 function routes(h: unknown = home(), sports: unknown = { scores_source: '', sports: [], games: [] }, extra: Parameters<typeof routedFetch>[0] = {}) {
   return routedFetch({
+    'GET /api/v1/library/landing': () => json(200, { genres: [], decades: [], collections: [], favorites_count: 0 }),
     ...extra,
     'GET /api/v1/home': () => json(200, h),
     'GET /api/v1/sports': () => json(200, sports),
-    'GET /api/v1/channels/*': (c) => {
-      const ref = decodeURIComponent(c.url.split('/channels/')[1]!.split('/now')[0]!);
-      return NOW[ref] ? json(200, NOW[ref]) : json(404, { error: 'not found' });
+    'GET /api/v1/channels/now': (c) => {
+      const refs = (new URL(c.url, 'http://x').searchParams.get('refs') ?? '').split(',');
+      return json(200, { channels: Object.fromEntries(refs.filter((r) => NOW[r]).map((r) => [r, NOW[r]])) });
     },
     'GET /api/v1/items/*': (c) => {
       const ref = decodeURIComponent(c.url.split('/items/')[1]!);
@@ -134,14 +135,19 @@ describe('Home', () => {
 
     const yours = (await screen.findByRole('link', { name: /^Live · 8 ABC World News/ })).closest('section')!;
     expect(within(yours).getByRole('heading', { level: 2 }).textContent).toBe('Your channels');
-    // Owner: CBS stays though it's live in Continue Watching; Quiet has nothing on.
+    // Owner: CBS stays though it's live in Continue Watching; Quiet has no guide data, so it is there by name.
     expect(within(yours).getAllByRole('link', { name: /^Live/ }).map((a) => a.textContent)).toEqual([
       expect.stringMatching(/^Live · 11 CBS/),
       expect.stringMatching(/^Live · 8 ABC/),
+      'Live · Quiet  Quiet Watch live',
     ]);
+    expect(within(yours).getByRole('link', { name: /^Live · Quiet/ }).getAttribute('href')).toContain('src%3Ac3');
+    // Continue Watching's live cards stay those with something on.
+    const cont = screen.getByRole('heading', { level: 2, name: 'Continue watching' }).closest('section')!;
+    expect(within(cont).queryByRole('link', { name: /Quiet/ })).toBeNull();
     expect(screen.getAllByRole('link', { name: /^Live · 11 CBS/ })).toHaveLength(2);
     // An older server sends no new_films: Recently added's films are New films.
-    expect(titles()).toEqual(['Continue watching', 'Unfinished series', 'Your channels', 'New films', 'Because you watched Film One']);
+    expect(titles()).toEqual(['Continue watching', 'New films', 'Because you watched Film One', 'Unfinished series', 'Your channels']);
 
     const series = screen.getByRole('heading', { level: 2, name: 'Unfinished series' }).closest('section')!;
     expect(within(series).getByRole('link', { name: 'Show One Next: S2 · The Return' }).getAttribute('href')).toBe('/series/src:s1');
@@ -151,50 +157,31 @@ describe('Home', () => {
     }
   });
 
-  it("shows each channel as it answers, not once the slowest has", async () => {
-    let answerABC: () => void = () => {};
-    const abc = new Promise<void>((ok) => (answerABC = ok));
-    const base = routes(home([channel('src:c1', 'CBS', 11), channel('src:c2', 'ABC', 8)]));
-    const f = routedFetch({
-      'GET /api/v1/channels/src%3Ac2/now': async () => {
-        await abc;
-        return json(200, NOW['src:c2']);
-      },
-      'GET /api/v1/*': (c) => base.fetch(c.url, { method: c.method }),
-    });
+  it('asks about every channel in one request, and again in one', async () => {
+    const f = routes(home([channel('src:c1', 'CBS', 11), channel('src:c2', 'ABC', 8), channel('src:c3', 'Quiet')]));
     render(<HomePage client={f.client} />);
-
-    const yours = (await screen.findByRole('link', { name: /^Live · 11 CBS/ })).closest('section')!;
-    expect(within(yours).queryByRole('link', { name: /^Live · 8 ABC/ })).toBeNull();
-    answerABC();
-    await within(yours).findByRole('link', { name: /^Live · 8 ABC/ });
-    expect(within(yours).getAllByRole('link', { name: /^Live/ }).map((a) => a.textContent)).toEqual([
-      expect.stringMatching(/^Live · 11 CBS/),
-      expect.stringMatching(/^Live · 8 ABC/),
-    ]);
-  });
-
-  it("waits for a channel before it in the row, so a card never jumps in ahead of one shown", async () => {
-    let answerCBS: () => void = () => {};
-    const cbs = new Promise<void>((ok) => (answerCBS = ok));
-    const base = routes(home([channel('src:c1', 'CBS', 11), channel('src:c2', 'ABC', 8)]));
-    const f = routedFetch({
-      'GET /api/v1/channels/src%3Ac1/now': async () => {
-        await cbs;
-        return json(200, NOW['src:c1']);
-      },
-      'GET /api/v1/*': (c) => base.fetch(c.url, { method: c.method }),
-    });
-    render(<HomePage client={f.client} />);
-    await waitFor(() => expect(f.calls.some((c) => c.url.includes('src%3Ac2/now'))).toBe(true));
-    await new Promise((r) => setTimeout(r, 20));
-    expect(screen.queryByRole('link', { name: /^Live · 8 ABC/ })).toBeNull();
-    answerCBS();
     const yours = (await screen.findByRole('link', { name: /^Live · 8 ABC/ })).closest('section')!;
     expect(within(yours).getAllByRole('link', { name: /^Live/ }).map((a) => a.textContent)).toEqual([
       expect.stringMatching(/^Live · 11 CBS/),
       expect.stringMatching(/^Live · 8 ABC/),
+      expect.stringMatching(/^Live · Quiet/),
     ]);
+    const asks = f.calls.filter((c) => c.url.includes('/channels/'));
+    expect(asks).toHaveLength(1);
+    expect(new URL(asks[0]!.url, 'http://x').searchParams.get('refs')!.split(',').sort()).toEqual(['src:c1', 'src:c2', 'src:c3']);
+  });
+
+  it('shows nothing of a failed request, and the rest of Home', async () => {
+    const base = routes(home([channel('src:c1', 'CBS', 11)]));
+    const f = routedFetch({
+      'GET /api/v1/channels/now': () => json(503, { error: { code: 'unavailable', message: 'busy' } }),
+      'GET /api/v1/*': (c) => base.fetch(c.url, { method: c.method }),
+    });
+    render(<HomePage client={f.client} />);
+    await screen.findByRole('heading', { level: 2, name: 'Continue watching' });
+    await waitFor(() => expect(f.calls.some((c) => c.url.includes('/channels/now'))).toBe(true));
+    await waitFor(() => expect(screen.queryByRole('heading', { level: 2, name: 'Your channels' })).toBeNull());
+    expect(screen.getByRole('heading', { level: 2, name: 'Continue watching' })).toBeTruthy();
   });
 
   it('shows the focused or hovered card above the row on a computer, with a 16:9 backdrop only', async () => {
@@ -242,6 +229,16 @@ describe('Home', () => {
     const g = routes({ rows: [...empty.rows, { id: 'favorites', title: 'Favorites', items: [channel('src:c2', 'ABC', 8)] }] });
     render(<HomePage client={g.client} />);
     await screen.findByRole('heading', { name: 'Your channels' });
+    expect(screen.queryByText('Nothing to watch yet')).toBeNull();
+    act(() => cleanup());
+
+    // A Live-only server whose channel has no guide data: the channel is something to watch.
+    const q = routes({ rows: [...empty.rows, { id: 'favorites', title: 'Favorites', items: [channel('src:c3', 'Quiet')] }] });
+    render(<HomePage client={q.client} />);
+    const card = await screen.findByRole('link', { name: /^Live · Quiet\s+Quiet Watch live$/ });
+    const yours = card.closest('section')!;
+    expect(within(yours).getByRole('heading', { level: 2 }).textContent).toBe('Your channels');
+    expect(within(yours).queryByRole('progressbar')).toBeNull();
     expect(screen.queryByText('Nothing to watch yet')).toBeNull();
   });
 });
@@ -319,8 +316,8 @@ describe('Home, a live card on the stage', () => {
     });
     const f = routedFetch({
       'GET /api/v1/home': () => json(200, { rows: [] }),
-      'GET /api/v1/channels/*': (c) =>
-        json(200, c.url.includes('c9') ? nowNext('src:c9', 'Matinee', '/img/card-frame') : nowNext('src:c8', 'Noir', '/img/card-poster')),
+      'GET /api/v1/channels/now': () =>
+        json(200, { channels: { 'src:c9': nowNext('src:c9', 'Matinee', '/img/card-frame'), 'src:c8': nowNext('src:c8', 'Noir', '/img/card-poster') } }),
     });
     render(<HomePage client={f.client} />);
     const wide = await screen.findByRole('link', { name: /Matinee now/ });
@@ -482,7 +479,7 @@ describe('Home rows (owner)', () => {
     render(<HomePage client={f.client} />);
     await screen.findByRole('heading', { level: 2, name: 'New episodes' });
     await screen.findByRole('heading', { level: 2, name: 'Your channels' });
-    expect(titles()).toEqual(['Continue watching', 'Unfinished series', 'Your channels', 'Favorites', "Top rated you haven't seen", 'New films', 'New episodes', 'Because you watched Film One']);
+    expect(titles()).toEqual(['Continue watching', 'Favorites', 'New films', 'New episodes', 'Because you watched Film One', 'Unfinished series', 'Your channels', "Top rated you haven't seen"]);
     for (const gone of ['Recently added', 'Trending movies', 'Coming soon', 'Sci-fi thrillers', 'On now', 'Recently watched']) {
       expect(screen.queryByRole('heading', { name: gone })).toBeNull();
     }
@@ -514,8 +511,8 @@ describe('Home rows (owner)', () => {
     render(<HomePage client={f.client} />);
     // The row shows once a channel has answered (a skeleton until then).
     const yourLinks = () => within(screen.getByRole('heading', { level: 2, name: 'Your channels' }).closest('section')!).getAllByRole('link', { name: /^Live/ });
-    await waitFor(() => expect(yourLinks()).toHaveLength(2));
-    expect(yourLinks().map((a) => a.textContent)).toEqual([expect.stringMatching(/^Live · 11 CBS/), expect.stringMatching(/^Live · 8 ABC/)]);
+    await waitFor(() => expect(yourLinks()).toHaveLength(3));
+    expect(yourLinks().map((a) => a.textContent)).toEqual([expect.stringMatching(/^Live · 11 CBS/), expect.stringMatching(/^Live · 8 ABC/), expect.stringMatching(/^Live · Quiet/)]);
 
     cleanup();
     // No favorites: the row still fills, from what's watched.
@@ -550,11 +547,13 @@ describe('Home, Because you watched', () => {
       ],
     });
 
-  it('draws each server row last, in its order, with its own title and posters that open the title', async () => {
+  it('draws each server row after New episodes, in its order, with its own title and posters that open the title', async () => {
     const f = routes(withBecause());
     render(<HomePage client={f.client} />);
     await screen.findByRole('heading', { level: 2, name: 'Because you watched Show Two' });
-    expect(titles().slice(-3)).toEqual(['New episodes', 'Because you watched Film One', 'Because you watched Show Two']);
+    const shown = titles();
+    const at = shown.indexOf('New episodes');
+    expect(shown.slice(at, at + 3)).toEqual(['New episodes', 'Because you watched Film One', 'Because you watched Show Two']);
     const second = screen.getByRole('heading', { level: 2, name: 'Because you watched Show Two' }).closest('section')!;
     const links = within(second).getAllByRole('link');
     expect(links.map((a) => decodeURIComponent(a.getAttribute('href')!))).toContain('/movies/src:b5');
@@ -727,3 +726,67 @@ describe('Home, Ready for you', () => {
     forgetPrefs();
   });
 });
+
+describe('Home, Favorites, featured lists and Collections (owner, 2026-12-11)', () => {
+  afterEach(() => forgetPrefs());
+  const row = (id: string, hidden = false) => ({ id, hidden });
+  const film = (n: number) => ({ ref: `src:fv${n}`, kind: 'movie', title: `Fave ${n}`, source });
+  const strm = (n: number) => ({ ref: `jf:d${n}`, kind: 'movie', title: `Listed ${n}`, source, owned: false, streams: true });
+  const LANDING = {
+    genres: [],
+    decades: [],
+    favorites_count: 12,
+    collections: [{ ref: 'src:bs1', name: 'Alien Collection', count: 3, owned_count: 2, images: ['/api/v1/images/a1'], source }],
+    stream_now: [
+      { id: 'stream_top_rated', title: 'Top rated to stream', items: [strm(1)] },
+      { id: 'stream_source_7', title: 'Staff picks', items: [strm(2), strm(3)] },
+    ],
+  };
+  const withFavorites = () => ({ rows: [...home4899().rows.filter((r) => r.id !== 'favorites'), { id: 'favorites', title: 'Favorites', items: Array.from({ length: 12 }, (_, i) => film(i + 1)) }] });
+
+  it('shows the first favorites and a See all tile that opens every one', async () => {
+    const f = routes(withFavorites());
+    render(<HomePage client={f.client} />);
+    const shelf = (await screen.findByRole('heading', { level: 2, name: 'Favorites' })).closest('section')!;
+    const posters = within(shelf).getAllByRole('link', { name: /^Fave \d+/ });
+    expect(posters).toHaveLength(FAVORITES_ON_HOME);
+    expect(FAVORITES_ON_HOME).toBe(8);
+    expect(within(shelf).getByRole('link', { name: 'See all favorites' }).getAttribute('href')).toBe('/favorites');
+    expect(within(shelf).getByRole('link', { name: 'See all: Favorites' }).getAttribute('href')).toBe('/favorites');
+  });
+
+  it("draws the library's featured lists and Collections from the landing, in the default order", async () => {
+    const f = routes(withFavorites(), undefined, { 'GET /api/v1/library/landing': () => json(200, LANDING) });
+    render(<HomePage client={f.client} />);
+    const cols = (await screen.findByRole('heading', { level: 2, name: 'Collections' })).closest('section')!;
+    expect(within(cols).getByRole('link', { name: 'Alien Collection, 3 films · 2 owned' }).getAttribute('href')).toBe('/collections/src%3Abs1');
+    const lists = screen.getByRole('heading', { level: 2, name: 'Staff picks' }).closest('section')!;
+    expect(within(lists).getAllByRole('link', { name: /^Listed/ })).toHaveLength(2);
+    // Only the source's own lists: the landing's other Stream now shelves stay under Movies and Shows.
+    expect(screen.queryByRole('heading', { name: 'Top rated to stream' })).toBeNull();
+    const shown = titles();
+    const at = (t: string) => shown.indexOf(t);
+    expect(at('Because you watched Film One')).toBeLessThan(at('Staff picks'));
+    expect(at('Staff picks')).toBeLessThan(at('Unfinished series'));
+    expect(at('Favorites')).toBeLessThan(at('Collections'));
+    expect(at('Collections')).toBeLessThan(at("Top rated you haven't seen"));
+    // The landing of every kind.
+    expect(f.calls.some((c) => c.url === '/api/v1/library/landing')).toBe(true);
+  });
+
+  it('follows the account order for both rows, and asks for no landing when both are hidden', async () => {
+    await givePrefs({ home_rows: [row('collections'), row('featured_lists'), row('continue_watching')] });
+    const f = routes(withFavorites(), undefined, { 'GET /api/v1/library/landing': () => json(200, LANDING) });
+    render(<HomePage client={f.client} />);
+    await screen.findByRole('heading', { level: 2, name: 'Collections' });
+    expect(titles().slice(0, 2)).toEqual(['Collections', 'Staff picks']);
+    cleanup();
+    forgetPrefs();
+    await givePrefs({ home_rows: [row('collections', true), row('featured_lists', true), row('favorites')] });
+    const g = routes(withFavorites(), undefined, { 'GET /api/v1/library/landing': () => json(200, LANDING) });
+    render(<HomePage client={g.client} />);
+    await screen.findByRole('heading', { level: 2, name: 'Favorites' });
+    expect(g.calls.some((c) => c.url.startsWith('/api/v1/library/landing'))).toBe(false);
+  });
+});
+

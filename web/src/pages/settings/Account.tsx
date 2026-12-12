@@ -11,6 +11,8 @@ import { when } from '../../lib/format';
 import { usePrefs } from '../../lib/prefs';
 import { Link } from '../../lib/router';
 import { oidcName, useSession } from '../../lib/session';
+import { onKidsProfile, profilesOn } from '../../lib/profiles';
+import { PinDialog, pinTitle } from '../../components/Profiles';
 
 /** How a sign-in method reads; provider is what the OIDC provider is called. */
 function methodName(method: string, provider: string): string {
@@ -36,12 +38,25 @@ export function AccountSection({ client = api }: { client?: Client }) {
     };
   }, [known]);
   const [devicesAt, setDevicesAt] = useState(0);
+  const [askPin, setAskPin] = useState(false);
   if (!me) return null;
+  const profiles = profilesOn(server) && !!me.profile;
+  // Leaving a kids profile, signing out too, needs a grown-up's PIN (server/docs/profiles.md).
+  const kids = profiles && onKidsProfile(me);
   return (
     <>
       <div id="account" class={SECTION}>
         <h2 class={SECTION_TITLE}>Account</h2>
         <dl class="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1.5 text-sm mb-5">
+          {profiles && me.profile && (
+            <>
+              <dt class="text-gray-400">Profile</dt>
+              <dd>
+                {me.profile.name}
+                {me.household ? <span class="text-gray-400"> ({me.household.name})</span> : null}
+              </dd>
+            </>
+          )}
           <dt class="text-gray-400">Username</dt>
           <dd>{me.username}</dd>
           {me.display_name && (
@@ -67,13 +82,26 @@ export function AccountSection({ client = api }: { client?: Client }) {
             </>
           )}
         </dl>
-        <button type="button" class={BTN_SECONDARY} onClick={() => void signOut()}>
+        <button type="button" class={BTN_SECONDARY} onClick={() => (kids ? setAskPin(true) : void signOut())}>
           Sign out
         </button>
+        {askPin && (
+          <PinDialog
+            title={pinTitle('grown_up')}
+            hint="Signing out of a kids profile needs a grown-up."
+            onCancel={() => setAskPin(false)}
+            onPin={(pin) => signOut(undefined, pin)}
+          />
+        )}
       </div>
       {me.has_password && <PasswordForm client={client} onChanged={() => setDevicesAt((n) => n + 1)} />}
       {me.pin_set !== undefined && !me.kids && (
-        <PinForm client={client} pinSet={me.pin_set} onChanged={(pinSet) => setMe({ ...me, pin_set: pinSet })} />
+        <PinForm
+          client={client}
+          pinSet={me.pin_set}
+          profiles={profiles}
+          onChanged={(pinSet) => setMe({ ...me, pin_set: pinSet, ...(me.profile ? { profile: { ...me.profile, pin_set: pinSet } } : {}) })}
+        />
       )}
       <Devices key={devicesAt} client={client} />
     </>
@@ -188,6 +216,8 @@ export function pinError(err: unknown): string {
         return 'A PIN is 4 digits.';
       case 'kids_no_pin':
         return "A kids profile doesn't have a PIN.";
+      case 'last_grown_up_pin':
+        return "This is the household's last grown-up PIN, and leaving a kids profile needs one. Set another grown-up's PIN first, in Profiles.";
       case 'rate_limited':
         return 'Too many tries. Wait a few minutes and try again.';
       case 'busy':
@@ -203,7 +233,7 @@ export function pinError(err: unknown): string {
  * watching?"). The same PIN works on every TV. Signed in here, it changes or
  * turns off without the current one, so a forgotten PIN is reset here.
  */
-function PinForm({ client, pinSet, onChanged }: { client: Client; pinSet: boolean; onChanged: (pinSet: boolean) => void }) {
+function PinForm({ client, pinSet, profiles = false, onChanged }: { client: Client; pinSet: boolean; profiles?: boolean; onChanged: (pinSet: boolean) => void }) {
   const [pin, setPinValue] = useState('');
   const [error, setError] = useState('');
   const [done, setDone] = useState('');
@@ -220,7 +250,7 @@ function PinForm({ client, pinSet, onChanged }: { client: Client; pinSet: boolea
     try {
       await setPin(next, client);
       setPinValue('');
-      setDone(next === null ? 'PIN turned off.' : 'PIN saved. TVs ask for it before switching to you.');
+      setDone(next === null ? 'PIN turned off.' : profiles ? 'PIN saved. Picking your profile asks for it.' : 'PIN saved. TVs ask for it before switching to you.');
       onChanged(next !== null);
     } catch (err) {
       setError(pinError(err));
@@ -239,10 +269,12 @@ function PinForm({ client, pinSet, onChanged }: { client: Client; pinSet: boolea
       }}
     >
       <h2 id="pin-title" class={SECTION_TITLE}>
-        TV profile PIN
+        {profiles ? 'Profile PIN' : 'TV profile PIN'}
       </h2>
       <p class="text-sm text-gray-400 mb-3 sm:max-w-prose">
-        On a TV that several people use, Reeltinee asks for this PIN before switching to you. It works on every TV.
+        {profiles
+          ? "Picking your profile asks for this PIN, here and on every TV. It's also the grown-up's PIN that lets someone leave a kids profile."
+          : 'On a TV that several people use, Reeltinee asks for this PIN before switching to you. It works on every TV.'}
         {pinSet ? ' Forgot it? Set a new one here.' : ''}
       </p>
       <ErrorBox class="mb-3">{error}</ErrorBox>

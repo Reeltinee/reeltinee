@@ -131,7 +131,7 @@ func TestLivePlayback(t *testing.T) {
 		t.Errorf("live position written: %+v", p)
 	}
 	var views int
-	f.st.R.QueryRow(`SELECT count FROM live_views WHERE user_id = ?`, annID).Scan(&views)
+	f.st.R.QueryRow(`SELECT count FROM live_views WHERE profile_id = ?`, annID).Scan(&views)
 	if views != 1 {
 		t.Errorf("ann's live views %d", views)
 	}

@@ -604,7 +604,7 @@ func (s *Service) collection(w http.ResponseWriter, r *http.Request) {
 // list (source.WatchedLister), kept for watchedTTL. A source that can't
 // say is left out, with a warning.
 func (s *Service) watchedRefs(ctx context.Context, a *access, started bool) ([]source.Ref, error) {
-	es, err := s.watch.Watched(ctx, a.userID, started, maxWatched)
+	es, err := s.watch.Watched(ctx, a.profileID, started, maxWatched)
 	if err != nil {
 		return nil, err
 	}

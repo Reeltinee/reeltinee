@@ -76,6 +76,7 @@ import { usePrefs } from '../lib/prefs';
 import { Link, navigate } from '../lib/router';
 import { arrangeGuideCategories, EDIT_RETURN_KEY, shownCategory } from '../lib/guideCategories';
 import { categoryLabel } from './Library';
+import { Allowed } from '../components/Profiles';
 
 /** Row and header heights, px: 68 px cells with 4 px between rows. */
 export const ROW_H = 72;
@@ -1462,18 +1463,20 @@ function GuideHero({
             </button>
           )}
           {programme && (
-            <RecordControls
-              key={channel.ref + '|' + programme.start}
-              buttonClass={HERO_BTN_SECONDARY}
-              info={dvr}
-              channel={channel.ref}
-              recordable={recordable}
-              programme={programme}
-              mark={mark}
-              now={now}
-              onChange={onMark}
-              client={client}
-            />
+            <Allowed what="record">
+              <RecordControls
+                key={channel.ref + '|' + programme.start}
+                buttonClass={HERO_BTN_SECONDARY}
+                info={dvr}
+                channel={channel.ref}
+                recordable={recordable}
+                programme={programme}
+                mark={mark}
+                now={now}
+                onChange={onMark}
+                client={client}
+              />
+            </Allowed>
           )}
         </div>
       </div>

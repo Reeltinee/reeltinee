@@ -104,9 +104,9 @@ const activeWindow = 7 * 24 * time.Hour
 func (s *Service) activePeople(ctx context.Context, since time.Time) (int, error) {
 	var n int
 	err := s.st.R.QueryRowContext(ctx, `SELECT count(*) FROM (
-		SELECT user_id FROM live_views WHERE last_at >= ?
+		SELECT profile_id FROM live_views WHERE last_at >= ?
 		UNION
-		SELECT user_id FROM watch_state WHERE updated_at >= ?)`, since.Unix(), since.Unix()).Scan(&n)
+		SELECT profile_id FROM watch_state WHERE updated_at >= ?)`, since.Unix(), since.Unix()).Scan(&n)
 	return n, err
 }
 
@@ -156,8 +156,8 @@ func (s *Service) LibraryState(ctx context.Context, userID string) string {
 // members only, not to everyone the release finds without favorites.
 func (s *Service) NewMember(ctx context.Context, userID string) bool {
 	var watched bool
-	err := s.st.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM live_views WHERE user_id = ?)
-		OR EXISTS (SELECT 1 FROM watch_state WHERE user_id = ?)`, userID, userID).Scan(&watched)
+	err := s.st.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM live_views WHERE profile_id = ?)
+		OR EXISTS (SELECT 1 FROM watch_state WHERE profile_id = ?)`, userID, userID).Scan(&watched)
 	return err == nil && !watched
 }
 

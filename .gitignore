@@ -15,6 +15,9 @@
 # committed
 /web/node_modules/
 /web/dist/
+# The playback matrix's results (npm run e2e)
+/web/test-results/
+/web/playwright-report/
 # The new player's files, which the image build unpacks into the web app
 /web/public/webgpu/
 /server/internal/webui/dist/*

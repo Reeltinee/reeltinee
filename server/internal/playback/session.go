@@ -593,7 +593,8 @@ func (m *Manager) start(ctx context.Context, req StartRequest, live *LiveOptions
 		return s, nil
 	}
 	m.log.Info("playback: session started", "session", s.id, "user", s.userID, "item", s.itemKey,
-		"method", s.decision.Method, "start", req.StartAt, "live", live != nil, "reasons", strings.Join(s.decision.Reasons, "; "))
+		"method", s.decision.Method, "mode", ModeOf(s.decision, live != nil, s.copy, live != nil && live.RawOnly),
+		"start", req.StartAt, "live", live != nil, "reasons", strings.Join(s.decision.Reasons, "; "))
 	return s, nil
 }
 

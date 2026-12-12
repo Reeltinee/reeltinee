@@ -1,0 +1,36 @@
+{
+    "frames": [
+        {
+            "media_type": "video",
+            "stream_index": 0,
+            "key_frame": 1,
+            "pts": 6000,
+            "pts_time": "0.066667",
+            "best_effort_timestamp": 6000,
+            "best_effort_timestamp_time": "0.066667",
+            "duration": 3000,
+            "duration_time": "0.033333",
+            "pkt_pos": "564",
+            "pkt_size": "6717",
+            "width": 640,
+            "height": 360,
+            "crop_top": 0,
+            "crop_bottom": 0,
+            "crop_left": 0,
+            "crop_right": 0,
+            "pix_fmt": "yuv420p",
+            "sample_aspect_ratio": "1:1",
+            "pict_type": "I",
+            "interlaced_frame": 0,
+            "top_field_first": 0,
+            "lossless": 0,
+            "repeat_pict": 0,
+            "chroma_location": "left",
+            "side_data_list": [
+                {
+                    "side_data_type": "H.26[45] User Data Unregistered SEI message"
+                }
+            ]
+        }
+    ]
+}

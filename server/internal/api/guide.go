@@ -537,30 +537,102 @@ func (s *Service) channelNow(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	e, err := s.cat.Get(r.Context(), a.catalog, catalogKey(v, ref))
-	if errors.Is(err, catalog.ErrNotFound) || (err == nil && e.Kind != source.KindChannel) {
-		notFound(w)
-		return
-	}
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	it, ok := s.entryJSON(a, e)
-	if !ok {
-		notFound(w)
-		return
-	}
 	idx, complete := s.guideFor(r.Context(), v, a.userID)
 	if r.Context().Err() != nil {
 		return
 	}
-	out := NowNext{Channel: it, Incomplete: !complete}
-	now := time.Now()
-	marks, err := s.channelMarksFor(r.Context(), a, now, now.Add(guideMaxWindow), v.id, ref.Item)
+	out, ok, err := s.nowNext(r.Context(), a, ref, v, idx, complete, time.Now())
 	if err != nil {
 		s.internalError(w, r, err)
 		return
+	}
+	if !ok {
+		notFound(w)
+		return
+	}
+	httpapi.JSON(w, http.StatusOK, out)
+}
+
+// maxNowNexts is how many channels one GET /api/v1/channels/now may ask about.
+const maxNowNexts = 100
+
+// NowNexts is GET /api/v1/channels/now?refs=: each asked channel's
+// NowNext by its ref as asked. A ref that isn't a channel the caller can
+// see is left out.
+type NowNexts struct {
+	Channels map[string]NowNext `json:"channels"`
+}
+
+// channelsNow answers GET /api/v1/channels/now?refs=a,b,c: several
+// channels' now and next in one request (Home's live cards), each source's
+// guide read once.
+func (s *Service) channelsNow(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.access(w, r)
+	if !ok {
+		return
+	}
+	var refs []string
+	for _, raw := range r.URL.Query()["refs"] {
+		for _, ref := range strings.Split(raw, ",") {
+			if ref = strings.TrimSpace(ref); ref != "" && !slices.Contains(refs, ref) {
+				refs = append(refs, ref)
+			}
+		}
+	}
+	if len(refs) > maxNowNexts {
+		badRequest(w, "at most %d refs", maxNowNexts)
+		return
+	}
+	type guide struct {
+		idx      guideIndex
+		complete bool
+	}
+	guides := map[string]guide{}
+	out := NowNexts{Channels: map[string]NowNext{}}
+	now := time.Now()
+	for _, raw := range refs {
+		ref, v, ok := s.refSeen(r.Context(), a, raw)
+		if !ok {
+			continue
+		}
+		g, seen := guides[v.id]
+		if !seen {
+			g.idx, g.complete = s.guideFor(r.Context(), v, a.userID)
+			guides[v.id] = g
+		}
+		if r.Context().Err() != nil {
+			return
+		}
+		nn, ok, err := s.nowNext(r.Context(), a, ref, v, g.idx, g.complete, now)
+		if err != nil {
+			s.internalError(w, r, err)
+			return
+		}
+		if ok {
+			out.Channels[raw] = nn
+		}
+	}
+	httpapi.JSON(w, http.StatusOK, out)
+}
+
+// nowNext is a channel's program on now and the next one, from its
+// source's guide idx; false when ref isn't a channel the caller can see.
+func (s *Service) nowNext(ctx context.Context, a *access, ref source.Ref, v visible, idx guideIndex, complete bool, now time.Time) (NowNext, bool, error) {
+	e, err := s.cat.Get(ctx, a.catalog, catalogKey(v, ref))
+	if errors.Is(err, catalog.ErrNotFound) || (err == nil && e.Kind != source.KindChannel) {
+		return NowNext{}, false, nil
+	}
+	if err != nil {
+		return NowNext{}, false, err
+	}
+	it, ok := s.entryJSON(a, e)
+	if !ok {
+		return NowNext{}, false, nil
+	}
+	out := NowNext{Channel: it, Incomplete: !complete}
+	marks, err := s.channelMarksFor(ctx, a, now, now.Add(guideMaxWindow), v.id, ref.Item)
+	if err != nil {
+		return NowNext{}, false, err
 	}
 	out.Recordable = e.EPGID != "" && marks.recordable(v)
 	if e.EPGID != "" {
@@ -584,5 +656,5 @@ func (s *Service) channelNow(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	httpapi.JSON(w, http.StatusOK, out)
+	return out, true, nil
 }

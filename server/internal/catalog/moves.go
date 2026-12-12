@@ -24,9 +24,9 @@ type movedColumn struct {
 // own copies of the listing (catalog_items, catalog_channel_src) are
 // rewritten from the listing by the index that follows.
 var movedColumns = []movedColumn{
-	{"watch_state", "source_id", "item_id", []string{"user_id"}},
-	{"favorites", "source_id", "item_id", []string{"user_id"}},
-	{"live_views", "source_id", "item_id", []string{"user_id"}},
+	{"watch_state", "source_id", "item_id", []string{"profile_id"}},
+	{"favorites", "source_id", "item_id", []string{"profile_id"}},
+	{"live_views", "source_id", "item_id", []string{"profile_id"}},
 	{"channel_list_items", "source_id", "item_id", []string{"list_id"}},
 	{"channel_edits", "source_id", "item_id", nil},
 	{"channel_review", "source_id", "item_id", nil},
@@ -130,7 +130,7 @@ func moveColumn(ctx context.Context, tx *sql.Tx, col movedColumn, sourceID, js s
 // moveHiddenChannels rewrites the refs of moved channels in people's
 // hidden_channels preference and returns how many people's changed.
 func moveHiddenChannels(ctx context.Context, tx *sql.Tx, sourceID string, moves map[string]string) (int64, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT user_id, value FROM user_preferences`)
+	rows, err := tx.QueryContext(ctx, `SELECT profile_id, value FROM user_preferences`)
 	if err != nil {
 		return 0, err
 	}
@@ -153,7 +153,7 @@ func moveHiddenChannels(ctx context.Context, tx *sql.Tx, sourceID string, moves 
 	}
 	for _, p := range changed {
 		// Compared with what was read: a change made since wins.
-		if _, err := tx.ExecContext(ctx, `UPDATE user_preferences SET value = ? WHERE user_id = ? AND value = ?`,
+		if _, err := tx.ExecContext(ctx, `UPDATE user_preferences SET value = ? WHERE profile_id = ? AND value = ?`,
 			p.value, p.user, p.old); err != nil {
 			return 0, err
 		}

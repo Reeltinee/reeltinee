@@ -62,7 +62,7 @@ func TestNotifications(t *testing.T) {
 	// A new item goes to Ann's devices, with her unseen count; the token
 	// APNs no longer knows is forgotten. The same event again is nothing.
 	for range 2 {
-		if _, err := e.svc.notify(ctx, note{userID: annID, kind: notifyRecording, dedup: "recording:r1", title: "Jeopardy!", body: "Your recording finished", ref: "x"}); err != nil {
+		if _, err := e.svc.notify(ctx, note{profileID: annID, kind: notifyRecording, dedup: "recording:r1", title: "Jeopardy!", body: "Your recording finished", ref: "x"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -76,7 +76,7 @@ func TestNotifications(t *testing.T) {
 	if n := e.count(`SELECT COUNT(*) FROM notifications WHERE pushed_at IS NOT NULL`); n != 1 {
 		t.Errorf("pushed_at not set")
 	}
-	e.svc.notify(ctx, note{userID: annID, kind: notifyRequested, dedup: "requested:movie:1", title: "Dune", body: "In the library now"})
+	e.svc.notify(ctx, note{profileID: annID, kind: notifyRequested, dedup: "requested:movie:1", title: "Dune", body: "In the library now"})
 	e.svc.notifyS.pushes.Wait()
 	if *pusher.sent[1].m.Badge != 2 {
 		t.Errorf("second badge %d", *pusher.sent[1].m.Badge)
@@ -129,7 +129,7 @@ func TestNotifications(t *testing.T) {
 func TestNotificationsWithoutPush(t *testing.T) {
 	e := newEnv(t)
 	annID, ann := e.user("ann", false)
-	e.svc.notify(context.Background(), note{userID: annID, kind: notifyRecording, dedup: "x", title: "t"})
+	e.svc.notify(context.Background(), note{profileID: annID, kind: notifyRecording, dedup: "x", title: "t"})
 	if got := decode[Notifications](t, e.do("GET", "/api/v1/me/notifications", ann, nil)); got.Push || got.Unseen != 1 {
 		t.Fatalf("%+v", got)
 	}
@@ -206,12 +206,15 @@ func TestFollowedSeriesNotification(t *testing.T) {
 	if n := e.count(`SELECT COUNT(*) FROM notifications`); n != 0 {
 		t.Fatalf("first check notified %d", n)
 	}
-	if n := e.count(`SELECT COUNT(*) FROM notify_follows WHERE user_id = ?`, annID); n != 1 {
+	if n := e.count(`SELECT COUNT(*) FROM notify_follows WHERE profile_id = ?`, annID); n != 1 {
 		t.Fatalf("%d follows noted, want the series only", n)
 	}
 
 	// One new episode is an item naming it; one still to come isn't new.
-	set(ep(1, t0), ep(2, t0.Add(time.Hour)), ep(3, time.Now().Add(-time.Minute)), ep(4, time.Now().Add(24*time.Hour)))
+	// Episode 3's time is fixed once: rebuilt from a later clock, it moves
+	// past the noted newest (kept in whole seconds) and counts as new again.
+	ep3 := time.Now().Add(-time.Minute)
+	set(ep(1, t0), ep(2, t0.Add(time.Hour)), ep(3, ep3), ep(4, time.Now().Add(24*time.Hour)))
 	e.svc.checkFollows(ctx)
 	e.svc.checkFollows(ctx)
 	w := e.do("GET", "/api/v1/me/notifications", ann, nil)
@@ -222,7 +225,7 @@ func TestFollowedSeriesNotification(t *testing.T) {
 
 	// Several at once are one item.
 	later := time.Now().Add(-30 * time.Second)
-	set(ep(1, t0), ep(2, t0.Add(time.Hour)), ep(3, time.Now().Add(-time.Minute)), ep(4, later), ep(5, later))
+	set(ep(1, t0), ep(2, t0.Add(time.Hour)), ep(3, ep3), ep(4, later), ep(5, later))
 	e.svc.checkFollows(ctx)
 	got = decode[Notifications](t, e.do("GET", "/api/v1/me/notifications", ann, nil))
 	if len(got.Items) != 2 || !strings.HasPrefix(got.Items[0].Body, "2 new episodes") && !strings.HasPrefix(got.Items[1].Body, "2 new episodes") {

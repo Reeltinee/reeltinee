@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -169,6 +171,32 @@ func TestGuide(t *testing.T) {
 	expect(t, e.do("GET", "/api/v1/channels/"+source.Ref{Source: src, Item: "m1"}.String()+"/now", ann, nil), http.StatusNotFound, "not_found")
 	expect(t, e.do("GET", "/api/v1/channels/"+source.Ref{Source: src, Item: "nope"}.String()+"/now", ann, nil), http.StatusNotFound, "not_found")
 	expect(t, e.do("GET", "/api/v1/channels/"+ch1+"/now", "", nil), http.StatusUnauthorized, "")
+
+	// Several at once: by ref as asked, those not channels the caller can see left out.
+	ch3 := source.Ref{Source: src, Item: "ch3"}.String()
+	m1 := source.Ref{Source: src, Item: "m1"}.String()
+	nq := url.Values{"refs": {ch1 + "," + ch3 + "," + m1 + ",nope," + ch1}}
+	w = e.do("GET", "/api/v1/channels/now?"+nq.Encode(), ann, nil)
+	expect(t, w, http.StatusOK, "")
+	many := decode[NowNexts](t, w)
+	if len(many.Channels) != 2 || many.Channels[ch1].Now == nil || many.Channels[ch1].Now.Title != "Now" || many.Channels[ch1].Next.Title != "Later" ||
+		many.Channels[ch3].Channel.Title == "" || many.Channels[ch3].Now != nil {
+		t.Errorf("several: %s", w.Body.String())
+	}
+	if one := decode[NowNext](t, e.do("GET", "/api/v1/channels/"+ch1+"/now", ann, nil)); !reflect.DeepEqual(one, many.Channels[ch1]) {
+		t.Errorf("batched %+v, alone %+v", many.Channels[ch1], one)
+	}
+	w = e.do("GET", "/api/v1/channels/now", ann, nil)
+	expect(t, w, http.StatusOK, "")
+	if strings.TrimSpace(w.Body.String()) != `{"channels":{}}` {
+		t.Errorf("none asked: %s", w.Body.String())
+	}
+	var lots []string
+	for i := range maxNowNexts + 1 {
+		lots = append(lots, fmt.Sprintf("x:%d", i))
+	}
+	expect(t, e.do("GET", "/api/v1/channels/now?refs="+strings.Join(lots, ","), ann, nil), http.StatusBadRequest, "bad_request")
+	expect(t, e.do("GET", "/api/v1/channels/now?refs="+url.QueryEscape(ch1), "", nil), http.StatusUnauthorized, "")
 	if n := guideCalls("antenna"); n != 1 {
 		t.Errorf("guide fetched %d times", n)
 	}

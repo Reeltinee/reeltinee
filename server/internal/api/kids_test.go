@@ -285,7 +285,7 @@ func TestKidsHomeRows(t *testing.T) {
 		expect(t, e.do("PUT", "/api/v1/items/"+r.String()+"/favorite", e.kid, nil), http.StatusNoContent, "")
 	}
 	// A favorite they had before the group's policy changed is hidden too.
-	e.exec(`INSERT INTO favorites (user_id, source_id, item_id, created_at) VALUES (?, ?, 'grim', 1)`, e.kidID, e.src)
+	e.exec(`INSERT INTO favorites (profile_id, source_id, item_id, created_at) VALUES (?, ?, 'grim', 1)`, e.kidID, e.src)
 
 	has := func(refs []string, r source.Ref) bool { return slices.Contains(refs, r.String()) }
 	cont := e.homeRefs(e.kid, "continue_watching")

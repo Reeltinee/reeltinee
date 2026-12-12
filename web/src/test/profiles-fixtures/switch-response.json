@@ -1,0 +1,13 @@
+{
+  "token_type": "Bearer", "access_token": "at_example", "expires_in": 900, "refresh_token": "rt_example", "refresh_expires_in": 2592000,
+  "session_id": "s_01JF4C",
+  "user": {
+    "id": "u_01HZ8K", "username": "sam", "display_name": "Sam Rivera", "email": "sam@example.com", "is_admin": false,
+    "groups": ["family"], "library": "connected", "has_password": false, "pin_set": true,
+    "session": {"id": "s_01JF4C", "method": "pairing", "signed_in_at": "2026-12-12T09:05:00Z"},
+    "household": {"id": "hh_01JF3Q", "name": "The Rivera household"},
+    "profile": {"id": "pr_01JF3QA", "name": "Sam", "kind": "grown_up", "avatar": "owl", "color": "teal", "pin_set": true, "created_at": "2026-11-02T18:04:11Z"},
+    "permissions": {"manage_profiles": true, "record": true, "keep": true, "report_problems": true, "admin": false},
+    "grant": "household"
+  }
+}

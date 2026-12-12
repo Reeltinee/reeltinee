@@ -169,6 +169,7 @@ logging it as deprecated, and adopts a data directory's `klieg.db` as
 | `REELTINEE_WEB_DIR` | | serve the web app from this directory (a `web/dist` build) instead of the embedded one, read afresh on each request; for development |
 | `REELTINEE_TRUSTED_PROXIES` | | reverse proxies (addresses or CIDRs, comma-separated) whose `X-Forwarded-For` gives the client address for rate limiting |
 | `REELTINEE_PASSWORD_LOGIN` | `true` | `false` turns password sign-in off at every host, whatever `REELTINEE_PASSWORD_LOGIN_HOSTS` says: `POST /api/v1/auth/login` and password changes answer 403 `password_login_disabled`, and only OIDC and pairing remain. Needs an OIDC provider. Use it rather than `REELTINEE_PASSWORD_LOGIN_HOSTS` when the proxy in front passes `Host` through. `reeltinee reset-admin` still works from the server's shell |
+| `REELTINEE_PROFILES` | `false` | `true` switches nested profiles on (households, profiles, the kids lock; [docs/profiles.md](docs/profiles.md)): `GET /api/v1/server` lists the `profiles` capability and the `/api/v1/profiles` endpoints answer. Leave it off until every login's household is set up |
 | `REELTINEE_PASSWORD_LOGIN_HOSTS` | | if set, the only hosts (comma-separated `host` or `host:port`; a bare host matches any port) where password sign-in is offered: on any other `Host` header `POST /api/v1/auth/login` is a 403 `password_login_disabled` and `GET /api/v1/server` leaves `password` out of `sign_in`, so the web app shows only the other ways in. Only the `Host` the connection sent counts, never `X-Forwarded-Host`. The entry `private` admits any loopback, private (RFC 1918, IPv6 ULA) or CGNAT address literal as the host, from a client whose own address (after `REELTINEE_TRUSTED_PROXIES`) is private too, e.g. in-cluster callers dialling a pod IP. The `Host` header is the client's to write: a named host here is a real limit only if the reverse proxy in front sets `Host` itself or routes only its public name to Reeltinee. E.g. the in-cluster service address, so admins and test accounts sign in from inside while the public host offers only OIDC |
 | `REELTINEE_FFMPEG` | `ffmpeg` | FFmpeg, a path or a name looked up on `PATH`. If it or ffprobe isn't found the server still starts, logs a warning, and `POST /api/v1/playback` answers 503 `playback_unavailable` |
 | `REELTINEE_FFPROBE` | `ffprobe` | ffprobe, likewise |
@@ -774,7 +775,8 @@ sources, as `[{ref, source}]`), and for a channel `now` and `catchup`;
   sort is a 400 `bad_cursor`.
 - `GET /api/v1/favorites?kind=&limit=&cursor=` is every favorite of the
   caller as a `Page`, in the favorites row's order (Reeltinee's newest
-  first, then each per-user source's own), not only the row's twenty:
+  first, then each per-user source's own), not only the row's twenty titles
+  and twenty channels:
   `kind` is `movie`, `series` or `channel` (every kind without it), `limit`
   1 to 500 (100 without it). A favorite the caller no longer sees is left
   out.
@@ -1926,6 +1928,10 @@ Program artwork), left out when there is none.
 `GET /api/v1/channels/{ref}/now` is one channel's
 `{"channel": {...}, "now": {programme} | null, "next": {programme} | null}`, with `incomplete` too; a
 ref that isn't a channel, or is on a source the caller can't see, is a 404.
+`GET /api/v1/channels/now?refs=a,b,c` is several channels' at once (Home's
+live cards): `{"channels": {"<ref as asked>": {now and next as above}}}`, each
+source's guide read once. A ref that isn't a channel the caller can see is
+left out; more than 100 refs is a 400.
 
 `GET /api/v1/search?q=&kinds=&limit=` (`{"items": [...]}`, `limit` 20 by
 default, at most 100) finds live channels as well as films and series: by

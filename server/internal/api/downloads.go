@@ -406,22 +406,22 @@ type DownloadRevoked struct {
 
 // downloadRow is a downloads row.
 type downloadRow struct {
-	id, userID, itemRef, sourceID, kind, title, seriesTitle string
-	seriesID                                                string // an episode's series at its source
-	season, episode, height                                 int
-	state                                                   string
-	progress                                                float64
-	errMsg                                                  string
-	attempts                                                int
-	durationMs, bytes                                       int64
-	playlist, filesPrefix                                   string
-	createdAt, updatedAt                                    int64
-	readyAt                                                 sql.NullInt64
-	expiresAt                                               int64
-	deleteAt                                                sql.NullInt64 // the current files' download_files.delete_at
+	id, userID, profileID, itemRef, sourceID, kind, title, seriesTitle string
+	seriesID                                                           string // an episode's series at its source
+	season, episode, height                                            int
+	state                                                              string
+	progress                                                           float64
+	errMsg                                                             string
+	attempts                                                           int
+	durationMs, bytes                                                  int64
+	playlist, filesPrefix                                              string
+	createdAt, updatedAt                                               int64
+	readyAt                                                            sql.NullInt64
+	expiresAt                                                          int64
+	deleteAt                                                           sql.NullInt64 // the current files' download_files.delete_at
 }
 
-const downloadColumns = `d.id, d.user_id, d.item_ref, d.source_id, d.kind, d.title, d.series_title, d.series_id, d.season, d.episode,
+const downloadColumns = `d.id, d.user_id, d.profile_id, d.item_ref, d.source_id, d.kind, d.title, d.series_title, d.series_id, d.season, d.episode,
 	d.height, d.state, d.progress, d.error, d.attempts, d.duration_ms, d.bytes, d.playlist, d.files_prefix, d.created_at, d.updated_at,
 	d.ready_at, d.expires_at, f.delete_at`
 
@@ -429,7 +429,7 @@ const downloadFrom = ` FROM downloads d LEFT JOIN download_files f ON f.prefix =
 
 func scanDownload(sc interface{ Scan(...any) error }) (downloadRow, error) {
 	var x downloadRow
-	err := sc.Scan(&x.id, &x.userID, &x.itemRef, &x.sourceID, &x.kind, &x.title, &x.seriesTitle, &x.seriesID, &x.season, &x.episode,
+	err := sc.Scan(&x.id, &x.userID, &x.profileID, &x.itemRef, &x.sourceID, &x.kind, &x.title, &x.seriesTitle, &x.seriesID, &x.season, &x.episode,
 		&x.height, &x.state, &x.progress, &x.errMsg, &x.attempts, &x.durationMs, &x.bytes, &x.playlist, &x.filesPrefix, &x.createdAt,
 		&x.updatedAt, &x.readyAt, &x.expiresAt, &x.deleteAt)
 	return x, err
@@ -452,9 +452,9 @@ func (s *Service) downloadRows(ctx context.Context, where string, args ...any) (
 	return out, rows.Err()
 }
 
-func (s *Service) downloadRow(ctx context.Context, userID, id string) (downloadRow, error) {
+func (s *Service) downloadRow(ctx context.Context, profileID, id string) (downloadRow, error) {
 	return scanDownload(s.st.R.QueryRowContext(ctx, `SELECT `+downloadColumns+downloadFrom+
-		`WHERE d.id = ? AND d.user_id = ?`, id, userID))
+		`WHERE d.id = ? AND d.profile_id = ?`, id, profileID))
 }
 
 // downloadFileName is the playlist's name among a copy's files.
@@ -507,7 +507,7 @@ func (s *Service) listDownloads(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
-	rows, err := s.downloadRows(r.Context(), `WHERE d.user_id = ? ORDER BY d.created_at DESC, d.id`, u.ID)
+	rows, err := s.downloadRows(r.Context(), `WHERE d.profile_id = ? ORDER BY d.created_at DESC, d.id`, currentProfile(r))
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -521,7 +521,7 @@ func (s *Service) listDownloads(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) getDownload(w http.ResponseWriter, r *http.Request) {
-	x, err := s.downloadRow(r.Context(), currentUser(r).ID, r.PathValue("id"))
+	x, err := s.downloadRow(r.Context(), currentProfile(r), r.PathValue("id"))
 	if errors.Is(err, sql.ErrNoRows) {
 		notFound(w)
 		return
@@ -595,7 +595,7 @@ func (s *Service) createDownload(w http.ResponseWriter, r *http.Request) {
 	itemRef := ref.String()
 	now := time.Now()
 	existing, err := scanDownload(s.st.R.QueryRowContext(ctx, `SELECT `+downloadColumns+downloadFrom+
-		`WHERE d.user_id = ? AND d.item_ref = ?`, u.ID, itemRef))
+		`WHERE d.profile_id = ? AND d.item_ref = ?`, currentProfile(r), itemRef))
 	switch {
 	case err == nil:
 		// A ready copy whose files the server no longer keeps is made again.
@@ -614,7 +614,7 @@ func (s *Service) createDownload(w http.ResponseWriter, r *http.Request) {
 			}
 			s.pokeDownloads()
 		}
-		x, err := s.downloadRow(ctx, u.ID, existing.id)
+		x, err := s.downloadRow(ctx, currentProfile(r), existing.id)
 		if err != nil {
 			s.internalError(w, r, err)
 			return
@@ -626,7 +626,7 @@ func (s *Service) createDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var n int
-	if err := s.st.R.QueryRowContext(ctx, `SELECT count(*) FROM downloads WHERE user_id = ?`, u.ID).Scan(&n); err != nil {
+	if err := s.st.R.QueryRowContext(ctx, `SELECT count(*) FROM downloads WHERE profile_id = ?`, currentProfile(r)).Scan(&n); err != nil {
 		s.internalError(w, r, err)
 		return
 	}
@@ -643,17 +643,17 @@ func (s *Service) createDownload(w http.ResponseWriter, r *http.Request) {
 	if d.Kind == source.KindEpisode {
 		seriesID = d.SeriesID
 	}
-	_, err = s.st.W.ExecContext(ctx, `INSERT INTO downloads (id, user_id, item_ref, source_id, kind, title, series_title,
-		series_id, season, episode, height, state, created_at, updated_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (user_id, item_ref) DO NOTHING`,
-		newID, u.ID, itemRef, v.id, string(d.Kind), clip(title, 500), clip(d.SeriesTitle, 500), seriesID, int(d.Season), int(d.Number),
+	_, err = s.st.W.ExecContext(ctx, `INSERT INTO downloads (id, profile_id, user_id, item_ref, source_id, kind, title, series_title,
+		series_id, season, episode, height, state, created_at, updated_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (profile_id, item_ref) DO NOTHING`,
+		newID, currentProfile(r), u.ID, itemRef, v.id, string(d.Kind), clip(title, 500), clip(d.SeriesTitle, 500), seriesID, int(d.Season), int(d.Number),
 		height, downloadQueued, now.Unix(), now.Unix(), now.Add(downloadLicense).Unix())
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
 	x, err := scanDownload(s.st.R.QueryRowContext(ctx, `SELECT `+downloadColumns+downloadFrom+
-		`WHERE d.user_id = ? AND d.item_ref = ?`, u.ID, itemRef))
+		`WHERE d.profile_id = ? AND d.item_ref = ?`, currentProfile(r), itemRef))
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -666,8 +666,7 @@ func (s *Service) createDownload(w http.ResponseWriter, r *http.Request) {
 // deleteDownload is DELETE /api/v1/downloads/{id}: the server forgets it
 // and deletes its copy; the app deletes its own.
 func (s *Service) deleteDownload(w http.ResponseWriter, r *http.Request) {
-	u := currentUser(r)
-	res, err := s.st.W.ExecContext(r.Context(), `DELETE FROM downloads WHERE id = ? AND user_id = ?`, r.PathValue("id"), u.ID)
+	res, err := s.st.W.ExecContext(r.Context(), `DELETE FROM downloads WHERE id = ? AND profile_id = ?`, r.PathValue("id"), currentProfile(r))
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -732,7 +731,7 @@ func (s *Service) syncDownloads(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		seen[e.ID] = true
-		x, err := s.downloadRow(ctx, u.ID, e.ID)
+		x, err := s.downloadRow(ctx, currentProfile(r), e.ID)
 		if errors.Is(err, sql.ErrNoRows) {
 			out.Revoked = append(out.Revoked, DownloadRevoked{e.ID, revokedGone})
 			continue
@@ -823,14 +822,14 @@ func (s *Service) syncPosition(ctx context.Context, a *access, v visible, ref so
 			if last, ok := plays.last(ctx, s, a, v, ref.Item); ok && last.After(*e.WatchedAt) {
 				return
 			}
-		} else if last, ok, err := s.watch.Updated(ctx, a.userID, ref); err == nil && ok && last.After(*e.WatchedAt) {
+		} else if last, ok, err := s.watch.Updated(ctx, a.profileID, ref); err == nil && ok && last.After(*e.WatchedAt) {
 			return
 		}
 	}
 	p := source.Position{At: at, Duration: dur, Played: e.Played}
 	wctx, cancel := context.WithTimeout(ctx, downloadSourceTimeout)
 	defer cancel()
-	if err := s.writePosition(wctx, v, a.userID, ref, p); err != nil {
+	if err := s.writePosition(wctx, v, a.userID, a.profileID, ref, p); err != nil {
 		s.log.Warn("downloads: saving an offline position failed", "download", x.id, "source", v.id, "err", redactText(err.Error()))
 	}
 }
@@ -846,7 +845,7 @@ func (p downloadPlays) last(ctx context.Context, s *Service, a *access, v visibl
 	m, ok := p[v.id]
 	if !ok {
 		m = map[string]time.Time{}
-		if h, isHistory := v.src.(source.History); isHistory {
+		if h, isHistory := v.src.(source.History); isHistory && !v.localState {
 			hctx, cancel := context.WithTimeout(ctx, downloadSourceTimeout)
 			list, err := h.RecentlyPlayed(hctx, v.viewer(a.userID), downloadPlaysLimit)
 			cancel()
@@ -911,7 +910,7 @@ func (s *Service) serveDownloadFile(w http.ResponseWriter, r *http.Request) {
 	if name == downloadPlaylistName {
 		// A playlist hands out new file addresses: only to a member who
 		// still sees the title.
-		a, err := s.downloadUser(ctx, x.userID)
+		a, err := s.downloadUser(ctx, x.userID, x.profileID)
 		if err != nil {
 			notFound(w)
 			return

@@ -89,6 +89,43 @@ describe('Client', () => {
     expect(onUnauthorized).toHaveBeenCalledOnce();
   });
 
+  it('keeps the session when the refresh after a 401 finds the server failing', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fakeFetch(
+        json(401, { error: { code: 'invalid_token', message: 'expired' } }),
+        json(503, { error: { code: 'unavailable', message: 'restarting' } }),
+        json(200, { expires_in: 900, refresh_expires_in: 1, session_id: 's' }),
+      );
+      const onUnauthorized = vi.fn();
+      const c = new Client({ fetch: f.fn, onUnauthorized });
+      const err = (await c.get('/movies').catch((e: unknown) => e)) as ApiError;
+      expect(err.status).toBe(503);
+      expect(errorMessage(err)).toContain("isn't answering");
+      expect(onUnauthorized).not.toHaveBeenCalled();
+      expect(c.refreshUnavailable).toBe(true);
+      // The refresh is tried again, and works once the server is back.
+      await vi.advanceTimersByTimeAsync(REFRESH_RETRY_MS);
+      expect(f.calls.map((x) => x.url).at(-1)).toBe('/api/v1/auth/refresh');
+      expect(f.calls).toHaveLength(3);
+      expect(c.refreshUnavailable).toBe(false);
+      c.stopRefreshing();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the session when the refresh after a 401 never reaches the server', async () => {
+    const f = fakeFetch(json(401, { error: { code: 'invalid_token', message: 'expired' } }));
+    const onUnauthorized = vi.fn();
+    const c = new Client({ fetch: f.fn, onUnauthorized });
+    // The second request (the refresh) finds no server: fakeFetch throws.
+    const err = (await c.get('/movies').catch((e: unknown) => e)) as ApiError;
+    expect(err.status).toBe(503);
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    c.stopRefreshing();
+  });
+
   it('tries a timed refresh again when it fails on the way, not when the session is over', async () => {
     vi.useFakeTimers();
     try {
@@ -164,5 +201,36 @@ describe('errorMessage', () => {
   });
   it('names an unreachable server for a failed fetch', () => {
     expect(errorMessage(new TypeError('Failed to fetch'))).toMatch(/can't be reached/);
+  });
+});
+
+describe('profiles in the client', () => {
+  it('cancelPending aborts requests on their way, but not later ones', async () => {
+    const seen: AbortSignal[] = [];
+    const fetchFn = vi.fn((_u: RequestInfo | URL, init?: RequestInit) => {
+      seen.push(init!.signal!);
+      return new Promise<Response>((resolve, reject) => {
+        init!.signal!.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+        if (seen.length > 1) resolve(new Response('{}', { status: 200 }));
+      });
+    });
+    const c = new Client({ fetch: fetchFn as unknown as typeof fetch });
+    const first = c.get('/home');
+    c.cancelPending();
+    await expect(first).rejects.toThrow('aborted');
+    await expect(c.get('/home')).resolves.toEqual({});
+  });
+
+  it('sends a grown-up’s PIN with a kids profile’s sign-out, and keeps refreshing when it is refused', async () => {
+    const bodies: unknown[] = [];
+    const fetchFn = vi.fn(async (_u: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(init?.body ? JSON.parse(String(init.body)) : undefined);
+      return new Response(JSON.stringify({ error: { code: 'wrong_pin', message: 'wrong PIN' } }), { status: 403 });
+    });
+    const c = new Client({ fetch: fetchFn as unknown as typeof fetch });
+    const stop = vi.spyOn(c, 'stopRefreshing');
+    await expect(c.logout('1234')).rejects.toThrow('wrong PIN');
+    expect(bodies).toEqual([{ grown_up_pin: '1234' }]);
+    expect(stop).not.toHaveBeenCalled();
   });
 });

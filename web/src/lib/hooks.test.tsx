@@ -1,7 +1,8 @@
 import { cleanup, render, screen, waitFor } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Client } from '../api/client';
-import { clearCache, clientMemo, useCursorList, useGet } from './hooks';
+import { setFavorite } from '../api/playback';
+import { clearCache, clientMemo, forgetLists, useCursorList, useGet } from './hooks';
 
 afterEach(cleanup);
 
@@ -125,5 +126,57 @@ describe('useCursorList', () => {
     render(<List client={client} />);
     await screen.findByText('mine done');
     expect(client.get).toHaveBeenCalledTimes(2);
+  });
+
+  it('asks again after a favorite changes, instead of showing the kept pages', async () => {
+    let favs = [{ ref: 'a' }, { ref: 'b' }];
+    const client = {
+      get: vi.fn(() => Promise.resolve({ items: favs })),
+      delete: vi.fn(() => Promise.resolve()),
+    } as unknown as Client;
+    function Favs() {
+      const l = useCursorList('/favorites', { kind: 'movie' }, 60, client);
+      return <p>{l.loading ? 'loading' : 'favs ' + l.items.map((i) => i.ref).join(',')}</p>;
+    }
+    const first = render(<Favs />);
+    await screen.findByText('favs a,b');
+    first.unmount();
+    favs = [{ ref: 'b' }];
+    await setFavorite('a', false, client);
+    expect(client.delete).toHaveBeenCalledWith('/items/a/favorite');
+    render(<Favs />);
+    await screen.findByText('favs b');
+    expect(client.get).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the pages when the change fails', async () => {
+    const client = {
+      get: vi.fn(() => Promise.resolve({ items: [{ ref: 'a' }] })),
+      put: vi.fn(() => Promise.reject(new Error('down'))),
+    } as unknown as Client;
+    function Favs() {
+      const l = useCursorList('/favorites', {}, 60, client);
+      return <p>{l.loading ? 'loading' : 'favs ' + l.items.map((i) => i.ref).join(',')}</p>;
+    }
+    const first = render(<Favs />);
+    await screen.findByText('favs a');
+    first.unmount();
+    await expect(setFavorite('x', true, client)).rejects.toThrow('down');
+    render(<Favs />);
+    expect(screen.getByText('favs a')).toBeTruthy();
+    expect(client.get).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('forgetLists', () => {
+  it("drops only the path's lists", async () => {
+    const client = fakeClient(() => Promise.resolve({ items: [{ ref: 'a' }, { ref: 'b' }] }));
+    const first = render(<List client={client} />);
+    await screen.findByText('a,b done');
+    first.unmount();
+    forgetLists(client, '/favorites');
+    render(<List client={client} />);
+    expect(screen.getByText('a,b done')).toBeTruthy();
+    expect(client.get).toHaveBeenCalledTimes(1);
   });
 });

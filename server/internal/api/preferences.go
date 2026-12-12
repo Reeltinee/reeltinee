@@ -241,7 +241,7 @@ func (s *Service) preferences(ctx context.Context, q interface {
 }, userID string) (Preferences, error) {
 	p := defaultPreferences()
 	var raw string
-	err := q.QueryRowContext(ctx, `SELECT value FROM user_preferences WHERE user_id = ?`, userID).Scan(&raw)
+	err := q.QueryRowContext(ctx, `SELECT value FROM user_preferences WHERE profile_id = ?`, userID).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, nil
 	}
@@ -265,7 +265,7 @@ func (s *Service) preferences(ctx context.Context, q interface {
 }
 
 func (s *Service) getPreferences(w http.ResponseWriter, r *http.Request) {
-	p, err := s.preferences(r.Context(), s.st.R, currentUser(r).ID)
+	p, err := s.preferences(r.Context(), s.st.R, currentProfile(r))
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -291,8 +291,8 @@ func (s *Service) changePreferences(ctx context.Context, userID string, req map[
 				return err
 			}
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO user_preferences (user_id, value, updated_at) VALUES (?, ?, ?)
-			ON CONFLICT (user_id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		_, err = tx.ExecContext(ctx, `INSERT INTO user_preferences (profile_id, value, updated_at) VALUES (?, ?, ?)
+			ON CONFLICT (profile_id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 			userID, p.changed(), time.Now().Unix())
 		return err
 	})
@@ -308,12 +308,12 @@ func (s *Service) lockPreferences(ctx context.Context, tx *sql.Tx, userID string
 	if !s.st.Postgres {
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO user_preferences (user_id, value, updated_at) VALUES (?, '{}', ?)
-		ON CONFLICT (user_id) DO NOTHING`, userID, time.Now().Unix()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO user_preferences (profile_id, value, updated_at) VALUES (?, '{}', ?)
+		ON CONFLICT (profile_id) DO NOTHING`, userID, time.Now().Unix()); err != nil {
 		return err
 	}
 	var held string
-	return tx.QueryRowContext(ctx, `SELECT user_id FROM user_preferences WHERE user_id = ? FOR UPDATE`, userID).Scan(&held)
+	return tx.QueryRowContext(ctx, `SELECT profile_id FROM user_preferences WHERE profile_id = ? FOR UPDATE`, userID).Scan(&held)
 }
 
 // patchPreferences is PATCH /api/v1/me/preferences: the body has the
@@ -324,7 +324,7 @@ func (s *Service) patchPreferences(w http.ResponseWriter, r *http.Request) {
 	if !httpapi.DecodeJSON(w, r, &req) {
 		return
 	}
-	p, err := s.changePreferences(r.Context(), currentUser(r).ID, req)
+	p, err := s.changePreferences(r.Context(), currentProfile(r), req)
 	if err != nil {
 		s.writeErr(w, r, err)
 		return

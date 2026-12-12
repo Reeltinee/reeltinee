@@ -37,6 +37,7 @@ func (s *Service) Register(api *httpapi.Server) {
 	api.Handle("POST /api/v1/me/pin/verify", s.RequireUser(http.HandlerFunc(s.verifyPIN)))
 	api.Handle("GET /api/v1/me/devices", s.RequireUser(http.HandlerFunc(s.devices)))
 	api.Handle("DELETE /api/v1/me/devices/{id}", s.RequireUser(http.HandlerFunc(s.deleteDevice)))
+	s.registerProfiles(api)
 }
 
 // RequireUser serves h only to a signed-in user, whom h finds with UserFrom.
@@ -77,6 +78,10 @@ func (s *Service) RequireAdmin(h http.Handler) http.Handler {
 	return s.RequireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if acting(r.Context()) || !UserFrom(r.Context()).IsAdmin {
 			httpapi.Error(w, http.StatusForbidden, "forbidden", "admins only")
+			return
+		}
+		// An admin's login on a kids profile is a kids profile.
+		if s.RefuseKids(w, r) {
 			return
 		}
 		// A paired TV watches, records and keeps its own settings, never
@@ -234,6 +239,24 @@ func (s *Service) writeTokens(w http.ResponseWriter, t Tokens, cookie bool, u *U
 	}
 	if u != nil {
 		resp.User = &Me{ID: u.ID, Username: u.Username, DisplayName: u.DisplayName, Email: u.Email, IsAdmin: u.IsAdmin}
+	}
+	if cookie {
+		s.setSessionCookies(w, t)
+	} else {
+		resp.TokenType, resp.AccessToken, resp.RefreshToken = "Bearer", t.Access, t.Refresh
+	}
+	httpapi.JSON(w, http.StatusOK, resp)
+}
+
+// writeTokensMe is writeTokens with the full GET /me of the new session as
+// user (a profile switch).
+func (s *Service) writeTokensMe(w http.ResponseWriter, t Tokens, cookie bool, me *Me) {
+	now := s.now()
+	resp := TokenResponse{
+		ExpiresIn:        int(t.AccessExpires.Sub(now) / time.Second),
+		RefreshExpiresIn: int(t.RefreshExpires.Sub(now) / time.Second),
+		SessionID:        t.SessionID,
+		User:             me,
 	}
 	if cookie {
 		s.setSessionCookies(w, t)
@@ -478,8 +501,16 @@ func (s *Service) refresh(w http.ResponseWriter, r *http.Request) {
 	s.writeTokens(w, t, viaCookie, nil, "")
 }
 
+// logout ends the caller's session. On a kids profile (profiles on) it
+// needs a grown-up's PIN, grown_up_pin: the kids lock. The session is found
+// by its access token, else its refresh token, so a lapsed access token
+// still signs out.
 func (s *Service) logout(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	body, ok := s.logoutBody(w, r)
+	if !ok {
+		return
+	}
 	sid := ""
 	if r.Header.Get("Authorization") != "" || hasCookie(s.readCookie(r, accessCookie)) {
 		token, _, ok := s.accessToken(w, r)
@@ -491,15 +522,35 @@ func (s *Service) logout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if sid == "" {
-		token, _, ok := s.refreshToken(w, r)
-		if !ok {
-			return
+		token := body.RefreshToken
+		if token == "" {
+			if c, err := s.readCookie(r, refreshCookie); err == nil && c.Value != "" {
+				if !csrfOK(r) {
+					csrfError(w)
+					return
+				}
+				token = c.Value
+			}
 		}
 		if token != "" {
 			sid, _, _ = s.sessionForRefresh(ctx, token)
 		}
 	}
 	if sid != "" {
+		hashes, sess, err := s.kidsLockPIN(ctx, sid)
+		if err != nil {
+			s.authError(w, err)
+			return
+		}
+		if len(hashes) > 0 {
+			if body.GrownUpPIN == nil || *body.GrownUpPIN == "" {
+				httpapi.Error(w, http.StatusForbidden, "grown_up_pin_required", "signing out of a kids profile needs a grown-up's PIN")
+				return
+			}
+			if !s.checkPINAny(w, r, sess, hashes, *body.GrownUpPIN) {
+				return
+			}
+		}
 		if err := s.endSession(ctx, sid); err != nil {
 			s.authError(w, err)
 			return
@@ -514,6 +565,27 @@ func (s *Service) logout(w http.ResponseWriter, r *http.Request) {
 		s.clearSessionCookies(w)
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// logoutBody reads POST /auth/logout's optional body: a refresh token and,
+// leaving a kids profile, a grown-up's PIN. On failure it has answered.
+func (s *Service) logoutBody(w http.ResponseWriter, r *http.Request) (LogoutProfiles, bool) {
+	var req LogoutProfiles
+	body, err := io.ReadAll(httpapi.LimitBody(w, r, 1<<16))
+	if err != nil {
+		httpapi.Error(w, http.StatusRequestEntityTooLarge, "too_large", "request body too large")
+		return req, false
+	}
+	if len(strings.TrimSpace(string(body))) == 0 {
+		return req, true
+	}
+	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		httpapi.Error(w, http.StatusBadRequest, "bad_request", "want {\"refresh_token\": ..., \"grown_up_pin\": ...}")
+		return req, false
+	}
+	return req, true
 }
 
 func hasCookie(c *http.Cookie, err error) bool {
@@ -563,6 +635,14 @@ type Me struct {
 	PINSet *bool `json:"pin_set,omitempty"`
 	// Session is the session this request was made in (GET /me only).
 	Session *MeSession `json:"session,omitempty"`
+
+	// With the profiles capability on (server/docs/profiles.md): the
+	// caller's household, the session's active profile, what that profile
+	// may do here, and a paired device's grant. Absent otherwise.
+	Household   *Household     `json:"household,omitempty"`
+	Profile     *Profile       `json:"profile,omitempty"`
+	Permissions *MePermissions `json:"permissions,omitempty"`
+	Grant       string         `json:"grant,omitempty"`
 }
 
 // MeSession describes the caller's own session.
@@ -573,55 +653,75 @@ type MeSession struct {
 }
 
 func (s *Service) me(w http.ResponseWriter, r *http.Request) {
-	u, sess := UserFrom(r.Context()), SessionFrom(r.Context())
-	rows, err := s.st.R.QueryContext(r.Context(), `SELECT g.name FROM group_members gm JOIN groups g ON g.id = gm.group_id
-		WHERE gm.user_id = ? ORDER BY g.name`, u.ID)
+	me, err := s.buildMe(r.Context(), UserFrom(r.Context()), SessionFrom(r.Context()))
 	if err != nil {
 		s.authError(w, err)
 		return
+	}
+	httpapi.JSON(w, http.StatusOK, me)
+}
+
+// buildMe is GET /me for the login u in session sess.
+func (s *Service) buildMe(ctx context.Context, u *User, sess *Session) (*Me, error) {
+	rows, err := s.st.R.QueryContext(ctx, `SELECT g.name FROM group_members gm JOIN groups g ON g.id = gm.group_id
+		WHERE gm.user_id = ? ORDER BY g.name`, u.ID)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 	groups := []string{}
 	for rows.Next() {
 		var g string
 		if err := rows.Scan(&g); err != nil {
-			s.authError(w, err)
-			return
+			return nil, err
 		}
 		groups = append(groups, g)
 	}
 	if err := rows.Err(); err != nil {
-		s.authError(w, err)
-		return
+		return nil, err
 	}
 	var hasPassword bool
-	if err := s.st.R.QueryRowContext(r.Context(), `SELECT EXISTS (SELECT 1 FROM passwords WHERE user_id = ?)`, u.ID).
+	if err := s.st.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM passwords WHERE user_id = ?)`, u.ID).
 		Scan(&hasPassword); err != nil {
-		s.authError(w, err)
-		return
+		return nil, err
 	}
-	kids := s.restricted != nil && s.restricted(r.Context(), u.ID, u.IsAdmin)
-	pin, err := s.pinHash(r, u.ID)
-	if err != nil {
-		s.authError(w, err)
-		return
-	}
-	pinSet := pin != ""
 	library := ""
 	if s.library != nil {
-		library = s.library(r.Context(), u.ID)
+		library = s.library(ctx, u.ID)
 	}
-	newMember := s.newMember != nil && s.newMember(r.Context(), u.ID)
-	httpapi.JSON(w, http.StatusOK, Me{
+	me := &Me{
 		ID: u.ID, Username: u.Username, DisplayName: u.DisplayName, Email: u.Email, IsAdmin: u.IsAdmin && !sess.Paired(),
 		Groups:      groups,
-		Kids:        kids,
 		Library:     library,
-		NewMember:   newMember,
 		HasPassword: &hasPassword,
-		PINSet:      &pinSet,
 		Session:     &MeSession{ID: sess.ID, Method: sess.Method, SignedInAt: sess.LastAuthAt.UTC()},
-	})
+	}
+	if s.cfg.Profiles && sess.HouseholdID != "" {
+		// kids and pin_set follow the active profile.
+		h, err := householdOf(ctx, s.st.R, sess.HouseholdID)
+		if err != nil {
+			return nil, err
+		}
+		p, err := householdProfile(ctx, s.st.R, sess.HouseholdID, sess.ProfileID)
+		if err != nil {
+			return nil, err
+		}
+		me.Household, me.Profile, me.Grant = &h, &p.Profile, sess.Grant
+		me.Permissions = s.permissionsFor(ctx, u, sess)
+		me.Kids = p.kids()
+		me.PINSet = &p.PINSet
+		me.NewMember = s.newMember != nil && s.newMember(ctx, sess.ProfileID)
+		return me, nil
+	}
+	me.Kids = s.restricted != nil && s.restricted(ctx, u.ID, u.IsAdmin)
+	pin, err := s.pinHashCtx(ctx, sess, u.ID)
+	if err != nil {
+		return nil, err
+	}
+	pinSet := pin != ""
+	me.PINSet = &pinSet
+	me.NewMember = s.newMember != nil && s.newMember(ctx, u.ID)
+	return me, nil
 }
 
 // ChangePasswordRequest is POST /api/v1/me/password.
@@ -643,6 +743,9 @@ func (s *Service) changePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.passwordAllowed(r) {
 		httpapi.Error(w, http.StatusForbidden, "password_login_disabled", "password sign-in is not offered here")
+		return
+	}
+	if s.RefuseKids(w, r) {
 		return
 	}
 	ctx := r.Context()
@@ -790,6 +893,9 @@ func (s *Service) devices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) deleteDevice(w http.ResponseWriter, r *http.Request) {
+	if s.RefuseKids(w, r) {
+		return
+	}
 	u := UserFrom(r.Context())
 	res, err := s.st.W.ExecContext(r.Context(), `DELETE FROM sessions WHERE id = ? AND user_id = ?`, r.PathValue("id"), u.ID)
 	if err != nil {

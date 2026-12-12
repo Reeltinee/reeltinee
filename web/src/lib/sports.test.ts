@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SportsGame } from '../api/types';
-import { badgeColor, channelsLine, filterGames, isFollowed, readFollowedTeams, showsScore, splitGames, startLabel, statusLabel, toggleFollow } from './sports';
+import { badgeColor, channelsLine, endedLabel, filterGames, finalsFor, replayable, isFollowed, readFollowedTeams, showsScore, splitGames, startLabel, statusLabel, toggleFollow } from './sports';
 
 const source = { id: 'src', name: 'Tuner', kind: 'm3u' };
 function game(over: Partial<SportsGame> = {}): SportsGame {
@@ -74,5 +74,26 @@ describe('sports', () => {
   it('names the first channels', () => {
     expect(channelsLine(game())).toBe('On 12 Sports One HD · 48 Metro East · 1 more');
     expect(channelsLine(game({ channels: [] }))).toBe('Not on your channels');
+  });
+
+  it('says when a game that is over started', () => {
+    const now = new Date(2026, 11, 11, 20, 0).getTime();
+    expect(endedLabel(new Date(2026, 11, 11, 13, 0).toISOString(), now)).toMatch(/^1:00\sPM$|^13:00$/);
+    expect(endedLabel(new Date(2026, 11, 10, 19, 30).toISOString(), now)).toMatch(/^Yesterday /);
+    expect(endedLabel(new Date(2026, 11, 8, 19, 30).toISOString(), now)).toMatch(/^Tue /);
+  });
+
+  it('keeps the finals a filter keeps, all of them under Live now', () => {
+    const a = { id: 'a', sport: 'hockey', followed: true, channels: [] } as unknown as SportsGame;
+    const b = { id: 'b', sport: 'football', channels: [] } as unknown as SportsGame;
+    expect(finalsFor(undefined, 'live')).toEqual([]);
+    expect(finalsFor([a, b], 'live').map((g) => g.id)).toEqual(['a', 'b']);
+    expect(finalsFor([a, b], 'mine').map((g) => g.id)).toEqual(['a']);
+    expect(finalsFor([a, b], 'football').map((g) => g.id)).toEqual(['b']);
+  });
+
+  it('replays a game that is over only on channels whose archive has it', () => {
+    const g = { channels: [{ catchup: true, channel: { ref: 'x' } }, { channel: { ref: 'y' } }] } as unknown as SportsGame;
+    expect(replayable(g).map((c) => c.channel.ref)).toEqual(['x']);
   });
 });

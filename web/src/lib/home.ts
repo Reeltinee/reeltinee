@@ -177,24 +177,30 @@ export function progressOf(p: Programme, now: number): number {
   return Math.max(0, Math.min(100, ((now - s) / (e - s)) * 100));
 }
 
-/** A channel live now: its channel, what's on and what's next. */
+/** A channel live now: its channel, what's on and what's next; no program when its guide has none on now. */
 export interface LiveCard {
   kind: 'live';
   channel: Item;
-  now: Programme;
+  now?: Programme;
   next?: Programme;
 }
 
 /** A card in Continue Watching: a title to resume, the next episode of a series, or a channel live now. */
 export type ContinueCard = { kind: 'resume'; item: HomeItem } | { kind: 'next'; item: HomeItem } | LiveCard;
 
-/** The channels of refs with something on now, in refs' order, at most max. Those that haven't answered are left out. */
-export function liveCards(refs: string[], nn: ReadonlyMap<string, NowNext>, now: number, max = refs.length): LiveCard[] {
+/**
+ * The channels of refs with something on now, in refs' order, at most max;
+ * with bare, also those whose guide has nothing on now (a channel without
+ * guide data still plays). Those that haven't answered are left out.
+ */
+export function liveCards(refs: string[], nn: ReadonlyMap<string, NowNext>, now: number, max = refs.length, bare = false): LiveCard[] {
   const out: LiveCard[] = [];
   for (const ref of refs) {
     const d = nn.get(ref);
     const on = airing(d?.now, now);
-    if (d && on && out.length < max) out.push({ kind: 'live', channel: d.channel, now: on, next: d.next ?? undefined });
+    if (!d || (!on && !bare) || out.length >= max) continue;
+    const next = d.next && Date.parse(d.next.stop) > now ? d.next : undefined;
+    out.push(on ? { kind: 'live', channel: d.channel, now: on, next: d.next ?? undefined } : { kind: 'live', channel: d.channel, next });
   }
   return out;
 }

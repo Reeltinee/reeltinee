@@ -30,6 +30,9 @@ type Server struct {
 	SignInMethods func(*http.Request) []string
 	// OIDCName is what the OIDC provider is called, when there is one.
 	OIDCName string
+	// Capabilities gives the optional features switched on for a request
+	// (ServerInfo.Capabilities); nil offers none.
+	Capabilities func(*http.Request) []string
 
 	// Ready, if set, reports whether the server takes new work; /readyz
 	// answers 503 draining when it doesn't (at shutdown).
@@ -302,6 +305,10 @@ type ServerInfo struct {
 	// OIDCName is what to call the OIDC provider ("Sign in with ..."),
 	// present when sign_in has "oidc".
 	OIDCName string `json:"oidc_name,omitempty"`
+	// Capabilities lists the optional features this server has switched
+	// on, such as "profiles" (server/docs/profiles.md). Always present;
+	// a client treats a name it doesn't know as absent.
+	Capabilities []string `json:"capabilities"`
 }
 
 func (s *Server) serverInfo(w http.ResponseWriter, r *http.Request) {
@@ -312,7 +319,14 @@ func (s *Server) serverInfo(w http.ResponseWriter, r *http.Request) {
 	if methods == nil {
 		methods = []string{}
 	}
-	info := ServerInfo{Name: "Reeltinee", Version: s.Version, APIVersion: "1", SignIn: methods}
+	var caps []string
+	if s.Capabilities != nil {
+		caps = s.Capabilities(r)
+	}
+	if caps == nil {
+		caps = []string{}
+	}
+	info := ServerInfo{Name: "Reeltinee", Version: s.Version, APIVersion: "1", SignIn: methods, Capabilities: caps}
 	if slices.Contains(methods, "oidc") {
 		info.OIDCName = s.OIDCName
 	}

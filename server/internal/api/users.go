@@ -293,6 +293,13 @@ func (s *Service) createUser(w http.ResponseWriter, r *http.Request) {
 			uid, username, display, req.Admin); err != nil {
 			return err
 		}
+		name := display
+		if name == "" {
+			name = username
+		}
+		if err := store.AddLoginHousehold(ctx, tx, uid, name); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO passwords (user_id, hash, updated_at) VALUES (?, ?, ?)`, uid, hash, time.Now().Unix())
 		return err
 	})

@@ -37,7 +37,7 @@ func (s *Store) Get(ctx context.Context, userID string, ref source.Ref) (source.
 	var positionMs, durationMs int64
 	var played int
 	err := s.st.R.QueryRowContext(ctx, `SELECT position_ms, duration_ms, played FROM watch_state
-		WHERE user_id = ? AND source_id = ? AND item_id = ?`,
+		WHERE profile_id = ? AND source_id = ? AND item_id = ?`,
 		userID, ref.Source, ref.Item).Scan(&positionMs, &durationMs, &played)
 	if errors.Is(err, sql.ErrNoRows) {
 		return source.Position{}, nil
@@ -69,9 +69,9 @@ func (s *Store) Put(ctx context.Context, userID string, ref source.Ref, p source
 		played, positionMs = 1, 0
 	}
 	_, err := s.st.W.ExecContext(ctx, `INSERT INTO watch_state
-			(user_id, source_id, item_id, position_ms, duration_ms, played, updated_at)
+			(profile_id, source_id, item_id, position_ms, duration_ms, played, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(user_id, source_id, item_id) DO UPDATE SET
+		ON CONFLICT(profile_id, source_id, item_id) DO UPDATE SET
 			position_ms = excluded.position_ms,
 			duration_ms = excluded.duration_ms,
 			played      = excluded.played,
@@ -107,7 +107,7 @@ func (s *Store) entries(ctx context.Context, cond, userID string, limit int) ([]
 	}
 	rows, err := s.st.R.QueryContext(ctx, `SELECT source_id, item_id, position_ms, duration_ms, played, updated_at
 		FROM watch_state
-		WHERE user_id = ? AND `+cond+`
+		WHERE profile_id = ? AND `+cond+`
 		ORDER BY updated_at DESC LIMIT ?`, userID, limit)
 	if err != nil {
 		return nil, err
@@ -131,7 +131,7 @@ func (s *Store) entries(ctx context.Context, cond, userID string, limit int) ([]
 // Favorites lists the user's favorite refs, newest first.
 func (s *Store) Favorites(ctx context.Context, userID string) ([]source.Ref, error) {
 	rows, err := s.st.R.QueryContext(ctx, `SELECT source_id, item_id FROM favorites
-		WHERE user_id = ? ORDER BY created_at DESC`, userID)
+		WHERE profile_id = ? ORDER BY created_at DESC`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +151,7 @@ func (s *Store) Favorites(ctx context.Context, userID string) ([]source.Ref, err
 func (s *Store) IsFavorite(ctx context.Context, userID string, ref source.Ref) (bool, error) {
 	var found int
 	err := s.st.R.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM favorites
-		WHERE user_id = ? AND source_id = ? AND item_id = ?)`,
+		WHERE profile_id = ? AND source_id = ? AND item_id = ?)`,
 		userID, ref.Source, ref.Item).Scan(&found)
 	return found == 1, err
 }
@@ -159,22 +159,22 @@ func (s *Store) IsFavorite(ctx context.Context, userID string, ref source.Ref) (
 // SetFavorite adds or removes a favorite for the user.
 func (s *Store) SetFavorite(ctx context.Context, userID string, ref source.Ref, favorite bool) error {
 	if favorite {
-		_, err := s.st.W.ExecContext(ctx, `INSERT INTO favorites (user_id, source_id, item_id, created_at)
+		_, err := s.st.W.ExecContext(ctx, `INSERT INTO favorites (profile_id, source_id, item_id, created_at)
 			VALUES (?, ?, ?, ?)
-			ON CONFLICT(user_id, source_id, item_id) DO NOTHING`,
+			ON CONFLICT(profile_id, source_id, item_id) DO NOTHING`,
 			userID, ref.Source, ref.Item, s.now().Unix())
 		return err
 	}
-	_, err := s.st.W.ExecContext(ctx, `DELETE FROM favorites WHERE user_id = ? AND source_id = ? AND item_id = ?`,
+	_, err := s.st.W.ExecContext(ctx, `DELETE FROM favorites WHERE profile_id = ? AND source_id = ? AND item_id = ?`,
 		userID, ref.Source, ref.Item)
 	return err
 }
 
 // RecordLiveView increments the user's view count for a live item.
 func (s *Store) RecordLiveView(ctx context.Context, userID string, ref source.Ref) error {
-	_, err := s.st.W.ExecContext(ctx, `INSERT INTO live_views (user_id, source_id, item_id, count, last_at)
+	_, err := s.st.W.ExecContext(ctx, `INSERT INTO live_views (profile_id, source_id, item_id, count, last_at)
 		VALUES (?, ?, ?, 1, ?)
-		ON CONFLICT(user_id, source_id, item_id) DO UPDATE SET
+		ON CONFLICT(profile_id, source_id, item_id) DO UPDATE SET
 			count   = live_views.count + 1,
 			last_at = excluded.last_at`,
 		userID, ref.Source, ref.Item, s.now().Unix())
@@ -184,14 +184,14 @@ func (s *Store) RecordLiveView(ctx context.Context, userID string, ref source.Re
 // RecentLive lists up to limit of the user's live channels, the most
 // recently watched first.
 func (s *Store) RecentLive(ctx context.Context, userID string, limit int) ([]source.Ref, error) {
-	return s.liveRefs(ctx, `SELECT source_id, item_id FROM live_views WHERE user_id = ?
+	return s.liveRefs(ctx, `SELECT source_id, item_id FROM live_views WHERE profile_id = ?
 		ORDER BY last_at DESC, source_id, item_id LIMIT ?`, userID, limit)
 }
 
 // UsualLive lists up to limit of the user's live channels, the most
 // watched first.
 func (s *Store) UsualLive(ctx context.Context, userID string, limit int) ([]source.Ref, error) {
-	return s.liveRefs(ctx, `SELECT source_id, item_id FROM live_views WHERE user_id = ?
+	return s.liveRefs(ctx, `SELECT source_id, item_id FROM live_views WHERE profile_id = ?
 		ORDER BY count DESC, last_at DESC, source_id, item_id LIMIT ?`, userID, limit)
 }
 
@@ -261,7 +261,7 @@ func (s *Store) Watched(ctx context.Context, userID string, started bool, limit 
 func watchedQuery(oneUser bool, cond string) string {
 	if oneUser {
 		return `SELECT source_id, item_id FROM watch_state
-			WHERE user_id = ? AND ` + cond + `
+			WHERE profile_id = ? AND ` + cond + `
 			ORDER BY updated_at DESC, source_id, item_id LIMIT ?`
 	}
 	return `SELECT source_id, item_id FROM watch_state WHERE ` + cond + `
@@ -272,7 +272,7 @@ func watchedQuery(oneUser bool, cond string) string {
 // when nothing is stored.
 func (s *Store) Updated(ctx context.Context, userID string, ref source.Ref) (at time.Time, ok bool, err error) {
 	var unix int64
-	err = s.st.R.QueryRowContext(ctx, `SELECT updated_at FROM watch_state WHERE user_id = ? AND source_id = ? AND item_id = ?`,
+	err = s.st.R.QueryRowContext(ctx, `SELECT updated_at FROM watch_state WHERE profile_id = ? AND source_id = ? AND item_id = ?`,
 		userID, ref.Source, ref.Item).Scan(&unix)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, false, nil

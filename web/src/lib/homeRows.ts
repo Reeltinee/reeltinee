@@ -17,6 +17,8 @@ export type HomeRowId =
   | 'new_films'
   | 'new_episodes'
   | 'because_you_watched'
+  | 'featured_lists'
+  | 'collections'
   | 'todays_pick';
 
 /** Every row, in the default order, with its name in Settings. */
@@ -31,6 +33,8 @@ export const HOME_ROWS: readonly { id: HomeRowId; label: string }[] = [
   { id: 'new_films', label: 'New films' },
   { id: 'new_episodes', label: 'New episodes' },
   { id: 'because_you_watched', label: 'Because you watched' },
+  { id: 'featured_lists', label: 'Featured lists' },
+  { id: 'collections', label: 'Collections' },
   { id: 'todays_pick', label: "Today's pick" },
 ];
 
@@ -46,11 +50,25 @@ export const APP_ONLY_ROWS: readonly { id: string; label: string }[] = [
   { id: 'trending_shows', label: 'Trending shows' },
 ];
 
-/** The default list, the server's canonical order: every row, none hidden. */
+/** The default list, the server's canonical order (server home_rows.go): every row, none hidden. */
 export const DEFAULT_HOME_ROWS: HomeRowPref[] = [
   'continue_watching',
-  ...APP_ONLY_ROWS.map((r) => r.id),
-  ...HOME_ROWS.slice(1).map((r) => r.id),
+  'favorites',
+  'ready_for_you',
+  'sports_now',
+  'recent_channels',
+  'favorite_channels',
+  'new_films',
+  'new_episodes',
+  'because_you_watched',
+  'featured_lists',
+  'trending_movies',
+  'trending_shows',
+  'unfinished_series',
+  'your_channels',
+  'collections',
+  'top_rated',
+  'todays_pick',
 ].map((id) => ({ id, hidden: false }));
 
 const known = new Set<string>(HOME_ROWS.map((r) => r.id));

@@ -12,7 +12,7 @@ import { BTN_SECONDARY, ErrorBox, NAV, PageTitle, POSTER_GRID, PosterCard } from
 import { useGet } from '../lib/hooks';
 import { Link } from '../lib/router';
 import { arrowNav } from '../lib/spatial';
-import { collectionLine, LIBRARY } from './Library';
+import { collectionLine } from './Library';
 
 export function CollectionPage({ ref_, client = api }: { ref_: string; client?: Client }) {
   const got = useGet<CollectionDetail>('/collections/' + encodeURIComponent(ref_), undefined, client);
@@ -25,9 +25,10 @@ export function CollectionPage({ ref_, client = api }: { ref_: string; client?: 
   const [failed, setFailed] = useState('');
   const wide = c?.backdrop && failed !== c.backdrop ? c.backdrop : undefined;
   const line = c ? [collectionLine(c), c.source?.name].filter(Boolean).join(' · ') : '';
+  // Collections are a Home row (owner, 2026-12-11).
   const library = (
-    <Link {...NAV} href={LIBRARY} class={BTN_SECONDARY}>
-      Library
+    <Link {...NAV} href="/" class={BTN_SECONDARY}>
+      Home
     </Link>
   );
 

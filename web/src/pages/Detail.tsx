@@ -22,6 +22,7 @@ import { comingLabel, rating, ratingLabels, runtime, span, youtubeID } from '../
 import { useGet } from '../lib/hooks';
 import { Link } from '../lib/router';
 import { arrowNav } from '../lib/spatial';
+import { Allowed } from '../components/Profiles';
 
 type Kind = 'movie' | 'series';
 
@@ -65,8 +66,8 @@ function Unavailable({ kind, failure, error, retry }: { kind: Kind; failure: unk
           {error}
         </ErrorBox>
       )}
-      <Link href="/library" class="underline underline-offset-2 text-gray-200 hover:text-white">
-        Go to the Library
+      <Link href={kind === 'movie' ? '/movies' : '/series'} class="underline underline-offset-2 text-gray-200 hover:text-white">
+        {kind === 'movie' ? 'Go to Movies' : 'Go to Shows'}
       </Link>
     </div>
   );
@@ -372,8 +373,16 @@ function TitlePage({ d, kind, play, children }: { d: DetailT; kind: Kind; play: 
             </p>
           )}
           <Marks key={`${d.ref}|${!!d.favorite}|${!!d.played}`} d={d} kind={kind} coming={!!when} />
-          {d.keep && <KeepBlock itemRef={d.ref} />}
-          {d.report_issue && <ReportIssue key={d.ref} itemRef={d.ref} />}
+          {d.keep && (
+            <Allowed what="keep">
+              <KeepBlock itemRef={d.ref} />
+            </Allowed>
+          )}
+          {d.report_issue && (
+            <Allowed what="report_problems">
+              <ReportIssue key={d.ref} itemRef={d.ref} />
+            </Allowed>
+          )}
         </div>
       </div>
       {children}
@@ -418,12 +427,26 @@ export function MovieDetail({ ref_ }: { ref_: string }) {
   return <TitlePage d={m} kind="movie" play={play} />;
 }
 
-/** The series' episode being watched, from continue watching: its parent is the series or one of its seasons. */
-function resumeOf(home: Home | undefined, series: string, seasons: Item[]): HomeItem | undefined {
+/**
+ * What the series' Play button offers, in Home's order: the episode being
+ * watched (continue_watching, its parent the series or one of its
+ * seasons), else the next episode (up_next), else none and the page
+ * offers the first episode.
+ */
+function playOf(home: Home | undefined, series: string, seasons: Item[]): { item: HomeItem; next: boolean } | undefined {
   const mine = new Set([series, ...seasons.map((s) => s.ref)]);
-  return home?.rows
-    .find((r) => r.id === 'continue_watching')
-    ?.items.find((it) => it.kind === 'episode' && !!it.parent && mine.has(it.parent));
+  const ours = (it: HomeItem) => it.kind === 'episode' && (it.series === series || (!!it.parent && mine.has(it.parent)));
+  const row = (id: string) => home?.rows.find((r) => r.id === id)?.items.find(ours);
+  const resume = row('continue_watching');
+  if (resume) return { item: resume, next: false };
+  const next = row('up_next');
+  return next ? { item: next, next: true } : undefined;
+}
+
+/** "S2 E5", or "E5" when the season isn't known. */
+function episodeCode(it: HomeItem, season: Item | undefined): string {
+  const n = it.season ?? (season && season.ref === it.parent ? season.number : undefined);
+  return `${n !== undefined && n !== null ? `S${n} ` : ''}E${it.number ?? ''}`;
 }
 
 function seasonName(s: Item): string {
@@ -438,10 +461,10 @@ export function SeriesDetail({ ref_ }: { ref_: string }) {
   useTitle(d.data?.title ?? 'Series');
 
   const list = useMemo(() => seasons.data?.items ?? [], [seasons.data]);
-  const resume = resumeOf(home.data, ref_, list);
+  const offer = playOf(home.data, ref_, list);
   const [picked, setPicked] = useState('');
-  // Until one is picked, the season of the episode being watched, else the first.
-  const season = list.find((s) => s.ref === picked) ?? list.find((s) => s.ref === resume?.parent) ?? list[0];
+  // Until one is picked, the season of the episode being watched or next, else the first.
+  const season = list.find((s) => s.ref === picked) ?? list.find((s) => s.ref === offer?.item.parent) ?? list[0];
   const eps = useGet<Items>(season ? `/series/${enc}/seasons/${encodeURIComponent(season.ref)}/episodes` : null);
   const episodes = eps.data?.items ?? [];
 
@@ -452,6 +475,8 @@ export function SeriesDetail({ ref_ }: { ref_: string }) {
     );
   const s = d.data;
   const first = episodes[0];
+  const resume = offer && !offer.next ? offer.item : undefined;
+  const next = offer?.next ? offer.item : undefined;
   const at = resume?.position_ms ?? 0;
   const play = resume ? (
     <ResumeBlock
@@ -461,6 +486,11 @@ export function SeriesDetail({ ref_ }: { ref_: string }) {
       atMs={at}
       totalMs={resume.duration_ms || undefined}
     />
+  ) : next ? (
+    <Link {...NAV} href={playHref(next.ref)} class={PRIMARY + ' sm:self-start'}>
+      <PlayIcon />
+      Next episode: {episodeCode(next, list.find((x) => x.ref === next.parent))}
+    </Link>
   ) : first ? (
     <Link {...NAV} href={playHref(first.ref, 0)} class={PRIMARY + ' sm:self-start'}>
       <PlayIcon />

@@ -59,6 +59,11 @@ func TestServerInfo(t *testing.T) {
 	if w.Header().Get("X-Request-Id") == "" {
 		t.Error("no request ID")
 	}
+	// capabilities is always a list, empty until a feature is switched on
+	// (server/docs/profiles.md).
+	if !strings.Contains(w.Body.String(), `"capabilities":[]`) {
+		t.Errorf("capabilities missing or not an empty list: %s", w.Body)
+	}
 }
 
 func TestUnknownAPIPathIsJSON404(t *testing.T) {

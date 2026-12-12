@@ -1,0 +1,11 @@
+{
+  "household": {"id": "hh_01JF3Q", "name": "The Rivera household"},
+  "profiles": [
+    {"id": "pr_01JF3QA", "name": "Sam", "kind": "grown_up", "avatar": "owl", "color": "teal", "pin_set": true, "created_at": "2026-11-02T18:04:11Z"},
+    {"id": "pr_01JF3QB", "name": "Alex", "kind": "grown_up", "avatar": null, "color": "purple", "pin_set": false, "created_at": "2026-12-12T09:00:00Z"},
+    {"id": "pr_01JF3QC", "name": "Mia", "kind": "kids", "avatar": "fox", "color": "orange", "pin_set": false,
+     "kids_limits": {"max_age": 10, "allow_unrated": false, "live_categories": ["Kids", "Family"]}, "created_at": "2026-12-12T09:01:00Z"}
+  ],
+  "active_profile_id": "pr_01JF3QA",
+  "grant": "household"
+}

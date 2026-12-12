@@ -341,9 +341,9 @@ func TestUserDelete(t *testing.T) {
 		e.exec(`INSERT INTO identities (issuer, subject, user_id, created_at, last_login_at, checked_at) VALUES ('https://id', ?, ?, 0, 0, ?)`, uid, uid, now)
 		e.exec(`INSERT INTO pairings (id, code_hash, secret_hash, status, user_id, approved_at, created_at, expires_at)
 			VALUES (?, ?, ?, 'approved', ?, 0, 0, ?)`, id.New(), []byte("c"+uid), []byte("s"+uid), uid, now+60)
-		e.exec(`INSERT INTO watch_state (user_id, source_id, item_id, position_ms, duration_ms, updated_at) VALUES (?, ?, 'm1', 1, 2, 0)`, uid, src)
-		e.exec(`INSERT INTO favorites (user_id, source_id, item_id, created_at) VALUES (?, ?, 'm1', 0)`, uid, src)
-		e.exec(`INSERT INTO live_views (user_id, source_id, item_id, count, last_at) VALUES (?, ?, 'c1', 1, 0)`, uid, src)
+		e.exec(`INSERT INTO watch_state (profile_id, source_id, item_id, position_ms, duration_ms, updated_at) VALUES (?, ?, 'm1', 1, 2, 0)`, uid, src)
+		e.exec(`INSERT INTO favorites (profile_id, source_id, item_id, created_at) VALUES (?, ?, 'm1', 0)`, uid, src)
+		e.exec(`INSERT INTO live_views (profile_id, source_id, item_id, count, last_at) VALUES (?, ?, 'c1', 1, 0)`, uid, src)
 	}
 	tables := []string{"sessions", "passwords", "identities", "pairings", "group_members", "source_accounts", "watch_state", "favorites", "live_views"}
 	e.drainRecheck()
@@ -352,11 +352,21 @@ func TestUserDelete(t *testing.T) {
 	if !e.drainRecheck() {
 		t.Error("deleting asked for no playback recheck")
 	}
+	// The per-person tables are the profile's: a login's own profile has
+	// its id and goes with its household when the login does.
+	tables = append(tables, "households", "profiles", "household_logins")
 	for _, table := range tables {
-		if n := e.count(`SELECT count(*) FROM `+table+` WHERE user_id = ?`, annID); n != 0 {
+		col := "user_id"
+		switch table {
+		case "watch_state", "favorites", "live_views":
+			col = "profile_id"
+		case "households", "profiles":
+			col = "id"
+		}
+		if n := e.count(`SELECT count(*) FROM `+table+` WHERE `+col+` = ?`, annID); n != 0 {
 			t.Errorf("%d rows of %s left", n, table)
 		}
-		if n := e.count(`SELECT count(*) FROM `+table+` WHERE user_id = ?`, bobID); n == 0 {
+		if n := e.count(`SELECT count(*) FROM `+table+` WHERE `+col+` = ?`, bobID); n == 0 {
 			t.Errorf("bob's %s went too", table)
 		}
 	}

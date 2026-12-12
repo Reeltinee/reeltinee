@@ -21,6 +21,7 @@ import (
 	"github.com/reeltinee/reeltinee/internal/config"
 	"github.com/reeltinee/reeltinee/internal/httpapi"
 	"github.com/reeltinee/reeltinee/internal/id"
+	"github.com/reeltinee/reeltinee/internal/store"
 )
 
 // oidcScopes are asked of the provider: groups for the group mapping,
@@ -428,6 +429,13 @@ func (s *Service) signInOIDC(ctx context.Context, issuer, subject string, cl cla
 			userID, created = id.New(), true
 			if _, err := tx.ExecContext(ctx, `INSERT INTO users (id, username, display_name, email) VALUES (?, ?, ?, ?)`,
 				userID, name, clip(cl.Name, 200), clip(cl.Email, 200)); err != nil {
+				return err
+			}
+			pname := clip(cl.Name, 200)
+			if pname == "" {
+				pname = name
+			}
+			if err := store.AddLoginHousehold(ctx, tx, userID, pname); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO identities

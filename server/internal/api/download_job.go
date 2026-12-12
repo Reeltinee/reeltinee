@@ -230,7 +230,7 @@ func userMessage(msg string) string {
 }
 
 // downloadUser is the member a copy is for, as their access stands now.
-func (s *Service) downloadUser(ctx context.Context, userID string) (*access, error) {
+func (s *Service) downloadUser(ctx context.Context, userID, profileID string) (*access, error) {
 	var disabled, admin bool
 	err := s.st.R.QueryRowContext(ctx, `SELECT u.disabled = 1, `+auth.IsAdminSQL+` FROM users u WHERE u.id = ?`, userID).
 		Scan(&disabled, &admin)
@@ -240,7 +240,7 @@ func (s *Service) downloadUser(ctx context.Context, userID string) (*access, err
 	if err != nil {
 		return nil, err
 	}
-	return s.accessFor(ctx, userID, admin)
+	return s.accessForProfile(ctx, userID, profileID, admin)
 }
 
 // makeDownload makes x's copy and uploads it.
@@ -252,7 +252,7 @@ func (s *Service) makeDownload(ctx context.Context, x downloadRow, set DownloadS
 	if !on || !allowed {
 		return &jobError{"the member may not save for offline", true}
 	}
-	a, err := s.downloadUser(ctx, x.userID)
+	a, err := s.downloadUser(ctx, x.userID, x.profileID)
 	if err != nil {
 		return err
 	}

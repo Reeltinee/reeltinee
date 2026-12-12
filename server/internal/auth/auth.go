@@ -147,6 +147,12 @@ type Service struct {
 	// pinByUser counts wrong PIN guesses per person (pin.go): 5, then
 	// one every 5 minutes, about 300 a day out of 10,000 PINs.
 	pinByUser *limiter
+	// pinBySession counts them per device with profiles on (profiles.go):
+	// the same 5, then one every 5 minutes.
+	pinBySession *limiter
+	// loginRights and onReplaced: see OnLoginRights and OnSessionReplaced.
+	loginRights func(ctx context.Context, userID string, isAdmin bool) LoginRights
+	onReplaced  func(sessionID string)
 }
 
 // New makes the service. It doesn't contact the OIDC provider; that waits
@@ -179,6 +185,7 @@ func New(st *store.Store, log *slog.Logger, opts Options) (*Service, error) {
 		pairByUser:      newLimiter(5, time.Minute, now),
 		pairByAddr:      newLimiter(10, 30*time.Second, now),
 		pinByUser:       newLimiter(5, 5*time.Minute, now),
+		pinBySession:    newLimiter(5, 5*time.Minute, now),
 		leading:         opts.Leading,
 	}
 	if s.leading == nil {
@@ -195,7 +202,7 @@ func New(st *store.Store, log *slog.Logger, opts Options) (*Service, error) {
 		hashKey := mac.Sum(nil)
 		for name, l := range map[string]*limiter{"login_user_addr": s.loginByUserAddr, "login_user": s.loginByUser,
 			"login_addr": s.loginByAddr, "pair_start": s.pairStart, "pair_user": s.pairByUser, "pair_addr": s.pairByAddr,
-			"pin_user": s.pinByUser} {
+			"pin_user": s.pinByUser, "pin_session": s.pinBySession} {
 			l.share(st.C, name, hashKey, warn)
 		}
 	}
@@ -297,7 +304,7 @@ func (s *Service) Run(ctx context.Context) {
 		} else if err := s.cleanup(ctx); err != nil && ctx.Err() == nil {
 			s.log.Warn("auth cleanup", "err", err)
 		}
-		for _, l := range []*limiter{s.loginByUserAddr, s.loginByUser, s.loginByAddr, s.pairStart, s.pairByUser, s.pairByAddr, s.pinByUser} {
+		for _, l := range []*limiter{s.loginByUserAddr, s.loginByUser, s.loginByAddr, s.pairStart, s.pairByUser, s.pairByAddr, s.pinByUser, s.pinBySession} {
 			l.sweep()
 		}
 		select {
@@ -349,12 +356,31 @@ type Session struct {
 	LastAuthAt time.Time
 	// ViaCookie: the access token came from a cookie, not a header.
 	ViaCookie bool
+	// ProfileID is the session's active profile (server/docs/profiles.md):
+	// the one it switched to, else its login's default. Every personal
+	// read and write is the active profile's.
+	ProfileID string
+	// HouseholdID is the active profile's household, "" for a login the
+	// upgrade hasn't given one.
+	HouseholdID string
+	// ProfileKind is the active profile's kind, ProfileGrownUp or
+	// ProfileKids.
+	ProfileKind string
+	// Grant is a paired TV's grant (GrantHousehold or GrantKids), "" for
+	// any other sign-in.
+	Grant string
+	// Lineage is the first session of the chain profile switches
+	// replaced, which wrong PIN guesses are counted against.
+	Lineage string
 
 	lastSeen time.Time
 	// linked: the user has an OIDC identity, last vouched for at oidcChecked.
 	linked      bool
 	oidcChecked time.Time
 }
+
+// Kids reports whether the session's active profile is a kids profile.
+func (s *Session) Kids() bool { return s != nil && s.ProfileKind == ProfileKids }
 
 // Paired reports whether the session is a TV signed in by pairing: never
 // an admin, whoever approved it (owner).
@@ -371,6 +397,19 @@ const (
 func UserFrom(ctx context.Context) *User {
 	u, _ := ctx.Value(userKey).(*User)
 	return u
+}
+
+// ProfileFrom returns the request's active profile: the session's, or for
+// a request without one (an agent token) the user's own default, which has
+// the user's id. "" outside RequireUser.
+func ProfileFrom(ctx context.Context) string {
+	if sess := SessionFrom(ctx); sess != nil && sess.ProfileID != "" {
+		return sess.ProfileID
+	}
+	if u := UserFrom(ctx); u != nil {
+		return u.ID
+	}
+	return ""
 }
 
 // SessionFrom returns the request's session, or nil outside RequireUser.

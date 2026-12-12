@@ -97,6 +97,7 @@ import { canStartOver, livePlayHref, startOverPlayHref, timeRange } from '../lib
 import { useGet } from '../lib/hooks';
 import { rememberChannel } from '../lib/home';
 import { useSession } from '../lib/session';
+import { personKey } from '../lib/profiles';
 import { lowDataOn, lowDataSetting, type LowDataSetting, onConnectionChange, setLowDataSetting } from '../lib/lowData';
 import { deviceEnv, deviceMaxHeight, playMaxHeight, prefs, savePrefs, setDeviceMaxHeight, subtitleLanguageOf, usePrefs } from '../lib/prefs';
 import { autoSkipEntered, PlaybackController, skippable, upNextAt, type ControllerOptions, type NewPlayerOptions, type PlayerState } from '../lib/player';
@@ -110,6 +111,7 @@ import { samplePicture } from '../lib/pictureCheck';
 import { openDocumentPip, openStreamPip, pipRoute, pipSupport, pipWindowSize, syncStreamVideo, videoPip, engineCanvas, type PipSession } from '../lib/pip';
 import { useWatchIdle, WatchIdle } from '../lib/watchIdle';
 import { loadEngine, newPlayerAvailable, newPlayerSound, newPlayerWanted, prepareNewPlayer, primeNewPlayer, setNewPlayerWanted, webgpuPossible, type Engine } from '../lib/webgpu';
+import { Allowed } from '../components/Profiles';
 
 const WATCH_FROM_START_MIN_AGE_MS = 2 * 60_000;
 const WATCH_FROM_START_CHOICE_MS = 10_000;
@@ -627,7 +629,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   const [recMarks, setRecMarks] = useState(NO_CHANGES);
   const onMark = useCallback((c: MarkChange) => setRecMarks((m) => applyChange(m, c)), []);
   // A channel playing live is one Home's hero and "On now" come back to.
-  const user = useSession().me?.id;
+  const user = personKey(useSession().me) || undefined;
   useEffect(() => {
     if (live && !catchup) rememberChannel(item, user);
   }, [live, catchup, item, user]);
@@ -1522,18 +1524,20 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
             </p>
           )}
           {live && nowNext?.now && (
-            <RecordControls
-              key={nowNext.now.start}
-              class="mt-1"
-              info={dvr}
-              channel={item}
-              recordable={nowNext.recordable}
-              programme={nowNext.now}
-              mark={markOf(recMarks, item, nowNext.now)}
-              now={Date.now()}
-              onChange={onMark}
-              client={client}
-            />
+            <Allowed what="record">
+              <RecordControls
+                key={nowNext.now.start}
+                class="mt-1"
+                info={dvr}
+                channel={item}
+                recordable={nowNext.recordable}
+                programme={nowNext.now}
+                mark={markOf(recMarks, item, nowNext.now)}
+                now={Date.now()}
+                onChange={onMark}
+                client={client}
+              />
+            </Allowed>
           )}
         </div>
       </div>

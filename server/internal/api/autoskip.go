@@ -37,16 +37,16 @@ func autoSkipIntros(pref string, def bool) bool {
 }
 
 // autoSkipFor is a ticket's AutoSkip: "intro" when the item has an intro
-// and userID's setting, under the limits lim, is on. A series' first
+// and profileID's setting, under the limits lim, is on. A series' first
 // episode is left alone: someone starting the show sees its intro once.
 // An error reading the preferences skips nothing; it never fails a play.
-func (s *Service) autoSkipFor(ctx context.Context, userID string, lim PlaybackLimits, segs []Segment, detail func() source.Detail) []string {
+func (s *Service) autoSkipFor(ctx context.Context, profileID string, lim PlaybackLimits, segs []Segment, detail func() source.Detail) []string {
 	if !slices.ContainsFunc(segs, func(sg Segment) bool { return sg.Type == "intro" }) {
 		return nil
 	}
-	p, err := s.preferences(ctx, s.st.R, userID)
+	p, err := s.preferences(ctx, s.st.R, profileID)
 	if err != nil {
-		s.log.Warn("playback: preferences unreadable; no auto-skip", "user", userID, "err", err)
+		s.log.Warn("playback: preferences unreadable; no auto-skip", "profile", profileID, "err", err)
 		return nil
 	}
 	if !autoSkipIntros(p.AutoSkipIntros, lim.AutoSkipIntros) {

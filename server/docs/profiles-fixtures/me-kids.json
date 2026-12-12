@@ -1,0 +1,10 @@
+{
+  "id": "u_01HZ8K", "username": "sam", "display_name": "Sam Rivera", "email": "sam@example.com", "is_admin": false,
+  "groups": ["family"], "kids": true, "library": "connected", "has_password": false, "pin_set": false,
+  "session": {"id": "s_01JF4B", "method": "pairing", "signed_in_at": "2026-12-12T09:05:00Z"},
+  "household": {"id": "hh_01JF3Q", "name": "The Rivera household"},
+  "profile": {"id": "pr_01JF3QC", "name": "Mia", "kind": "kids", "avatar": "fox", "color": "orange", "pin_set": false,
+    "kids_limits": {"max_age": 10, "allow_unrated": false, "live_categories": ["Kids", "Family"]}, "created_at": "2026-12-12T09:01:00Z"},
+  "permissions": {"manage_profiles": false, "record": false, "keep": false, "report_problems": false, "admin": false},
+  "grant": "household"
+}

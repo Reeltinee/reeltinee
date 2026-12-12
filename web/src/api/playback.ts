@@ -1,6 +1,7 @@
 // The playback endpoints of /api/v1 (server/internal/api/playback.go) and
 // the item marks and home rows that go with them (state.go).
 
+import { forgetGets, forgetLists } from '../lib/hooks';
 import type { PlaySummary } from '../lib/playHealth';
 import { api, type Client } from './client';
 import type { Home, KeepState, NextEpisode, PlayRequest, SeekResult, Ticket } from './types';
@@ -104,8 +105,16 @@ export function setPlayed(ref: string, played: boolean, c: Client = api): Promis
   return played ? c.put<void>(itemPath(ref) + '/played') : c.delete<void>(itemPath(ref) + '/played');
 }
 
-export function setFavorite(ref: string, favorite: boolean, c: Client = api): Promise<void> {
-  return favorite ? c.put<void>(itemPath(ref) + '/favorite') : c.delete<void>(itemPath(ref) + '/favorite');
+/**
+ * Adds or removes a favorite. Once the server has it, the remembered
+ * favorites (the Favorites grids, the landing's count) are forgotten, so
+ * going back to them shows the change.
+ */
+export async function setFavorite(ref: string, favorite: boolean, c: Client = api): Promise<void> {
+  await (favorite ? c.put<void>(itemPath(ref) + '/favorite') : c.delete<void>(itemPath(ref) + '/favorite'));
+  forgetLists(c, '/favorites');
+  forgetGets(c, '/favorites');
+  forgetGets(c, '/library/landing');
 }
 
 /** GET /items/{ref}/keep: where a streamed title stands for keeping in the library. */

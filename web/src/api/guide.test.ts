@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { json, routedFetch } from '../test/fakes';
 import { ApiError } from './client';
-import { getGuide, getNowNext } from './guide';
+import { getGuide, getNowNext, getNowNexts } from './guide';
 import type { Guide, NowNext } from './types';
 
 const source = { id: 'src', name: 'Tuner', kind: 'hdhr' };
@@ -55,6 +55,14 @@ describe('guide API', () => {
     const nn: NowNext = { channel, now: GUIDE.channels[0]!.programmes[0]!, next: null };
     const f = routedFetch({ 'GET /api/v1/channels/src%3Ac1/now': () => json(200, nn) });
     expect(await getNowNext('src:c1', f.client)).toEqual(nn);
+  });
+
+  it("GETs several channels' now and next in one request", async () => {
+    const nn: NowNext = { channel, now: GUIDE.channels[0]!.programmes[0]!, next: null };
+    const f = routedFetch({ 'GET /api/v1/channels/now': () => json(200, { channels: { 'src:c1': nn } }) });
+    const got = await getNowNexts(['src:c1', 'src:c2'], f.client);
+    expect(f.calls[0]!.url).toBe('/api/v1/channels/now?refs=src%3Ac1%2Csrc%3Ac2');
+    expect([...got]).toEqual([['src:c1', nn]]);
   });
 
   it('throws the 400 for a window the server refuses', async () => {

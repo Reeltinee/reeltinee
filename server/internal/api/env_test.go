@@ -343,6 +343,9 @@ func (e *env) user(name string, admin bool) (string, string) {
 	uid, sid, tok := id.New(), id.New(), id.Token(32)
 	now := time.Now().Unix()
 	e.exec(`INSERT INTO users (id, username, is_admin) VALUES (?, ?, ?)`, uid, name, admin)
+	if err := store.AddLoginHousehold(context.Background(), e.st.W, uid, name); err != nil {
+		e.t.Fatal(err)
+	}
 	e.exec(`INSERT INTO sessions (id, user_id, method, created_at, last_seen_at, expires_at, last_auth_at)
 		VALUES (?, ?, 'password', ?, ?, ?, ?)`, sid, uid, now, now, now+3600, now)
 	h := sha256.Sum256([]byte(tok))

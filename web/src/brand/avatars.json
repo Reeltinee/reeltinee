@@ -1,0 +1,17 @@
+{
+  "$comment": "Profile avatar presets and colors, shared by the web, Apple and Android apps. Art: web/public/avatars/<id>.svg (transparent, 96x96, drawn on the color in a circle). Initials: the name's first letter in text color on the color.",
+  "avatars": ["fox", "owl", "bear", "cat", "dog", "panda", "rabbit", "penguin", "lion", "frog", "whale", "robot"],
+  "colors": {
+    "red": "#C8473A",
+    "orange": "#D26721",
+    "amber": "#AE7C17",
+    "green": "#4C8C4A",
+    "teal": "#0E7C7B",
+    "blue": "#3569A8",
+    "indigo": "#4B4F9E",
+    "purple": "#7A4A8C",
+    "pink": "#C9587F",
+    "gray": "#6B7A7B"
+  },
+  "initials_text": "#F7E9DB"
+}

@@ -100,11 +100,26 @@ describe('channels', () => {
       ['d', nowNext('d', prog('Match', -5, 90))],
     ]);
     const cards = liveCards(['a', 'b', 'c', 'd'], nn, T);
-    expect(cards.map((c) => [c.channel.ref, c.now.title, c.next?.title])).toEqual([
+    expect(cards.map((c) => [c.channel.ref, c.now?.title, c.next?.title])).toEqual([
       ['a', 'News', 'Film'],
       ['d', 'Match', undefined],
     ]);
     expect(liveCards(['a', 'd'], nn, T, 1)).toHaveLength(1);
+  });
+
+  it('with bare, keeps channels whose guide has nothing on now, with what comes next', () => {
+    const nn = new Map([
+      ['a', nowNext('a', prog('News', -30, 30))],
+      ['c', nowNext('c', prog('Over', -90, -10), prog('Later', 20, 80))],
+      ['e', { channel: { ref: 'e', kind: 'channel', title: 'e' }, now: null, next: null } as never],
+    ]);
+    const cards = liveCards(['a', 'b', 'c', 'e'], nn, T, 4, true);
+    expect(cards.map((c) => [c.channel.ref, c.now?.title, c.next?.title])).toEqual([
+      ['a', 'News', undefined],
+      ['c', undefined, 'Later'],
+      ['e', undefined, undefined],
+    ]);
+    expect(liveCards(['a', 'b', 'c', 'e'], nn, T, 2, true)).toHaveLength(2);
   });
 
   it('measures progress and what is airing', () => {

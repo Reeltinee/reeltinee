@@ -32,6 +32,9 @@ func TestPreferencesOverlappingChangesAcrossServers(t *testing.T) {
 	if _, err := a.st.W.ExecContext(ctx, `INSERT INTO users (id, username, is_admin) VALUES ('u1', 'ann', 0)`); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.AddLoginHousehold(ctx, a.st.W, "u1", "ann"); err != nil {
+		t.Fatal(err)
+	}
 
 	// a is part way through a change (its first, so no row yet) when b's starts.
 	tx, err := a.st.W.BeginTx(ctx, nil)
@@ -61,8 +64,8 @@ func TestPreferencesOverlappingChangesAcrossServers(t *testing.T) {
 	if err := p.set("clock", json.RawMessage(`"24"`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO user_preferences (user_id, value, updated_at) VALUES (?, ?, ?)
-		ON CONFLICT (user_id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+	if _, err := tx.ExecContext(ctx, `INSERT INTO user_preferences (profile_id, value, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT (profile_id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 		"u1", p.changed(), time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}

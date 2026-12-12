@@ -58,6 +58,7 @@ func (s *Store) migratePostgres(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	all = upTo(ctx, all)
 	// One connection for the whole run, holding the lock.
 	conn, err := s.W.Conn(ctx)
 	if err != nil {

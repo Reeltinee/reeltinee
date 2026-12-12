@@ -40,13 +40,13 @@ type Keeper = seerr.Client
 
 // registerKeep adds the keep routes.
 func (s *Service) registerKeep(user func(string, http.HandlerFunc)) {
-	user("POST /api/v1/items/{ref}/issue", limited(s.keeps, s.reportIssue))
+	user("POST /api/v1/items/{ref}/issue", s.grownUp(limited(s.keeps, s.reportIssue)))
 	user("GET /api/v1/items/{ref}/keep", s.keepHandler(false))
-	user("POST /api/v1/items/{ref}/keep", limited(s.keeps, s.keepHandler(true)))
+	user("POST /api/v1/items/{ref}/keep", s.grownUp(limited(s.keeps, s.keepHandler(true))))
 	// The same by TMDB ID, for a title Reeltinee may not list (a delegate's
 	// "request this", internal/agentapi delegate.go): kind is movie or tv.
 	user("GET /api/v1/tmdb/{kind}/{tmdb}/keep", s.keepTMDBHandler(false))
-	user("POST /api/v1/tmdb/{kind}/{tmdb}/keep", limited(s.keeps, s.keepTMDBHandler(true)))
+	user("POST /api/v1/tmdb/{kind}/{tmdb}/keep", s.grownUp(limited(s.keeps, s.keepTMDBHandler(true))))
 }
 
 // keepTMDBHandler is keepHandler for a title named by kind and TMDB ID.
@@ -236,7 +236,7 @@ func (s *Service) keepAnswer(w http.ResponseWriter, r *http.Request, ask bool, k
 	if ask {
 		s.log.Info("keep: requested", "user", currentUser(r).ID, "kind", kind, "tmdb", tmdb, "state", st.State)
 		if st.State != seerr.Available && st.State != seerr.Blocked {
-			s.rememberKeep(r.Context(), currentUser(r).ID, kind, tmdb, title)
+			s.rememberKeep(r.Context(), currentProfile(r), currentUser(r).ID, kind, tmdb, title)
 		}
 	}
 	out := Keep{State: string(st.State)}
@@ -248,13 +248,13 @@ func (s *Service) keepAnswer(w http.ResponseWriter, r *http.Request, ask bool, k
 
 // rememberKeep notes a member's request, to check until it is in the
 // library (checkKeeps).
-func (s *Service) rememberKeep(ctx context.Context, userID string, kind seerr.Kind, tmdb int, title string) {
+func (s *Service) rememberKeep(ctx context.Context, profileID, userID string, kind seerr.Kind, tmdb int, title string) {
 	now := time.Now().Unix()
-	_, err := s.st.W.ExecContext(ctx, `INSERT INTO keep_requests (user_id, kind, tmdb, title, requested_at, checked_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT (user_id, kind, tmdb) DO UPDATE SET title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE keep_requests.title END,
+	_, err := s.st.W.ExecContext(ctx, `INSERT INTO keep_requests (profile_id, user_id, kind, tmdb, title, requested_at, checked_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (profile_id, kind, tmdb) DO UPDATE SET user_id = excluded.user_id, title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE keep_requests.title END,
 			requested_at = excluded.requested_at, checked_at = excluded.checked_at, available_at = NULL, ready_at = NULL`,
-		userID, string(kind), tmdb, title, now, now)
+		profileID, userID, string(kind), tmdb, title, now, now)
 	if err != nil {
 		s.log.Warn("keep: remembering the request", "err", err)
 	}
@@ -267,10 +267,10 @@ const keepNoCopy = 24 * time.Hour
 
 // pendingKeep is a request not yet in the library.
 type pendingKeep struct {
-	userID, kind, title string
-	tmdb                int
-	admin               bool
-	member              seerr.Member
+	profileID, userID, kind, title string
+	tmdb                           int
+	admin                          bool
+	member                         seerr.Member
 }
 
 // checkKeeps asks Seerr, as each member, about their requests not yet in
@@ -280,7 +280,7 @@ func (s *Service) checkKeeps(ctx context.Context) {
 		return
 	}
 	now := time.Now()
-	rows, err := s.st.R.QueryContext(ctx, `SELECT k.user_id, k.kind, k.tmdb, k.title, u.is_admin, COALESCE(u.email, ''), u.username,
+	rows, err := s.st.R.QueryContext(ctx, `SELECT k.profile_id, k.user_id, k.kind, k.tmdb, k.title, u.is_admin, COALESCE(u.email, ''), u.username,
 			COALESCE((SELECT i.subject FROM identities i WHERE i.user_id = k.user_id ORDER BY i.last_login_at DESC LIMIT 1), '')
 		FROM keep_requests k JOIN users u ON u.id = k.user_id
 		WHERE k.ready_at IS NULL AND k.checked_at < ? ORDER BY k.checked_at LIMIT 200`, now.Add(-keepCheckEvery+time.Minute).Unix())
@@ -293,7 +293,7 @@ func (s *Service) checkKeeps(ctx context.Context) {
 	var list []pendingKeep
 	for rows.Next() {
 		var p pendingKeep
-		if err := rows.Scan(&p.userID, &p.kind, &p.tmdb, &p.title, &p.admin, &p.member.Email, &p.member.Username, &p.member.Subject); err != nil {
+		if err := rows.Scan(&p.profileID, &p.userID, &p.kind, &p.tmdb, &p.title, &p.admin, &p.member.Email, &p.member.Username, &p.member.Subject); err != nil {
 			rows.Close()
 			s.log.Warn("ready for you: keep requests", "err", err)
 			return
@@ -316,8 +316,8 @@ func (s *Service) checkKeep(ctx context.Context, p pendingKeep, now time.Time) {
 		if ready {
 			readyAt = now.Unix()
 		}
-		if _, err := s.st.W.ExecContext(ctx, `UPDATE keep_requests SET checked_at = ?, ready_at = ? WHERE user_id = ? AND kind = ? AND tmdb = ?`,
-			now.Unix(), readyAt, p.userID, p.kind, p.tmdb); err != nil {
+		if _, err := s.st.W.ExecContext(ctx, `UPDATE keep_requests SET checked_at = ?, ready_at = ? WHERE profile_id = ? AND kind = ? AND tmdb = ?`,
+			now.Unix(), readyAt, p.profileID, p.kind, p.tmdb); err != nil {
 			s.log.Warn("ready for you: keep request", "err", err)
 		}
 	}
@@ -338,7 +338,7 @@ func (s *Service) checkKeep(ctx context.Context, p pendingKeep, now time.Time) {
 		kind = source.KindSeries
 	}
 	title, ref := p.title, ""
-	if a, err := s.accessFor(ctx, p.userID, p.admin); err == nil {
+	if a, err := s.accessForProfile(ctx, p.userID, p.profileID, p.admin); err == nil {
 		// The library's own file: not the stream it was asked for from.
 		e, err := s.cat.Copy(ctx, a.catalog, kind, source.ProviderIDs{"tmdb": strconv.Itoa(p.tmdb)})
 		if v, ok := a.sources[e.Key.SourceID]; err == nil && ok && source.IsLibrary(v.src) && !e.Remote {
@@ -350,18 +350,18 @@ func (s *Service) checkKeep(ctx context.Context, p pendingKeep, now time.Time) {
 		// Available at Seerr, but the library's copy isn't indexed yet:
 		// wait for it a while, then tell them without a link.
 		if _, err := s.st.W.ExecContext(ctx, `UPDATE keep_requests SET available_at = COALESCE(available_at, ?)
-			WHERE user_id = ? AND kind = ? AND tmdb = ?`, now.Unix(), p.userID, p.kind, p.tmdb); err != nil {
+			WHERE profile_id = ? AND kind = ? AND tmdb = ?`, now.Unix(), p.profileID, p.kind, p.tmdb); err != nil {
 			s.log.Warn("ready for you: keep request", "err", err)
 		}
 		var since int64
-		_ = s.st.R.QueryRowContext(ctx, `SELECT COALESCE(available_at, 0) FROM keep_requests WHERE user_id = ? AND kind = ? AND tmdb = ?`,
-			p.userID, p.kind, p.tmdb).Scan(&since)
+		_ = s.st.R.QueryRowContext(ctx, `SELECT COALESCE(available_at, 0) FROM keep_requests WHERE profile_id = ? AND kind = ? AND tmdb = ?`,
+			p.profileID, p.kind, p.tmdb).Scan(&since)
 		if since == 0 || now.Sub(time.Unix(since, 0)) < keepNoCopy || title == "" {
 			checked(false)
 			return
 		}
 	}
-	if _, err := s.notify(ctx, note{userID: p.userID, kind: notifyRequested, dedup: "requested:" + p.kind + ":" + strconv.Itoa(p.tmdb),
+	if _, err := s.notify(ctx, note{profileID: p.profileID, kind: notifyRequested, dedup: "requested:" + p.kind + ":" + strconv.Itoa(p.tmdb),
 		title: title, body: "In the library now", ref: ref}); err != nil {
 		s.log.Warn("ready for you: keep", "err", err)
 		checked(false)

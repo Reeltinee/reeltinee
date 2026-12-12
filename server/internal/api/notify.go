@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/reeltinee/reeltinee/internal/auth"
 	"github.com/reeltinee/reeltinee/internal/httpapi"
 	"github.com/reeltinee/reeltinee/internal/id"
 	"github.com/reeltinee/reeltinee/internal/push"
@@ -108,7 +109,7 @@ func (s *Service) registerNotify(user func(string, http.HandlerFunc)) {
 }
 
 func (s *Service) listNotifications(w http.ResponseWriter, r *http.Request) {
-	out, err := s.notifications(r.Context(), currentUser(r).ID, notifyList)
+	out, err := s.notifications(r.Context(), currentProfile(r), notifyList)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -122,7 +123,7 @@ func (s *Service) listNotifications(w http.ResponseWriter, r *http.Request) {
 func (s *Service) notifications(ctx context.Context, userID string, limit int) (Notifications, error) {
 	out := Notifications{Items: []Notification{}}
 	rows, err := s.st.R.QueryContext(ctx, `SELECT id, kind, title, body, ref, created_at, COALESCE(seen_at, 0) FROM notifications
-		WHERE user_id = ? AND dismissed_at IS NULL AND created_at > ? ORDER BY created_at DESC, id LIMIT ?`,
+		WHERE profile_id = ? AND dismissed_at IS NULL AND created_at > ? ORDER BY created_at DESC, id LIMIT ?`,
 		userID, time.Now().Add(-notifyKeep).Unix(), limit)
 	if err != nil {
 		return out, err
@@ -145,8 +146,8 @@ func (s *Service) notifications(ctx context.Context, userID string, limit int) (
 
 // seenNotifications marks every item seen: the person opened Home.
 func (s *Service) seenNotifications(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.st.W.ExecContext(r.Context(), `UPDATE notifications SET seen_at = ? WHERE user_id = ? AND seen_at IS NULL`,
-		time.Now().Unix(), currentUser(r).ID); err != nil {
+	if _, err := s.st.W.ExecContext(r.Context(), `UPDATE notifications SET seen_at = ? WHERE profile_id = ? AND seen_at IS NULL`,
+		time.Now().Unix(), currentProfile(r)); err != nil {
 		s.internalError(w, r, err)
 		return
 	}
@@ -157,7 +158,7 @@ func (s *Service) seenNotifications(w http.ResponseWriter, r *http.Request) {
 func (s *Service) dismissNotification(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().Unix()
 	res, err := s.st.W.ExecContext(r.Context(), `UPDATE notifications SET dismissed_at = ?, seen_at = COALESCE(seen_at, ?)
-		WHERE id = ? AND user_id = ?`, now, now, r.PathValue("id"), currentUser(r).ID)
+		WHERE id = ? AND profile_id = ?`, now, now, r.PathValue("id"), currentProfile(r))
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -190,11 +191,22 @@ func (s *Service) putPushDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().Unix()
-	_, err := s.st.W.ExecContext(r.Context(), `INSERT INTO push_devices (token, user_id, platform, sandbox, created_at, seen_at)
-		VALUES (?, ?, ?, ?, ?, ?)
+	// The token follows the session's active profile (a profile switch
+	// moves it along; server/docs/profiles.md).
+	var sessionID, profileID any
+	if sess := auth.SessionFrom(r.Context()); sess != nil {
+		sessionID = sess.ID
+		if s.profiles && sess.ProfileID != "" {
+			profileID = sess.ProfileID
+		}
+	}
+	_, err := s.st.W.ExecContext(r.Context(), `INSERT INTO push_devices (token, user_id, platform, sandbox, created_at, seen_at,
+		session_id, profile_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (token) DO UPDATE SET user_id = excluded.user_id, platform = excluded.platform,
-			sandbox = excluded.sandbox, seen_at = excluded.seen_at`,
-		token, currentUser(r).ID, req.Platform, req.Sandbox, now, now)
+			sandbox = excluded.sandbox, seen_at = excluded.seen_at, session_id = excluded.session_id,
+			profile_id = excluded.profile_id`,
+		token, currentUser(r).ID, req.Platform, req.Sandbox, now, now, sessionID, profileID)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -215,20 +227,20 @@ func (s *Service) deletePushDevice(w http.ResponseWriter, r *http.Request) {
 
 // note is a notification to add.
 type note struct {
-	userID, kind, dedup string
-	title, body, ref    string
+	profileID, kind, dedup string
+	title, body, ref       string
 }
 
 // notify adds n unless the person already has one with its dedup key, and
 // pushes it to their devices. It reports whether it was new.
 func (s *Service) notify(ctx context.Context, n note) (bool, error) {
-	if n.userID == "" {
+	if n.profileID == "" {
 		return false, nil
 	}
 	nid := id.New()
-	res, err := s.st.W.ExecContext(ctx, `INSERT INTO notifications (id, user_id, kind, dedup, title, body, ref, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, dedup) DO NOTHING`,
-		nid, n.userID, n.kind, n.dedup, n.title, n.body, n.ref, time.Now().Unix())
+	res, err := s.st.W.ExecContext(ctx, `INSERT INTO notifications (id, profile_id, kind, dedup, title, body, ref, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (profile_id, dedup) DO NOTHING`,
+		nid, n.profileID, n.kind, n.dedup, n.title, n.body, n.ref, time.Now().Unix())
 	if err != nil {
 		// The person may have been deleted since.
 		return false, err
@@ -236,7 +248,7 @@ func (s *Service) notify(ctx context.Context, n note) (bool, error) {
 	if k, _ := res.RowsAffected(); k == 0 {
 		return false, nil
 	}
-	s.log.Info("ready for you", "user", n.userID, "kind", n.kind, "notification", nid)
+	s.log.Info("ready for you", "profile", n.profileID, "kind", n.kind, "notification", nid)
 	s.pushNote(nid, n)
 	return true, nil
 }
@@ -255,7 +267,11 @@ func (s *Service) pushNote(nid string, n note) {
 			sandbox bool
 		}
 		var devs []device
-		rows, err := s.st.R.QueryContext(ctx, `SELECT token, sandbox FROM push_devices WHERE user_id = ?`, n.userID)
+		// A device's registration follows its session's active profile;
+		// one with no profile noted is its login's default's.
+		rows, err := s.st.R.QueryContext(ctx, `SELECT d.token, d.sandbox FROM push_devices d
+			LEFT JOIN household_logins hl ON hl.user_id = d.user_id
+			WHERE COALESCE(d.profile_id, hl.default_profile_id, d.user_id) = ?`, n.profileID)
 		if err != nil {
 			s.log.Warn("push: devices", "err", err)
 			return
@@ -271,8 +287,8 @@ func (s *Service) pushNote(nid string, n note) {
 			return
 		}
 		var unseen int
-		_ = s.st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM notifications WHERE user_id = ? AND seen_at IS NULL
-			AND dismissed_at IS NULL AND created_at > ?`, n.userID, time.Now().Add(-notifyKeep).Unix()).Scan(&unseen)
+		_ = s.st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM notifications WHERE profile_id = ? AND seen_at IS NULL
+			AND dismissed_at IS NULL AND created_at > ?`, n.profileID, time.Now().Add(-notifyKeep).Unix()).Scan(&unseen)
 		m := push.Message{Title: n.title, Body: n.body, Badge: &unseen, Thread: n.kind, CollapseID: nid,
 			Data: map[string]string{"notification": nid, "kind": n.kind}}
 		if n.ref != "" {
@@ -283,10 +299,10 @@ func (s *Service) pushNote(nid string, n note) {
 			err := s.push.Send(ctx, d.token, d.sandbox, m)
 			switch {
 			case errors.Is(err, push.ErrGone):
-				s.log.Info("push: forgetting a device APNs no longer knows", "user", n.userID)
+				s.log.Info("push: forgetting a device APNs no longer knows", "profile", n.profileID)
 				_, _ = s.st.W.ExecContext(ctx, `DELETE FROM push_devices WHERE token = ?`, d.token)
 			case err != nil:
-				s.log.Warn("push: send failed", "user", n.userID, "err", err)
+				s.log.Warn("push: send failed", "profile", n.profileID, "err", err)
 			default:
 				sent = true
 			}
@@ -300,7 +316,7 @@ func (s *Service) pushNote(nid string, n note) {
 // readyRow is Home's ready_for_you row: the items still in it that name
 // something the person can open, newest first.
 func (s *Service) readyRow(ctx context.Context, a *access) ([]HomeItem, error) {
-	list, err := s.notifications(ctx, a.userID, notifyList)
+	list, err := s.notifications(ctx, a.profileID, notifyList)
 	if err != nil {
 		return nil, err
 	}
@@ -338,7 +354,7 @@ func (s *Service) notifyRecording(ctx context.Context, x recRow, state source.Re
 		title += ": " + x.Subtitle
 	}
 	ref := source.Ref{Source: x.SourceID, Item: source.RecordingItem(x.UpstreamID)}.String()
-	if _, err := s.notify(ctx, note{userID: x.UserID, kind: notifyRecording, dedup: "recording:" + x.ID,
+	if _, err := s.notify(ctx, note{profileID: x.UserID, kind: notifyRecording, dedup: "recording:" + x.ID,
 		title: title, body: body, ref: ref}); err != nil {
 		s.log.Warn("ready for you: recording", "recording", x.ID, "err", err)
 	}
@@ -415,13 +431,23 @@ const keepPending = 180 * 24 * time.Hour
 type follower struct {
 	id    string
 	admin bool
+	// profile is whose follows are checked: the login's default, or with
+	// profiles on each profile of its household.
+	profile string
 }
 
 // activeFollowers are the people seen within followActive.
 func (s *Service) activeFollowers(ctx context.Context) ([]follower, error) {
-	rows, err := s.st.R.QueryContext(ctx, `SELECT u.id, u.is_admin FROM users u
-		WHERE EXISTS (SELECT 1 FROM sessions x WHERE x.user_id = u.id AND x.last_seen_at > ?) ORDER BY u.id`,
-		time.Now().Add(-followActive).Unix())
+	q := `SELECT u.id, u.is_admin, COALESCE(hl.default_profile_id, u.id) FROM users u
+		LEFT JOIN household_logins hl ON hl.user_id = u.id
+		WHERE EXISTS (SELECT 1 FROM sessions x WHERE x.user_id = u.id AND x.last_seen_at > ?) ORDER BY u.id`
+	if s.profiles {
+		// Every profile of an active household, once, as one of its logins.
+		q = `SELECT u.id, u.is_admin, p.id FROM users u
+			JOIN household_logins hl ON hl.user_id = u.id JOIN profiles p ON p.household_id = hl.household_id
+			WHERE EXISTS (SELECT 1 FROM sessions x WHERE x.user_id = u.id AND x.last_seen_at > ?) ORDER BY p.id, u.id`
+	}
+	rows, err := s.st.R.QueryContext(ctx, q, time.Now().Add(-followActive).Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -429,8 +455,11 @@ func (s *Service) activeFollowers(ctx context.Context) ([]follower, error) {
 	var out []follower
 	for rows.Next() {
 		var f follower
-		if err := rows.Scan(&f.id, &f.admin); err != nil {
+		if err := rows.Scan(&f.id, &f.admin, &f.profile); err != nil {
 			return nil, err
+		}
+		if n := len(out); n > 0 && out[n-1].profile == f.profile {
+			continue
 		}
 		out = append(out, f)
 	}
@@ -460,7 +489,7 @@ func (s *Service) checkFollows(ctx context.Context) {
 // checkFollowsOf checks one person's followed series: their favorites
 // that are series.
 func (s *Service) checkFollowsOf(ctx context.Context, p follower) error {
-	a, err := s.accessFor(ctx, p.id, p.admin)
+	a, err := s.accessForProfile(ctx, p.id, p.profile, p.admin)
 	if err != nil {
 		return err
 	}
@@ -544,7 +573,7 @@ func (s *Service) checkSeries(ctx context.Context, a *access, ref source.Ref, se
 	}
 	key := ref.String()
 	var prev int64
-	err = s.st.R.QueryRowContext(ctx, `SELECT newest_at FROM notify_follows WHERE user_id = ? AND series_ref = ?`, a.userID, key).Scan(&prev)
+	err = s.st.R.QueryRowContext(ctx, `SELECT newest_at FROM notify_follows WHERE profile_id = ? AND series_ref = ?`, a.profileID, key).Scan(&prev)
 	first := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !first {
 		return err
@@ -552,9 +581,9 @@ func (s *Service) checkSeries(ctx context.Context, a *access, ref source.Ref, se
 	if newest.IsZero() {
 		newest = time.Unix(prev, 0)
 	}
-	if _, err := s.st.W.ExecContext(ctx, `INSERT INTO notify_follows (user_id, series_ref, newest_at, checked_at) VALUES (?, ?, ?, ?)
-		ON CONFLICT (user_id, series_ref) DO UPDATE SET newest_at = excluded.newest_at, checked_at = excluded.checked_at`,
-		a.userID, key, max(newest.Unix(), prev), now.Unix()); err != nil {
+	if _, err := s.st.W.ExecContext(ctx, `INSERT INTO notify_follows (profile_id, series_ref, newest_at, checked_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT (profile_id, series_ref) DO UPDATE SET newest_at = excluded.newest_at, checked_at = excluded.checked_at`,
+		a.profileID, key, max(newest.Unix(), prev), now.Unix()); err != nil {
 		return err
 	}
 	// A series whose first check knew no episode's time starts now.
@@ -579,7 +608,7 @@ func (s *Service) checkSeries(ctx context.Context, a *access, ref source.Ref, se
 		}
 		return 0
 	})
-	n := note{userID: a.userID, kind: notifyEpisode, title: series.Title}
+	n := note{profileID: a.profileID, kind: notifyEpisode, title: series.Title}
 	if len(fresh) == 1 {
 		ep := fresh[0]
 		n.ref = source.Ref{Source: ref.Source, Item: ep.ID}.String()

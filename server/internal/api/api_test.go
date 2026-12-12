@@ -2,12 +2,14 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/reeltinee/reeltinee/internal/source"
 )
@@ -363,6 +365,49 @@ func TestDetailFavorite(t *testing.T) {
 	}
 }
 
+// A shared source keeps no watch state: the details read Reeltinee's,
+// which playback and Mark played write, so they agree with Continue
+// watching and a played mark sticks.
+func TestDetailProgressSharedSource(t *testing.T) {
+	e := newScopeEnv(t)
+	ctx := context.Background()
+	ref := source.Ref{Source: e.a, Item: "a-m001"}
+	path := "/api/v1/items/" + ref.String()
+	a, err := e.svc.accessFor(ctx, e.kidID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.watch.Put(ctx, a.profileID, ref, source.Position{At: 12 * time.Minute, Duration: 90 * time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	if d := decode[Detail](t, e.do("GET", path, e.kid, nil)); d.ResumeSeconds != 720 || d.Played {
+		t.Fatalf("resume not in detail: %+v", d)
+	}
+	expect(t, e.do("PUT", path+"/played", e.kid, nil), http.StatusNoContent, "")
+	if d := decode[Detail](t, e.do("GET", path, e.kid, nil)); !d.Played || d.ResumeSeconds != 0 {
+		t.Fatalf("played mark didn't stick: %+v", d)
+	}
+	// While the source is down the index's copy still carries the mark.
+	fakeMu.Lock()
+	fakeDown["A"] = true
+	fakeMu.Unlock()
+	t.Cleanup(func() { fakeMu.Lock(); delete(fakeDown, "A"); fakeMu.Unlock() })
+	if d := decode[Detail](t, e.do("GET", path, e.kid, nil)); !d.Partial || !d.Played {
+		t.Fatalf("partial detail lost the mark: %+v", d)
+	}
+	fakeMu.Lock()
+	delete(fakeDown, "A")
+	fakeMu.Unlock()
+	expect(t, e.do("DELETE", path+"/played", e.kid, nil), http.StatusNoContent, "")
+	if d := decode[Detail](t, e.do("GET", path, e.kid, nil)); d.Played {
+		t.Fatalf("unplayed mark didn't stick: %+v", d)
+	}
+	// Another profile's progress isn't this one's.
+	if d := decode[Detail](t, e.do("GET", path, e.adult, nil)); d.Played || d.ResumeSeconds != 0 {
+		t.Fatalf("adult sees the kid's state: %+v", d)
+	}
+}
+
 func TestPaging(t *testing.T) {
 	e := newEnv(t)
 	_, root := e.user("root", true)
@@ -693,6 +738,54 @@ func TestFavoritesList(t *testing.T) {
 	expect(t, e.do("GET", "/api/v1/favorites?kind=book", root, nil), http.StatusBadRequest, "bad_request")
 	expect(t, e.do("GET", "/api/v1/favorites?cursor=nope", root, nil), http.StatusBadRequest, "bad_cursor")
 	expect(t, e.do("GET", "/api/v1/favorites?limit=501", root, nil), http.StatusBadRequest, "bad_request")
+}
+
+// Home's favorites row keeps up to twenty titles and twenty channels:
+// newer starred channels don't push a saved film off it.
+func TestFavoritesRowTitlesAndChannels(t *testing.T) {
+	e := newEnv(t)
+	_, root := e.user("root", true)
+	c := movies(2, "fav")
+	c.Categories = append(c.Categories, source.Category{ID: "tv", Kind: source.KindChannel, Name: "TV"})
+	for i := range 25 {
+		c.Items = append(c.Items, source.Item{ID: fmt.Sprintf("ch%02d", i), Kind: source.KindChannel, Category: "tv", Title: fmt.Sprintf("Channel %02d", i), Number: float64(i + 1)})
+	}
+	setCatalog("Mix", "", c)
+	src := e.source(root, "fake", "Mix", map[string]any{"url": "http://192.0.2.1/mix"})
+	e.index()
+	fav := func(item string, at int) {
+		ref := source.Ref{Source: src, Item: item}
+		expect(t, e.do("PUT", "/api/v1/items/"+ref.String()+"/favorite", root, nil), http.StatusNoContent, "")
+		e.exec(`UPDATE favorites SET created_at = ? WHERE source_id = ? AND item_id = ?`, at, src, item)
+	}
+	fav("fav-m000", 1000)
+	for i := range 25 {
+		fav(fmt.Sprintf("ch%02d", i), 2000+i)
+	}
+	var row []HomeItem
+	for _, r := range decode[Home](t, e.do("GET", "/api/v1/home", root, nil)).Rows {
+		if r.ID == "favorites" {
+			row = r.Items
+		}
+	}
+	var films, chans []string
+	for _, it := range row {
+		if it.Kind == string(source.KindChannel) {
+			chans = append(chans, it.Title)
+		} else {
+			films = append(films, it.Title)
+		}
+	}
+	if len(films) != 1 || films[0] != "fav film 000" {
+		t.Fatalf("films in the row: %v", films)
+	}
+	if len(chans) != homeRow || chans[0] != "Channel 24" {
+		t.Fatalf("channels in the row: %d, first %v", len(chans), chans)
+	}
+	// The row keeps the favorites' order: the film, starred first, is last.
+	if row[len(row)-1].Title != "fav film 000" {
+		t.Fatalf("order: last is %q", row[len(row)-1].Title)
+	}
 }
 
 // A /home's rows read the favorites once (withFavoritesOnce); elsewhere

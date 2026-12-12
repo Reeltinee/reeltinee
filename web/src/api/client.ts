@@ -6,7 +6,9 @@
 //   server requires of cookie-authenticated unsafe requests.
 // - A 401 tries one refresh (POST /auth/refresh) and retries the request
 //   once; if that fails too, onUnauthorized runs (the app sends the person
-//   to the sign-in page).
+//   to the sign-in page). A refresh that fails on the way (offline, a 5xx)
+//   doesn't: the request fails as unavailable and the refresh is tried
+//   again, as only a 401 means the session is over.
 // - Errors come back as {"error": {"code", "message"}} and are thrown as
 //   ApiError.
 
@@ -83,6 +85,12 @@ export class Client {
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   /** The last refresh failed on the way (offline, a 5xx), not because the session is over. */
   private refreshFailedOnTheWay = false;
+  /** The last refresh failed on the way (offline, a 5xx), not because the session is over. */
+  get refreshUnavailable(): boolean {
+    return this.refreshFailedOnTheWay;
+  }
+  /** Aborts every request sent since the last cancelPending (a profile switch). */
+  private pending = new AbortController();
 
   constructor(opts: ClientOptions = {}) {
     this.fetchFn = opts.fetch ?? ((input, init) => fetch(input, init));
@@ -116,6 +124,17 @@ export class Client {
   }
 
   /**
+   * GETs an image path the server handed out (a team logo) as a Blob, or
+   * null when it answered with anything but the image itself: an error, or
+   * a placeholder (X-Reeltinee-Placeholder) standing in for one it can't have.
+   */
+  async image(href: string, signal?: AbortSignal): Promise<Blob | null> {
+    const res = await this.fetchFn(href, { method: 'GET', credentials: 'same-origin', signal });
+    if (!res.ok || res.headers.get('X-Reeltinee-Placeholder')) return null;
+    return res.blob();
+  }
+
+  /**
    * GETs a file the server writes as it goes (a WebVTT subtitle read from
    * a film), handing onText the body so far each time more arrives.
    */
@@ -143,14 +162,29 @@ export class Client {
     let res = await this.send(method, path, opts);
     if (res.status === 401 && !opts.noAuthRetry) {
       const code = await peekCode(res);
-      if (REFRESHABLE.has(code) && (await this.refresh())) {
-        res = await this.send(method, path, opts);
+      if (REFRESHABLE.has(code)) {
+        if (await this.refresh()) {
+          res = await this.send(method, path, opts);
+        } else if (this.refreshFailedOnTheWay) {
+          // The server is restarting or out of reach: still signed in.
+          if (!this.refreshTimer) this.refreshAfter(REFRESH_RETRY_MS);
+          throw new ApiError(503, 'http_503', 'The server is not answering.');
+        }
       }
       if (res.status === 401) {
         this.onUnauthorized();
       }
     }
     return parse<T>(res);
+  }
+
+  /**
+   * Aborts every request still on its way, as switching profiles does: an
+   * answer for the profile being left must not land in the next one's pages.
+   */
+  cancelPending(): void {
+    this.pending.abort();
+    this.pending = new AbortController();
   }
 
   private send(method: Method, path: string, opts: RequestOptions): Promise<Response> {
@@ -166,7 +200,8 @@ export class Client {
       headers,
       body,
       credentials: 'same-origin',
-      signal: opts.signal,
+      // A keepalive report outlives the page, and a switch too.
+      signal: opts.keepalive ? opts.signal : opts.signal ? AbortSignal.any([opts.signal, this.pending.signal]) : this.pending.signal,
       ...(opts.keepalive ? { keepalive: true } : {}),
     });
   }
@@ -234,9 +269,17 @@ export class Client {
     return t.user;
   }
 
-  async logout(): Promise<void> {
+  /** POST /auth/logout; leaving a kids profile sends a grown-up's PIN (server/docs/profiles.md). */
+  async logout(grownUpPin?: string): Promise<void> {
+    try {
+      await this.post('/auth/logout', grownUpPin ? { grown_up_pin: grownUpPin } : undefined, { noAuthRetry: true });
+    } catch (e) {
+      // A kids profile without the right PIN stays signed in, and refreshed.
+      if (e instanceof ApiError && (e.status === 403 || e.status === 429)) throw e;
+      this.stopRefreshing();
+      throw e;
+    }
     this.stopRefreshing();
-    await this.post('/auth/logout', undefined, { noAuthRetry: true });
   }
 }
 

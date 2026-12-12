@@ -118,6 +118,18 @@ export function forgetGets(client: Client, path: string): void {
 }
 
 /**
+ * Forgets the paged lists kept for path (any query and page size), after a
+ * change to what they list: coming back asks the server instead of showing
+ * the old pages for up to LIST_FRESH_MS.
+ */
+export function forgetLists(client: Client, path: string): void {
+  const c = caches.get(client);
+  if (!c) return;
+  const prefix = path + '?';
+  for (const k of [...c.lists.keys()]) if (k.startsWith(prefix)) c.lists.delete(k);
+}
+
+/**
  * GETs path whenever it (or the query) changes. A null path loads nothing.
  * An answer seen before is shown at once while the server is asked again,
  * so going back to a page doesn't start from a skeleton.

@@ -13,6 +13,10 @@
   ],
   "tags": [
     {
+      "name": "Profiles",
+      "description": "Households and profiles, behind the profiles capability (server/docs/profiles.md)."
+    },
+    {
       "name": "System",
       "description": "Health, server information and the API description."
     },
@@ -42,6 +46,487 @@
     }
   ],
   "paths": {
+      "/api/v1/admin/households": {
+        "get": {
+          "summary": "Households",
+          "tags": [
+            "Profiles"
+          ],
+          "x-reeltinee-admin": true,
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "description": "Every household, its logins, how many profiles it has and its narrowing of the server's sources. Answers 404 profiles_off while the profiles capability is off.",
+          "responses": {
+            "200": {
+              "description": "OK.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/AdminHouseholdList"
+                  }
+                }
+              }
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            },
+            "500": {
+              "$ref": "#/components/responses/InternalServerError"
+            }
+          }
+        }
+      },
+      "/api/v1/admin/households/{id}/sources": {
+        "put": {
+          "summary": "Narrow a household's sources",
+          "tags": [
+            "Profiles"
+          ],
+          "x-reeltinee-admin": true,
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "description": "sources lists the server's sources the household sees (an unknown id is 400); null widens it to every source again. Replaces group source limits with profiles on. Answers 404 profiles_off while the profiles capability is off.",
+          "parameters": [
+            {
+              "name": "id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HouseholdSourcesRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "204": {
+              "description": "Saved."
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            },
+            "500": {
+              "$ref": "#/components/responses/InternalServerError"
+            }
+          }
+        }
+      },
+      "/api/v1/profiles": {
+        "get": {
+          "summary": "The household's profiles",
+          "tags": [
+            "Profiles"
+          ],
+          "description": "The profiles of the caller's household this device may switch to, oldest first; a kids-grant TV sees only the kids profiles. Answers 404 profiles_off while the profiles capability is off (server/docs/profiles.md).",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "OK.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ProfileList"
+                  }
+                }
+              }
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            },
+            "500": {
+              "$ref": "#/components/responses/InternalServerError"
+            }
+          }
+        },
+        "post": {
+          "summary": "Add a profile",
+          "tags": [
+            "Profiles"
+          ],
+          "description": "Grown-ups only (403 kids_profile). kind is required; kids_limits is required for kids and refused for grown_up (422 invalid_profile). A kids profile needs a grown-up PIN in the household first (409 grown_up_pin_needed); the 13th profile is 409 profile_limit. Answers 404 profiles_off while the profiles capability is off (server/docs/profiles.md).",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateProfileRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "201": {
+              "description": "Added.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Profile"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            },
+            "409": {
+              "$ref": "#/components/responses/Conflict"
+            },
+            "500": {
+              "$ref": "#/components/responses/InternalServerError"
+            }
+          }
+        }
+      },
+      "/api/v1/profiles/switch": {
+        "post": {
+          "summary": "Switch profile",
+          "tags": [
+            "Profiles"
+          ],
+          "description": "Replaces the session with one on the profile: new tokens (cookies for a cookie session), the old ones revoked and their plays ended. A grown-up with a PIN needs it (403 pin_required); leaving a kids profile needs a grown-up's PIN (403 grown_up_pin_required); wrong is 403 wrong_pin, counted per device (429 rate_limited). Outside a kids-grant TV's grant is 403 profile_not_allowed. user is the new session's GET /me. Answers 404 profiles_off while the profiles capability is off (server/docs/profiles.md).",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwitchProfileRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Switched.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/TokenResponse"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            },
+            "429": {
+              "$ref": "#/components/responses/TooManyRequests"
+            },
+            "500": {
+              "$ref": "#/components/responses/InternalServerError"
+            },
+            "503": {
+              "$ref": "#/components/responses/ServiceUnavailable"
+            }
+          }
+        }
+      },
+      "/api/v1/profiles/{id}": {
+        "patch": {
+          "summary": "Change a profile",
+          "tags": [
+            "Profiles"
+          ],
+          "description": "Grown-ups only. Changes only what is sent: name, avatar (\"\" for initials), color, and kids_limits on a kids profile. kind can't change. Answers 404 profiles_off while the profiles capability is off (server/docs/profiles.md).",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateProfileRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "OK.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Profile"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            },
+            "500": {
+              "$ref": "#/components/responses/InternalServerError"
+            }
+          },
+          "parameters": [
+            {
+              "name": "id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "delete": {
+          "summary": "Remove a profile",
+          "tags": [
+            "Profiles"
+          ],
+          "description": "Grown-ups only. Deletes the profile's personal data; the household's recordings stay. Refused for the session's own profile (409 profile_active), the last grown-up (409 last_grown_up) and the last grown-up with a PIN while a kids profile exists (409 last_grown_up_pin). Sessions on it end. Answers 404 profiles_off while the profiles capability is off (server/docs/profiles.md).",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "responses": {
+            "204": {
+              "description": "Removed."
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            },
+            "409": {
+              "$ref": "#/components/responses/Conflict"
+            },
+            "500": {
+              "$ref": "#/components/responses/InternalServerError"
+            }
+          },
+          "parameters": [
+            {
+              "name": "id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              }
+            }
+          ]
+        }
+      },
+      "/api/v1/profiles/{id}/pin": {
+        "put": {
+          "summary": "Set or clear a grown-up's PIN",
+          "tags": [
+            "Profiles"
+          ],
+          "description": "Any grown-up sets or clears another grown-up's PIN (a forgotten one). From a paired device, current_pin is the caller's own PIN once they have one. A kids target is 403 kids_no_pin; clearing the last grown-up PIN while a kids profile exists is 409 last_grown_up_pin. Answers 404 profiles_off while the profiles capability is off (server/docs/profiles.md).",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfilePINRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "204": {
+              "description": "Saved."
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            },
+            "409": {
+              "$ref": "#/components/responses/Conflict"
+            },
+            "429": {
+              "$ref": "#/components/responses/TooManyRequests"
+            },
+            "500": {
+              "$ref": "#/components/responses/InternalServerError"
+            },
+            "503": {
+              "$ref": "#/components/responses/ServiceUnavailable"
+            }
+          },
+          "parameters": [
+            {
+              "name": "id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              }
+            }
+          ]
+        }
+      },
+      "/api/v1/profiles/grown-up-pin/verify": {
+        "post": {
+          "summary": "Check a grown-up's PIN",
+          "tags": [
+            "Profiles"
+          ],
+          "description": "204 when the PIN is any grown-up's in the household, 403 wrong_pin otherwise, counted with the switch's guesses. Grants nothing: for the kids-lock gates. Answers 404 profiles_off while the profiles capability is off (server/docs/profiles.md).",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GrownUpPINRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "204": {
+              "description": "Right."
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            },
+            "429": {
+              "$ref": "#/components/responses/TooManyRequests"
+            },
+            "500": {
+              "$ref": "#/components/responses/InternalServerError"
+            },
+            "503": {
+              "$ref": "#/components/responses/ServiceUnavailable"
+            }
+          }
+        }
+      },
     "/api/v1/diagnostics/logs": {
       "post": {
         "summary": "Send a log",
@@ -576,7 +1061,7 @@
         "tags": [
           "Auth"
         ],
-        "description": "Ends the sign-in named by the access token/cookie or the refresh token/cookie, and clears the cookies. Works without credentials too.",
+        "description": "Ends the sign-in named by the access token/cookie or the refresh token/cookie, and clears the cookies. Works without credentials too. With profiles on, signing out of a kids profile needs a grown-up's PIN, grown_up_pin (403 grown_up_pin_required or wrong_pin).",
         "security": [
           {
             "bearerAuth": []
@@ -591,7 +1076,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RefreshRequest"
+                "$ref": "#/components/schemas/LogoutRequest"
               }
             }
           }
@@ -961,7 +1446,7 @@
         "tags": [
           "Auth"
         ],
-        "description": "Approves the TV waiting with a code; it collects its own session with the device secret.",
+        "description": "Approves the TV waiting with a code; it collects its own session with the device secret. With profiles on: grant household (default) or kids, and profile_id for a kids grant's starting profile (422 invalid_grant, 409 no_kids_profile); a kids profile can't approve (403 kids_profile).",
         "security": [
           {
             "bearerAuth": []
@@ -975,7 +1460,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PairCodeRequest"
+                "$ref": "#/components/schemas/PairApproveRequest"
               }
             }
           }
@@ -1888,6 +2373,58 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Page"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/channels/now": {
+      "get": {
+        "summary": "Several channels' current and next programs",
+        "description": "Home's live cards in one request: each asked channel's now and next, keyed by its ref as asked. A ref that isn't a channel the caller can see is left out. At most 100 refs.",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "refs",
+            "in": "query",
+            "description": "Channel refs, comma-separated (the parameter may also repeat).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NowNexts"
                 }
               }
             }
@@ -2955,7 +3492,7 @@
         "tags": [
           "Library"
         ],
-        "description": "The continue_watching, up_next, recordings, favorites, recently_added, top_rated, on_now, recent_channels, start_series, new_films, new_series and ready_for_you rows (ready_for_you is what became ready for the viewer: see GET /api/v1/me/notifications; each item has ready), in that order, each present even when empty. Between favorites and recently_added come the \"Because you watched\" rows (because_you_watched, because_you_watched_2, ...), up to REELTINEE_RECOMMENDATION_ROWS of them and only those with something in them: films and series like one the viewer played lately (finished or partway, an episode standing for its series), which is the row's because. After them, still before recently_added, come the sources' shelves (shelf_<source id>_<shelf id>, such as AIOStreams's trending catalogs), each titled as its source names it and only those with something in them; a source that is slow or fails is left out, and a shelf's title the viewer can see in the index is shown as the index's copy. on_now is live channels: the viewer's favorite channels, then the ones they watch most, then the ones everyone watches most, else the first channels by number. recent_channels is the channels the viewer watched, most recent first. After recent_channels come start_series, new_films and new_series, each present even when empty. start_series is series to start: series from the viewer's media libraries (from everything when they have none), best rated first, rated ones only, less those they have finished or begun (in their history, continue_watching or up_next). new_films and new_series are recently_added split by kind: the newest films, and the newest series (which the apps call New episodes). top_rated is the best rated films the viewer hasn't started or finished, rated ones only. recordings is the finished recordings the viewer sees, newest first (kind recording), empty while the DVR is off.",
+        "description": "The continue_watching, up_next, recordings, favorites, recently_added, top_rated, on_now, recent_channels, start_series, new_films, new_series and ready_for_you rows (ready_for_you is what became ready for the viewer: see GET /api/v1/me/notifications; each item has ready), in that order, each present even when empty. Between favorites and recently_added come the \"Because you watched\" rows (because_you_watched, because_you_watched_2, ...), up to REELTINEE_RECOMMENDATION_ROWS of them and only those with something in them: films and series like one the viewer played lately (finished or partway, an episode standing for its series), which is the row's because. After them, still before recently_added, come the sources' shelves (shelf_<source id>_<shelf id>, such as AIOStreams's trending catalogs), each titled as its source names it and only those with something in them; a source that is slow or fails is left out, and a shelf's title the viewer can see in the index is shown as the index's copy. on_now is live channels: the viewer's favorite channels, then the ones they watch most, then the ones everyone watches most, else the first channels by number. recent_channels is the channels the viewer watched, most recent first. favorites is the viewer's favorites in that order, up to 20 films, series and episodes and up to 20 channels, so starred channels never push a title out. After recent_channels come start_series, new_films and new_series, each present even when empty. start_series is series to start: series from the viewer's media libraries (from everything when they have none), best rated first, rated ones only, less those they have finished or begun (in their history, continue_watching or up_next). new_films and new_series are recently_added split by kind: the newest films, and the newest series (which the apps call New episodes). top_rated is the best rated films the viewer hasn't started or finished, rated ones only. recordings is the finished recordings the viewer sees, newest first (kind recording), empty while the DVR is off.",
         "security": [
           {
             "bearerAuth": []
@@ -6960,7 +7497,7 @@
             "$ref": "#/components/responses/InternalServerError"
           }
         },
-        "description": "The caller's favorites in the order of Home's favorites row (Reeltinee's newest first, then each per-user source's own), all of them rather than the row's twenty. A favorite the caller no longer sees is left out. A cursor that isn't one is a 400 bad_cursor."
+        "description": "The caller's favorites in the order of Home's favorites row (Reeltinee's newest first, then each per-user source's own), all of them rather than the row's twenty titles and twenty channels. A favorite the caller no longer sees is left out. A cursor that isn't one is a 400 bad_cursor."
       }
     },
     "/api/v1/collections/{ref}": {
@@ -11104,6 +11641,318 @@
   },
   "components": {
     "schemas": {
+        "AdminHousehold": {
+          "type": "object",
+          "required": [
+            "id",
+            "name",
+            "logins",
+            "profiles",
+            "sources"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "logins": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/UserBrief"
+              }
+            },
+            "profiles": {
+              "type": "integer"
+            },
+            "sources": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              },
+              "description": "The household's narrowing of the server's sources; null for all."
+            }
+          }
+        },
+        "AdminHouseholdList": {
+          "type": "object",
+          "required": [
+            "items"
+          ],
+          "properties": {
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/AdminHousehold"
+              }
+            }
+          }
+        },
+        "HouseholdSourcesRequest": {
+          "type": "object",
+          "required": [
+            "sources"
+          ],
+          "properties": {
+            "sources": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "KidsLimits": {
+          "type": "object",
+          "required": [
+            "max_age",
+            "allow_unrated",
+            "live_categories"
+          ],
+          "properties": {
+            "max_age": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18
+            },
+            "allow_unrated": {
+              "type": "boolean"
+            },
+            "live_categories": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "Profile": {
+          "type": "object",
+          "required": [
+            "id",
+            "name",
+            "kind",
+            "avatar",
+            "color",
+            "pin_set",
+            "created_at"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string",
+              "maxLength": 40
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "grown_up",
+                "kids"
+              ]
+            },
+            "avatar": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "A preset id, or null for initials."
+            },
+            "color": {
+              "type": "string"
+            },
+            "pin_set": {
+              "type": "boolean"
+            },
+            "kids_limits": {
+              "$ref": "#/components/schemas/KidsLimits"
+            },
+            "created_at": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        },
+        "Household": {
+          "type": "object",
+          "required": [
+            "id",
+            "name"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          }
+        },
+        "ProfileList": {
+          "type": "object",
+          "required": [
+            "household",
+            "profiles",
+            "active_profile_id"
+          ],
+          "properties": {
+            "household": {
+              "$ref": "#/components/schemas/Household"
+            },
+            "profiles": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Profile"
+              }
+            },
+            "active_profile_id": {
+              "type": "string"
+            },
+            "grant": {
+              "type": "string",
+              "enum": [
+                "household",
+                "kids"
+              ],
+              "description": "A paired device's grant; absent otherwise."
+            }
+          }
+        },
+        "SwitchProfileRequest": {
+          "type": "object",
+          "required": [
+            "profile_id"
+          ],
+          "properties": {
+            "profile_id": {
+              "type": "string"
+            },
+            "pin": {
+              "type": "string",
+              "description": "The one PIN the switch needs, if any."
+            }
+          }
+        },
+        "CreateProfileRequest": {
+          "type": "object",
+          "required": [
+            "name",
+            "kind"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "grown_up",
+                "kids"
+              ]
+            },
+            "avatar": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "color": {
+              "type": "string"
+            },
+            "kids_limits": {
+              "$ref": "#/components/schemas/KidsLimits"
+            }
+          }
+        },
+        "UpdateProfileRequest": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "avatar": {
+              "type": "string",
+              "description": "A preset id, or \"\" for initials."
+            },
+            "color": {
+              "type": "string"
+            },
+            "kids_limits": {
+              "$ref": "#/components/schemas/KidsLimits"
+            }
+          }
+        },
+        "ProfilePINRequest": {
+          "type": "object",
+          "required": [
+            "pin"
+          ],
+          "properties": {
+            "pin": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "current_pin": {
+              "type": "string"
+            }
+          }
+        },
+        "GrownUpPINRequest": {
+          "type": "object",
+          "required": [
+            "pin"
+          ],
+          "properties": {
+            "pin": {
+              "type": "string"
+            }
+          }
+        },
+        "LogoutRequest": {
+          "type": "object",
+          "properties": {
+            "refresh_token": {
+              "type": "string"
+            },
+            "grown_up_pin": {
+              "type": "string",
+              "description": "Leaving a kids profile (profiles on): a grown-up's PIN."
+            }
+          }
+        },
+        "PairApproveRequest": {
+          "type": "object",
+          "required": [
+            "code"
+          ],
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "grant": {
+              "type": "string",
+              "enum": [
+                "household",
+                "kids"
+              ],
+              "description": "Profiles on: what the TV may switch to; household by default."
+            },
+            "profile_id": {
+              "type": "string",
+              "description": "A kids grant's starting kids profile; the oldest when left out."
+            }
+          }
+        },
       "SentLog": {
         "type": "object",
         "required": [
@@ -11227,6 +12076,13 @@
           "oidc_name": {
             "type": "string",
             "description": "What to call the OIDC provider, as in \"Sign in with ...\" (REELTINEE_OIDC_NAME); present when sign_in has oidc."
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional features switched on, such as profiles (server/docs/profiles.md). Always present; unknown names count as absent."
           }
         }
       },
@@ -11820,6 +12676,21 @@
           "incomplete": {
             "type": "boolean",
             "description": "Some source's guide is still loading or couldn't be read."
+          }
+        }
+      },
+      "NowNexts": {
+        "type": "object",
+        "required": [
+          "channels"
+        ],
+        "properties": {
+          "channels": {
+            "type": "object",
+            "description": "Each channel's NowNext by its ref as asked.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/NowNext"
+            }
           }
         }
       },

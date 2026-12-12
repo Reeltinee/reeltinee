@@ -1,26 +1,29 @@
-// The library, "what do I have?", complete and with no recommendations.
+// Movies and Shows, "what do I have?", complete and with no recommendations.
 //
-// /library is the landing: a search box, an All / Movies / Shows switch, a
-// sort and filter chips (Unwatched, Favorites, Decade), then the caller's
-// genres, collections, what is coming soon (titles yet to come out, to
-// favorite ahead of time), Stream now (what the libraries stream rather
-// than hold, by genre) and decades and their favorites, from GET
-// /library/landing. A tile opens the grid: /movies and /series with
-// ?genre=, ?decade=, ?unwatched=true and ?sort= (vod.html, series.html
-// "Browse All"), infinite scroll by cursor. Under All, a filter shows the
-// first of both kinds on /library itself, each with "See all" to its grid.
-// Live TV is the guide (Guide.tsx).
+// /movies and /series with no filter are each kind's landing (owner,
+// 2026-12-11: the old /library landing is gone; Home holds collections and
+// the library's featured lists): a search box, a sort and filter chips
+// (Unwatched, Favorites, Decade), then the caller's genres, what is coming
+// soon (titles yet to come out, to favorite ahead of time), Stream now (what
+// the libraries stream rather than hold: top rated and by genre) and decades,
+// from GET /library/landing?kind=. A tile, a filter or All movies opens the
+// grid: /movies and /series with ?genre=, ?decade=, ?unwatched=true and
+// ?sort= (vod.html, series.html "Browse All"), infinite scroll by cursor.
+// ?favorites=1 lists every favorite of the kind (GET /favorites?kind=).
+// Old /library addresses lead to these (libraryRedirect). Live TV is the
+// guide (Guide.tsx).
 
 import { pageTitle } from '../brand/theme';
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { api, type Client } from '../api/client';
 import { type Kind, listPath } from '../api/catalog';
-import type { Category, Collection, Genres, Landing, LandingDecade, LandingGenre, Page, Sort } from '../api/types';
-import { Chip, GUTTER, PosterShelf, Shelf } from '../components/Shelf';
+import type { Category, Collection, Genres, HomeRow, Landing, LandingDecade, LandingGenre, Sort } from '../api/types';
+import { Chip, GUTTER, PosterShelf } from '../components/Shelf';
 import { PhoneHeader } from '../components/Shell';
 import { Artwork, BTN_SECONDARY, ErrorBox, INPUT, NAV, PageTitle, POSTER_GRID, PosterCard, SELECT, tint } from '../components/ui';
 import { useCursorList, useGet } from '../lib/hooks';
 import { Link, navigate } from '../lib/router';
+import { isLanding } from '../lib/browse';
 import { arrowNav } from '../lib/spatial';
 
 export const SORTS: { value: Sort; label: string }[] = [
@@ -30,10 +33,8 @@ export const SORTS: { value: Sort; label: string }[] = [
   { value: 'year', label: 'Year' },
 ];
 
-const TITLE: Record<Kind, string> = { movie: 'Movies', series: 'Series' };
-const PLURAL: Record<Kind, string> = { movie: 'movies', series: 'series' };
-
-export const LIBRARY = '/library';
+const TITLE: Record<Kind, string> = { movie: 'Movies', series: 'Shows' };
+const PLURAL: Record<Kind, string> = { movie: 'movies', series: 'shows' };
 
 /** The ?sort= of a grid, or the default. */
 export function sortParam(q: URLSearchParams, fallback: Sort = 'title'): Sort {
@@ -74,11 +75,8 @@ export interface Filters {
   category?: string;
 }
 
-/**
- * Where a filter leads: a kind's grid (/movies?genre=Comedy), or under
- * All the library's own page of both kinds (/library?genre=Comedy).
- */
-export function gridHref(kind: Kind | 'all', f: Filters): string {
+/** Where a filter leads: a kind's grid (/movies?genre=Comedy); with none, the kind's landing. */
+export function gridHref(kind: Kind, f: Filters): string {
   const q = new URLSearchParams();
   if (f.genre) q.set('genre', f.genre);
   if (f.decade) q.set('decade', f.decade);
@@ -86,7 +84,7 @@ export function gridHref(kind: Kind | 'all', f: Filters): string {
   if (f.category) q.set('category', f.category);
   if (f.sort) q.set('sort', f.sort);
   const s = q.toString();
-  return (kind === 'all' ? LIBRARY : listPath(kind)) + (s ? '?' + s : '');
+  return listPath(kind) + (s ? '?' + s : '');
 }
 
 /** "3 films", "1 show", "12 titles". */
@@ -232,9 +230,6 @@ export function Library({ kind, query, client = api }: { kind: Kind; query: URLS
       <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
         <PageTitle>{heading}</PageTitle>
         <div class="flex gap-2">
-          <Link {...NAV} href={libraryHref(kind === 'movie' ? 'movies' : 'series')} class={BTN_SECONDARY}>
-            Library
-          </Link>
           <Link {...NAV} href={`/search?kinds=${kind}`} class={BTN_SECONDARY}>
             Search
           </Link>
@@ -287,6 +282,9 @@ export function Library({ kind, query, client = api }: { kind: Kind; query: URLS
         <Chip href={unwatchedHref} on={unwatched}>
           Unwatched
         </Chip>
+        <Chip href={favoritesHref(kind)} on={false}>
+          Favorites
+        </Chip>
       </div>
 
       <TitleGrid kind={kind} sort={sort} genre={genre} category={category} decade={decade} unwatched={unwatched} client={client} />
@@ -294,26 +292,45 @@ export function Library({ kind, query, client = api }: { kind: Kind; query: URLS
   );
 }
 
-// The landing.
+// The landing of each kind, and its favorites.
 
-type Show = 'all' | 'movies' | 'series';
-const KIND_OF: Record<Show, Kind | undefined> = { all: undefined, movies: 'movie', series: 'series' };
-const SHOW_LABEL: Record<Show, string> = { all: 'All', movies: 'Movies', series: 'Shows' };
+/** A kind's favorites: every favorite film, or every favorite show. */
+export function favoritesHref(kind: Kind): string {
+  return listPath(kind) + '?favorites=1';
+}
 
-/** The landing's own address: a kind and maybe its favorites. */
-export function libraryHref(show: Show, favorites = false): string {
+/**
+ * Where an address of the old landing goes: /library?show=series&genre=Comedy
+ * to /series?genre=Comedy, /library?favorites=1 to /movies?favorites=1, and
+ * anything else to Movies.
+ */
+export function libraryRedirect(query: URLSearchParams): string {
+  const show = query.get('show');
+  const kind: Kind = show === 'series' ? 'series' : 'movie';
   const q = new URLSearchParams();
-  if (show !== 'all') q.set('show', show);
-  if (favorites) q.set('favorites', '1');
+  for (const k of ['genre', 'decade', 'unwatched', 'sort', 'category']) {
+    const v = query.get(k);
+    if (v) q.set(k, v);
+  }
+  if (query.get('favorites') === '1' || show === 'favorites') q.set('favorites', '1');
   const s = q.toString();
-  return LIBRARY + (s ? '?' + s : '');
+  return listPath(kind) + (s ? '?' + s : '');
+}
+
+/**
+ * The library's featured lists (curated lists a media server tags as a
+ * shelf, such as an MDBList list): the landing's stream_now rows of a
+ * source's own catalog. Home shows them; the landing keeps the rest.
+ */
+export function featuredLists(landing: Landing | undefined): HomeRow[] {
+  return (landing?.stream_now ?? []).filter((r) => r.id.startsWith('stream_source_'));
 }
 
 const SECTION_TITLE = 'text-[17px] sm:text-xl font-bold text-gray-100 mb-3';
 /** How many genre tiles show before "Show all". */
 const GENRES_SHOWN = 12;
 
-function GenreTiles({ genres, kind }: { genres: LandingGenre[]; kind: Kind | undefined }) {
+function GenreTiles({ genres, kind }: { genres: LandingGenre[]; kind: Kind }) {
   const [all, setAll] = useState(false);
   if (!genres.length) return null;
   const shown = all ? genres : genres.slice(0, GENRES_SHOWN);
@@ -327,7 +344,7 @@ function GenreTiles({ genres, kind }: { genres: LandingGenre[]; kind: Kind | und
           <li key={g.name}>
             <Link
               {...NAV}
-              href={gridHref(kind ?? 'all', { genre: g.name })}
+              href={gridHref(kind, { genre: g.name })}
               aria-label={`${g.name}, ${count(g.count, kind)}`}
               class="card relative block aspect-[16/9] sm:aspect-[5/2] rounded-xl overflow-hidden"
               style={{ backgroundColor: tint(g.name, 22) }}
@@ -352,8 +369,8 @@ function GenreTiles({ genres, kind }: { genres: LandingGenre[]; kind: Kind | und
   );
 }
 
-/** A collection: its first posters fanned out, its name and how many it has. */
-function CollectionCard({ c }: { c: Collection }) {
+/** A collection: its first posters fanned out, its name and how many it has (Home's Collections row). */
+export function CollectionCard({ c }: { c: Collection }) {
   const posters = (c.images?.length ? c.images : c.image ? [c.image] : []).slice(0, 3);
   return (
     <li class="w-44 sm:w-56 flex-shrink-0">
@@ -380,7 +397,7 @@ function CollectionCard({ c }: { c: Collection }) {
   );
 }
 
-function DecadeTiles({ decades, kind }: { decades: LandingDecade[]; kind: Kind | undefined }) {
+function DecadeTiles({ decades, kind }: { decades: LandingDecade[]; kind: Kind }) {
   if (!decades.length) return null;
   return (
     <section aria-labelledby="library-decades" class={GUTTER}>
@@ -392,7 +409,7 @@ function DecadeTiles({ decades, kind }: { decades: LandingDecade[]; kind: Kind |
           <li key={d.decade}>
             <Link
               {...NAV}
-              href={gridHref(kind ?? 'all', { decade: String(d.decade) })}
+              href={gridHref(kind, { decade: String(d.decade) })}
               aria-label={`${d.label}, ${count(d.count, kind)}`}
               class="card relative flex flex-col justify-end h-20 sm:h-24 px-3 py-2.5 rounded-xl overflow-hidden"
               style={{ backgroundColor: tint(d.label + ' decade', 22) }}
@@ -408,39 +425,16 @@ function DecadeTiles({ decades, kind }: { decades: LandingDecade[]; kind: Kind |
   );
 }
 
-function FavoritesLink({ n, show, kind }: { n: number; show: Show; kind: Kind | undefined }) {
-  if (n <= 0) return null;
-  return (
-    <section aria-labelledby="library-favorites" class={GUTTER}>
-      <h2 id="library-favorites" class={SECTION_TITLE}>
-        Favorites
-      </h2>
-      <Link
-        {...NAV}
-        href={libraryHref(show, true)}
-        class="card flex items-center justify-between gap-4 max-w-md px-4 py-3.5 rounded-xl bg-white/8 hover:bg-white/12"
-      >
-        <span>
-          <span class="block text-[15px] font-semibold text-gray-100">Your favorites</span>
-          <span class="block text-xs text-gray-400">{count(n, kind)}</span>
-        </span>
-        <span aria-hidden="true" class="text-gray-400 text-xl">
-          ›
-        </span>
-      </Link>
-    </section>
-  );
-}
-
-/** Every favorite film or series (GET /favorites), of the kind chosen, more as the end scrolls into view. */
-function FavoritesGrid({ kind, client }: { kind: Kind | undefined; client: Client }) {
+/** Every favorite of one kind, or of both (GET /favorites), more as the end scrolls into view. */
+export function FavoritesGrid({ kind, client, title = 'Favorites' }: { kind: Kind | undefined; client: Client; title?: string }) {
   const list = useCursorList('/favorites', { kind }, 60, client);
-  // Under All, the films and series: favorite channels are the guide's.
-  const items = kind ? list.items : list.items.filter((it) => it.kind === 'movie' || it.kind === 'series');
+  // Films and series only: favorite channels are Live TV's.
+  const items = list.items.filter((it) => it.kind === 'movie' || it.kind === 'series');
+  const what = kind === 'movie' ? 'film' : kind === 'series' ? 'show' : 'film or show';
   return (
-    <section aria-labelledby="favorites-title" class={GUTTER}>
+    <section aria-labelledby="favorites-title">
       <h2 id="favorites-title" class={SECTION_TITLE}>
-        Favorites
+        {title}
       </h2>
       <ErrorBox class="mb-4" retry={list.retry}>{list.error}</ErrorBox>
       {items.length ? (
@@ -456,7 +450,7 @@ function FavoritesGrid({ kind, client }: { kind: Kind | undefined; client: Clien
           Loading…
         </p>
       ) : (
-        !list.error && <p class="text-gray-400 py-8">No favorites yet. Favorite a film or series on its page and it shows up here.</p>
+        !list.error && <p class="text-gray-400 py-8">No favorites yet. Favorite a {what} on its page and it shows up here.</p>
       )}
       {items.length > 0 && list.loading && (
         <p class="text-center text-gray-400 py-4" role="status">
@@ -468,91 +462,54 @@ function FavoritesGrid({ kind, client }: { kind: Kind | undefined; client: Clien
   );
 }
 
-/** Under All with a filter: the first of each kind that matches, each with "See all" to its grid. */
-function Sample({ kind, f, client }: { kind: Kind; f: Filters; client: Client }) {
-  const sort = (SORTS.some((s) => s.value === f.sort) ? f.sort : 'rating') as Sort;
-  const page = useGet<Page>(
-    listPath(kind),
-    { genre: f.genre || undefined, decade: f.decade || undefined, unwatched: f.unwatched ? 'true' : undefined, sort, limit: 18 },
-    client,
-  );
-  const items = page.data?.items ?? [];
-  if (page.loading || !items.length) return null;
-  const id = 'sample-' + kind;
+/** A kind's favorites under its title and filters: /movies?favorites=1, /series?favorites=1. */
+function KindFavorites({ kind, client }: { kind: Kind; client: Client }) {
+  const title = TITLE[kind];
+  useEffect(() => {
+    document.title = pageTitle('Favorite ' + PLURAL[kind]);
+  }, [kind]);
   return (
-    <section aria-labelledby={id} class="mb-6">
-      <div class="flex items-baseline justify-between gap-4 mb-3">
-        <h2 id={id} class="text-[17px] sm:text-xl font-bold">
-          {kind === 'movie' ? 'Movies' : 'Shows'}
-        </h2>
-        <Link
-          href={gridHref(kind, f)}
-          class="text-[13px] sm:text-sm font-semibold text-gray-400 hover:text-white py-2 -my-2"
-          aria-label={`See all ${PLURAL[kind]}`}
-        >
-          See all <span aria-hidden="true">›</span>
+    <div class="min-w-0" onKeyDown={arrowNav}>
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+        <PageTitle>{title}</PageTitle>
+        <Link {...NAV} href={`/search?kinds=${kind}`} class={BTN_SECONDARY}>
+          Search
         </Link>
       </div>
-      <ul class={POSTER_GRID}>
-        {items.map((it) => (
-          <li key={it.ref}>
-            <PosterCard item={it} />
-          </li>
-        ))}
-      </ul>
-    </section>
+      <div class="mb-4 flex flex-wrap items-center gap-2" role="group" aria-label="Filters">
+        <Chip href={gridHref(kind, { unwatched: true })} on={false}>
+          Unwatched
+        </Chip>
+        <Chip href={listPath(kind)} on>
+          Favorites
+        </Chip>
+      </div>
+      <FavoritesGrid kind={kind} client={client} title={kind === 'movie' ? 'Favorite films' : 'Favorite shows'} />
+    </div>
   );
 }
 
-export function LibraryLanding({ query, client = api }: { query: URLSearchParams; client?: Client }) {
-  const raw = query.get('show');
-  const favorites = query.get('favorites') === '1' || raw === 'favorites';
-  const show: Show = raw === 'movies' || raw === 'series' ? raw : 'all';
-  const kind = KIND_OF[show];
-  const sortRaw = query.get('sort') ?? '';
-  const f: Filters = {
-    genre: query.get('genre') ?? '',
-    decade: decadeParam(query),
-    unwatched: query.get('unwatched') === 'true',
-    sort: SORTS.some((s) => s.value === sortRaw) ? sortRaw : '',
-  };
-  const filtered = !favorites && !!(f.genre || f.decade || f.unwatched || f.sort);
-  // A kind with a filter is its grid (and older addresses such as /library?show=movies&genre=Comedy lead there).
-  const redirect = filtered && kind ? gridHref(kind, f) : null;
+/** The landing of a kind: browse, with nothing chosen for the person. */
+function KindLanding({ kind, client }: { kind: Kind; client: Client }) {
+  const title = TITLE[kind];
   useEffect(() => {
-    if (redirect) navigate(redirect, { replace: true });
-  }, [redirect]);
-
-  useEffect(() => {
-    document.title = pageTitle('Library');
-  }, []);
-
-  const landing = useGet<Landing>(redirect ? null : '/library/landing', kind ? { kind } : undefined, client);
+    document.title = pageTitle(title);
+  }, [title]);
+  const landing = useGet<Landing>('/library/landing', { kind }, client);
   const [text, setText] = useState('');
-  if (redirect) return null;
   const data = landing.data;
   const decades = data?.decades?.length ? data.decades : defaultDecades();
+  const streams = (data?.stream_now ?? []).filter((r) => !r.id.startsWith('stream_source_'));
 
   const search = (e: Event) => {
     e.preventDefault();
     const q = text.trim();
     if (!q) return;
-    navigate('/search?' + new URLSearchParams({ q, kinds: kind ?? 'movie,series' }).toString());
+    navigate('/search?' + new URLSearchParams({ q, kinds: kind }).toString());
   };
-  const go = (next: Filters) => navigate(gridHref(kind ?? 'all', next));
 
   let body;
-  if (favorites) body = <FavoritesGrid kind={kind} client={client} />;
-  else if (filtered) {
-    const label = [f.genre, f.decade ? decadeLabel(f.decade) : '', f.unwatched ? 'Unwatched' : ''].filter(Boolean).join(' · ');
-    body = (
-      <div class={GUTTER}>
-        {label && <p class="text-gray-300 mb-3 text-[15px] font-semibold">{label}</p>}
-        <Sample kind="movie" f={f} client={client} />
-        <Sample kind="series" f={f} client={client} />
-      </div>
-    );
-  } else if (landing.loading)
+  if (landing.loading)
     body = (
       <div class={GUTTER} role="status">
         <span class="sr-only">Loading…</span>
@@ -569,18 +526,10 @@ export function LibraryLanding({ query, client = api }: { query: URLSearchParams
         <ErrorBox retry={landing.reload}>{landing.error}</ErrorBox>
       </div>
     );
-  else if (
-    data &&
-    !data.genres?.length &&
-    !data.decades?.length &&
-    !data.collections?.length &&
-    !data.favorites_count &&
-    !data.coming_soon?.items.length &&
-    !data.stream_now?.length
-  )
+  else if (data && !data.genres?.length && !data.decades?.length && !data.coming_soon?.items.length && !streams.length && !data.favorites_count)
     body = (
       <div class="text-center text-gray-400 py-12 px-4">
-        <p class="text-xl mb-2">Nothing here yet</p>
+        <p class="text-xl mb-2">No {PLURAL[kind]} yet</p>
         <p>Sources are indexed after an admin adds them in Settings.</p>
       </div>
     );
@@ -588,21 +537,13 @@ export function LibraryLanding({ query, client = api }: { query: URLSearchParams
     body = (
       <>
         <GenreTiles genres={data?.genres ?? []} kind={kind} />
-        {!!data?.collections?.length && (
-          <Shelf id="library-collections" title="Collections">
-            {data.collections.map((c) => (
-              <CollectionCard key={c.ref} c={c} />
-            ))}
-          </Shelf>
-        )}
         {data?.coming_soon && (
           <PosterShelf id="library-coming-soon" title={data.coming_soon.title || 'Coming soon'} items={data.coming_soon.items} badges />
         )}
-        {data?.stream_now?.map((row) => (
+        {streams.map((row) => (
           <PosterShelf key={row.id} id={'library-' + row.id.replace(/_/g, '-')} title={row.title} items={row.items} />
         ))}
         <DecadeTiles decades={data?.decades ?? []} kind={kind} />
-        <FavoritesLink n={data?.favorites_count ?? 0} show={show} kind={kind} />
       </>
     );
 
@@ -611,34 +552,26 @@ export function LibraryLanding({ query, client = api }: { query: URLSearchParams
       <div class={GUTTER + ' pt-[calc(0.875rem+env(safe-area-inset-top))] sm:pt-[calc(5rem+env(safe-area-inset-top))] pb-4 sm:pb-6'}>
         <PhoneHeader class="sm:hidden mb-4" />
         <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <PageTitle>Library</PageTitle>
+          <PageTitle>{title}</PageTitle>
           <form role="search" onSubmit={search} class="w-full sm:w-80">
             <input
               type="search"
               class={INPUT + ' w-full'}
-              aria-label="Search the library"
-              placeholder="Search your library"
+              aria-label={`Search ${PLURAL[kind]}`}
+              placeholder={`Search ${PLURAL[kind]}`}
               value={text}
               onInput={(e) => setText((e.target as HTMLInputElement).value)}
             />
           </form>
         </div>
-        <nav aria-label="Kind" class="mt-4">
-          <ul class="flex gap-2 sm:gap-2.5 overflow-x-auto py-1">
-            {(['all', 'movies', 'series'] as const).map((s) => (
-              <li key={s}>
-                <Chip href={libraryHref(s, favorites)} on={show === s}>
-                  {SHOW_LABEL[s]}
-                </Chip>
-              </li>
-            ))}
-          </ul>
-        </nav>
-        <div class="mt-3 flex flex-wrap items-center gap-2" role="group" aria-label="Filters">
+        <div class="mt-4 flex flex-wrap items-center gap-2" role="group" aria-label="Filters">
+          <Link {...NAV} href={gridHref(kind, { sort: 'title' })} class={BTN_SECONDARY}>
+            All {PLURAL[kind]}
+          </Link>
           <label class="sr-only" for="library-sort">
             Sort
           </label>
-          <select id="library-sort" class={SELECT} value={f.sort} onChange={(e) => go({ ...f, sort: (e.target as HTMLSelectElement).value })}>
+          <select id="library-sort" class={SELECT} value="" onChange={(e) => navigate(gridHref(kind, { sort: (e.target as HTMLSelectElement).value }))}>
             <option value="">Sort</option>
             {SORTS.map((s) => (
               <option key={s.value} value={s.value}>
@@ -646,17 +579,24 @@ export function LibraryLanding({ query, client = api }: { query: URLSearchParams
               </option>
             ))}
           </select>
-          <Chip href={gridHref(kind ?? 'all', { ...f, unwatched: !f.unwatched })} on={!!f.unwatched}>
+          <Chip href={gridHref(kind, { unwatched: true })} on={false}>
             Unwatched
           </Chip>
-          <Chip href={libraryHref(show, !favorites)} on={favorites}>
+          <Chip href={favoritesHref(kind)} on={false}>
             Favorites
           </Chip>
-          <DecadeSelect id="library-decade" value={f.decade ?? ''} decades={decades} onChange={(d) => go({ ...f, decade: d })} />
+          <DecadeSelect id="library-decade" value="" decades={decades} onChange={(d) => navigate(gridHref(kind, { decade: d }))} />
         </div>
       </div>
 
       <div class="flex flex-col gap-6 sm:gap-9">{body}</div>
     </div>
   );
+}
+
+/** /movies and /series: the kind's landing, its favorites, or its grid, by the query. */
+export function KindPage({ kind, query, client = api }: { kind: Kind; query: URLSearchParams; client?: Client }) {
+  if (query.get('favorites') === '1') return <KindFavorites key={kind + ' favorites'} kind={kind} client={client} />;
+  if (isLanding(query)) return <KindLanding key={kind} kind={kind} client={client} />;
+  return <Library kind={kind} query={query} client={client} />;
 }

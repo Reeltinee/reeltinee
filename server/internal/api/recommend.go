@@ -493,7 +493,7 @@ type recentPlay struct {
 // first: Reeltinee's watch state for shared sources, and each per-user
 // source's own history, whose failure only leaves that source out.
 func (s *Service) recentPlays(ctx context.Context, a *access) ([]recentPlay, error) {
-	es, err := s.watch.Recent(ctx, a.userID, historyAsk)
+	es, err := s.watch.Recent(ctx, a.profileID, historyAsk)
 	if err != nil {
 		return nil, err
 	}

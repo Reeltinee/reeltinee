@@ -8,7 +8,9 @@
 // replacing the 2026-11-29 layout that left it off). On a computer
 // the card focused or under the pointer shows its backdrop and title above
 // the row; a phone has the row alone. The full lineup is under Live TV,
-// recordings too, and Coming soon is in the Library. Today's pick, the one
+// recordings too, and Coming soon is under Movies and Shows. Favorites shows its first
+// few with a See all tile to the Favorites page (owner, 2026-12-11); the library's featured
+// lists and Collections are Home rows too. Today's pick, the one
 // title the server chooses a day, is a wide card, at the bottom by default
 // (owner, 2026-12-08). Each person orders and
 // hides these rows in Settings (lib/homeRows.ts; the account's home_rows).
@@ -21,8 +23,8 @@ import { pageTitle } from '../brand/theme';
 import { Fragment, type ComponentChildren } from 'preact';
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { api, type Client } from '../api/client';
-import { getNowNext } from '../api/guide';
-import type { Detail, Home, HomeItem, Item, NowNext } from '../api/types';
+import { getNowNexts, NOW_NEXT_BATCH } from '../api/guide';
+import type { Detail, Home, HomeItem, Item, Landing, NowNext } from '../api/types';
 import { cardHref, GUTTER, percent, POSTER_W, PosterShelf, resumeLine, Shelf, SkeletonShelf } from '../components/Shelf';
 import { CloseIcon } from '../components/Icons';
 import { PhoneHeader } from '../components/Shell';
@@ -56,11 +58,13 @@ import { markIntroReady } from '../lib/intro';
 import { dismissReady, markReadySeen } from '../lib/ready';
 import { usePrefs, usePrefsStatus } from '../lib/prefs';
 import { useSession } from '../lib/session';
+import { personKey } from '../lib/profiles';
 import { FirstRun, wantsFirstRun } from '../components/FirstRun';
 import { Link } from '../lib/router';
 import { SportsNowShelf } from './Sports';
 import { arrowNav } from '../lib/spatial';
-import { gridHref, LIBRARY } from './Library';
+import { CollectionCard, featuredLists, gridHref } from './Library';
+import { FAVORITES } from './Favorites';
 
 /** How often the progress bars move. */
 const TICK_MS = 30_000;
@@ -97,25 +101,34 @@ function useNowNexts(refs: string[], client: Client): NowNexts {
     const load = () => {
       const m = seen(client);
       if (m.size >= 200) m.clear();
-      // Each channel shows as soon as it answers, not when the slowest has.
-      const asks = refs.map((r) =>
-        getNowNext(r, client, ac.signal)
-          .catch(() => null)
-          .then((d) => {
-            if (ac.signal.aborted) return d;
-            m.set(r, d);
+      // One request for the lot (NOW_NEXT_BATCH at a time), each batch shown as it answers.
+      const batches: string[][] = [];
+      for (let i = 0; i < refs.length; i += NOW_NEXT_BATCH) batches.push(refs.slice(i, i + NOW_NEXT_BATCH));
+      const asks = batches.map((batch) =>
+        getNowNexts(batch, client, ac.signal)
+          // A failed batch counts as each channel failed, as one request each did.
+          .catch(() => new Map<string, NowNext>())
+          .then((got) => {
+            const ds = batch.map((r) => got.get(r) ?? null);
+            if (ac.signal.aborted) return ds;
+            batch.forEach((r, i) => m.set(r, ds[i] ?? null));
             setGot((g) => {
               const nn = new Map(g.nn);
-              if (d) nn.set(r, d);
-              else nn.delete(r);
-              return { nn, settled: new Set(g.settled).add(r) };
+              const settled = new Set(g.settled);
+              batch.forEach((r, i) => {
+                const d = ds[i];
+                if (d) nn.set(r, d);
+                else nn.delete(r);
+                settled.add(r);
+              });
+              return { nn, settled };
             });
-            return d;
+            return ds;
           }),
       );
-      void Promise.all(asks).then((ds) => {
+      void Promise.all(asks).then((all) => {
         if (ac.signal.aborted) return;
-        const nn = ds.filter((d): d is NowNext => !!d);
+        const nn = all.flat().filter((d): d is NowNext => !!d);
         timer = setTimeout(load, nn.length ? refreshIn(nn, Date.now()) : 60_000);
       });
     };
@@ -143,8 +156,12 @@ export function upNextLine(it: HomeItem): string {
   return it.season !== undefined && it.season !== null ? `S${it.season} · ${it.title}` : it.title;
 }
 
-/** A live card's line: "Ends 5:00 PM · next The Title". */
+/**
+ * A live card's line: "Ends 5:00 PM · next The Title"; for a channel with
+ * nothing on in its guide, "Next at 6:00 PM · The Title", or "Watch live".
+ */
 export function liveLine(c: LiveCard): string {
+  if (!c.now) return c.next ? `Next at ${timeOfDay(Date.parse(c.next.start))} · ${c.next.title}` : 'Watch live';
   const ends = `Ends ${timeOfDay(Date.parse(c.now.stop))}`;
   return c.next ? `${ends} · next ${c.next.title}` : ends;
 }
@@ -155,7 +172,7 @@ const LABEL = { resume: 'Resume', next: 'Next episode', live: 'Live' } as const;
 /** A card's title, line and where it goes. */
 function about(c: ContinueCard): { key: string; title: string; line: string; href: string; label: string } {
   if (c.kind === 'live') {
-    return { key: c.channel.ref, title: c.now.title, line: liveLine(c), href: guidePlayHref(c.channel.ref), label: `${LABEL.live} · ${channelName(c.channel)}` };
+    return { key: c.channel.ref, title: c.now?.title ?? c.channel.title, line: liveLine(c), href: guidePlayHref(c.channel.ref), label: `${LABEL.live} · ${channelName(c.channel)}` };
   }
   if (c.kind === 'next') {
     const series = c.item.series_title || c.item.title;
@@ -242,7 +259,7 @@ function RowCard({ card, now, onActive }: { card: ContinueCard; now: number; onA
           {/* The line under the card says as much, so the bar stays out of the card's name. */}
           <span aria-hidden="true">
             {live ? (
-              <Airtime pct={progressOf(card.now, now)} class="absolute left-2 right-2 bottom-2 h-[3px] sm:h-1" />
+              card.now && <Airtime pct={progressOf(card.now, now)} class="absolute left-2 right-2 bottom-2 h-[3px] sm:h-1" />
             ) : (
               card.kind === 'resume' && <Progress pct={percent(card.item)} />
             )}
@@ -353,8 +370,8 @@ export const artMeasure = { landscape };
  * the channel's picture if it is landscape; none for the plain color.
  */
 export function useLiveBackdrop(card: LiveCard | undefined): string | undefined {
-  const image = card?.now.image;
-  const backdrop = card?.now.backdrop;
+  const image = card?.now?.image;
+  const backdrop = card?.now?.backdrop;
   const logo = card?.channel.image;
   const quick = () => {
     // Known at once: no flash of the color when the card was shown before.
@@ -410,7 +427,7 @@ function RowBackdrop({ card, now, client }: { card: ContinueCard; now: number; c
         <p class="text-6xl font-bold leading-none text-white truncate [font-family:var(--font-display)]">{a.title}</p>
         <p class="text-[15px] text-gray-200 truncate">{a.line}</p>
         {card.kind === 'live' ? (
-          <Airtime pct={progressOf(card.now, now)} class="w-80 h-1" />
+          card.now && <Airtime pct={progressOf(card.now, now)} class="w-80 h-1" />
         ) : (
           card.kind === 'resume' && <Progress pct={percent(card.item)} class="relative w-80 rounded-full overflow-hidden" />
         )}
@@ -539,6 +556,39 @@ export function LibraryNotice({ admin }: { admin: boolean }) {
   );
 }
 
+/** How many favorites Home's row shows before its See all tile. */
+export const FAVORITES_ON_HOME = 8;
+
+/**
+ * Favorites on Home: the first few films and series, then a See all tile
+ * that opens every one (the Favorites page), as the heading's link does.
+ */
+function FavoritesShelf({ items }: { items: HomeItem[] }) {
+  if (!items.length) return null;
+  return (
+    <Shelf id="favorites" title="Favorites" more={FAVORITES}>
+      {items.slice(0, FAVORITES_ON_HOME).map((it) => (
+        <li key={it.ref} class={'relative ' + POSTER_W}>
+          <PosterCard item={it} href={cardHref(it)} />
+        </li>
+      ))}
+      <li class={POSTER_W}>
+        <Link
+          {...NAV}
+          href={FAVORITES}
+          class="card flex flex-col items-center justify-center gap-1 aspect-[2/3] rounded-lg bg-white/8 hover:bg-white/12 text-gray-100"
+          aria-label="See all favorites"
+        >
+          <span class="text-[15px] sm:text-base font-semibold">See all</span>
+          <span aria-hidden="true" class="text-2xl text-gray-400">
+            ›
+          </span>
+        </Link>
+      </li>
+    </Shelf>
+  );
+}
+
 export function HomePage({ client = api }: { client?: Client }) {
   useEffect(() => {
     document.title = pageTitle('Home');
@@ -555,7 +605,7 @@ export function HomePage({ client = api }: { client?: Client }) {
   const showYours = on('your_channels');
   const home = useGet<Home>('/home', undefined, client);
   const [now] = useClock(TICK_MS);
-  const user = me?.id;
+  const user = personKey(me) || undefined;
   const [recent] = useState(() => recentChannels(user));
   const homeKnown = !home.loading;
   const liveRefs = useMemo(
@@ -586,7 +636,8 @@ export function HomePage({ client = api }: { client?: Client }) {
   // it in the row have: a card never jumps in ahead of one already shown.
   const cards = showLive ? continueCards(home.data, answered(liveRefs, settled), nn, now) : [];
   // A channel live in Continue Watching stays under Your channels too (owner).
-  const yours = liveCards(answered(yourRefs, settled), nn, now);
+  // A channel whose guide has nothing on now is there too, by its name: it plays.
+  const yours = liveCards(answered(yourRefs, settled), nn, now, yourRefs.length, true);
   const yoursLoading = yourRefs.length > 0 && !yours.length && yourRefs.some((r) => !settled.has(r));
   const series = on('unfinished_series') ? unfinishedSeries(home.data) : [];
   const starts = on('unfinished_series') ? startSeries(home.data) : [];
@@ -595,6 +646,10 @@ export function HomePage({ client = api }: { client?: Client }) {
   const fresh = on('new_films') || on('new_episodes') ? newTitles(home.data) : { films: [], series: [] };
   const pick = on('todays_pick') ? todaysPick(home.data) : undefined;
   const because = on('because_you_watched') ? becauseRows(home.data) : [];
+  // Featured lists and Collections come from the library's landing (all kinds), asked only when either shows.
+  const landing = useGet<Landing>(on('featured_lists') || on('collections') ? '/library/landing' : null, undefined, client);
+  const featured = on('featured_lists') ? featuredLists(landing.data) : [];
+  const collections = on('collections') ? (landing.data?.collections ?? []) : [];
   const [active, setActive] = useState(0);
   const rowViews: Record<HomeRowId, ComponentChildren> = {
     ready_for_you: ready.length > 0 && (
@@ -637,7 +692,15 @@ export function HomePage({ client = api }: { client?: Client }) {
       )
     ),
     sports_now: <SportsNowShelf client={client} />,
-    favorites: <PosterShelf id="favorites" title="Favorites" items={favs} more={LIBRARY + '?favorites=1'} />,
+    favorites: <FavoritesShelf items={favs} />,
+    featured_lists: featured.map((r) => <PosterShelf key={r.id} id={r.id.replace(/_/g, '-')} title={r.title} items={r.items} />),
+    collections: collections.length > 0 && (
+      <Shelf id="collections" title="Collections">
+        {collections.map((c) => (
+          <CollectionCard key={c.ref} c={c} />
+        ))}
+      </Shelf>
+    ),
     top_rated: <PosterShelf id="top_rated" title="Top rated you haven't seen" items={top} more={gridHref('movie', { sort: 'rating', unwatched: true })} />,
     new_films: <PosterShelf id="new_films" title="New films" items={fresh.films} more={gridHref('movie', { sort: 'added' })} />,
     new_episodes: <PosterShelf id="new_episodes" title="New episodes" items={fresh.series} more={gridHref('series', { sort: 'added' })} />,
@@ -655,7 +718,7 @@ export function HomePage({ client = api }: { client?: Client }) {
   const shown = cards[Math.min(active, cards.length - 1)];
   const allHidden = order.length === 0;
   const empty =
-    !allHidden && homeKnown && !home.error && !yoursLoading && !ready.length && !cards.length && !series.length && !starts.length && !yours.length && !favs.length && !top.length && !fresh.films.length && !fresh.series.length && !because.length && !pick;
+    !allHidden && homeKnown && !home.error && !yoursLoading && !ready.length && !cards.length && !series.length && !starts.length && !yours.length && !favs.length && !top.length && !fresh.films.length && !fresh.series.length && !because.length && !featured.length && !collections.length && !pick;
 
   return (
     <div class="min-w-0 pb-8" onKeyDown={arrowNav}>
@@ -705,9 +768,9 @@ export function HomePage({ client = api }: { client?: Client }) {
               <Link href="/channels" class={LINK}>
                 Live TV
               </Link>{' '}
-              or the{' '}
-              <Link href="/library" class={LINK}>
-                Library
+              or{' '}
+              <Link href="/movies" class={LINK}>
+                Movies
               </Link>
               , or ask an admin to add a source in Settings.
             </p>

@@ -19,7 +19,8 @@ const (
 	homeRowNewEpisodes      = "new_episodes"
 	// homeRowBecause is where Home shows the "Because you watched" rows
 	// (because_you_watched, because_you_watched_2, ...; see recommend.go).
-	// Last by default, below the other shelves (owner, 2026-12-08).
+	// After the new films and episodes by default (it was last, owner
+	// 2026-12-08, until the 2026-12-11 Home rethink).
 	homeRowBecause = "because_you_watched"
 	// homeRowTodaysPick is where the web app's Home shows Today's pick, a
 	// wide card at the bottom by default (owner, 2026-12-08).
@@ -33,24 +34,41 @@ const (
 	homeRowFavoriteChannels = "favorite_channels"
 	homeRowTrendingMovies   = "trending_movies"
 	homeRowTrendingShows    = "trending_shows"
+	// Where the Apple TV and iPhone apps show the library's curated lists
+	// (featured_lists: a collection the media server tags as a shelf, such
+	// as an MDBList list, each as its own shelf) and its collections, the
+	// box sets and franchises, as one row of collection cards (owner,
+	// 2026-12-11: "the collections and such I'd rather those are on our
+	// home not our library"). The apps draw them from GET
+	// /api/v1/library/landing; apps that don't draw them leave them out.
+	homeRowFeaturedLists = "featured_lists"
+	homeRowCollections   = "collections"
 )
 
-// defaultHomeRowIDs is the canonical set, in Home's default order.
+// defaultHomeRowIDs is the canonical set, in Home's default order: what
+// you were in the middle of (Continue watching, then your Favorites, which
+// replace the apps' My Library: owner, 2026-12-11), Ready
+// for you, the games on now, your channels, what's new, what's picked for
+// you (Because you watched, the curated lists, trending), then the rest to
+// browse (owner, 2026-12-11: "surface content you might want to see when you
+// enter the app"). A person who saved an order keeps theirs.
 var defaultHomeRowIDs = []string{
 	homeRowContinueWatching,
+	homeRowFavorites,
+	homeRowReadyForYou,
+	homeRowSportsNow,
 	homeRowRecentChannels,
 	homeRowFavoriteChannels,
-	homeRowTrendingMovies,
-	homeRowTrendingShows,
-	homeRowReadyForYou,
-	homeRowUnfinishedSeries,
-	homeRowYourChannels,
-	homeRowSportsNow,
-	homeRowFavorites,
-	homeRowTopRated,
 	homeRowNewFilms,
 	homeRowNewEpisodes,
 	homeRowBecause,
+	homeRowFeaturedLists,
+	homeRowTrendingMovies,
+	homeRowTrendingShows,
+	homeRowUnfinishedSeries,
+	homeRowYourChannels,
+	homeRowCollections,
+	homeRowTopRated,
 	homeRowTodaysPick,
 }
 

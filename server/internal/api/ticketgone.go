@@ -33,6 +33,7 @@ var endedMessages = map[string]string{
 	"the user started another": "your account started another play, so this one stopped",
 	"stopped by an admin":      "an admin stopped this play",
 	"no longer allowed":        "you can no longer play this",
+	"switched profile":         "this device switched profiles, so this play stopped",
 }
 
 // endedTicket is a ticket ended on purpose, as remembered.

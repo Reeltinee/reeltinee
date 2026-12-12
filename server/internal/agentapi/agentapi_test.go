@@ -132,6 +132,9 @@ func (e *env) user(name string, admin bool) string {
 	if _, err := e.st.W.ExecContext(ctx, `INSERT INTO users (id, username, email, is_admin) VALUES (?, ?, ?, ?)`, uid, name, name+"@example.org", admin); err != nil {
 		e.t.Fatal(err)
 	}
+	if err := store.AddLoginHousehold(ctx, e.st.W, uid, name); err != nil {
+		e.t.Fatal(err)
+	}
 	hash, err := auth.HashPassword(ctx, "pw-"+name+"-pw")
 	if err != nil {
 		e.t.Fatal(err)

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -46,10 +47,28 @@ func ValidPIN(p string) bool {
 	return true
 }
 
-// pinHash is the user's stored PIN hash, "" when they have none.
-func (s *Service) pinHash(r *http.Request, userID string) (string, error) {
+var errNoProfile = errors.New("auth: the session's profile is gone")
+
+// rowsNone reports whether an update changed no row.
+func rowsNone(res sql.Result) bool {
+	n, err := res.RowsAffected()
+	return err == nil && n == 0
+}
+
+// pinHashCtx is the session's active profile's PIN hash, outside a request.
+func (s *Service) pinHashCtx(ctx context.Context, sess *Session, _ string) (string, error) {
 	var hash string
-	err := s.st.R.QueryRowContext(r.Context(), `SELECT hash FROM user_pins WHERE user_id = ?`, userID).Scan(&hash)
+	err := s.st.R.QueryRowContext(ctx, `SELECT COALESCE(pin_hash, '') FROM profiles WHERE id = ?`, sess.ProfileID).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return hash, err
+}
+
+// pinHash is the profile's stored PIN hash, "" when it has none.
+func (s *Service) pinHash(r *http.Request, profileID string) (string, error) {
+	var hash string
+	err := s.st.R.QueryRowContext(r.Context(), `SELECT COALESCE(pin_hash, '') FROM profiles WHERE id = ?`, profileID).Scan(&hash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -61,6 +80,10 @@ func (s *Service) pinHash(r *http.Request, userID string) (string, error) {
 // is left, a 503 when hashing is busy, a 403 wrong_pin for a wrong one.
 // A right PIN gives the try back.
 func (s *Service) checkPIN(w http.ResponseWriter, r *http.Request, userID, hash, pin string) bool {
+	// With profiles on, wrong guesses are the device's (profiles.go).
+	if sess := SessionFrom(r.Context()); s.cfg.Profiles && sess != nil {
+		return s.checkPINAny(w, r, sess, []string{hash}, pin)
+	}
 	if ok, wait := s.pinByUser.take(userID); !ok {
 		s.rateLimited(w, wait)
 		return false
@@ -90,7 +113,7 @@ func (s *Service) verifyPIN(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := UserFrom(r.Context())
-	hash, err := s.pinHash(r, u.ID)
+	hash, err := s.pinHash(r, ProfileFrom(r.Context()))
 	if err != nil {
 		s.authError(w, err)
 		return
@@ -123,11 +146,16 @@ func (s *Service) setPIN(w http.ResponseWriter, r *http.Request) {
 		httpapi.Error(w, http.StatusBadRequest, "bad_request", "a PIN is 4 digits")
 		return
 	}
+	if s.cfg.Profiles {
+		s.setActivePIN(w, r, req)
+		return
+	}
 	if req.PIN != nil && s.restricted != nil && s.restricted(r.Context(), u.ID, u.IsAdmin) {
 		httpapi.Error(w, http.StatusForbidden, "kids_no_pin", "a kids profile doesn't have a PIN")
 		return
 	}
-	hash, err := s.pinHash(r, u.ID)
+	profileID := ProfileFrom(r.Context())
+	hash, err := s.pinHash(r, profileID)
 	if err != nil {
 		s.authError(w, err)
 		return
@@ -142,7 +170,8 @@ func (s *Service) setPIN(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.PIN == nil {
-		if _, err := s.st.W.ExecContext(r.Context(), `DELETE FROM user_pins WHERE user_id = ?`, u.ID); err != nil {
+		if _, err := s.st.W.ExecContext(r.Context(), `UPDATE profiles SET pin_hash = NULL, pin_updated_at = ? WHERE id = ?`,
+			s.now().Unix(), profileID); err != nil {
 			s.authError(w, err)
 			return
 		}
@@ -155,9 +184,11 @@ func (s *Service) setPIN(w http.ResponseWriter, r *http.Request) {
 		s.busy(w)
 		return
 	}
-	if _, err := s.st.W.ExecContext(r.Context(), `INSERT INTO user_pins (user_id, hash, updated_at) VALUES (?, ?, ?)
-		ON CONFLICT (user_id) DO UPDATE SET hash = excluded.hash, updated_at = excluded.updated_at`,
-		u.ID, newHash, s.now().Unix()); err != nil {
+	if res, err := s.st.W.ExecContext(r.Context(), `UPDATE profiles SET pin_hash = ?, pin_updated_at = ? WHERE id = ?`,
+		newHash, s.now().Unix(), profileID); err != nil || rowsNone(res) {
+		if err == nil {
+			err = errNoProfile
+		}
 		s.authError(w, err)
 		return
 	}

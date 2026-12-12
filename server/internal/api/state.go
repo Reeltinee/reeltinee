@@ -74,7 +74,7 @@ func (s *Service) setPlayed(played bool) http.HandlerFunc {
 				err = pt.ReportProgress(ctx, v.viewer(a.userID), ref.Item, source.Position{Played: true})
 			}
 		} else {
-			err = s.watch.Put(ctx, a.userID, ref, source.Position{Played: played})
+			err = s.watch.Put(ctx, a.profileID, ref, source.Position{Played: played})
 		}
 		if err != nil {
 			s.stateError(w, r, v, err)
@@ -97,7 +97,7 @@ func (s *Service) setFavorite(favorite bool) http.HandlerFunc {
 		if ft, ok := tracksFavorites(v); ok {
 			err = ft.SetFavorite(ctx, v.viewer(a.userID), ref.Item, favorite)
 		} else {
-			err = s.watch.SetFavorite(ctx, a.userID, ref, favorite)
+			err = s.watch.SetFavorite(ctx, a.profileID, ref, favorite)
 		}
 		if err != nil {
 			s.stateError(w, r, v, err)
@@ -205,7 +205,7 @@ func (s *Service) home(w http.ResponseWriter, r *http.Request) {
 	var picked bool
 	// The rows a viewer hid aren't built: "Because you watched" and Today's
 	// pick ask the sources, and no app would show them.
-	prefs, err := s.preferences(ctx, s.st.R, a.userID)
+	prefs, err := s.preferences(ctx, s.st.R, a.profileID)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -319,6 +319,18 @@ func (s *Service) resolve(ctx context.Context, a *access, ref source.Ref) (Item,
 // when keep isn't nil), a row's worth at a time: an episode's description
 // comes from its source. It returns each item with its index in refs.
 func (s *Service) resolveRow(ctx context.Context, a *access, refs []source.Ref, n int, keep func(Item) bool) ([]Item, []int, error) {
+	return s.resolveRowBy(ctx, a, refs, n, func(it Item) int {
+		if keep == nil || keep(it) {
+			return 0
+		}
+		return -1
+	}, 1)
+}
+
+// resolveRowBy is resolveRow with up to n items of each of classes
+// classes, in refs' order: class names an item's class, 0 to classes-1,
+// or a negative number to leave it out. It stops once every class has n.
+func (s *Service) resolveRowBy(ctx context.Context, a *access, refs []source.Ref, n int, class func(Item) int, classes int) ([]Item, []int, error) {
 	type found struct {
 		it  Item
 		ok  bool
@@ -326,7 +338,9 @@ func (s *Service) resolveRow(ctx context.Context, a *access, refs []source.Ref, 
 	}
 	var items []Item
 	var at []int
-	for start := 0; start < len(refs) && len(items) < n; start += n {
+	counts := make([]int, classes)
+	full := func() bool { return !slices.ContainsFunc(counts, func(c int) bool { return c < n }) }
+	for start := 0; start < len(refs) && !full(); start += n {
 		batch := refs[start:min(start+n, len(refs))]
 		res := make([]found, len(batch))
 		var wg sync.WaitGroup
@@ -340,7 +354,11 @@ func (s *Service) resolveRow(ctx context.Context, a *access, refs []source.Ref, 
 			if f.err != nil {
 				return nil, nil, f.err
 			}
-			if f.ok && len(items) < n && (keep == nil || keep(f.it)) {
+			if !f.ok {
+				continue
+			}
+			if c := class(f.it); c >= 0 && c < classes && counts[c] < n {
+				counts[c]++
 				items = append(items, f.it)
 				at = append(at, start+i)
 			}
@@ -353,7 +371,7 @@ func (s *Service) resolveRow(ctx context.Context, a *access, refs []source.Ref, 
 // watch state for shared sources, and each per-user source's own resume
 // list (a Resumer), whose failure only leaves that source out.
 func (s *Service) continueRow(ctx context.Context, a *access) ([]HomeItem, error) {
-	es, err := s.watch.ContinueWatching(ctx, a.userID, 4*homeRow)
+	es, err := s.watch.ContinueWatching(ctx, a.profileID, 4*homeRow)
 	if err != nil {
 		return nil, err
 	}
@@ -405,13 +423,20 @@ func (s *Service) continueRow(ctx context.Context, a *access) ([]HomeItem, error
 }
 
 // favoritesRow is Reeltinee's favorites, newest first, then each per-user
-// source's own.
+// source's own: up to homeRow titles and up to homeRow channels, so
+// starring channels never pushes a saved film or show off the row (the
+// web shows its titles, the Apple TV guide its channels).
 func (s *Service) favoritesRow(ctx context.Context, a *access) ([]HomeItem, error) {
 	refs, err := s.favoriteRefs(ctx, a)
 	if err != nil {
 		return nil, err
 	}
-	items, _, err := s.resolveRow(ctx, a, refs, homeRow, nil)
+	items, _, err := s.resolveRowBy(ctx, a, refs, homeRow, func(it Item) int {
+		if it.Kind == string(source.KindChannel) {
+			return 1
+		}
+		return 0
+	}, 2)
 	if err != nil {
 		return nil, err
 	}
@@ -512,7 +537,7 @@ func (s *Service) favoriteRefs(ctx context.Context, a *access) ([]source.Ref, er
 }
 
 func (s *Service) readFavoriteRefs(ctx context.Context, a *access) ([]source.Ref, error) {
-	refs, err := s.watch.Favorites(ctx, a.userID)
+	refs, err := s.watch.Favorites(ctx, a.profileID)
 	if err != nil {
 		return nil, err
 	}
@@ -556,7 +581,7 @@ func isChannel(it Item) bool { return it.Kind == string(source.KindChannel) }
 // recentChannelsRow is the live channels the viewer watched, the most
 // recent first.
 func (s *Service) recentChannelsRow(ctx context.Context, a *access) ([]HomeItem, error) {
-	refs, err := s.watch.RecentLive(ctx, a.userID, 4*homeRow)
+	refs, err := s.watch.RecentLive(ctx, a.profileID, 4*homeRow)
 	if err != nil {
 		return nil, err
 	}
@@ -576,7 +601,7 @@ func (s *Service) onNowRow(ctx context.Context, a *access) ([]HomeItem, error) {
 	if err != nil {
 		return nil, err
 	}
-	usual, err := s.watch.UsualLive(ctx, a.userID, 4*homeRow)
+	usual, err := s.watch.UsualLive(ctx, a.profileID, 4*homeRow)
 	if err != nil {
 		return nil, err
 	}

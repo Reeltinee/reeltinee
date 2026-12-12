@@ -57,7 +57,7 @@ in the same change.
 `GET /api/v1/server` needs no token:
 
 ```json
-{"name": "Reeltinee", "version": "v1.11.1", "api_version": "1", "sign_in": ["pairing", "password", "oidc"]}
+{"name": "Reeltinee", "version": "v1.11.1", "api_version": "1", "sign_in": ["pairing", "password", "oidc"], "capabilities": []}
 ```
 
 `sign_in` lists the sign-in methods this server offers. Native apps use
@@ -117,6 +117,27 @@ refresh token.
   is never asked.
 - A server before 1.16.0 leaves `pin_set` out and answers 404 to both:
   treat every person as having no PIN.
+
+### Households and profiles (behind a capability)
+
+`GET /api/v1/server` has `capabilities` (absent on older servers, which
+means none). When it lists `"profiles"`, the server has households with
+profiles, and a client follows [profiles.md](profiles.md) instead of
+holding one session per person: one session per device, switched with
+`POST /api/v1/profiles/switch`, the kids lock enforced by the server. The
+server builds it in but keeps it off (`REELTINEE_PROFILES`, default
+`false`) until every login's household is set up; while it is off the
+profiles endpoints answer 404 `profiles_off` and this section's model
+stands.
+
+With it on, these existing endpoints change, as profiles.md details:
+`GET /api/v1/me` gains `household`, `profile`, `permissions` and `grant`,
+and its `kids` and `pin_set` follow the active profile; `PUT /api/v1/me/pin`
+and `POST /api/v1/me/pin/verify` are the active profile's PIN, with wrong
+guesses counted per device; `POST /api/v1/auth/logout` needs
+`grown_up_pin` on a kids profile; `POST /api/v1/auth/pair/approve` takes
+`grant` and `profile_id`; and a kids profile gets 403 `kids_profile` from
+the endpoints it can't use.
 
 ## Errors
 
@@ -261,15 +282,27 @@ The person's choices are preferences, the same on every device:
 switch). With it on, a client hides every score, stat and `detail` that
 gives a result away (the clock stays), and may reveal one game when the
 person asks (a long press); the reveal isn't saved. `home_rows` has
-`sports_now` (after `your_channels`) for the Home row; a client draws it
+`sports_now` for the Home row; a client draws it
 only when there are live games.
 
 `home_rows` also has `recent_channels`, `favorite_channels`,
-`trending_movies` and `trending_shows` (after `continue_watching`): the
+`trending_movies` and `trending_shows`: the
 Apple TV and iPhone apps' rows of the channels watched last, the favorite
 channels, and the films and series of the sources' trending `shelf_` rows
-in `GET /api/v1/home`. A client that doesn't draw a row leaves it out, and
-keeps it in the list it saves so another device's choice of it stands.
+in `GET /api/v1/home`. It also has `featured_lists` (the library's curated
+lists, each collection the media server tags as a shelf, drawn as its own
+shelf: `stream_now`'s `stream_source_<n>` rows in `GET /api/v1/library/landing`)
+and `collections` (the landing's `collections`, as one row of collection
+cards). A client that doesn't draw a row leaves it out, and keeps it in the
+list it saves so another device's choice of it stands.
+
+The default order puts what a person was in the middle of first (Continue
+watching, then their favorites, which replace the apps' My Library), then
+what's new, then what's picked for them, then the rest: `continue_watching`,
+`favorites`, `ready_for_you`, `sports_now`, `recent_channels`,
+`favorite_channels`, `new_films`, `new_episodes`, `because_you_watched`,
+`featured_lists`, `trending_movies`, `trending_shows`, `unfinished_series`,
+`your_channels`, `collections`, `top_rated`, `todays_pick`.
 
 ### Web pages the app opens
 
