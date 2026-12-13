@@ -299,6 +299,10 @@ type StartRequest struct {
 	Copy bool
 	// pass is StartPass's: the session relays the stream's HLS (pass.go).
 	pass bool
+	// StartTimeout, if set, bounds the wait for the first run's first
+	// segments in place of Config.StartTimeout: a remux the caller can
+	// fall back from (to a transcode) fails sooner.
+	StartTimeout time.Duration
 }
 
 // reopenTimeout bounds one Reopen call.
@@ -352,6 +356,9 @@ type Session struct {
 	// restarts are when a live session's pipeline was restarted, for the
 	// restart budget (permitRestart).
 	restarts []time.Time
+	// seam is the jump a live restart in progress is for, for the new
+	// run's ingest (restartLiveAt).
+	seam *clockSeam
 	// raw is set once a viewer asked for the live session's raw ingest
 	// (EnableRaw): each run writes it from then on.
 	raw bool
@@ -565,7 +572,11 @@ func (m *Manager) start(ctx context.Context, req StartRequest, live *LiveOptions
 			return fail(fmt.Errorf("%w: passing the stream through: %s", ErrFailed, s.redactor.Text(err.Error())))
 		}
 	case parent == nil || s.encoding:
-		if _, err := s.startReady(ctx, req.StartAt, m.c.StartTimeout); err != nil {
+		timeout := m.c.StartTimeout
+		if req.StartTimeout > 0 {
+			timeout = req.StartTimeout
+		}
+		if _, err := s.startReady(ctx, req.StartAt, timeout); err != nil {
 			return fail(err)
 		}
 	}

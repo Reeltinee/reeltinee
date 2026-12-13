@@ -50,7 +50,10 @@ import (
 // arguments to FAKE_DIR/ingest_args instead, and writes an MPEG-TS video
 // packet to stdout every FAKE_DELAY with timestamps 1/30 s apart until
 // signaled; with FAKE_PTS_JUMP=n, the first ingest of the test jumps
-// 100 seconds ahead at its n'th packet; with FAKE_INGEST_SILENT=n, the
+// FAKE_PTS_JUMP_SECONDS (100 unless set) at its n'th packet, and later ones
+// begin on the clock it jumped to, after FAKE_PTS_REPLAY packets on the
+// old clock if that is set (Dispatcharr's replay of what came before a
+// switch to another provider, which brings the jump again); with FAKE_INGEST_SILENT=n, the
 // first ingest of the test sends nothing after its n'th packet, its
 // connection held open, as an upstream that stalls. In fail mode it fails as fail
 // does. An encoder reading the ingest's pipes (pipe:0, pipe:3) drains
@@ -188,6 +191,10 @@ func fakeFFmpeg() {
 	mode := os.Getenv("FAKE_MODE")
 	if raw && mode != "fail" {
 		mode = "forever"
+	}
+	if os.Getenv("FAKE_COPY") == "fail" && ArgAfter(args, "-c:v") == "copy" {
+		// A remux FFmpeg refuses; an encode of the same item runs.
+		mode = "fail"
 	}
 	if placebo && os.Getenv("FAKE_VULKAN") == "lost" {
 		mode = "vklost"
@@ -370,11 +377,24 @@ func fakeIngest(args []string) {
 	if d, err := time.ParseDuration(os.Getenv("FAKE_DELAY")); err == nil {
 		delay = d
 	}
+	pts := int64(900000)
 	jumpAt, _ := strconv.Atoi(os.Getenv("FAKE_PTS_JUMP"))
+	jumpBy := int64(100)
+	if n, err := strconv.Atoi(os.Getenv("FAKE_PTS_JUMP_SECONDS")); err == nil {
+		jumpBy = int64(n)
+	}
+	jumpedTo := filepath.Join(os.Getenv("FAKE_DIR"), "jumped_pts")
 	if jumpAt > 0 {
 		marker := filepath.Join(os.Getenv("FAKE_DIR"), "jumped")
 		if _, err := os.Stat(marker); err == nil {
 			jumpAt = 0
+			if b, err := os.ReadFile(jumpedTo); err == nil {
+				pts, _ = strconv.ParseInt(string(b), 10, 64)
+				if replay, _ := strconv.Atoi(os.Getenv("FAKE_PTS_REPLAY")); replay > 0 {
+					pts -= jumpBy*90000 + int64(replay)*3000
+					jumpAt = replay + 1
+				}
+			}
 		} else {
 			os.WriteFile(marker, nil, 0o600)
 		}
@@ -388,14 +408,16 @@ func fakeIngest(args []string) {
 			os.WriteFile(marker, nil, 0o600)
 		}
 	}
-	pts := int64(900000)
 	for i := 1; ; i++ {
 		if i == silentAt {
 			<-term
 			os.Exit(0)
 		}
 		if i == jumpAt {
-			pts += 100 * 90000
+			pts += jumpBy * 90000
+			if _, err := os.Stat(jumpedTo); err != nil {
+				os.WriteFile(jumpedTo, []byte(strconv.FormatInt(pts, 10)), 0o600)
+			}
 		}
 		// Every 15th packet is a keyframe led by the PAT and PMT, as
 		// FFmpeg's MPEG-TS muxer writes them (a rung joins there).

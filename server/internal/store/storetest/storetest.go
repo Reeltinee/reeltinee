@@ -33,19 +33,63 @@ const Env = "REELTINEE_TEST_POSTGRES"
 // Postgres reports whether tests run against Postgres.
 func Postgres() bool { return os.Getenv(Env) != "" }
 
-// Path returns a new, empty database for t, for store.Open: a file in
-// t.TempDir(), or a postgres:// URL.
+// Path returns a new database for t, for store.Open, already migrated
+// and otherwise empty: a file in t.TempDir(), or a postgres:// URL.
 func Path(t testing.TB) string {
 	t.Helper()
 	admin := os.Getenv(Env)
 	if admin == "" {
-		return filepath.Join(t.TempDir(), "reeltinee.db")
+		p := filepath.Join(t.TempDir(), "reeltinee.db")
+		b, err := sqliteTemplate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
 	}
 	u, err := newDatabase(t, admin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return u
+}
+
+var (
+	sqliteOnce sync.Once
+	sqliteTpl  []byte
+	sqliteErr  error
+)
+
+// sqliteTemplate is a migrated SQLite database, built once per test
+// binary: running every migration for each test cost most of a second
+// under -race.
+func sqliteTemplate() ([]byte, error) {
+	sqliteOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "reeltinee-tpl-")
+		if err != nil {
+			sqliteErr = err
+			return
+		}
+		defer os.RemoveAll(dir)
+		ctx := context.Background()
+		st, err := store.Open(ctx, filepath.Join(dir, "migrate.db"))
+		if err != nil {
+			sqliteErr = fmt.Errorf("migrating the test template: %w", err)
+			return
+		}
+		// VACUUM INTO writes one self-contained file, with no WAL beside it.
+		out := filepath.Join(dir, "template.db")
+		_, err = st.W.ExecContext(ctx, `VACUUM INTO ?`, out)
+		st.Close()
+		if err != nil {
+			sqliteErr = err
+			return
+		}
+		sqliteTpl, sqliteErr = os.ReadFile(out)
+	})
+	return sqliteTpl, sqliteErr
 }
 
 // Open opens a new, empty database for t, closed when it ends.

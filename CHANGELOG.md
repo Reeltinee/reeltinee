@@ -7,6 +7,42 @@ under **Upgrading**.
 
 ## Unreleased
 
+## 1.19.2 (2026-12-13)
+
+4K Dolby Vision films start on Apple TV in their remux, a remux that fails
+to start turns into a transcode on the server, and a channel whose source
+switches provider keeps playing.
+
+No database changes: rolling back to 1.19.1 by digest works. Nothing to set.
+
+- **Dolby Vision films start in their remux.** A Dolby Vision film with
+  an HDR10 or HLG picture underneath (profile 8, most 4K WEB releases) was
+  copied for the Apple app with its Dolby Vision metadata left in the video
+  but not declared, as FFmpeg's fMP4 writer leaves that out. Apple TV's
+  player read the playlists and then waited, never asking for a segment,
+  until the app gave up after 45 seconds and asked for a transcode. The
+  copy now drops the Dolby Vision metadata (`dovi_rpu=strip`) and plays as
+  the HDR10 or HLG film it carries; profile 5, which has no such picture
+  underneath, is unchanged.
+- **A remux that fails to start is transcoded on the server.** A remux
+  with a transcode to fall back on now gets 15 seconds (not 30) for its
+  first segments. If FFmpeg fails or writes nothing in that time, the
+  same request starts the transcode and logs `playback: remux failed to
+  start, transcoding instead`, rather than answering with an error the
+  player then retries. Members: 4K Dolby Vision films (Elf, for one) should
+  start on Apple TV in seconds and in 4K HDR, rather than after a 45-second
+  wait in 1080p.
+- **A channel whose source switches provider keeps playing.** When
+  Dispatcharr switched a channel to another provider (a failover or a
+  fail-back), whose clock differs, the server restarted the channel once as
+  it should. But Dispatcharr replays the seconds before the switch to the
+  new connection, so the restarted channel met the same jump again a second
+  later, the restart limit refused it, and the channel stalled for most of a
+  minute. A restart for a jump now skips that replay and starts at the first
+  keyframe on the new clock, so one switch costs one restart. The log says
+  `live restart is past the jump` with `skipped_replay`. Members: a channel
+  that switches source mid-watch pauses for a moment instead of stalling.
+
 ## 1.19.1 (2026-12-13)
 
 Preferred audio and subtitle languages (older apps get the profile's or the
@@ -25,7 +61,6 @@ No database changes: rolling back to 1.19.0 by digest works. Nothing to set.
   `raw_url`. AAC Main still converts. Members: on Apple TV, channels that
   said "Live source unavailable" (AMC, FX on a busy night and about 20
   more) play again.
-
 - **Where a channel's start waits.** The `probed` log line for a channel now
   splits the probe into its steps, each the time since the one before:
   `to_request` (FFprobe starting), `to_answer` and `to_first_byte` (the

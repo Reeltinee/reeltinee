@@ -1305,8 +1305,28 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 			UserID: a.userID, ItemKey: ref.String(), Stream: relayed, Media: media, Decision: decision,
 			StartAt: start, Redact: []string{token}, Source: streamSrc.id,
 		}
+		// A remux that can fall back to a transcode gets less time to
+		// write its first segments than the transcode would.
+		fallback := plan.fallback
+		if decision.Method != playback.Remux {
+			fallback = nil
+		}
+		if fallback != nil {
+			sr.StartTimeout = remuxStartTimeout
+		}
 		sess, err := pb.Manager.Start(r.Context(), sr)
 		if errors.Is(err, playback.ErrCapacity) && s.yieldLive(r.Context(), a.userID) {
+			sess, err = pb.Manager.Start(r.Context(), sr)
+		}
+		if err != nil && fallback != nil && errors.Is(err, playback.ErrFailed) && r.Context().Err() == nil {
+			// The remux wrote nothing to play: the transcode now, rather
+			// than the player waiting and asking for it.
+			s.log.Warn("playback: remux failed to start, transcoding instead", "user", a.userID, "item", ref.String(),
+				"source", streamSrc.id, "media", mediaSummary(media, decision), "err", redactText(err.Error()))
+			decision = *fallback
+			decision.Reasons = append(slices.Clone(decision.Reasons), "the remux failed to start on the server")
+			t.method, t.reasons = decision.Method, decision.Reasons
+			sr.Decision, sr.StartTimeout = decision, 0
 			sess, err = pb.Manager.Start(r.Context(), sr)
 		}
 		if err != nil {
@@ -1376,6 +1396,9 @@ type playPlan struct {
 	audio, subtitle *int
 	raw             bool
 	notRaw          string
+	// fallback is the transcode a remux decision falls back on when its
+	// session writes nothing to play (remuxStartTimeout); nil if none.
+	fallback *playback.Decision
 }
 
 // audioLanguages are the viewer's audio languages in req, in order.
@@ -1438,6 +1461,10 @@ func subtitlesWanted(req PlayRequest, media playback.MediaInfo, audio *int) bool
 	return playback.SubtitlesWanted(a.Language, req.ownLanguages())
 }
 
+// remuxStartTimeout is how long a remux with a transcode to fall back on
+// gets for its first segments. A remote 4K copy writes them in about 3 s.
+const remuxStartTimeout = 15 * time.Second
+
 // planPlay decides how the stream probed as p plays for req on the
 // device described by profile: the tracks in the viewer's languages
 // where req names none, then playback.Decide, then whether the new
@@ -1490,6 +1517,13 @@ func (s *Service) planPlay(v visible, ref source.Ref, p probed, profile playback
 		return pl, err
 	}
 	pl.decision = d
+	if d.Method == playback.Remux && !opts.Convert {
+		fo := opts
+		fo.Convert = true
+		if fd, err := playback.Decide(dm, true, profile, fo); err == nil && fd.Method == playback.Transcode {
+			pl.fallback = &fd
+		}
+	}
 	// The new player plays the file itself, whatever the device profile
 	// says of it, when it can.
 	if req.Raw {

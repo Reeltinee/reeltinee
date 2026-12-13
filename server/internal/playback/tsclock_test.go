@@ -35,7 +35,7 @@ func TestPTSWatch(t *testing.T) {
 			var got []time.Duration
 			for b := c.stream; len(b) > 0; {
 				n := min(size, len(b))
-				w.feed(b[:n], func(d time.Duration) { got = append(got, d) })
+				w.feed(b[:n], func(d time.Duration, _ int64) { got = append(got, d) })
 				b = b[n:]
 			}
 			if !slices.Equal(got, c.want) {
@@ -90,5 +90,53 @@ func TestKeyframeScan(t *testing.T) {
 	k := newKeyframeScan()
 	if j := k.scan(playbacktest.KeyframePacket(1)); j != nil {
 		t.Error("joined without a PAT")
+	}
+}
+
+// A run restarted for a jump drops the source's replay of the old clock
+// and begins at the first keyframe on the new one, led by the PAT and PMT;
+// a stream already on the new clock passes whole.
+func TestSeamGate(t *testing.T) {
+	const s = 90000
+	pkt, key := playbacktest.VideoPacket, playbacktest.KeyframePacket
+	tables := cat(playbacktest.PATPacket(), playbacktest.PMTPacket())
+	seam := clockSeam{old: 400 * s, new: 65 * s}
+	t0 := time.Unix(1000, 0)
+	for _, c := range []struct {
+		name   string
+		stream []byte
+		want   []byte
+	}{
+		{"replay, then the new clock", cat(tables, key(396*s), pkt(397*s), pkt(399*s), key(400*s), pkt(64*s), key(65*s), pkt(66*s)),
+			cat(tables, key(65*s), pkt(66*s))},
+		{"already on the new clock", cat(tables, key(64*s), pkt(65*s)), cat(tables, key(64*s), pkt(65*s))},
+		{"the source went back for good", cat(tables, key(396*s), pkt(420*s), pkt(431*s), key(432*s)),
+			cat(tables, key(432*s))},
+		{"a channel nowhere near either", cat(tables, key(9000*s)), cat(tables, key(9000*s))},
+	} {
+		for _, size := range []int{len(c.stream), 7, 188, 300} {
+			g := newSeamGate(seam)
+			var got []byte
+			for b := c.stream; len(b) > 0; {
+				n := min(size, len(b))
+				got = append(got, g.pass(b[:n], t0)...)
+				b = b[n:]
+			}
+			if !bytes.Equal(got, c.want) {
+				t.Errorf("%s in %d-byte reads: got %d bytes, want %d", c.name, size, len(got), len(c.want))
+			}
+		}
+	}
+	// A replay that outlasts seamReplayWait ends the wait at the next
+	// keyframe.
+	g := newSeamGate(seam)
+	if b := g.pass(cat(tables, key(396*s)), t0); b != nil {
+		t.Fatalf("passed %d bytes of the replay", len(b))
+	}
+	if b := g.pass(pkt(397*s), t0.Add(seamReplayWait+time.Second)); b != nil {
+		t.Fatal("began off a keyframe")
+	}
+	if b := g.pass(key(398*s), t0.Add(seamReplayWait+2*time.Second)); !bytes.Equal(b, cat(tables, key(398*s))) {
+		t.Errorf("after the wait: %d bytes", len(b))
 	}
 }

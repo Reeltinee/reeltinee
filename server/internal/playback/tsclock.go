@@ -30,8 +30,9 @@ type ptsWatch struct {
 }
 
 // feed reads b, the next bytes of the stream, and calls jump for each
-// jump found with its size (negative is backwards).
-func (w *ptsWatch) feed(b []byte, jump func(time.Duration)) {
+// jump found with its size (negative is backwards) and the PTS jumped to;
+// the PTS before the jump is still w.last then.
+func (w *ptsWatch) feed(b []byte, jump func(d time.Duration, to int64)) {
 	data := b
 	if len(w.rem) > 0 {
 		data = append(w.rem, b...)
@@ -61,7 +62,7 @@ func (w *ptsWatch) feed(b []byte, jump func(time.Duration)) {
 				}
 				delta := time.Duration(d) * time.Second / 90000
 				if delta < -maxBackJump || delta > maxForwardJump {
-					jump(delta)
+					jump(delta, pts)
 				}
 			}
 			w.last, w.have = pts, true
@@ -69,6 +70,129 @@ func (w *ptsWatch) feed(b []byte, jump func(time.Duration)) {
 		i += tsPacket
 	}
 	w.rem = append(w.rem[:0:0], data[i:]...)
+}
+
+// ptsDistance is how far apart two 90 kHz PTSs are, either way, taking
+// the 33-bit wrap for the continuation it is.
+func ptsDistance(a, b int64) int64 {
+	d := (a - b) & (1<<33 - 1)
+	return min(d, 1<<33-d)
+}
+
+// clockSeam is a source's timestamp jump that restarted a live pipeline:
+// old is the last video PTS before it, new the first after.
+type clockSeam struct{ old, new int64 }
+
+// Dispatcharr starts a new client a few chunks behind the newest it has
+// (its initial_behind_chunks), so the run started for a jump first gets
+// a replay of the seconds before the jump, the old clock, then the jump
+// once more: the restart spent the budget for nothing and the second
+// jump, refused, stalled the channel (a member's 52 s on 2026-12-12).
+// seamReplay is the longest such replay that is skipped, in media and
+// in wall time; a source still on the old clock past either is taken as
+// it is.
+const seamReplay = 30 * time.Second
+const seamReplayWait = 5 * time.Second
+
+// seamGate holds back the start of a run restarted for a clock seam
+// until its stream is on the new clock: it drops what is closer to the
+// old one (the replay of what the last run already passed on), then
+// begins at the first keyframe on the new clock, led by the latest PAT
+// and PMT. A stream that begins on the new clock passes from its first
+// byte.
+type seamGate struct {
+	seam    clockSeam
+	began   time.Time // the first byte's arrival
+	open    bool
+	dropped bool  // a packet on the old clock was seen and dropped
+	key     bool  // past the replay: begin at the next keyframe
+	first   int64 // the first old-clock PTS dropped
+	pat     []byte
+	pmt     []byte
+	pmtPID  int
+	held    []byte // undecided: everything since the first byte
+	at      int    // where in held the next packet starts
+	synced  bool
+}
+
+func newSeamGate(s clockSeam) *seamGate { return &seamGate{seam: s, pmtPID: -1} }
+
+// pass reads b, the next bytes of the stream, at time now, and returns
+// what of it (and of what it held back) to pass on: nil while it holds
+// back or drops.
+func (g *seamGate) pass(b []byte, now time.Time) []byte {
+	if g.open {
+		return b
+	}
+	if g.began.IsZero() {
+		g.began = now
+	}
+	replay := int64(seamReplay / time.Second * 90000)
+	// Until the first video PTS says which clock the stream begins on,
+	// everything is held; data is what is held and b.
+	data := append(g.held, b...)
+	i := g.at
+	for i+tsPacket <= len(data) {
+		if data[i] != 0x47 {
+			i++
+			g.synced = false
+			continue
+		}
+		if !g.synced {
+			if i+tsPacket >= len(data) {
+				break
+			}
+			if data[i+tsPacket] != 0x47 {
+				i++
+				continue
+			}
+			g.synced = true
+		}
+		p := data[i : i+tsPacket]
+		if pid := int(p[1]&0x1f)<<8 | int(p[2]); pid == 0 && p[1]&0x40 != 0 {
+			g.pat = append(g.pat[:0:0], p...)
+			if n, ok := patPMT(p); ok {
+				g.pmtPID = n
+			}
+		} else if pid == g.pmtPID && p[1]&0x40 != 0 {
+			g.pmt = append(g.pmt[:0:0], p...)
+		}
+		if pts, ok := videoPTS(p); ok && !g.key {
+			oldD, newD := ptsDistance(pts, g.seam.old), ptsDistance(pts, g.seam.new)
+			switch {
+			case oldD >= newD || oldD > replay:
+				if !g.dropped {
+					g.open = true // on the new clock from the start
+					g.held = nil
+					return data
+				}
+				g.key = true
+			case !g.dropped:
+				g.dropped, g.first = true, pts
+			case ptsDistance(pts, g.first) > replay:
+				g.key = true // not a replay: the source went back
+			}
+		}
+		if !g.key && now.Sub(g.began) > seamReplayWait {
+			g.key = true
+		}
+		if g.key && (randomAccess(p) && videoStart(p) || now.Sub(g.began) > 2*seamReplayWait) {
+			g.open = true
+			g.held = nil
+			out := make([]byte, 0, 2*tsPacket+len(data)-i)
+			if g.pat != nil && g.pmt != nil {
+				out = append(append(out, g.pat...), g.pmt...)
+			}
+			return append(out, data[i:]...)
+		}
+		i += tsPacket
+	}
+	if g.dropped || g.key {
+		g.held, g.at = append([]byte(nil), data[i:]...), 0
+	} else {
+		g.held, g.at = data, i
+	}
+	return nil
 }
 
 // videoPTS returns the PTS (90 kHz) of the video PES header that starts

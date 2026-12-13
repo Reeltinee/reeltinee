@@ -319,6 +319,47 @@ func TestLiveRestartsOnSourceJump(t *testing.T) {
 	assertNoSecrets(t, "logs", logs)
 }
 
+// A source switched to another provider mid-stream, its clock 335 s
+// behind: the restarted ingest first gets Dispatcharr's replay of the
+// seconds before the switch, the jump in it once more. The new run skips
+// the replay instead of jumping again, so one switch costs one restart
+// and the budget's cooldown never refuses the replayed jump (which
+// stalled a member's channel 52 s on 2026-12-12).
+func TestLiveSourceSwitchReplayRestartsOnce(t *testing.T) {
+	checkGoroutines(t)
+	tm := newManager(t, "forever", nil, "FAKE_PTS_JUMP=15", "FAKE_PTS_JUMP_SECONDS=-335", "FAKE_PTS_REPLAY=40")
+	s, err := tm.StartLive(context.Background(), liveRequest(t, "ann", liveMedia(), chrome), LiveOptions{Key: "k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(ingestRuns(t, tm.fake)) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("no restart; logs:\n%s", tm.logs.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := s.waitReady(context.Background(), s.current(), 5*time.Second); err != nil || s.current().n != 2 {
+		t.Fatalf("restarted run: %v", err)
+	}
+	// Past the replay (40 packets 20 ms apart) and a while on.
+	time.Sleep(2 * time.Second)
+	logs := tm.logs.String()
+	if n := strings.Count(logs, "live source timestamps jumped"); n != 1 {
+		t.Errorf("%d jumps logged, want 1:\n%s", n, logs)
+	}
+	if strings.Contains(logs, "restart budget is spent") || strings.Count(logs, "live pipeline restarted") != 1 {
+		t.Errorf("logs:\n%s", logs)
+	}
+	if !strings.Contains(logs, "live restart is past the jump") || !strings.Contains(logs, "skipped_replay=true") {
+		t.Errorf("no replay skipped:\n%s", logs)
+	}
+	if n := len(ingestRuns(t, tm.fake)); n != 2 || s.current().n != 2 {
+		t.Errorf("%d ingests, run %d", n, s.current().n)
+	}
+}
+
 // An ingest that can't read the channel fails the start, and what it
 // printed reaches the log without credentials.
 func TestLiveIngestFails(t *testing.T) {

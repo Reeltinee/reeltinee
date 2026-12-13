@@ -45,7 +45,10 @@ type liveIngest struct {
 	video, videoR *os.File
 	audio, audioR *os.File
 	done          chan struct{} // closed once the ingest exited and the copy ended
-	err           error         // the ingest's exit; read after done
+	// seam is the jump that restarted the pipeline into this run, if one
+	// did (Session.seam).
+	seam *clockSeam
+	err  error // the ingest's exit; read after done
 
 	// The raw segmenter (raw.go), if a viewer asked for the raw ingest:
 	// it gets a copy of what the encoder gets, without ever holding the
@@ -94,6 +97,9 @@ var rungJoinWait = 10 * time.Second
 // runs until start.
 func (s *Session) newLiveIngest(ctx context.Context, r *run, enc *exec.Cmd, args []string, split bool) (*liveIngest, error) {
 	g := &liveIngest{s: s, r: r, done: make(chan struct{})}
+	s.mu.Lock()
+	g.seam, s.seam = s.seam, nil
+	s.mu.Unlock()
 	var err error
 	pipe := func(rd, wr **os.File) {
 		if err == nil {
@@ -215,6 +221,12 @@ func (g *liveIngest) copy() {
 	g.video, g.audio = nil, nil
 	var w ptsWatch
 	kf := newKeyframeScan()
+	// A run restarted for a jump skips the source's replay of the old
+	// clock (seamGate).
+	var gate *seamGate
+	if g.seam != nil {
+		gate = newSeamGate(*g.seam)
+	}
 	var restarting atomic.Bool
 	// waitingSince is when the pending read of the ingest's output began,
 	// in Unix nanoseconds, once its output has begun; 0 between reads.
@@ -247,18 +259,28 @@ func (g *liveIngest) copy() {
 				g.s.m.log.Info("playback: ingest output flowing", "session", g.s.id, "run", g.r.n,
 					"bytes", total, "after", time.Since(began).Round(time.Millisecond))
 			}
-			if !restarting.Load() {
-				w.feed(buf[:n], func(d time.Duration) {
-					if !restarting.Load() && g.s.sourceJumped(g.r, d) {
+			b := buf[:n]
+			if gate != nil {
+				if b = gate.pass(b, time.Now()); gate.open {
+					g.s.m.log.Info("playback: live restart is past the jump", "session", g.s.id, "run", g.r.n,
+						"skipped_replay", gate.dropped, "after", time.Since(began).Round(time.Millisecond))
+					gate = nil
+				}
+			}
+			if !restarting.Load() && len(b) > 0 {
+				w.feed(b, func(d time.Duration, to int64) {
+					if !restarting.Load() && g.s.sourceJumped(g.r, d, clockSeam{old: w.last, new: to}) {
 						restarting.Store(true)
 					}
 				})
 			}
-			for _, k := range sinks {
-				k.ch <- buf[:n]
+			if len(b) > 0 {
+				for _, k := range sinks {
+					k.ch <- b
+				}
+				g.feedRaw(b)
+				g.feedRungs(b, kf.scan(b))
 			}
-			g.feedRaw(buf[:n])
-			g.feedRungs(buf[:n], kf.scan(buf[:n]))
 		}
 		if err != nil {
 			break
@@ -479,10 +501,10 @@ func newPipeSink(f *os.File) *pipeSink {
 }
 
 // sourceJumped is called by run r's copy when the source's timestamps
-// jump by d. It restarts the pipeline if the restart budget allows and
+// jump by d, at seam. It restarts the pipeline if the restart budget allows and
 // reports whether a restart is under way. Called while r runs, so the
 // Manager's wait group is above zero.
-func (s *Session) sourceJumped(r *run, d time.Duration) bool {
+func (s *Session) sourceJumped(r *run, d time.Duration, seam clockSeam) bool {
 	m := s.m
 	m.log.Warn("playback: live source timestamps jumped", "session", s.id, "run", r.n, "jump", d)
 	if !s.permitRestart(time.Now()) {
@@ -492,7 +514,7 @@ func (s *Session) sourceJumped(r *run, d time.Duration) bool {
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		s.restartLive(r, "source timestamps jumped")
+		s.restartLiveAt(r, "source timestamps jumped", &seam)
 	}()
 	return true
 }
@@ -548,7 +570,12 @@ func (s *Session) permitRestart(now time.Time) bool {
 
 // restartLive replaces run r of a live session with a new run, unless the
 // session stopped or r was already replaced; reason is for the log.
-func (s *Session) restartLive(r *run, reason string) {
+func (s *Session) restartLive(r *run, reason string) { s.restartLiveAt(r, reason, nil) }
+
+// restartLiveAt is restartLive for a jump in the source's timestamps at
+// seam, if not nil: the new run's ingest skips the source's replay of the
+// old clock (seamGate).
+func (s *Session) restartLiveAt(r *run, reason string, seam *clockSeam) {
 	s.seekMu.Lock()
 	defer s.seekMu.Unlock()
 	s.mu.Lock()
@@ -557,10 +584,12 @@ func (s *Session) restartLive(r *run, reason string) {
 		return
 	}
 	s.busy++
+	s.seam = seam
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
 		s.busy--
+		s.seam = nil
 		s.mu.Unlock()
 	}()
 	nr, err := s.startRun(0)

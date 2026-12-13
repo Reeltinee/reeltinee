@@ -328,6 +328,9 @@ func (e Encoder) Args(j Job) ([]string, error) {
 	if d.Video.Codec == "hevc" {
 		args = append(args, "-tag:v", "hvc1") // Apple plays HEVC in MP4 only as hvc1
 	}
+	if StripsDolbyVision(v, d.Video) {
+		args = append(args, "-bsf:v", "dovi_rpu=strip=1")
+	}
 	if d.Audio.Index >= 0 {
 		a, _ := j.Media.AudioByIndex(d.Audio.Index)
 		args = append(args, audioArgs(d.Audio, a.SampleRate)...)
@@ -897,3 +900,17 @@ func (f Files) SubtitleSegment(i, n int) string {
 
 // Segment is the name of media segment n.
 func (f Files) Segment(n int) string { return fmt.Sprintf(f.SegmentPattern, n) }
+
+// StripsDolbyVision reports whether copying v as p removes its Dolby
+// Vision metadata, leaving the HDR10 or HLG picture underneath. The fMP4
+// muxer writes no Dolby Vision configuration box (FFmpeg keeps dvcC
+// behind -strict unofficial), so a copy carried the RPU NAL units in a
+// plain hvc1 track. Apple TV's player read such a remux's playlists and
+// never asked for its first segment, for 45 s, until the app gave up and
+// asked for a transcode (a 4K Dolby Vision 8.1 WEB release, 2026-12-12).
+// Without the RPU the copy is an honest HDR10 (or HLG) stream. Profile 5,
+// whose base layer is no HDR10, keeps its metadata: it is copied only to
+// a device that lists Dolby Vision.
+func StripsDolbyVision(v VideoStream, p VideoPlan) bool {
+	return p.Action == Copy && v.DolbyVision && v.HDR != DoVi && (v.Codec == "hevc" || v.Codec == "av1")
+}

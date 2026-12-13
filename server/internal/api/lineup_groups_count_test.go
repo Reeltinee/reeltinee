@@ -28,14 +28,15 @@ func TestChannelGroupsCountOneScan(t *testing.T) {
 	for g := range groups {
 		ex(`INSERT INTO channel_groups (id, kind, name, position, created_at) VALUES (?, 'group', ?, ?, 1)`, fmt.Sprintf("g%d", g), fmt.Sprintf("G%d", g), g)
 	}
-	for i := range channels {
-		cat := fmt.Sprintf("%d", i%200)
-		if i%4 == 0 {
-			cat = fmt.Sprintf("lineup:g%d", i/4%groups)
-		}
-		ex(`INSERT INTO catalog_items (source_id, view_key, item_id, kind, title, sort_title, category, dedup_key, row_hash, indexed_at)
-			VALUES ('big', '', ?, 'channel', ?, ?, ?, ?, 0, 1)`, fmt.Sprint(i), fmt.Sprint(i), fmt.Sprint(i), cat, fmt.Sprint(i))
-	}
+	// One statement for every channel: one INSERT each took about 100 s
+	// under -race. Every fourth channel is in a lineup group, the rest in
+	// one of 200 plain categories.
+	ex(fmt.Sprintf(`WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < %d)
+		INSERT INTO catalog_items (source_id, view_key, item_id, kind, title, sort_title, category, dedup_key, row_hash, indexed_at)
+		SELECT 'big', '', CAST(i AS TEXT), 'channel', CAST(i AS TEXT), CAST(i AS TEXT),
+			CASE WHEN i %% 4 = 0 THEN 'lineup:g' || CAST(i / 4 %% %d AS TEXT) ELSE CAST(i %% 200 AS TEXT) END,
+			CAST(i AS TEXT), 0, 1
+		FROM n`, channels-1, groups))
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}

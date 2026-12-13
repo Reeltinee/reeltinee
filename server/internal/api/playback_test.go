@@ -1299,3 +1299,31 @@ func TestContinueWatchingCap(t *testing.T) {
 		t.Fatalf("continue watching has %d items, want %d", len(home.Rows[0].Items), continueRowCap)
 	}
 }
+
+// A remux whose FFmpeg fails before its first segments is transcoded on
+// the server in the same request, rather than answered with an error the
+// player then asks again for with convert.
+func TestPlaybackRemuxFallsBackToTranscode(t *testing.T) {
+	f := newFixtureFFmpeg(t, 0, mp4Probe, "FAKE_MODE=forever", "FAKE_COPY=fail")
+	_, admin := f.user("root", true)
+	_, ann := f.user("ann", false)
+	setCatalog("films", "", movies(1, "f"))
+	src := f.playSource(admin, "fakeplay", "films")
+	f.index()
+	tk := f.play(ann, source.Ref{Source: src, Item: "f-m001"}, remuxProfile)
+	if tk.Method != "transcode" {
+		t.Fatalf("method %q, want transcode", tk.Method)
+	}
+	runs := fakeArgs(t, f.ffmpegDir)
+	if len(runs) != 2 || playbacktest.ArgAfter(runs[0], "-c:v") != "copy" || playbacktest.ArgAfter(runs[1], "-c:v") == "copy" {
+		t.Fatalf("runs %q", runs)
+	}
+	s, ok := f.mgr.Get(tk.ID)
+	if !ok {
+		t.Fatal("no session")
+	}
+	if in := s.Info(); in.Decision.Method != playback.Transcode ||
+		!slices.Contains(in.Decision.Reasons, "the remux failed to start on the server") {
+		t.Errorf("session %+v", in.Decision)
+	}
+}

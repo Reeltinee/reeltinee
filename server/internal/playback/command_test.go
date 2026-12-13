@@ -364,3 +364,43 @@ func TestFitSize(t *testing.T) {
 		}
 	}
 }
+
+// A copied Dolby Vision video with an HDR10 or HLG base layer loses its
+// Dolby Vision metadata (StripsDolbyVision); profile 5, an encode and a
+// video without Dolby Vision keep their arguments.
+func TestArgsStripDolbyVision(t *testing.T) {
+	hevc := VideoStream{Index: 0, Codec: "hevc", Profile: "Main 10", BitDepth: 10, PixFmt: "yuv420p10le", Width: 3840, Height: 2160}
+	for _, c := range []struct {
+		name  string
+		hdr   string
+		dovi  bool
+		codec string
+		plan  VideoPlan
+		strip bool
+	}{
+		{"8.1 copy", HDR10, true, "hevc", VideoPlan{Action: Copy, Codec: "hevc"}, true},
+		{"8.4 copy", HLG, true, "hevc", VideoPlan{Action: Copy, Codec: "hevc"}, true},
+		{"av1 10.1 copy", HDR10, true, "av1", VideoPlan{Action: Copy, Codec: "av1"}, true},
+		{"profile 5 copy", DoVi, true, "hevc", VideoPlan{Action: Copy, Codec: "hevc"}, false},
+		{"hdr10 copy", HDR10, false, "hevc", VideoPlan{Action: Copy, Codec: "hevc"}, false},
+		{"8.1 encode", HDR10, true, "hevc", VideoPlan{Action: Encode, Codec: "h264", Tonemap: true}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			v := hevc
+			v.HDR, v.DolbyVision, v.Codec = c.hdr, c.dovi, c.codec
+			m := MediaInfo{Container: "mkv", Duration: time.Minute, Video: &v}
+			args, err := Encoder{Accel: Software}.Args(Job{Stream: source.Stream{URL: "http://x/f.mkv"}, Media: m, Run: 1,
+				Decision: Decision{Method: Remux, Video: c.plan, Audio: AudioPlan{Index: -1}}})
+			if c.plan.Action == Encode {
+				args, err = Encoder{Accel: Software}.Args(Job{Stream: source.Stream{URL: "http://x/f.mkv"}, Media: m, Run: 1,
+					Decision: Decision{Method: Transcode, Video: c.plan, Audio: AudioPlan{Index: -1}}})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := slices.Contains(args, "dovi_rpu=strip=1"); got != c.strip {
+				t.Errorf("strip %v, want %v: %q", got, c.strip, args)
+			}
+		})
+	}
+}

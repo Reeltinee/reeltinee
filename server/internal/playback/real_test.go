@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -118,6 +119,10 @@ type liveChannel struct {
 	// encoder's half-second probe can end on: whether it does depends on
 	// when, in the GOP, the test happened to tune in.
 	keyframe bool
+	// behind starts every request after the first this far back, as
+	// Dispatcharr starts a new client a few chunks behind its newest.
+	behind time.Duration
+	conns  atomic.Int32
 }
 
 // videoKeyframeAt reports whether the MPEG-TS packet p starts a video PES
@@ -165,6 +170,10 @@ func (c *liveChannel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "video/mp2t")
 	fl, _ := w.(http.Flusher)
 	at := pos()
+	if c.conns.Add(1) > 1 && c.behind > 0 {
+		at = max(at-int(c.behind.Seconds()*rate), 0)
+		at -= at % tsPacket
+	}
 	if c.keyframe {
 		// Wait for the next keyframe to air, then send the tables and it.
 		for {
@@ -298,13 +307,17 @@ func probeStreams(t *testing.T, ffprobe string, s *Session, name string) []strin
 }
 
 type realCase struct {
-	kind   string
-	clip   time.Duration
-	jump   bool     // a second clip follows, its timestamps 60 s ahead
-	want   []string // streams of a written segment
-	method Method
-	split  bool
-	sync   bool // measure how far the sound is from the picture (mpeg2Sync)
+	kind string
+	clip time.Duration
+	jump bool // a second clip follows, its timestamps 60 s ahead
+	// switchBack makes the jump a switch to a provider whose clock is
+	// 335 s behind, and a reconnect replays the 4 s before it
+	// (liveChannel.behind).
+	switchBack bool
+	want       []string // streams of a written segment
+	method     Method
+	split      bool
+	sync       bool // measure how far the sound is from the picture (mpeg2Sync)
 	// rawFirst starts the session for the new player alone (RawOnly),
 	// then asks for its HLS, which starts the encoder partway.
 	rawFirst bool
@@ -316,7 +329,11 @@ type realCase struct {
 func runReal(t *testing.T, c realCase) {
 	ffmpeg, ffprobe := realTools(t)
 	dir := t.TempDir()
-	data, err := os.ReadFile(makeChannel(t, ffmpeg, dir, c.kind, c.clip, 0))
+	first, second := time.Duration(0), c.clip+60*time.Second
+	if c.switchBack {
+		first, second = 400*time.Second, 400*time.Second+c.clip-335*time.Second
+	}
+	data, err := os.ReadFile(makeChannel(t, ffmpeg, dir, c.kind, c.clip, first))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +342,7 @@ func runReal(t *testing.T, c realCase) {
 	}
 	total := c.clip
 	if c.jump {
-		more, err := os.ReadFile(makeChannel(t, ffmpeg, dir, c.kind, c.clip, c.clip+60*time.Second))
+		more, err := os.ReadFile(makeChannel(t, ffmpeg, dir, c.kind, c.clip, second))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -339,6 +356,9 @@ func runReal(t *testing.T, c realCase) {
 		start = start.Add(-7300 * time.Millisecond)
 	}
 	ch := &liveChannel{data: data, dur: total, start: start, keyframe: !c.sync}
+	if c.switchBack {
+		ch.behind = 4 * time.Second
+	}
 	srv := httptest.NewServer(ch)
 	defer srv.Close()
 	u, _ := url.Parse(srv.URL)
@@ -499,6 +519,15 @@ func TestRealLiveH264Copy(t *testing.T) {
 // over): the session restarts once, carries on, and marks the break.
 func TestRealLiveTimestampJump(t *testing.T) {
 	runReal(t, realCase{kind: mpeg2Interlaced, clip: 25 * time.Second, jump: true,
+		method: Transcode, split: true, want: []string{"video:h264", "audio:aac"}})
+}
+
+// Halfway, the upstream switches to another provider whose clock is
+// 335 s behind, and the reconnect replays the seconds before the switch
+// (Dispatcharr's fail-back on 2026-12-12): one restart, not two, and the
+// channel carries on.
+func TestRealLiveSourceSwitchBack(t *testing.T) {
+	runReal(t, realCase{kind: mpeg2Interlaced, clip: 25 * time.Second, jump: true, switchBack: true,
 		method: Transcode, split: true, want: []string{"video:h264", "audio:aac"}})
 }
 
