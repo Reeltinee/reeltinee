@@ -170,6 +170,15 @@
 // account's newer play, an admin, lost access) is the error, in the
 // server's words, never started again.
 //
+// Busy channels: a channel's play request answered channel_busy (every
+// connection its source may open for it is in use, another device
+// watching it, say), or 503 busy for a channel (channelBusy), sets
+// state.channelBusy, which the page shows as CHANNEL_BUSY, and asks again
+// after the answer's Retry-After (CHANNEL_BUSY_RETRY_MS without one) until
+// a ticket comes or CHANNEL_BUSY_LIMIT_MS have passed since the first busy
+// answer: then the error is CHANNEL_BUSY_GAVE_UP, with Try again. These
+// asks aren't counted as retries.
+//
 // Stalls: a ticket that keeps stopping to load (STALLS stalls of over
 // STALL_MS within STALL_WINDOW_MS, once it has played STALL_GRACE_MS and
 // not just after a seek, which loads anyway) sets state.stalling, so the
@@ -186,14 +195,17 @@ import {
   startPlayback,
   stopPlayback,
 } from '../api/playback';
-import type { CatchupRequest, DeviceProfile, MediaVersion, ProfileName, RawLimit, Segment, SubtitleTrack, Ticket } from '../api/types';
+import type { CatchupRequest, DeviceProfile, MediaVersion, PlayRequest, ProfileName, RawLimit, Segment, SubtitleTrack, Ticket } from '../api/types';
 import { browserProfile, measureProfile, rawDecodeLimit } from './deviceProfile';
-import { besideChannel } from './guide';
+import { besideChannel, channelOrder } from './guide';
 import { heightRawLimit, lowDataHeight, lowDataProfile, lowDataRawLimit } from './lowData';
 import { cueKey, cueText, parseVtt, parseVttFrom, pictureCue, shiftCue, type Cue, type PictureCue } from './vtt';
 import { classifyPixels, judgePicture, PICTURE_CHECK_INTERVAL_MS, type PictureSample } from './pictureCheck';
 import { newPlayerPaused, newPlayerStarted, newPlayerStartFailed, type Engine, type EnginePlayer, type EngineStatus } from './webgpu';
 import { PlayHealth, type PlayEnd } from './playHealth';
+
+/** The account's language lists and subtitles preference, as a play request carries them. */
+export type LanguagePrefs = Pick<PlayRequest, 'audio_languages' | 'subtitle_languages' | 'subtitles'>;
 
 export { browserProfile };
 
@@ -242,6 +254,8 @@ export interface PlayerState {
   retryable: boolean;
   /** The server lost the play and a new ticket is being asked for (see Reconnecting above); the page shows opts.frame. */
   reconnecting: boolean;
+  /** The channel is busy and is being asked for again (see Busy channels above): the page says CHANNEL_BUSY. */
+  channelBusy?: boolean;
   /**
    * The picture is paused for an HLS seek (see holdForSeek) and plays again
    * when the jump lands: the page shows it as playing, with its spinner,
@@ -254,6 +268,25 @@ export interface PlayerState {
 export const RECONNECT_DELAYS_MS = [0, 3000, 5000, 10_000, 20_000, 30_000];
 /** How long reconnecting goes on before the play stops with RECONNECT_GAVE_UP. */
 export const RECONNECT_LIMIT_MS = 5 * 60_000;
+/** What the player shows while a busy channel is asked for again (see Busy channels above). */
+export const CHANNEL_BUSY = 'All connections for this channel are in use. Trying again…';
+/** state.error when a channel stayed busy past CHANNEL_BUSY_LIMIT_MS. */
+export const CHANNEL_BUSY_GAVE_UP =
+  'All connections for this channel are still in use. Stop the channel on another device, or try again later.';
+/** How often a busy channel is asked for again, unless the server's Retry-After says otherwise. */
+export const CHANNEL_BUSY_RETRY_MS = 5000;
+/** How long a busy channel is asked for before the play stops with CHANNEL_BUSY_GAVE_UP. */
+export const CHANNEL_BUSY_LIMIT_MS = 60_000;
+
+/**
+ * Whether a failed play request says the channel is busy: every connection
+ * its source may open for it is in use (channel_busy), or, for a channel,
+ * the server's own 503 "busy" (every tuner of its source in use, say).
+ */
+export function channelBusy(e: unknown, channel: boolean): e is ApiError {
+  return e instanceof ApiError && (e.code === 'channel_busy' || (channel && e.status === 503 && e.code === 'busy'));
+}
+
 /** state.error when reconnecting gave up. */
 export const RECONNECT_GAVE_UP = "Reeltinee's server didn't come back in time. Try again in a minute.";
 
@@ -349,6 +382,12 @@ export interface ControllerOptions {
   /** The viewer's audio and subtitle languages, for an item with several versions. */
   audioLanguage?: string;
   subtitleLanguage?: string;
+  /**
+   * The account's language lists and subtitles preference, for a server
+   * that keeps them: it picks the tracks by them until the viewer picks
+   * one in the menu.
+   */
+  languagePrefs?: LanguagePrefs;
   /** The tallest picture to ask for (the viewer's quality preference); none if unset or 0. */
   maxHeight?: number;
   /** Whether low data mode is on (lib/lowData.ts), read for each ticket: it is held to its cap. */
@@ -715,6 +754,7 @@ export class PlaybackController {
   private versionPicked: boolean;
   private audioLanguage: string | undefined;
   private subtitleLanguage: string | undefined;
+  private languagePrefs: LanguagePrefs | undefined;
   /** The TextTracks made for WebVTT subtitles, by stream index (a TextTrack can't be removed). */
   private readonly textTracks = new Map<number, TextTrack>();
   private subTimer: ReturnType<typeof setTimeout> | null = null;
@@ -794,6 +834,10 @@ export class PlaybackController {
   private asked = false;
   /** When reconnecting began (see Reconnecting above), or null. */
   private reconnectSince: number | null = null;
+  /** When the channel was first answered busy, while it is asked for again (see Busy channels above). */
+  private busySince: number | null = null;
+  /** A ticket of this play was a live channel's: the server's 503 "busy" is then a busy channel. */
+  private wasChannel = false;
   /** How many tickets reconnecting has asked for. */
   private reconnectTries = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -830,6 +874,7 @@ export class PlaybackController {
     this.versionPicked = opts.version !== undefined && !!opts.versionPicked;
     this.audioLanguage = opts.audioLanguage;
     this.subtitleLanguage = opts.subtitleLanguage;
+    this.languagePrefs = opts.languagePrefs;
     this.newWanted = !!opts.newPlayer?.wanted;
     this.s = {
       phase: 'starting',
@@ -957,6 +1002,7 @@ export class PlaybackController {
           ...(excluding ? { exclude_versions: refused } : {}),
           ...(this.audioLanguage ? { audio_language: this.audioLanguage } : {}),
           ...(this.subtitleLanguage ? { subtitle_language: this.subtitleLanguage } : {}),
+          ...(this.languagePrefs ?? {}),
           ...(maxHeight ? { max_height: maxHeight } : {}),
           ...(this.opts.catchup || this.opts.trailer ? {} : besideChannel(this.opts.item)),
           ...(this.convert ? { convert: true } : raw
@@ -967,6 +1013,10 @@ export class PlaybackController {
       );
     } catch (e) {
       if (this.stopped) return;
+      if (this.reconnectSince === null && channelBusy(e, this.isChannel())) {
+        this.waitForChannel(e);
+        return;
+      }
       if (lostKind(e) === 'away') {
         // The server is restarting or can't take it yet: wait and ask again.
         this.reconnect(null, startMs, false);
@@ -997,6 +1047,11 @@ export class PlaybackController {
         void this.goLive();
       } else this.fail(startError(e), !(e instanceof ApiError && e.code === 'busy'));
       return;
+    }
+    if (t.live && !this.opts.catchup) this.wasChannel = true;
+    if (this.busySince !== null) {
+      this.busySince = null;
+      this.set({ channelBusy: false });
     }
     // Where this copy starts: startMs, or that scaled to its length.
     const at = fromMs > 0 && t.start_ms !== undefined ? t.start_ms : startMs;
@@ -1045,10 +1100,11 @@ export class PlaybackController {
       }
     }
     const sub = t.tracks.subtitles.find((x) => x.selected);
-    if (this.subtitle === null && sub && this.subtitleLanguage) {
+    if (this.subtitle === null && sub && (this.subtitleLanguage || this.languagePrefs)) {
       // The server chose it by language (a version's, or the viewer's preference).
       this.subtitle = sub.index;
       this.set({ subtitle: sub.index });
+      if (!this.subtitleLanguage && sub.language && sub.language !== 'und') this.subtitleLanguage = sub.language;
     }
     this.lastTicket = t;
     this.set({ ticket: t, lowData });
@@ -2287,6 +2343,36 @@ export class PlaybackController {
     }, wait);
   }
 
+  /** Whether the item is known to be a channel played live: a ticket of this play was, or the guide lists it. */
+  private isChannel(): boolean {
+    if (this.opts.catchup || this.opts.trailer) return false;
+    return this.wasChannel || channelOrder().includes(this.opts.item);
+  }
+
+  /**
+   * The channel is busy (e): say so, and ask again after the server's
+   * Retry-After (CHANNEL_BUSY_RETRY_MS if it gave none) until
+   * CHANNEL_BUSY_LIMIT_MS have passed since the first busy answer, then
+   * stop with CHANNEL_BUSY_GAVE_UP (see Busy channels above).
+   */
+  private waitForChannel(e: ApiError) {
+    const now = Date.now();
+    if (this.busySince === null) this.busySince = now;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    if (now - this.busySince >= CHANNEL_BUSY_LIMIT_MS) {
+      this.fail(CHANNEL_BUSY_GAVE_UP, false);
+      return;
+    }
+    this.set({ phase: 'starting', ticket: null, mode: null, error: '', channelBusy: true });
+    const wait = e.retryAfter !== undefined ? Math.min(Math.max(e.retryAfter * 1000, 1000), 30_000) : CHANNEL_BUSY_RETRY_MS;
+    if (this.debug) this.log('channel busy: asking again in', wait, 'ms');
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.stopped && !this.s.ticket) void this.start(this.lastMs);
+    }, wait);
+  }
+
   /** A ticket plays again after reconnecting: the frame kept goes. */
   private reconnected() {
     if (this.reconnectSince === null && !this.s.reconnecting) return;
@@ -2712,7 +2798,8 @@ export class PlaybackController {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.reconnectSince = null;
-    this.set({ phase: 'error', error: msg, reconnecting: false });
+    this.busySince = null;
+    this.set({ phase: 'error', error: msg, reconnecting: false, channelBusy: false });
     // An error ends the session's media too, including Safari's native HLS,
     // and the ticket, so a conversion doesn't run on for nobody. Try again
     // takes a new one; the ticket stays in the state for the page.
@@ -2745,6 +2832,8 @@ export class PlaybackController {
   /** Switches to an audio track: a new ticket at the current position, unless it is the one playing. */
   setAudio(index: number) {
     this.audio = index;
+    // The viewer's pick, not the account's languages, goes on.
+    this.languagePrefs = undefined;
     const t = this.s.ticket;
     const lang = t?.tracks.audio.find((a) => a.index === index)?.language;
     if (lang && lang !== 'und') this.audioLanguage = lang;
@@ -2761,6 +2850,7 @@ export class PlaybackController {
    */
   setSubtitle(index: number | null) {
     this.subtitle = index;
+    this.languagePrefs = undefined;
     this.set({ subtitle: index });
     const t = this.s.ticket;
     const lang = index === null ? undefined : t?.tracks.subtitles.find((x) => x.index === index)?.language;
@@ -2827,6 +2917,7 @@ export class PlaybackController {
     this.subtitle = null;
     this.set({ subtitle: null });
     this.subtitleLanguage = language;
+    this.languagePrefs = undefined;
     this.newSubtitleIn = language;
     if (!t || (this.s.phase !== 'ready' && this.s.phase !== 'seeking')) return;
     void this.retry();

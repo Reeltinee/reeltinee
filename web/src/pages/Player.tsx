@@ -99,8 +99,20 @@ import { rememberChannel } from '../lib/home';
 import { useSession } from '../lib/session';
 import { personKey } from '../lib/profiles';
 import { lowDataOn, lowDataSetting, type LowDataSetting, onConnectionChange, setLowDataSetting } from '../lib/lowData';
-import { deviceEnv, deviceMaxHeight, playMaxHeight, prefs, savePrefs, setDeviceMaxHeight, subtitleLanguageOf, usePrefs } from '../lib/prefs';
-import { autoSkipEntered, PlaybackController, skippable, upNextAt, type ControllerOptions, type NewPlayerOptions, type PlayerState } from '../lib/player';
+import {
+  audioLanguagesOf,
+  deviceEnv,
+  deviceMaxHeight,
+  hasLanguageLists,
+  playMaxHeight,
+  prefs,
+  savePrefs,
+  setDeviceMaxHeight,
+  subtitleLanguageOf,
+  subtitleLanguagesOf,
+  usePrefs,
+} from '../lib/prefs';
+import { autoSkipEntered, CHANNEL_BUSY, PlaybackController, skippable, upNextAt, type ControllerOptions, type NewPlayerOptions, type PlayerState } from '../lib/player';
 import { navigate } from '../lib/router';
 import { loadTrackChoice, preferredAudio, preferredSubtitle, saveTrackChoice, type TrackChoice } from '../lib/tracks';
 import { PictureSubtitle } from '../components/PictureSubtitle';
@@ -654,10 +666,21 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     const p = prefs();
     const languages = firstChoice
       ? { audioLanguage: firstChoice.audioLanguage, subtitleLanguage: firstChoice.subtitleLanguage }
-      : {
-          audioLanguage: p.audio_language || undefined,
-          subtitleLanguage: p.subtitles === 'on' ? subtitleLanguageOf(p) : undefined,
-        };
+      : hasLanguageLists(p)
+        ? {
+            // A server with the lists picks by them, and by the subtitles
+            // rule: "auto" shows them only for audio in none of the
+            // person's languages.
+            languagePrefs: {
+              audio_languages: audioLanguagesOf(p),
+              subtitle_languages: p.subtitles === 'on' ? subtitleLanguagesOf(p) : p.subtitle_languages ?? [],
+              subtitles: p.subtitles,
+            },
+          }
+        : {
+            audioLanguage: p.audio_language || undefined,
+            subtitleLanguage: p.subtitles === 'on' ? subtitleLanguageOf(p) : undefined,
+          };
     let mounted = true;
     const c = new PlaybackController(v, {
       item,
@@ -1277,7 +1300,8 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   const others = versions.filter((v) => !v.selected);
   // The menu's Reeltinee Preferred: what the account's playback languages pick.
   const prefAudio = tracks ? preferredAudio(tracks.audio, prefs()) : undefined;
-  const prefSubtitle = tracks ? preferredSubtitle(tracks.subtitles, prefs()) : undefined;
+  // With subtitles "auto", whether they show depends on the audio playing.
+  const prefSubtitle = tracks ? preferredSubtitle(tracks.subtitles, prefs(), tracks.audio.find((a) => a.selected) ?? prefAudio) : undefined;
   // Live: the window the stream keeps behind its edge, and where the picture is in it.
   const win = live && ready ? c?.liveWindow() ?? null : null;
   const liveAt = win ? liveDrag ?? win.at - win.start : 0;
@@ -1423,7 +1447,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
       {searchOpen && (
         <SubtitleSearch
           itemRef={item}
-          language={subtitleLanguageOf(prefs())}
+          language={subtitleLanguagesOf(prefs())[0] ?? 'eng'}
           client={client}
           onClose={() => {
             setSearchOpen(false);
@@ -1459,7 +1483,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
               aria-hidden="true"
               class="inline-block w-4 h-4 rounded-full border-2 border-gray-400 border-t-transparent animate-spin motion-reduce:animate-none"
             />
-            {st.reconnecting ? 'Reconnecting...' : st.phase === 'starting' ? 'Starting...' : 'Seeking...'}
+            {st.reconnecting ? 'Reconnecting...' : st.channelBusy ? CHANNEL_BUSY : st.phase === 'starting' ? 'Starting...' : 'Seeking...'}
           </p>
         </div>
       )}

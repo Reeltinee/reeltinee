@@ -3780,7 +3780,7 @@
         "tags": [
           "Playback"
         ],
-        "description": "Resolves the item, decides direct, remux or transcode, and returns a signed ticket. A channel returns a live HLS ticket; a channel with catchup returns a seekable ticket for that past program (409 not_ended while it is still on; 503 guide_unavailable while the guide loads). A media server's remote item (a plugin's, such as Gelato's) is never direct; one the server redirects to another host, or can't open, is 502 remote_source. A recording made by Reeltinee's own recorder plays while it records; a device that plays it as it is gets a remux ticket whose playlist names the segments in the recorder's storage (presigned object storage URLs, read straight from the bucket), and one that needs it converted gets 409 recording_in_progress until it has finished. While the server shuts down it answers 503 draining with Retry-After; a player waits and tries again, as after a 429.",
+        "description": "Resolves the item, decides direct, remux or transcode, and returns a signed ticket. A channel returns a live HLS ticket; a channel with catchup returns a seekable ticket for that past program (409 not_ended while it is still on; 503 guide_unavailable while the guide loads). A media server's remote item (a plugin's, such as Gelato's) is never direct; one the server redirects to another host, or can't open, is 502 remote_source. A recording made by Reeltinee's own recorder plays while it records; a device that plays it as it is gets a remux ticket whose playlist names the segments in the recorder's storage (presigned object storage URLs, read straight from the bucket), and one that needs it converted gets 409 recording_in_progress until it has finished. While the server shuts down it answers 503 draining with Retry-After; a player waits and tries again, as after a 429. A channel its source refuses because every connection it may open for the channel is in use is 503 channel_busy with Retry-After: 5; every tuner of a source with a tuner limit in use is 503 busy.",
         "security": [
           {
             "bearerAuth": []
@@ -13006,6 +13006,21 @@
             "type": "string",
             "description": "The viewer's subtitle language: the server prefers a version with a subtitle in it (a text one before a picture-based one), and shows it when subtitle names none."
           },
+          "audio_languages": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "The viewer's audio languages in the order they prefer them (a profile's audio_languages): the first a version or track is in wins. Stands in for audio_language when it has any."
+          },
+          "subtitle_languages": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "The viewer's subtitle languages in order: the first the video has a subtitle in wins. Stands in for subtitle_language when it has any."
+          },
+          "subtitles": {
+            "type": "string",
+            "enum": ["off", "on", "auto"],
+            "description": "The viewer's subtitles preference, from apps that send the lists. on: a subtitle in the first of subtitle_languages the video has, then of audio_languages. auto: the same, only when the audio playing isn't in the viewer's languages (audio_languages, or subtitle_languages when that is empty; audio of unknown language counts as theirs). off: none. Without it, a subtitle plays when subtitle_language or subtitle_languages names one."
+          },
           "next_channels": {
             "type": "array",
             "maxItems": 2,
@@ -15067,6 +15082,8 @@
         "type": "object",
         "description": "Defaults: subtitles off, autoplay_next true, auto_skip_intros default, skip_seconds 10, max_height 0, favorites_first true, start_page home; everything else empty or false.",
         "required": [
+          "audio_languages",
+          "subtitle_languages",
           "audio_language",
           "subtitles",
           "subtitle_language",
@@ -15086,22 +15103,38 @@
           "first_run_done"
         ],
         "properties": {
+          "audio_languages": {
+            "type": "array",
+            "maxItems": 4,
+            "uniqueItems": true,
+            "items": {"type": "string", "pattern": "^[a-z]{2,3}$"},
+            "description": "The person's audio languages in the order they prefer them: players start the first a title has. Empty for the source's own default. A server without this field keeps only audio_language."
+          },
+          "subtitle_languages": {
+            "type": "array",
+            "maxItems": 4,
+            "uniqueItems": true,
+            "items": {"type": "string", "pattern": "^[a-z]{2,3}$"},
+            "description": "The person's subtitle languages in the order they prefer them."
+          },
           "audio_language": {
             "type": "string",
             "pattern": "^([a-z]{2,3})?$",
-            "description": "A language code of 2 or 3 letters; empty for the source's own default."
+            "description": "The first of audio_languages; empty when it is empty. Kept for apps from before the lists."
           },
           "subtitles": {
             "type": "string",
             "enum": [
               "off",
-              "on"
-            ]
+              "on",
+              "auto"
+            ],
+            "description": "auto: subtitles only when the audio playing isn't in one of the person's languages (audio_languages, or subtitle_languages when that is empty)."
           },
           "subtitle_language": {
             "type": "string",
             "pattern": "^([a-z]{2,3})?$",
-            "description": "A language code of 2 or 3 letters; empty for none in particular."
+            "description": "The first of subtitle_languages; empty when it is empty. Kept for apps from before the lists."
           },
           "autoplay_next": {
             "type": "boolean"
@@ -15223,13 +15256,31 @@
         "description": "The preferences to change; null sets one back to its default.",
         "additionalProperties": false,
         "properties": {
+          "audio_languages": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "maxItems": 4,
+            "items": {"type": "string", "pattern": "^[A-Za-z]{2,3}$"},
+            "description": "Language codes of 2 or 3 letters in order, at most 4 once repeats are dropped; audio_language becomes the first. With audio_language in the same change, this wins."
+          },
+          "subtitle_languages": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "maxItems": 4,
+            "items": {"type": "string", "pattern": "^[A-Za-z]{2,3}$"},
+            "description": "As audio_languages, for subtitles."
+          },
           "audio_language": {
             "type": [
               "string",
               "null"
             ],
             "pattern": "^([A-Za-z]{2,3})?$",
-            "description": "A language code of 2 or 3 letters; empty for the source's own default."
+            "description": "A language code of 2 or 3 letters: put first in audio_languages (moved there if listed; the list keeps at most 4). Empty or null empties the list."
           },
           "subtitles": {
             "type": [
@@ -15239,6 +15290,7 @@
             "enum": [
               "off",
               "on",
+              "auto",
               null
             ]
           },
@@ -15248,7 +15300,7 @@
               "null"
             ],
             "pattern": "^([A-Za-z]{2,3})?$",
-            "description": "A language code of 2 or 3 letters; empty for none in particular."
+            "description": "As audio_language, for subtitle_languages."
           },
           "autoplay_next": {
             "type": [

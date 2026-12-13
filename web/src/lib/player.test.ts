@@ -4,6 +4,10 @@ import { ApiError } from '../api/client';
 import { FakeEngine, FakeHls, FakeVideo, FakeVTTCue, json, noContent, routedFetch, ticket } from '../test/fakes';
 import {
   autoSkipEntered,
+  CHANNEL_BUSY_GAVE_UP,
+  CHANNEL_BUSY_LIMIT_MS,
+  CHANNEL_BUSY_RETRY_MS,
+  channelBusy,
   browserProfile,
   CONVERT_FALLBACK,
   fallbackCode,
@@ -1183,6 +1187,29 @@ describe('PlaybackController, versions', () => {
     c.setVersion('v8');
     await vi.advanceTimersByTimeAsync(0);
     expect(posts(f)).toHaveLength(2);
+    await c.stop();
+  });
+
+  it("asks by the account's language lists until the viewer picks a track", async () => {
+    const f = server([
+      ticket({ versions: versions('v8'), tracks: { audio, subtitles: subs } }),
+      ticket({ id: 't2', versions: versions('v8'), tracks: { audio: [{ ...audio[0]!, selected: false }, { ...audio[1]!, selected: true }], subtitles: subs } }),
+    ]);
+    const v = new FakeVideo();
+    const languagePrefs = { audio_languages: ['jpn', 'eng'], subtitle_languages: ['spa'], subtitles: 'auto' as const };
+    const c = new PlaybackController(v.asVideo(), {
+      item: 'src:m1', startMs: 0, client: f.client, profile: 'chrome', loadHls: async () => FakeHls.asClass(), languagePrefs,
+    });
+    await c.start();
+    expect(posts(f)[0]!.body).toEqual({ client: 'web', item: 'src:m1', start_ms: 0, profile: 'chrome', ...languagePrefs });
+    // The viewer's pick goes on as its track and language, not the lists.
+    v.currentTime = 30;
+    c.setAudio(2);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(posts(f)[1]!.body).toEqual({
+      client: 'web',
+      item: 'src:m1', start_ms: 30000, start_duration_ms: 600000, profile: 'chrome', audio: 2, version: 'v8', version_auto: true, audio_language: 'fre',
+    });
     await c.stop();
   });
 
@@ -2737,5 +2764,79 @@ describe('autoSkipEntered', () => {
     expect(autoSkipEntered(ticket({ segments: [intro] }), 9_000, 10_000, none)).toBeNull();
     expect(autoSkipEntered(ticket({ segments: [intro], auto_skip: ['intro'], live: true }), 9_000, 10_000, none)).toBeNull();
     expect(autoSkipEntered(null, 9_000, 10_000, none)).toBeNull();
+  });
+});
+
+describe('PlaybackController, a busy channel', () => {
+  const busy = (retryAfter?: string) =>
+    new Response(JSON.stringify({ error: { code: 'channel_busy', message: 'all connections for this channel are in use; try again in a moment' } }), {
+      status: 503,
+      headers: { 'Content-Type': 'application/json', ...(retryAfter ? { 'Retry-After': retryAfter } : {}) },
+    });
+  const liveTicket = ticket({ id: 't1', live: true, method: 'transcode', url: '/api/v1/playback/t1/master.m3u8?exp=9&sig=s', start_offset_ms: 0 });
+
+  it('tells a busy channel from other refusals', () => {
+    expect(channelBusy(new ApiError(503, 'channel_busy', ''), false)).toBe(true);
+    expect(channelBusy(new ApiError(503, 'busy', ''), true)).toBe(true);
+    expect(channelBusy(new ApiError(503, 'busy', ''), false)).toBe(false);
+    expect(channelBusy(new ApiError(429, 'busy', ''), true)).toBe(false);
+    expect(channelBusy(new ApiError(502, 'source_unavailable', ''), true)).toBe(false);
+  });
+
+  it("says so, asks again after the server's Retry-After, and plays when a connection frees", async () => {
+    let n = 0;
+    const f = routedFetch({
+      'POST /api/v1/playback': () => (n++ < 2 ? busy('7') : json(201, liveTicket)),
+      'DELETE /api/v1/playback/t1': () => noContent(),
+    });
+    const posts = () => f.calls.filter((x) => x.method === 'POST' && x.url === '/api/v1/playback');
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), { item: 'src:live-1', startMs: 0, client: f.client, profile: 'chrome', loadHls: async () => FakeHls.asClass() });
+    await c.start();
+    expect(c.state.phase).toBe('starting');
+    expect(c.state.channelBusy).toBe(true);
+    expect(c.state.error).toBe('');
+    await vi.advanceTimersByTimeAsync(6999);
+    expect(posts()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(posts()).toHaveLength(2);
+    expect(c.state.channelBusy).toBe(true);
+    await vi.advanceTimersByTimeAsync(7000);
+    expect(posts()).toHaveLength(3);
+    expect(c.state.ticket?.id).toBe('t1');
+    expect(c.state.channelBusy).toBe(false);
+    await c.stop();
+  });
+
+  it('asks every few seconds for about a minute, then stops with a plain message', async () => {
+    const f = routedFetch({ 'POST /api/v1/playback': () => busy() });
+    const posts = () => f.calls.filter((x) => x.method === 'POST' && x.url === '/api/v1/playback');
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), { item: 'src:live-1', startMs: 0, client: f.client, profile: 'chrome' });
+    await c.start();
+    await vi.advanceTimersByTimeAsync(CHANNEL_BUSY_RETRY_MS);
+    expect(posts()).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(CHANNEL_BUSY_LIMIT_MS);
+    expect(c.state.phase).toBe('error');
+    expect(c.state.error).toBe(CHANNEL_BUSY_GAVE_UP);
+    expect(c.state.channelBusy).toBe(false);
+    expect(c.state.retryable).toBe(true);
+    const asked = posts().length;
+    expect(asked).toBe(1 + CHANNEL_BUSY_LIMIT_MS / CHANNEL_BUSY_RETRY_MS);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(posts()).toHaveLength(asked);
+    await c.stop();
+  });
+
+  it("shows a film's busy server as the error at once", async () => {
+    const f = routedFetch({
+      'POST /api/v1/playback': () => json(503, { error: { code: 'busy', message: 'the server is playing as many videos as it can at once' } }),
+    });
+    const v = new FakeVideo();
+    const c = new PlaybackController(v.asVideo(), { item: 'src:m1', startMs: 0, client: f.client, profile: 'chrome' });
+    await c.start();
+    expect(c.state.phase).toBe('error');
+    expect(c.state.channelBusy).toBeFalsy();
+    await c.stop();
   });
 });

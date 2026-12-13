@@ -225,3 +225,43 @@ func TestRelayLiveTapOnlyLive(t *testing.T) {
 		relay.Close()
 	}
 }
+
+// The tap records when its read reached each step, for the probe's log:
+// the request, the provider's answer, the first bytes and the join point,
+// in that order. A URL the relay didn't make has none.
+func TestRelayUpstreamTimes(t *testing.T) {
+	ts := captureTS(t, "mpeg2-a53-captions.ts")
+	up := newLiveUpstream(t, ts, false)
+	relay, err := NewRelay(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { relay.Close() })
+	s, token, revoke, err := relay.add("src", http.DefaultClient, source.Stream{URL: up.srv.URL + "/live/1.ts", Live: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer revoke()
+	if _, ok := relay.UpstreamTimes(s); ok {
+		t.Fatal("times before any read")
+	}
+	relay.share(token)
+	before := time.Now()
+	readSome(t, s.URL, 50*tsPacket)
+	u, ok := relay.UpstreamTimes(s)
+	if !ok {
+		t.Fatal("no times after a read")
+	}
+	steps := []time.Time{before, u.Asked, u.Answered, u.FirstByte, u.Joined}
+	for i := 1; i < len(steps); i++ {
+		if steps[i].IsZero() || steps[i].Before(steps[i-1]) {
+			t.Fatalf("step %d at %v, the one before at %v", i, steps[i], steps[i-1])
+		}
+	}
+	if !u.JoinFound {
+		t.Fatal("the join point wasn't found")
+	}
+	if _, ok := relay.UpstreamTimes(source.Stream{URL: up.srv.URL + "/live/1.ts", Live: true}); ok {
+		t.Fatal("times for a URL the relay didn't make")
+	}
+}

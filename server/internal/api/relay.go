@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/reeltinee/reeltinee/internal/id"
+	"github.com/reeltinee/reeltinee/internal/playback"
 	"github.com/reeltinee/reeltinee/internal/source"
 )
 
@@ -104,6 +106,11 @@ type relayEntry struct {
 	// guarded by Relay.mu.
 	hold bool
 	held *heldRead
+	// busy: the upstream refused the stream because every connection
+	// it may open for it is in use (upstreamBusy); onBusy, if set, is
+	// called once when it does. Both under Relay.mu.
+	busy   bool
+	onBusy func()
 }
 
 // NewRelay listens on an ephemeral loopback port and serves the relay
@@ -189,6 +196,23 @@ func (r *Relay) add(sourceID string, client *http.Client, s source.Stream) (sour
 		}
 	}
 	return out, token, revoke, nil
+}
+
+// UpstreamTimes reports when the latest read of a channel's stream, the
+// relay URL s, reached each step (playback.Prober.Upstream): ask it
+// once the probe has read it.
+func (r *Relay) UpstreamTimes(s source.Stream) (playback.UpstreamTimes, bool) {
+	e, _, _, ok := r.target(strings.TrimPrefix(s.URL, r.base))
+	if !ok || !strings.HasPrefix(s.URL, r.base+relayPrefix) {
+		return playback.UpstreamTimes{}, false
+	}
+	r.mu.Lock()
+	t := e.tap
+	r.mu.Unlock()
+	if t == nil {
+		return playback.UpstreamTimes{}, false
+	}
+	return t.upstreamTimes(), true
 }
 
 // share lets token's next read of its channel take a second reader: the
@@ -345,6 +369,7 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		tapping, share, e.share = true, e.share, false
 		r.mu.Unlock()
 	}
+	asked := time.Now()
 	ctx, cancel := req.Context(), context.CancelFunc(func() {})
 	stopEarly := func() bool { return true }
 	if tapping {
@@ -355,6 +380,7 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		in = nil
 	}
 	resp, err := fetchUpstream(ctx, e.client, req.Method, target.String(), header, in)
+	answered := time.Now()
 	if !stopEarly() && err == nil {
 		resp.Body.Close()
 		err = req.Context().Err()
@@ -375,6 +401,12 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 	}()
 	body := bufio.NewReader(resp.Body)
+	if target == e.upstream && (resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests) {
+		peek, _ := body.Peek(maxBusyAnswer)
+		if upstreamBusy(resp.StatusCode, peek) {
+			r.markBusy(token, e)
+		}
+	}
 	if resp.StatusCode/100 == 2 && req.Method == http.MethodGet && isPlaylist(resp, body) {
 		if resp.StatusCode == http.StatusPartialContent && !wholeBody(resp.Header.Get("Content-Range")) {
 			w.WriteHeader(http.StatusBadGateway)
@@ -388,7 +420,7 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		t := newLiveTap(resp, struct {
 			io.Reader
 			io.Closer
-		}{body, resp.Body}, cancel, share)
+		}{body, resp.Body}, cancel, share, asked, answered)
 		r.mu.Lock()
 		revoked := r.entries[token] != e
 		if !revoked {
@@ -412,6 +444,77 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	copyMediaHeaders(w.Header(), resp.Header, "")
 	w.WriteHeader(resp.StatusCode)
 	io.Copy(w, body)
+}
+
+// A busy channel.
+//
+// Dispatcharr refuses a channel's stream when every feed of it is at its
+// connection limit, after its own retries: 503 with a JSON error that
+// says "maximum connection limits reached" (and how long it "waited"). A
+// user over their stream limit gets 429, "Stream limit exceeded". The
+// relay notes either refusal of a token's stream, so that a play can say
+// the channel is busy rather than that it couldn't be read.
+
+// maxBusyAnswer bounds what of a refusal's body is read to recognize it.
+const maxBusyAnswer = 4096
+
+// upstreamBusy reports whether an upstream answer with status and the
+// start of body says every connection for the stream is in use.
+func upstreamBusy(status int, body []byte) bool {
+	var v struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &v) != nil {
+		return false
+	}
+	msg := strings.ToLower(v.Error)
+	switch status {
+	case http.StatusServiceUnavailable:
+		return strings.Contains(msg, "connection limit")
+	case http.StatusTooManyRequests:
+		return strings.Contains(msg, "stream limit")
+	}
+	return false
+}
+
+// markBusy notes that e, token's entry, was refused as busy.
+func (r *Relay) markBusy(token string, e *relayEntry) {
+	r.mu.Lock()
+	var call func()
+	if r.entries[token] == e && !e.busy {
+		e.busy = true
+		call, e.onBusy = e.onBusy, nil
+	}
+	r.mu.Unlock()
+	r.log.Info("relay: upstream says every connection for the stream is in use", "source", e.sourceID)
+	if call != nil {
+		call()
+	}
+}
+
+// whenBusy calls f once token's stream is refused as busy (at once if it
+// has been), until the returned function is called.
+func (r *Relay) whenBusy(token string, f func()) (stop func()) {
+	r.mu.Lock()
+	e := r.entries[token]
+	if e == nil {
+		r.mu.Unlock()
+		return func() {}
+	}
+	if e.busy {
+		r.mu.Unlock()
+		f()
+		return func() {}
+	}
+	e.onBusy = f
+	r.mu.Unlock()
+	return func() {
+		r.mu.Lock()
+		if r.entries[token] == e {
+			e.onBusy = nil
+		}
+		r.mu.Unlock()
+	}
 }
 
 // servePlaylist rewrites a playlist's URIs into relay URLs.

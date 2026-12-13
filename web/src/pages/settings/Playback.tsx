@@ -6,9 +6,9 @@
 
 import { useState } from 'preact/hooks';
 import type { AutoSkipPref, Preferences } from '../../api/types';
-import { Choice, SECTION, SECTION_TITLE, SELECT, SETTING_CONTROL, SETTING_ROWS, SettingRow, Toggle } from '../../components/ui';
-import { languagesWith } from '../../lib/languages';
-import { deviceMaxHeight, HEIGHTS, savePrefs, setDeviceMaxHeight, subtitleLanguageOf, usePrefs } from '../../lib/prefs';
+import { BTN_SMALL, Choice, SECTION, SECTION_TITLE, SELECT, SETTING_CONTROL, SETTING_ROWS, SettingRow, Toggle } from '../../components/ui';
+import { LANGUAGES, languageName, languagesWith } from '../../lib/languages';
+import { deviceMaxHeight, hasLanguageLists, HEIGHTS, MAX_LANGUAGES, savePrefs, setDeviceMaxHeight, subtitleLanguageOf, usePrefs } from '../../lib/prefs';
 import {
   setSubtitleStyle,
   SUBTITLE_BACKGROUNDS,
@@ -22,6 +22,114 @@ import {
 import { PrefsIntro } from './common';
 
 const value = (e: Event) => (e.target as HTMLSelectElement).value;
+
+/**
+ * An ordered list of up to MAX_LANGUAGES languages: each with Move up and
+ * Remove, then a select that adds one at the end. Each change saves the
+ * whole list.
+ */
+function LanguageList({ id, label, list, empty, onChange }: { id: string; label: string; list: string[]; empty: string; onChange: (l: string[]) => void }) {
+  const move = (i: number) => onChange([...list.slice(0, i - 1), list[i]!, list[i - 1]!, ...list.slice(i + 1)]);
+  const remove = (i: number) => onChange(list.filter((_, j) => j !== i));
+  return (
+    <div class={SETTING_CONTROL}>
+      {list.length === 0 ? (
+        <p class="mb-2 text-sm text-gray-400">{empty}</p>
+      ) : (
+        <ol aria-labelledby={id + '-label'} class="mb-2 space-y-1.5">
+          {list.map((code, i) => {
+            const name = languageName(code);
+            return (
+              <li key={code} class="flex items-center gap-2 rounded-lg bg-white/5 py-1 pl-3 pr-1">
+                <span class="min-w-0 flex-1 truncate">
+                  <span class="mr-2 text-xs tabular-nums text-gray-400">{i + 1}.</span>
+                  {name}
+                </span>
+                {i > 0 && (
+                  <button type="button" class={BTN_SMALL} aria-label={`Move ${name} up`} onClick={() => move(i)}>
+                    Move up
+                  </button>
+                )}
+                <button type="button" class={BTN_SMALL} aria-label={`Remove ${name}`} onClick={() => remove(i)}>
+                  Remove
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+      {list.length < MAX_LANGUAGES && (
+        <select
+          id={id}
+          aria-label={`Add ${label.toLowerCase()}`}
+          class={SELECT + ' w-full'}
+          value=""
+          onChange={(e) => {
+            const v = value(e);
+            if (v) onChange([...list, v]);
+          }}
+        >
+          <option value="">{list.length ? 'Add another language…' : 'Add a language…'}</option>
+          {LANGUAGES.filter((l) => !list.includes(l.code)).map((l) => (
+            <option key={l.code} value={l.code}>
+              {l.name}
+            </option>
+          ))}
+        </select>
+      )}
+    </div>
+  );
+}
+
+/** Sound and subtitles on a server that keeps ordered language lists. */
+function LanguageLists({ p, save }: { p: Preferences; save: (patch: Partial<Preferences>) => void }) {
+  return (
+    <>
+      <SettingRow
+        id="audio-languages-label"
+        htmlFor="audio-languages"
+        label="Audio languages"
+        hint={`Up to ${MAX_LANGUAGES}, in order: a title starts in the first one it has. You can still pick another while watching.`}
+      >
+        <LanguageList
+          id="audio-languages"
+          label="Audio language"
+          list={p.audio_languages ?? []}
+          empty="Original / source default"
+          onChange={(l) => save({ audio_languages: l })}
+        />
+      </SettingRow>
+      <SettingRow id="subtitles-label" label="Subtitles">
+        <Choice
+          labelledBy="subtitles-label"
+          value={p.subtitles}
+          options={[
+            { value: 'off', label: 'Off' },
+            { value: 'on', label: 'On' },
+            { value: 'auto', label: "Only when the audio isn't one of my languages" },
+          ]}
+          onChange={(v) => save({ subtitles: v })}
+        />
+      </SettingRow>
+      {p.subtitles !== 'off' && (
+        <SettingRow
+          id="subtitle-languages-label"
+          htmlFor="subtitle-languages"
+          label="Subtitle languages"
+          hint="The first one a title has subtitles in shows. With none here, your audio languages are used."
+        >
+          <LanguageList
+            id="subtitle-languages"
+            label="Subtitle language"
+            list={p.subtitle_languages ?? []}
+            empty="Same as my audio languages"
+            onChange={(l) => save({ subtitle_languages: l })}
+          />
+        </SettingRow>
+      )}
+    </>
+  );
+}
 
 export function PlaybackSection() {
   const p = usePrefs();
@@ -47,52 +155,58 @@ export function PlaybackSection() {
           Sound and subtitles
         </h2>
         <div class={SETTING_ROWS}>
-          <SettingRow
-            id="audio-language-label"
-            htmlFor="audio-language"
-            label="Preferred audio language"
-            hint="Used when a title has it. You can still pick another while watching."
-          >
-            <select
-              id="audio-language"
-              class={SELECT + ' ' + SETTING_CONTROL}
-              value={p.audio_language}
-              onChange={(e) => save({ audio_language: value(e) })}
-            >
-              <option value="">Original / source default</option>
-              {languagesWith(p.audio_language).map((l) => (
-                <option key={l.code} value={l.code}>
-                  {l.name}
-                </option>
-              ))}
-            </select>
-          </SettingRow>
-          <SettingRow id="subtitles-label" label="Subtitles" hint="On shows them from the start, when a title has them in your language.">
-            <Choice
-              labelledBy="subtitles-label"
-              value={p.subtitles}
-              options={[
-                { value: 'off', label: 'Off' },
-                { value: 'on', label: 'On' },
-              ]}
-              onChange={(v) => save(v === 'on' ? { subtitles: 'on', subtitle_language: subtitleLanguageOf(p) } : { subtitles: 'off' })}
-            />
-          </SettingRow>
-          {p.subtitles === 'on' && (
-            <SettingRow id="subtitle-language-label" htmlFor="subtitle-language" label="Subtitle language">
-              <select
-                id="subtitle-language"
-                class={SELECT + ' ' + SETTING_CONTROL}
-                value={subtitleLanguageOf(p)}
-                onChange={(e) => save({ subtitle_language: value(e) })}
+          {hasLanguageLists(p) ? (
+            <LanguageLists p={p} save={save} />
+          ) : (
+            <>
+              <SettingRow
+                id="audio-language-label"
+                htmlFor="audio-language"
+                label="Preferred audio language"
+                hint="Used when a title has it. You can still pick another while watching."
               >
-                {languagesWith(subtitleLanguageOf(p)).map((l) => (
-                  <option key={l.code} value={l.code}>
-                    {l.name}
-                  </option>
-                ))}
-              </select>
-            </SettingRow>
+                <select
+                  id="audio-language"
+                  class={SELECT + ' ' + SETTING_CONTROL}
+                  value={p.audio_language}
+                  onChange={(e) => save({ audio_language: value(e) })}
+                >
+                  <option value="">Original / source default</option>
+                  {languagesWith(p.audio_language).map((l) => (
+                    <option key={l.code} value={l.code}>
+                      {l.name}
+                    </option>
+                  ))}
+                </select>
+              </SettingRow>
+              <SettingRow id="subtitles-label" label="Subtitles" hint="On shows them from the start, when a title has them in your language.">
+                <Choice
+                  labelledBy="subtitles-label"
+                  value={p.subtitles}
+                  options={[
+                    { value: 'off', label: 'Off' },
+                    { value: 'on', label: 'On' },
+                  ]}
+                  onChange={(v) => save(v === 'on' ? { subtitles: 'on', subtitle_language: subtitleLanguageOf(p) } : { subtitles: 'off' })}
+                />
+              </SettingRow>
+              {p.subtitles === 'on' && (
+                <SettingRow id="subtitle-language-label" htmlFor="subtitle-language" label="Subtitle language">
+                  <select
+                    id="subtitle-language"
+                    class={SELECT + ' ' + SETTING_CONTROL}
+                    value={subtitleLanguageOf(p)}
+                    onChange={(e) => save({ subtitle_language: value(e) })}
+                  >
+                    {languagesWith(subtitleLanguageOf(p)).map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.name}
+                      </option>
+                    ))}
+                  </select>
+                </SettingRow>
+              )}
+            </>
           )}
         </div>
       </section>

@@ -371,3 +371,75 @@ func TestPlayOriginalLanguage(t *testing.T) {
 		t.Fatalf("audio %q", audio(tk))
 	}
 }
+
+// A film with French audio first (its default) and English, and English
+// and Spanish subtitles.
+const listsProbe = `{"streams": [
+  {"index": 0, "codec_type": "video", "codec_name": "h264", "profile": "High", "level": 40, "pix_fmt": "yuv420p",
+   "width": 1920, "height": 1080, "field_order": "progressive", "avg_frame_rate": "24/1", "r_frame_rate": "24/1"},
+  {"index": 1, "codec_type": "audio", "codec_name": "aac", "profile": "LC", "channels": 2, "sample_rate": "48000",
+   "disposition": {"default": 1}, "tags": {"language": "fre"}},
+  {"index": 2, "codec_type": "audio", "codec_name": "aac", "profile": "LC", "channels": 2, "sample_rate": "48000",
+   "tags": {"language": "eng"}},
+  {"index": 3, "codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng"}},
+  {"index": 4, "codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "spa"}}
+], "format": {"format_name": "matroska,webm", "duration": "100.000", "bit_rate": "4000000"}}`
+
+// The viewer's languages in order: the first the file has wins, for audio
+// and for subtitles, and subtitles "auto" shows them only when the audio
+// playing isn't one of the viewer's languages.
+func TestPlayLanguageLists(t *testing.T) {
+	f := newFixtureProbe(t, 0, listsProbe)
+	_, admin := f.user("root", true)
+	_, ann := f.user("ann", false)
+	src := f.playSource(admin, "fakeversions", "films")
+	play := func(extra map[string]any) (audio, subtitle string) {
+		t.Helper()
+		body := map[string]any{"item": source.Ref{Source: src, Item: "single"}.String(), "profile": "chrome"}
+		maps.Copy(body, extra)
+		w := f.do("POST", "/api/v1/playback", ann, body)
+		expect(t, w, http.StatusCreated, "")
+		tk := decode[Ticket](t, w)
+		t.Cleanup(func() { f.do("DELETE", "/api/v1/playback/"+tk.ID, ann, nil) })
+		for _, a := range tk.Tracks.Audio {
+			if a.Selected {
+				audio = a.Language
+			}
+		}
+		for _, s := range tk.Tracks.Subtitles {
+			if s.Selected {
+				subtitle = s.Language
+			}
+		}
+		return audio, subtitle
+	}
+	for _, c := range []struct {
+		name            string
+		req             map[string]any
+		audio, subtitle string
+	}{
+		{"first the file has", map[string]any{"audio_languages": []string{"jpn", "en", "fr"}}, "eng", ""},
+		{"list over single", map[string]any{"audio_languages": []string{"fr"}, "audio_language": "eng"}, "fre", ""},
+		{"single still works", map[string]any{"audio_language": "eng", "subtitle_language": "spa"}, "eng", "spa"},
+		{"subtitle list", map[string]any{"subtitle_languages": []string{"ger", "es", "en"}}, "fre", "spa"},
+		{"off", map[string]any{"subtitle_languages": []string{"spa"}, "subtitles": "off"}, "fre", ""},
+		// "on" falls back to the audio languages for the subtitle.
+		{"on falls back to audio", map[string]any{"audio_languages": []string{"jpn", "eng"}, "subtitle_languages": []string{"ger"},
+			"subtitles": "on"}, "eng", "eng"},
+		// "auto": English audio is one of the viewer's, so no subtitles.
+		{"auto own audio", map[string]any{"audio_languages": []string{"eng"}, "subtitle_languages": []string{"spa"},
+			"subtitles": "auto"}, "eng", ""},
+		// Japanese isn't in the file: the French default plays, which isn't
+		// the viewer's, so Spanish subtitles.
+		{"auto other audio", map[string]any{"audio_languages": []string{"jpn"}, "subtitle_languages": []string{"spa"},
+			"subtitles": "auto"}, "fre", "spa"},
+		// The audio the viewer named counts, not their languages.
+		{"auto named audio", map[string]any{"audio_languages": []string{"eng"}, "subtitles": "auto", "audio": 1}, "fre", "eng"},
+		// With no audio languages, the subtitle languages are the viewer's.
+		{"auto subtitle languages own", map[string]any{"subtitle_languages": []string{"fre", "spa"}, "subtitles": "auto"}, "fre", ""},
+	} {
+		if a, s := play(c.req); a != c.audio || s != c.subtitle {
+			t.Errorf("%s: audio %q subtitle %q, want %q and %q", c.name, a, s, c.audio, c.subtitle)
+		}
+	}
+}

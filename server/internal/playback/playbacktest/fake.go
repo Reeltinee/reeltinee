@@ -15,6 +15,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -70,6 +71,11 @@ import (
 // A raw segmenter (-hls_segment_type mpegts) appends its arguments to
 // FAKE_DIR/raw_args instead of args, drains stdin and writes MPEG-TS
 // segments with no init segment.
+//
+// With FAKE_FETCH set, fake ffprobe and a live channel's ingest first
+// request their http(s) input, as the real tools open it, and while it
+// answers with an error ask again every 100 ms until signaled, as
+// FFmpeg's -reconnect_on_http_error does.
 //
 // FAKE_VULKAN plays the GPU's Vulkan for libplacebo: "none" (no driver
 // ICD), "host" (Vulkan works but can't share frames with CUDA), "lost"
@@ -347,6 +353,7 @@ func drain(f *os.File, name string) {
 func fakeIngest(args []string) {
 	appendLine("ingest_args", strings.ReplaceAll(strings.Join(args, "\x1f"), "\n", "\x1e"))
 	appendLine("pids", strconv.Itoa(os.Getpid()))
+	fetchInput(args)
 	mode := os.Getenv("FAKE_MODE")
 	term := make(chan os.Signal, 1)
 	switch mode {
@@ -525,6 +532,7 @@ func fakePictureSubtitle(args []string) {
 func fakeFFprobe() {
 	args := os.Args[1:]
 	appendLine("args", strings.ReplaceAll(strings.Join(args, "\x1f"), "\n", "\x1e"))
+	fetchInput(args)
 	suffix := os.Getenv("FAKE_PROBE_FAIL_SUFFIX")
 	switch mode := os.Getenv("FAKE_MODE"); {
 	case mode == "old" && slices.Contains(args, "-analyze_frames"):
@@ -550,4 +558,24 @@ func fakeFFprobe() {
 		return
 	}
 	fmt.Print(os.Getenv("FAKE_PROBE_JSON"))
+}
+
+// fetchInput requests the -i input with FAKE_FETCH set (see Main's notes),
+// until it answers 2xx.
+func fetchInput(args []string) {
+	in := ArgAfter(args, "-i")
+	if os.Getenv("FAKE_FETCH") == "" || !strings.HasPrefix(in, "http://") && !strings.HasPrefix(in, "https://") {
+		return
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	for {
+		resp, err := client.Get(in)
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode/100 == 2 {
+				return
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }

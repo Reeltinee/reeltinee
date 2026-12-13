@@ -19,7 +19,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { AudioTrack, MediaVersion, Quality, SubtitleTrack } from '../api/types';
 import { LOW_DATA_SETTINGS, type LowDataSetting } from '../lib/lowData';
 import { formatOffset, OFFSET_LIMIT, OFFSET_STEP, stepOffset } from '../lib/subtitleOffset';
-import { audioDetail, subtitleDetail } from '../lib/tracks';
+import { audioDetail, subtitleDetail, trackLabel } from '../lib/tracks';
 import { CaptionsIcon, SettingsIcon } from './Icons';
 
 const BACK_KEYS = new Set(['Escape', 'Backspace', 'BrowserBack', 'GoBack', 'XF86Back']);
@@ -239,8 +239,8 @@ export function TrackMenu(p: TrackMenuProps) {
   const subtitleNow = p.subtitles.find((x) => x.index === p.subtitleIndex);
   const casting = !!p.playOn?.cast?.connected;
   const now: Record<Sub, string> = {
-    audio: pref?.audioOn ? PREFERRED : audioNow?.label ?? '',
-    subtitles: pref?.subtitleOn ? PREFERRED : subtitleNow?.label ?? 'Off',
+    audio: pref?.audioOn ? PREFERRED : (audioNow ? trackLabel(audioNow) : ''),
+    subtitles: pref?.subtitleOn ? PREFERRED : (subtitleNow ? trackLabel(subtitleNow) : 'Off'),
     quality: qualityPicked?.label ?? 'Auto',
     savedata: p.lowData ? LOW_DATA_WORDS[p.lowData.setting] + (p.lowData.setting === 'auto' && p.lowData.on ? ' · on now' : '') : '',
     playon: casting ? p.playOn!.cast!.device || 'Cast device' : 'This device',
@@ -362,7 +362,7 @@ export function TrackMenu(p: TrackMenuProps) {
                 >
                   <Check on={pref.audioOn} />
                   <span class="shrink-0">{PREFERRED}</span>
-                  <span class="ml-auto min-w-0 truncate text-xs text-gray-400">{pref.audio ? pref.audio.label : ''}</span>
+                  <span class="ml-auto min-w-0 truncate text-xs text-gray-400">{pref.audio ? trackLabel(pref.audio) : ''}</span>
                 </button>
               )}
               {p.audio.map((a) => {
@@ -370,7 +370,7 @@ export function TrackMenu(p: TrackMenuProps) {
                 return (
                   <button key={'a' + a.index} type="button" role="menuitemradio" aria-checked={on} class={ITEM} onClick={() => pick(() => p.onAudio(a.index))}>
                     <Check on={on} />
-                    <span class="truncate">{a.label}</span>
+                    <span class="truncate">{trackLabel(a)}</span>
                     <span class="ml-auto shrink-0 text-xs text-gray-400">{audioDetail(a)}</span>
                   </button>
                 );
@@ -390,7 +390,7 @@ export function TrackMenu(p: TrackMenuProps) {
                 >
                   <Check on={pref.subtitleOn} />
                   <span class="shrink-0">{PREFERRED}</span>
-                  <span class="ml-auto min-w-0 truncate text-xs text-gray-400">{pref.subtitle ? pref.subtitle.label : 'Off'}</span>
+                  <span class="ml-auto min-w-0 truncate text-xs text-gray-400">{pref.subtitle ? trackLabel(pref.subtitle) : 'Off'}</span>
                 </button>
               )}
               <button
@@ -408,7 +408,7 @@ export function TrackMenu(p: TrackMenuProps) {
                 return (
                   <button key={'s' + x.index} type="button" role="menuitemradio" aria-checked={on} class={ITEM} onClick={() => pick(() => p.onSubtitle(x.index))}>
                     <Check on={on} />
-                    <span class="truncate">{x.label}</span>
+                    <span class="truncate">{trackLabel(x)}</span>
                     <span class="ml-auto shrink-0 text-xs text-gray-400">{subtitleDetail(x)}</span>
                   </button>
                 );

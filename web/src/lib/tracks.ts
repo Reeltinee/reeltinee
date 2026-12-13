@@ -2,6 +2,8 @@
 // the viewer's choice per item, kept for the browser session.
 
 import type { AudioTrack, Preferences, SubtitleTrack } from '../api/types';
+import { languageName, sameLanguage } from './languages';
+import { audioLanguagesOf, ownLanguagesOf, subtitleLanguagesOf } from './prefs';
 
 /**
  * A viewer's choice for one item: an audio stream index, and a subtitle
@@ -100,23 +102,63 @@ export function subtitleDetail(s: SubtitleTrack): string {
   return notes.join(' · ');
 }
 
+type TrackPrefs = Pick<Preferences, 'subtitles' | 'audio_language' | 'subtitle_language' | 'audio_languages' | 'subtitle_languages'>;
+
 /**
  * Reeltinee Preferred's audio: the track the account's playback languages
  * (Settings, Playback) pick, as the server does for a new play: the first
- * in the preferred language, else the item's default, else the first.
+ * track in the first of their languages the item has, else the item's
+ * default, else the first.
  */
-export function preferredAudio(audio: AudioTrack[], p: Pick<Preferences, 'audio_language'>): AudioTrack | undefined {
-  return (p.audio_language ? audio.find((a) => a.language === p.audio_language) : undefined) ?? audio.find((a) => a.default) ?? audio[0];
+export function preferredAudio(audio: AudioTrack[], p: Pick<TrackPrefs, 'audio_language' | 'audio_languages'>): AudioTrack | undefined {
+  for (const lang of audioLanguagesOf({ audio_language: p.audio_language, subtitle_language: '', audio_languages: p.audio_languages })) {
+    const inLang = audio.filter((a) => sameLanguage(a.language, lang));
+    const found = inLang.find((a) => a.default) ?? inLang[0];
+    if (found) return found;
+  }
+  return audio.find((a) => a.default) ?? audio[0];
 }
 
 /**
- * Reeltinee Preferred's subtitles: with subtitles on in the account, the
- * first full (not forced) track in their language (the subtitle language,
- * else the audio's, else English), else a forced one in it; off otherwise.
+ * Whether subtitles show with audio in language: always with subtitles
+ * on, never off, and with "auto" only when it isn't one of the person's
+ * languages (audio of unknown language counts as theirs, as the server
+ * takes it).
  */
-export function preferredSubtitle(subtitles: SubtitleTrack[], p: Pick<Preferences, 'subtitles' | 'audio_language' | 'subtitle_language'>): SubtitleTrack | undefined {
-  if (p.subtitles !== 'on') return undefined;
-  const lang = p.subtitle_language || p.audio_language || 'eng';
-  const inLang = subtitles.filter((x) => x.language === lang);
-  return inLang.find((x) => !x.forced) ?? inLang[0];
+export function subtitlesWanted(p: TrackPrefs, language: string | undefined): boolean {
+  if (p.subtitles === 'on') return true;
+  if (p.subtitles !== 'auto') return false;
+  const mine = ownLanguagesOf(p);
+  if (!mine.length || !language || language === 'und') return false;
+  return !mine.some((l) => sameLanguage(language, l));
+}
+
+/**
+ * Reeltinee Preferred's subtitles, given the audio playing: when they show
+ * (subtitlesWanted), the first full (not forced) track in the first of
+ * their subtitle languages the item has (then their audio languages, else
+ * English), else a forced one in it; off otherwise.
+ */
+export function preferredSubtitle(subtitles: SubtitleTrack[], p: TrackPrefs, audio?: AudioTrack): SubtitleTrack | undefined {
+  if (!subtitlesWanted(p, audio?.language)) return undefined;
+  for (const lang of subtitleLanguagesOf(p)) {
+    const inLang = subtitles.filter((x) => sameLanguage(x.language, lang));
+    const found = inLang.find((x) => !x.forced) ?? inLang[0];
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/**
+ * A track's name for the menu: the server's label, with a language it
+ * left as a bare code ("TGL", "fil") named by the browser instead.
+ */
+export function trackLabel(t: { label: string; language?: string }): string {
+  const code = (t.language ?? '').trim();
+  const name = code ? languageName(code) : '';
+  if (!name) return t.label;
+  if (!t.label) return name;
+  const [head, ...rest] = t.label.split(' · ');
+  if (head?.toLowerCase() !== code.toLowerCase()) return t.label;
+  return [name, ...rest].join(' · ');
 }

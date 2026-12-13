@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/reeltinee/reeltinee/internal/playback"
 )
 
 // A live channel opened once.
@@ -60,6 +62,8 @@ type liveTap struct {
 	// reader can't attach; data before it is let go.
 	minPos map[*liveTapReader]int64
 	joinBy *time.Timer
+	// times is when the read reached each step (for the probe's log).
+	times playback.UpstreamTimes
 }
 
 // liveJoinWait bounds the wait for a picture to join a channel at
@@ -71,20 +75,38 @@ const liveJoinWait = 3 * time.Second
 type liveTapReader struct{ pos int64 }
 
 // newLiveTap starts reading body, resp's; cancel ends the request. share
-// lets a second reader attach after the first (the probe's).
-func newLiveTap(resp *http.Response, body io.ReadCloser, cancel context.CancelFunc, share bool) *liveTap {
+// lets a second reader attach after the first (the probe's). asked and
+// answered are when the request arrived and the source answered it.
+func newLiveTap(resp *http.Response, body io.ReadCloser, cancel context.CancelFunc, share bool,
+	asked, answered time.Time) *liveTap {
 	t := &liveTap{status: resp.StatusCode, header: resp.Header.Clone(), body: body, cancel: cancel,
-		more: make(chan struct{}), second: share, minPos: map[*liveTapReader]int64{}}
+		more: make(chan struct{}), second: share, minPos: map[*liveTapReader]int64{},
+		times: playback.UpstreamTimes{Asked: asked, Answered: answered}}
 	t.joinBy = time.AfterFunc(liveJoinWait, func() {
 		t.mu.Lock()
 		if !t.join.decided && !t.closed {
 			t.join.giveUp() // no picture to join at in time: hand on what there is
+			t.noteJoin()
 			t.changed()
 		}
 		t.mu.Unlock()
 	})
 	go t.pump()
 	return t
+}
+
+// noteJoin records when the join point was decided; under t.mu.
+func (t *liveTap) noteJoin() {
+	if t.join.decided && t.times.Joined.IsZero() {
+		t.times.Joined, t.times.JoinFound = time.Now(), t.join.found
+	}
+}
+
+// upstreamTimes is when the tap's read reached each step.
+func (t *liveTap) upstreamTimes() playback.UpstreamTimes {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.times
 }
 
 // changed wakes the readers; under t.mu.
@@ -99,8 +121,12 @@ func (t *liveTap) pump() {
 		n, err := t.body.Read(buf)
 		t.mu.Lock()
 		if n > 0 && !t.closed {
+			if t.times.FirstByte.IsZero() {
+				t.times.FirstByte = time.Now()
+			}
 			if !t.join.decided {
 				t.join.feed(buf[:n])
+				t.noteJoin()
 			}
 			t.data = append(t.data, buf[:n]...)
 			if t.second && t.readers > 0 && t.base+int64(len(t.data))-t.join.off > liveTapKeep && t.join.decided {
@@ -233,6 +259,7 @@ func (t *liveTap) serve(ctx context.Context, w http.ResponseWriter, r *liveTapRe
 		if t.end && !t.join.decided {
 			// Ended before a join point was found: hand on what there is.
 			t.join.giveUp()
+			t.noteJoin()
 		}
 		var out []byte
 		if t.join.decided {

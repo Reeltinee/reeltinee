@@ -110,14 +110,17 @@ export function usePrefsStatus(): PrefsStatus {
 const oneOf = <T,>(v: unknown, among: readonly T[], or: T): T => (among.includes(v as T) ? (v as T) : or);
 const bool = (v: unknown, or: boolean) => (typeof v === 'boolean' ? v : or);
 const str = (v: unknown) => (typeof v === 'string' ? v : '');
+const strs = (v: unknown[]) => v.filter((x): x is string => typeof x === 'string' && x !== '');
 
 /** A server's (or the cache's) answer as preferences: anything missing or unreadable is the default. */
 export function readPrefs(v: unknown): Preferences {
   const o = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>;
   return {
     audio_language: str(o.audio_language),
-    subtitles: oneOf(o.subtitles, ['off', 'on'] as const, DEFAULTS.subtitles),
+    subtitles: oneOf(o.subtitles, ['off', 'on', 'auto'] as const, DEFAULTS.subtitles),
     subtitle_language: str(o.subtitle_language),
+    ...(Array.isArray(o.audio_languages) ? { audio_languages: strs(o.audio_languages) } : {}),
+    ...(Array.isArray(o.subtitle_languages) ? { subtitle_languages: strs(o.subtitle_languages) } : {}),
     autoplay_next: bool(o.autoplay_next, DEFAULTS.autoplay_next),
     auto_skip_intros: oneOf(o.auto_skip_intros, ['default', 'on', 'off'] as const, DEFAULTS.auto_skip_intros),
     ...(typeof o.auto_skip_intros_default === 'boolean' ? { auto_skip_intros_default: o.auto_skip_intros_default } : {}),
@@ -248,6 +251,39 @@ export async function savePrefs(patch: Partial<Preferences>, client: Client = ap
 /** The language subtitles are shown in when they are on: the one chosen, else the audio's, else English. */
 export function subtitleLanguageOf(p: Pick<Preferences, 'audio_language' | 'subtitle_language'>): string {
   return p.subtitle_language || p.audio_language || 'eng';
+}
+
+/** Most languages a person keeps in each list. */
+export const MAX_LANGUAGES = 4;
+
+type LanguagePrefs = Pick<Preferences, 'audio_language' | 'subtitle_language' | 'audio_languages' | 'subtitle_languages'>;
+
+/** Whether the server keeps ordered language lists (an older one has only the single languages). */
+export function hasLanguageLists(p: Pick<Preferences, 'audio_languages'>): boolean {
+  return Array.isArray(p.audio_languages);
+}
+
+/** The person's audio languages in order: the list, or the single language on an older server. */
+export function audioLanguagesOf(p: LanguagePrefs): string[] {
+  if (p.audio_languages) return p.audio_languages;
+  return p.audio_language ? [p.audio_language] : [];
+}
+
+/**
+ * The languages subtitles are looked for in, in order, when they show:
+ * the subtitle languages, then the audio ones, else English. On an older
+ * server, subtitleLanguageOf's one.
+ */
+export function subtitleLanguagesOf(p: LanguagePrefs): string[] {
+  if (!p.audio_languages && !p.subtitle_languages) return [subtitleLanguageOf(p)];
+  const out = [...(p.subtitle_languages ?? []), ...(p.audio_languages ?? [])].filter((l, i, all) => all.indexOf(l) === i);
+  return out.length ? out : ['eng'];
+}
+
+/** The languages whose audio needs no subtitles with subtitles "auto": the audio languages, else the subtitle ones. */
+export function ownLanguagesOf(p: LanguagePrefs): string[] {
+  const audio = audioLanguagesOf(p);
+  return audio.length ? audio : p.subtitle_languages ?? (p.subtitle_language ? [p.subtitle_language] : []);
 }
 
 // This device

@@ -78,6 +78,48 @@ type Prober struct {
 	sem     chan struct{}
 	// noAnalyzeFrames: FFprobe refused -analyze_frames (before 8.0).
 	noAnalyzeFrames atomic.Bool
+
+	// Upstream, if set, reports how the source answered the read a
+	// channel's probe made of it (the relay's live tap), for the probed
+	// log line: how much of a probe was the source's wait and how much
+	// ffprobe's own work.
+	Upstream func(s source.Stream) (UpstreamTimes, bool)
+}
+
+// UpstreamTimes is when a read of a channel reached each step. A zero
+// time is a step it never reached.
+type UpstreamTimes struct {
+	// Asked: the reader's request arrived (ffprobe has started).
+	Asked time.Time
+	// Answered: the source's response headers arrived.
+	Answered time.Time
+	// FirstByte: the first bytes of the stream arrived.
+	FirstByte time.Time
+	// Joined: the picture the stream is handed on from was found, or
+	// given up on (JoinFound false).
+	Joined    time.Time
+	JoinFound bool
+}
+
+// upstreamAttrs are u's steps for a log line, each the time since the
+// one before, from began (the probe's start).
+func (u UpstreamTimes) attrs(began time.Time) []any {
+	var out []any
+	prev := began
+	for _, step := range []struct {
+		name string
+		at   time.Time
+	}{{"to_request", u.Asked}, {"to_answer", u.Answered}, {"to_first_byte", u.FirstByte}, {"to_join", u.Joined}} {
+		if step.at.IsZero() {
+			break
+		}
+		out = append(out, step.name, step.at.Sub(prev).Round(time.Millisecond).String())
+		prev = step.at
+	}
+	if !u.Joined.IsZero() {
+		out = append(out, "join_found", u.JoinFound)
+	}
+	return out
 }
 
 // Probe describes the media at s. redact names secrets (an Xtream
@@ -113,9 +155,19 @@ func (p *Prober) Probe(ctx context.Context, s source.Stream, redact ...string) (
 		}
 	}
 	if err == nil {
-		// queued is the wait for a run slot, before ffprobe ran
-		p.logger().Info("probed", "live", s.Live, "took", time.Since(began).Round(time.Millisecond).String(),
-			"queued", began.Sub(asked).Round(time.Millisecond).String(), "longer", longer)
+		// queued is the wait for a run slot, before ffprobe ran. A
+		// channel read through the relay adds its steps, each the time
+		// since the one before: to_request is ffprobe's start, to_answer
+		// and to_first_byte the source's wait, to_join the wait for a
+		// picture to start from; what's left of took is ffprobe's own.
+		attrs := []any{"live", s.Live, "took", time.Since(began).Round(time.Millisecond).String(),
+			"queued", began.Sub(asked).Round(time.Millisecond).String(), "longer", longer}
+		if p.Upstream != nil && s.Live {
+			if u, ok := p.Upstream(s); ok {
+				attrs = append(attrs, u.attrs(began)...)
+			}
+		}
+		p.logger().Info("probed", attrs...)
 	}
 	return m, err
 }

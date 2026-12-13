@@ -90,6 +90,25 @@ func TestNewPlayerUnplayable(t *testing.T) {
 		}
 	}
 
+	// The Apple apps' engine (HEAACNoMain): HE-AAC v1 and v2, never AAC
+	// Main, which its AudioToolbox route doesn't decode.
+	apple := NewPlayerCaps{HEAACNoMain: true}
+	for _, c := range []struct {
+		container, profile string
+		want               string
+	}{
+		{"ts", "HE-AAC", ""},
+		{"ts", "HE-AACv2", ""},
+		{"ts", "Main", "AAC Main audio"},
+		{"ts", "LTP", "AAC LTP audio"},
+		{"ts", "LC", ""},
+	} {
+		got := NewPlayerUnplayable(withProfile(film(c.container, "h264", "aac"), 2, c.profile), 2, nil, apple)
+		if (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
+			t.Errorf("Apple engine, %s in %s: %q, want %q", c.profile, c.container, got, c.want)
+		}
+	}
+
 	m := film("mkv", "hevc", "aac")
 	m.Video.Interlaced = true
 	if NewPlayerUnplayable(m, 1, nil, NewPlayerCaps{}) == "" {

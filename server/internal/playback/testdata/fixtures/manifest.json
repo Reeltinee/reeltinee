@@ -1248,7 +1248,8 @@
         "r1_init.mp4",
         "r1_seg000000.m4s",
         "r1_seg000001.m4s",
-        "r1_seg000002.m4s"
+        "r1_seg000002.m4s",
+        "r1_seg000003.m4s"
       ],
       "source": {
         "kind": "mpeg2i-ac3",
@@ -1384,7 +1385,7 @@
           "-g",
           "60",
           "-force_key_frames",
-          "expr:gte(t,n_forced*4)",
+          "expr:if(eq(n_forced,1),gte(t,1),gte(t,max(n_forced-1,0)*4))",
           "-fps_mode",
           "vfr",
           "-c:a",

@@ -119,9 +119,11 @@ func TestLiveArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	for flag, want := range map[string]string{
-		"-hls_list_size":      "45",
-		"-hls_flags":          "independent_segments+temp_file+delete_segments+program_date_time",
-		"-hls_init_time":      "1",
+		"-hls_list_size": "45",
+		"-hls_flags":     "independent_segments+temp_file+delete_segments+program_date_time",
+		"-hls_init_time": "1",
+		// A keyframe at the first segment's end (1 s), then every segment.
+		"-force_key_frames":   "expr:if(eq(n_forced,1),gte(t,1),gte(t,max(n_forced-1,0)*4))",
 		"-c:v":                "libx264",
 		"-fps_mode":           "vfr",
 		"-i":                  LiveVideoInput,

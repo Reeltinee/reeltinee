@@ -135,4 +135,64 @@ describe('Settings, Playback, how subtitles look', () => {
     expect((screen.getByLabelText('Subtitle size') as HTMLSelectElement).value).toBe('small');
     expect((screen.getByLabelText('Subtitle background') as HTMLSelectElement).value).toBe('solid');
   });
+
+  describe('with a server that keeps language lists', () => {
+    const lists = { audio_languages: [] as string[], subtitle_languages: [] as string[] };
+
+    it('adds audio languages in order, moves one up and removes one', async () => {
+      await givePrefs(lists);
+      const patch = keeps();
+      render(<PlaybackSection />);
+      // The single language's select is gone.
+      expect(screen.queryByLabelText('Preferred audio language')).toBeNull();
+      expect(screen.getByText('Original / source default')).toBeTruthy();
+      fireEvent.change(screen.getByLabelText('Add audio language'), { target: { value: 'spa' } });
+      expect(patch).toHaveBeenLastCalledWith('/me/preferences', { audio_languages: ['spa'] });
+      fireEvent.change(await screen.findByLabelText('Add audio language'), { target: { value: 'eng' } });
+      expect(patch).toHaveBeenLastCalledWith('/me/preferences', { audio_languages: ['spa', 'eng'] });
+      fireEvent.click(await screen.findByRole('button', { name: 'Move English up' }));
+      expect(patch).toHaveBeenLastCalledWith('/me/preferences', { audio_languages: ['eng', 'spa'] });
+      // The first has no Move up.
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'Move English up' })).toBeNull());
+      fireEvent.click(screen.getByRole('button', { name: 'Remove Spanish' }));
+      expect(patch).toHaveBeenLastCalledWith('/me/preferences', { audio_languages: ['eng'] });
+    });
+
+    it('takes at most four, and offers only languages not listed', async () => {
+      await givePrefs({ ...lists, audio_languages: ['eng', 'spa', 'fre'] });
+      keeps();
+      render(<PlaybackSection />);
+      const add = screen.getByLabelText('Add audio language') as HTMLSelectElement;
+      const offered = [...add.options].map((o) => o.value);
+      expect(offered).not.toContain('spa');
+      expect(offered).toContain('ger');
+      fireEvent.change(add, { target: { value: 'ger' } });
+      await waitFor(() => expect(screen.queryByLabelText('Add audio language')).toBeNull());
+      expect(screen.getAllByRole('listitem').map((li) => li.textContent?.replace(/Move up|Remove/g, ''))).toEqual([
+        '1.English',
+        '2.Spanish',
+        '3.French',
+        '4.German',
+      ]);
+    });
+
+    it('offers subtitles only when the audio is not one of my languages, with their own list', async () => {
+      await givePrefs({ ...lists, audio_languages: ['eng'] });
+      const patch = keeps();
+      render(<PlaybackSection />);
+      expect(screen.queryByLabelText('Add subtitle language')).toBeNull();
+      fireEvent.click(screen.getByRole('radio', { name: "Only when the audio isn't one of my languages" }));
+      expect(patch).toHaveBeenLastCalledWith('/me/preferences', { subtitles: 'auto' });
+      expect(await screen.findByText('Same as my audio languages')).toBeTruthy();
+      fireEvent.change(screen.getByLabelText('Add subtitle language'), { target: { value: 'spa' } });
+      expect(patch).toHaveBeenLastCalledWith('/me/preferences', { subtitle_languages: ['spa'] });
+    });
+
+    it('has no accessibility violations axe can find', async () => {
+      await givePrefs({ audio_languages: ['eng', 'spa'], subtitle_languages: ['fre'], subtitles: 'auto' });
+      render(<PlaybackSection />);
+      await screen.findByRole('button', { name: 'Remove French' });
+      await expectAccessible();
+    }, AXE_TIMEOUT);
+  });
 });

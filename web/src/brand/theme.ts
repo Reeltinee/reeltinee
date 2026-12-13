@@ -10,6 +10,8 @@ import tokens from './reeltinee.json';
 /** The name people see. */
 export const APP_NAME = 'Reeltinee';
 export const TAGLINE = "Every day's a matinee.";
+/** The help pages on the project's website: short answers with each device's steps. */
+export const HELP_URL = 'https://reeltinee.app/help/';
 
 /** A page's document title: "<page> - Reeltinee", or the name alone. */
 export function pageTitle(page?: string): string {

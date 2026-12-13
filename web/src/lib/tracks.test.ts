@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { audioDetail, channelName, loadTrackChoice, preferredAudio, preferredSubtitle, saveTrackChoice, subtitleDetail } from './tracks';
+import { audioDetail, channelName, loadTrackChoice, preferredAudio, preferredSubtitle, saveTrackChoice, subtitleDetail, subtitlesWanted, trackLabel } from './tracks';
 
 afterEach(() => sessionStorage.clear());
 
@@ -71,5 +71,43 @@ describe('Reeltinee Preferred', () => {
     expect(preferredSubtitle(subtitles, { subtitles: 'on', audio_language: 'eng', subtitle_language: 'fre' })?.index).toBe(4);
     expect(preferredSubtitle(subtitles, { subtitles: 'on', audio_language: 'eng', subtitle_language: '' })?.index).toBe(5);
     expect(preferredSubtitle([subtitles[0]!], { subtitles: 'on', audio_language: 'fre', subtitle_language: '' })?.index).toBe(3);
+  });
+
+  it('follows the language lists in order, matching any form of a code', () => {
+    expect(preferredAudio(audio, { audio_language: 'jpn', audio_languages: ['jpn', 'fra', 'eng'] })?.index).toBe(2);
+    expect(preferredAudio(audio, { audio_language: 'fre', audio_languages: ['fr'] })?.index).toBe(2);
+    // The list wins over the single language it mirrors.
+    expect(preferredAudio(audio, { audio_language: 'fre', audio_languages: ['eng'] })?.index).toBe(1);
+    expect(preferredAudio(audio, { audio_language: '', audio_languages: [] })?.index).toBe(1);
+    const p = { subtitles: 'on' as const, audio_language: 'eng', subtitle_language: 'ger', audio_languages: ['eng'], subtitle_languages: ['ger', 'fre'] };
+    expect(preferredSubtitle(subtitles, p)?.index).toBe(4);
+    // No subtitle language the item has: the audio languages.
+    expect(preferredSubtitle(subtitles, { ...p, subtitle_languages: ['ger'] })?.index).toBe(5);
+  });
+
+  it('shows subtitles with "auto" only for audio in none of the languages', () => {
+    const p = { subtitles: 'auto' as const, audio_language: 'eng', subtitle_language: 'fre', audio_languages: ['eng', 'spa'], subtitle_languages: ['fre'] };
+    expect(preferredSubtitle(subtitles, p, audio[0])).toBeUndefined();
+    expect(preferredSubtitle(subtitles, p, audio[1])?.index).toBe(4);
+    expect(subtitlesWanted(p, 'es')).toBe(false);
+    expect(subtitlesWanted(p, 'jpn')).toBe(true);
+    // Untagged audio counts as one of theirs.
+    expect(subtitlesWanted(p, 'und')).toBe(false);
+    expect(subtitlesWanted(p, undefined)).toBe(false);
+    // No audio languages: the subtitle ones are theirs.
+    expect(subtitlesWanted({ ...p, audio_language: '', audio_languages: [] }, 'fre')).toBe(false);
+    expect(subtitlesWanted({ ...p, audio_language: '', audio_languages: [] }, 'eng')).toBe(true);
+    expect(subtitlesWanted({ ...p, subtitles: 'off' }, 'jpn')).toBe(false);
+  });
+});
+
+describe('track names', () => {
+  it('names a language the server left as a code', () => {
+    expect(trackLabel({ label: 'French', language: 'fre' })).toBe('French');
+    expect(trackLabel({ label: 'SWA', language: 'swa' })).toBe('Swahili');
+    expect(trackLabel({ label: 'FIL · Commentary', language: 'fil' })).toBe('Filipino · Commentary');
+    expect(trackLabel({ label: '', language: 'ukr' })).toBe('Ukrainian');
+    expect(trackLabel({ label: 'Director commentary', language: 'und' })).toBe('Director commentary');
+    expect(trackLabel({ label: 'XQZ', language: 'xqz' })).toBe('XQZ');
   });
 });

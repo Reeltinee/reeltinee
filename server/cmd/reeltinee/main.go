@@ -564,8 +564,9 @@ func startPlayback(c config.Playback, log *slog.Logger) (*api.Playback, playback
 	}
 	log.Info("playback", "ffmpeg", ffmpeg, "hwaccel", c.HWAccel, "libplacebo", enc.Libplacebo.String(), "max_height", c.MaxHeight, "max_height_applies_to", c.MaxHeightAppliesTo, "prefer_streamed", c.PreferStreamed, "auto_skip_intros", c.AutoSkipIntros, "passthrough", c.Passthrough, "subtitle_languages", c.SubtitleLanguages, "live_window", m.LiveWindow(), "work_dir", c.TranscodeDir)
 	pb := &api.Playback{
-		Manager:            m,
-		Prober:             &playback.Prober{FFprobe: ffprobe, Policy: relay.Policy(), Log: log, MaxRuns: probeRuns(c.MaxTranscodes)},
+		Manager: m,
+		Prober: &playback.Prober{FFprobe: ffprobe, Policy: relay.Policy(), Log: log, MaxRuns: probeRuns(c.MaxTranscodes),
+			Upstream: relay.UpstreamTimes},
 		Relay:              relay,
 		MaxHeight:          c.MaxHeight,
 		MaxHeightAppliesTo: c.MaxHeightAppliesTo,

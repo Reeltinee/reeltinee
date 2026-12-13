@@ -18,7 +18,7 @@ func TestPreferences(t *testing.T) {
 		expect(t, w, http.StatusOK, "")
 		return decode[Preferences](t, w)
 	}
-	def := Preferences{Subtitles: "off", AutoplayNext: true, AutoSkipIntros: "default", SkipSeconds: 10, FavoritesFirst: true,
+	def := Preferences{AudioLanguages: []string{}, SubtitleLanguages: []string{}, Subtitles: "off", AutoplayNext: true, AutoSkipIntros: "default", SkipSeconds: 10, FavoritesFirst: true,
 		HiddenChannels: []string{}, StartPage: "home", NewPlayer: true, HomeRows: resolveHomeRows(nil),
 		SportsTeams: []FollowedTeam{}, GuideCategories: []CategoryPref{}}
 
@@ -31,7 +31,7 @@ func TestPreferences(t *testing.T) {
 	if got := decode[Preferences](t, w); !reflect.DeepEqual(got, def) {
 		t.Errorf("defaults %+v, want %+v", got, def)
 	}
-	if want := `{"audio_language":"","subtitles":"off","subtitle_language":"","autoplay_next":true,"auto_skip_intros":"default",` +
+	if want := `{"audio_languages":[],"subtitle_languages":[],"audio_language":"","subtitles":"off","subtitle_language":"","autoplay_next":true,"auto_skip_intros":"default",` +
 		`"auto_skip_intros_default":false,"skip_seconds":10,` +
 		`"max_height":0,"data_saver":false,"favorites_first":true,"hidden_channels":[],"guide_category":"","clock":"",` +
 		`"start_page":"home","new_player":true,"home_rows":` + defaultHomeRowsJSON +
@@ -45,6 +45,7 @@ func TestPreferences(t *testing.T) {
 	expect(t, w, http.StatusOK, "")
 	want := def
 	want.AudioLanguage, want.Subtitles, want.SkipSeconds, want.AutoplayNext = "eng", "on", 30, false
+	want.AudioLanguages = []string{"eng"}
 	want.HiddenChannels, want.Clock = []string{"c1", "c2"}, "24"
 	if got := decode[Preferences](t, w); !reflect.DeepEqual(got, want) {
 		t.Errorf("after a change %+v, want %+v", got, want)
@@ -54,6 +55,7 @@ func TestPreferences(t *testing.T) {
 	expect(t, w, http.StatusOK, "")
 	want.StartPage, want.MaxHeight, want.DataSaver, want.FavoritesFirst = "guide", 720, true, false
 	want.GuideCategory, want.SubtitleLanguage, want.NewPlayer, want.AutoSkipIntros = "Sports", "es", false, "off"
+	want.SubtitleLanguages = []string{"es"}
 	if got := decode[Preferences](t, w); !reflect.DeepEqual(got, want) {
 		t.Errorf("after a second change %+v, want %+v", got, want)
 	}
@@ -76,7 +78,12 @@ func TestPreferences(t *testing.T) {
 		"language too long":  `{"audio_language": "english"}`,
 		"language a number":  `{"subtitle_language": 3}`,
 		"language not ASCII": `{"audio_language": "éé"}`,
-		"subtitles":          `{"subtitles": "auto"}`,
+		"subtitles":          `{"subtitles": "sometimes"}`,
+		"languages a string": `{"audio_languages": "eng"}`,
+		"languages null in":  `{"audio_languages": [null]}`,
+		"languages bad code": `{"subtitle_languages": ["eng", "english"]}`,
+		"languages empty":    `{"subtitle_languages": [""]}`,
+		"languages too many": `{"audio_languages": ["eng", "fre", "ger", "spa", "ita"]}`,
 		"subtitles a bool":   `{"subtitles": true}`,
 		"autoplay a string":  `{"autoplay_next": "yes"}`,
 		"skip":               `{"skip_seconds": 20}`,
@@ -145,5 +152,67 @@ func TestPreferences(t *testing.T) {
 	e.exec(`DELETE FROM users WHERE id = ?`, annID)
 	if n := e.count(`SELECT count(*) FROM user_preferences`); n != 1 {
 		t.Errorf("%d rows of preferences after deleting ann, want bob's", n)
+	}
+}
+
+func TestPreferenceLanguages(t *testing.T) {
+	e := newEnv(t)
+	annID, ann := e.user("ann", false)
+	const path = "/api/v1/me/preferences"
+	patch := func(body string) Preferences {
+		t.Helper()
+		w := e.do("PATCH", path, ann, body)
+		expect(t, w, http.StatusOK, "")
+		return decode[Preferences](t, w)
+	}
+	check := func(what string, got Preferences, audio, subs []string) {
+		t.Helper()
+		if !reflect.DeepEqual(got.AudioLanguages, audio) || !reflect.DeepEqual(got.SubtitleLanguages, subs) {
+			t.Errorf("%s: audio %q subtitles %q, want %q and %q", what, got.AudioLanguages, got.SubtitleLanguages, audio, subs)
+		}
+		if got.AudioLanguage != first(audio) || got.SubtitleLanguage != first(subs) {
+			t.Errorf("%s: mirrors %q and %q, want the lists' first", what, got.AudioLanguage, got.SubtitleLanguage)
+		}
+	}
+
+	// Canonical, distinct, in order; four distinct after repeats is fine.
+	got := patch(`{"audio_languages": ["ENG", "fr", "eng", "Ger", "fr", "spa"], "subtitles": "auto"}`)
+	check("lists", got, []string{"eng", "fr", "ger", "spa"}, []string{})
+	if got.Subtitles != "auto" {
+		t.Errorf("subtitles %q, want auto", got.Subtitles)
+	}
+	// The old single key puts its language first, moving it if it is there.
+	check("single moved", patch(`{"audio_language": "ger"}`), []string{"ger", "eng", "fr", "spa"}, []string{})
+	// A new one goes first and the last falls off.
+	check("single new", patch(`{"audio_language": "ITA"}`), []string{"ita", "ger", "eng", "fr"}, []string{})
+	check("subtitle single", patch(`{"subtitle_language": "es"}`), []string{"ita", "ger", "eng", "fr"}, []string{"es"})
+	// "" empties the list, as does null; an empty list empties the mirror.
+	check("single cleared", patch(`{"audio_language": ""}`), []string{}, []string{"es"})
+	check("list emptied", patch(`{"audio_languages": ["eng"], "subtitle_languages": []}`), []string{"eng"}, []string{})
+	check("null", patch(`{"audio_languages": null}`), []string{}, []string{})
+
+	// With both the list and its single key in one change, the list wins,
+	// whichever comes first in the body.
+	check("list after single", patch(`{"audio_language": "jpn", "audio_languages": ["kor", "eng"]}`), []string{"kor", "eng"}, []string{})
+	check("list before single", patch(`{"subtitle_languages": ["dut"], "subtitle_language": "swe"}`), []string{"kor", "eng"}, []string{"dut"})
+	check("emptied list wins", patch(`{"audio_languages": [], "audio_language": "fin"}`), []string{}, []string{"dut"})
+
+	// Stored lists and mirrors read back as they were; an older row with
+	// only the single key reads as a list of one.
+	patch(`{"audio_languages": ["fre", "eng"]}`)
+	var stored string
+	e.st.R.QueryRow(`SELECT value FROM user_preferences WHERE profile_id = ?`, annID).Scan(&stored)
+	for range 10 { // map order: the list must win every time
+		w := e.do("GET", path, ann, nil)
+		check("read back "+stored, decode[Preferences](t, w), []string{"fre", "eng"}, []string{"dut"})
+	}
+	e.exec(`UPDATE user_preferences SET value = '{"audio_language": "spa", "subtitles": "on", "subtitle_language": "eng"}' WHERE profile_id = ?`, annID)
+	w := e.do("GET", path, ann, nil)
+	check("older row", decode[Preferences](t, w), []string{"spa"}, []string{"eng"})
+	// A stored mirror that disagrees with its list (written by hand) loses.
+	e.exec(`UPDATE user_preferences SET value = '{"audio_languages": ["ger", "eng"], "audio_language": "spa"}' WHERE profile_id = ?`, annID)
+	for range 10 {
+		w := e.do("GET", path, ann, nil)
+		check("disagreeing mirror", decode[Preferences](t, w), []string{"ger", "eng"}, []string{})
 	}
 }

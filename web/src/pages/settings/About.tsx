@@ -1,4 +1,5 @@
-// About: this server's name and version, and Send Log, which sends this
+// About: this server's name and version, a link to the help pages on the
+// project's website, and Send Log, which sends this
 // device's setup and recent log to the server (lib/sendLog.ts) when the
 // member asks, and shows a short code for them to quote. Admins also see
 // the logs members sent, to read, download or delete.
@@ -6,7 +7,7 @@
 import { useState } from 'preact/hooks';
 import { api, deviceName, url, type Client } from '../../api/client';
 import type { ServerInfo } from '../../api/types';
-import { APP_NAME } from '../../brand/theme';
+import { APP_NAME, HELP_URL } from '../../brand/theme';
 import { BTN_DANGER, BTN_PRIMARY, BTN_SMALL, ErrorBox, Field, INPUT, LINK, SECTION, SECTION_TITLE } from '../../components/ui';
 import { bytes, when } from '../../lib/format';
 import { useGet } from '../../lib/hooks';
@@ -49,6 +50,15 @@ export function AboutSection({ client = api }: { client?: Client }) {
           <dt class="text-gray-400">This device</dt>
           <dd>{deviceName()}</dd>
         </dl>
+      </section>
+      <section class={SECTION} aria-labelledby="help-title">
+        <h2 id="help-title" class={SECTION_TITLE}>
+          Help
+        </h2>
+        <p class="text-sm text-gray-300 mb-2">Short answers about signing in, live TV, picture and sound, kids profiles and privacy, with the steps for each device.</p>
+        <a class={LINK} href={HELP_URL} target="_blank" rel="noopener noreferrer">
+          Open {APP_NAME} help
+        </a>
       </section>
       <SendLogSection client={client} version={version} />
       {me?.is_admin && <SentLogsSection client={client} />}

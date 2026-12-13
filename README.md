@@ -93,7 +93,7 @@ code to approve from a device that is already signed in to Reeltinee.
 # compose.yaml
 services:
   reeltinee:
-    image: ghcr.io/reeltinee/reeltinee:1.19.0
+    image: ghcr.io/reeltinee/reeltinee:1.19.1
     restart: unless-stopped
     ports:
       - "127.0.0.1:8080:8080"   # this machine only, until it is behind https

@@ -50,10 +50,15 @@ func (t Tier) String() string {
 }
 
 // VersionPrefs are the viewer's language choices, ISO 639-2 codes as the
-// ticket's tracks give them; "" for none.
+// ticket's tracks give them (or the other forms SameLanguage folds), in
+// the order the viewer prefers them; empty for none.
 type VersionPrefs struct {
-	AudioLanguage    string
-	SubtitleLanguage string
+	AudioLanguages    []string
+	SubtitleLanguages []string
+	// SubtitlesAuto: the viewer wants subtitles only where the audio isn't
+	// in one of their languages (SubtitlesWanted), so a version whose
+	// audio is gains nothing from its subtitles.
+	SubtitlesAuto bool
 }
 
 // RankedVersion is a version with how it would play.
@@ -70,9 +75,12 @@ type RankedVersion struct {
 	Height int
 	// HDR is shown as HDR (copied to a device that shows it).
 	HDR bool
-	// AudioMatch and SubtitleMatch: it has a track in the viewer's
-	// language.
+	// AudioMatch and SubtitleMatch: it has a track in one of the viewer's
+	// languages.
 	AudioMatch, SubtitleMatch bool
+	// audioRank and subtitleRank say how early in the viewer's list the
+	// language matched is: higher is earlier, 0 for none.
+	audioRank, subtitleRank int
 	// Guessed: the source gave no video stream, so it was guessed from
 	// the version's name (VideoFromName).
 	Guessed bool
@@ -122,8 +130,10 @@ func (r RankedVersion) Why() string {
 // o's Audio and Subtitle are ignored: stream indexes belong to one
 // version). The rules, in order:
 //
-//  1. a version with an audio track in the viewer's audio language, then
-//     one with a subtitle track in their subtitle language;
+//  1. a version with an audio track in the viewer's audio languages (an
+//     earlier one in their list first), then one with a subtitle track in
+//     their subtitle languages (with prefs.SubtitlesAuto, only where its
+//     audio isn't in their languages);
 //  2. the tier: direct play, then video copied (remux; the audio may be
 //     converted), then unknown (the source doesn't say), then video
 //     converted, then unplayable;
@@ -153,8 +163,17 @@ func RankVersions(vs []source.Version, p DeviceProfile, o DecideOptions, prefs V
 		m, ok := MediaFromVersion(v)
 		if !ok {
 			r.Tier = TierUnknown
-			r.AudioMatch = prefs.AudioLanguage != "" && hasLanguage(v.Audio, prefs.AudioLanguage)
-			r.SubtitleMatch = prefs.SubtitleLanguage != "" && subtitleIn(m, prefs.SubtitleLanguage) >= 0
+			for j, l := range prefs.AudioLanguages {
+				if hasLanguage(v.Audio, l) {
+					r.AudioMatch, r.audioRank = true, len(prefs.AudioLanguages)-j
+					break
+				}
+			}
+			if !prefs.SubtitlesAuto || !r.AudioMatch {
+				if _, j := subtitleInLanguages(m, prefs.SubtitleLanguages); j >= 0 {
+					r.SubtitleMatch, r.subtitleRank = true, len(prefs.SubtitleLanguages)-j
+				}
+			}
 			out = append(out, r)
 			continue
 		}
@@ -162,16 +181,14 @@ func RankVersions(vs []source.Version, p DeviceProfile, o DecideOptions, prefs V
 		if v.Remote && vo.NoDirect == "" {
 			vo.NoDirect = "the source relays this version from a remote host"
 		}
-		if prefs.AudioLanguage != "" {
-			if i := audioIn(m, prefs.AudioLanguage); i >= 0 {
-				vo.Audio = &i
-				r.AudioMatch = true
-			}
+		if i, j := audioInLanguages(m, prefs.AudioLanguages); j >= 0 {
+			vo.Audio = &i
+			r.AudioMatch, r.audioRank = true, len(prefs.AudioLanguages)-j
 		}
-		if prefs.SubtitleLanguage != "" {
-			if i := subtitleIn(m, prefs.SubtitleLanguage); i >= 0 {
+		if !prefs.SubtitlesAuto || !r.AudioMatch {
+			if i, j := subtitleInLanguages(m, prefs.SubtitleLanguages); j >= 0 {
 				vo.Subtitle = &i
-				r.SubtitleMatch = true
+				r.SubtitleMatch, r.subtitleRank = true, len(prefs.SubtitleLanguages)-j
 			}
 		}
 		d, err := Decide(m, true, p, vo)
@@ -201,10 +218,10 @@ func RankVersions(vs []source.Version, p DeviceProfile, o DecideOptions, prefs V
 		out = append(out, r)
 	}
 	slices.SortStableFunc(out, func(a, b RankedVersion) int {
-		if c := cmpBool(a.AudioMatch, b.AudioMatch); c != 0 {
+		if c := cmp.Compare(b.audioRank, a.audioRank); c != 0 {
 			return c
 		}
-		if c := cmpBool(a.SubtitleMatch, b.SubtitleMatch); c != 0 {
+		if c := cmp.Compare(b.subtitleRank, a.subtitleRank); c != 0 {
 			return c
 		}
 		if c := cmp.Compare(a.Tier, b.Tier); c != 0 {
@@ -315,6 +332,60 @@ func subtitleIn(m MediaInfo, lang string) int {
 		}
 	}
 	return best
+}
+
+// audioInLanguages is the stream index of m's audio track in the first of
+// langs it has one in (audioIn), and that language's place in langs; -1
+// and -1 if none.
+func audioInLanguages(m MediaInfo, langs []string) (int, int) {
+	for j, l := range langs {
+		if i := audioIn(m, l); i >= 0 {
+			return i, j
+		}
+	}
+	return -1, -1
+}
+
+// subtitleInLanguages is the stream index of m's best subtitle track in
+// the first of langs it has one in (subtitleIn), and that language's
+// place in langs; -1 and -1 if none.
+func subtitleInLanguages(m MediaInfo, langs []string) (int, int) {
+	for j, l := range langs {
+		if i := subtitleIn(m, l); i >= 0 {
+			return i, j
+		}
+	}
+	return -1, -1
+}
+
+// AudioInLanguages is the stream index of m's audio track in the first of
+// langs, in order, that it has one in; -1 if none.
+func AudioInLanguages(m MediaInfo, langs []string) int {
+	i, _ := audioInLanguages(m, langs)
+	return i
+}
+
+// SubtitleInLanguages is the stream index of m's best subtitle track in
+// the first of langs, in order, that it has one in; -1 if none.
+func SubtitleInLanguages(m MediaInfo, langs []string) int {
+	i, _ := subtitleInLanguages(m, langs)
+	return i
+}
+
+// SubtitlesWanted reports whether a viewer who wants subtitles only for
+// audio not in their languages (mine) wants them with audio in lang: when
+// lang is none of mine. Audio whose language is unknown ("", "und") is
+// taken to be one of theirs (no subtitles): most untagged tracks are in
+// the source's own language, and a viewer who finds otherwise turns them
+// on in the player. With no languages of theirs, never.
+func SubtitlesWanted(lang string, mine []string) bool {
+	if len(mine) == 0 {
+		return false
+	}
+	if l := strings.ToLower(strings.TrimSpace(lang)); l == "" || l == "und" {
+		return false
+	}
+	return !slices.ContainsFunc(mine, func(o string) bool { return SameLanguage(lang, o) })
 }
 
 // AudioInLanguage is the stream index of m's audio track in lang (the

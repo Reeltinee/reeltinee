@@ -62,16 +62,33 @@ func TestRankVersionsMartian(t *testing.T) {
 		{name: "safari no direct", profile: builtin(t, "safari"), opts: DecideOptions{NoDirect: "relayed"},
 			want: "v1", tier: TierCopy, method: Transcode, hdr: true},
 		// French audio is in v6 alone.
-		{name: "french", profile: builtin(t, "chrome"), prefs: VersionPrefs{AudioLanguage: "fre"},
+		{name: "french", profile: builtin(t, "chrome"), prefs: VersionPrefs{AudioLanguages: []string{"fre"}},
 			want: "v6", tier: TierCopy, method: Transcode},
-		{name: "french 639-1", profile: builtin(t, "chrome"), prefs: VersionPrefs{AudioLanguage: "fr"},
+		{name: "french 639-1", profile: builtin(t, "chrome"), prefs: VersionPrefs{AudioLanguages: []string{"fr"}},
 			want: "v6", tier: TierCopy, method: Transcode},
 		// Spanish subtitles are in v0 alone: a SubRip one, so the video
 		// is still copied for Safari (WebVTT makes it a remux).
-		{name: "spanish subtitles", profile: builtin(t, "safari"), prefs: VersionPrefs{SubtitleLanguage: "spa"},
+		{name: "spanish subtitles", profile: builtin(t, "safari"), prefs: VersionPrefs{SubtitleLanguages: []string{"spa"}},
 			want: "v0", tier: TierCopy, method: Transcode},
+		// The first of the viewer's languages a version has wins: no
+		// Japanese anywhere, so French; English before French keeps v8.
+		{name: "japanese then french", profile: builtin(t, "chrome"), prefs: VersionPrefs{AudioLanguages: []string{"jpn", "fre"}},
+			want: "v6", tier: TierCopy, method: Transcode},
+		{name: "english then french", profile: builtin(t, "chrome"), prefs: VersionPrefs{AudioLanguages: []string{"eng", "fre"}},
+			want: "v8", tier: TierCopy, method: Transcode},
+		{name: "subtitles japanese then spanish", profile: builtin(t, "safari"), prefs: VersionPrefs{SubtitleLanguages: []string{"jpn", "spa"}},
+			want: "v0", tier: TierCopy, method: Transcode},
+		// Subtitles only for audio not in the viewer's languages: English
+		// audio is everywhere, so Spanish subtitles count for nothing.
+		{name: "auto subtitles english audio", profile: builtin(t, "safari"),
+			prefs: VersionPrefs{AudioLanguages: []string{"eng"}, SubtitleLanguages: []string{"spa"}, SubtitlesAuto: true},
+			want:  "v3", tier: TierDirect, method: Direct, hdr: true},
+		// With audio in none of them, they count again.
+		{name: "auto subtitles japanese audio", profile: builtin(t, "safari"),
+			prefs: VersionPrefs{AudioLanguages: []string{"jpn"}, SubtitleLanguages: []string{"spa"}, SubtitlesAuto: true},
+			want:  "v0", tier: TierCopy, method: Transcode},
 		// English subtitles: every 1080p version has them.
-		{name: "english subtitles", profile: builtin(t, "chrome"), prefs: VersionPrefs{SubtitleLanguage: "eng"},
+		{name: "english subtitles", profile: builtin(t, "chrome"), prefs: VersionPrefs{SubtitleLanguages: []string{"eng"}},
 			want: "v8", tier: TierCopy, method: Transcode},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -290,5 +307,46 @@ func TestWithoutRefused(t *testing.T) {
 	}, builtin(t, "chrome"), DecideOptions{}, VersionPrefs{})
 	if rest, ok := WithoutRefused(unknown, []string{"a"}); !ok || ids(rest) != "b" {
 		t.Errorf("unknown: %q (%v)", ids(rest), ok)
+	}
+}
+
+func TestTracksInLanguages(t *testing.T) {
+	m := MediaInfo{
+		Audio: []AudioTrack{{Index: 1, Language: "eng", Default: true}, {Index: 2, Language: "fre"}, {Index: 3, Language: "spa"}},
+		Subtitles: []SubtitleTrack{{Index: 4, Language: "ger", Bitmap: true}, {Index: 5, Language: "spa", Text: true},
+			{Index: 6, Language: "ger", Text: true}},
+	}
+	for _, c := range []struct {
+		langs     []string
+		audio, st int
+	}{
+		{nil, -1, -1},
+		{[]string{"jpn"}, -1, -1},
+		{[]string{"fr", "es"}, 2, 5},
+		{[]string{"jpn", "spa", "fre"}, 3, 5},
+		{[]string{"de", "eng"}, 1, 6},
+	} {
+		if got := AudioInLanguages(m, c.langs); got != c.audio {
+			t.Errorf("audio in %q: %d, want %d", c.langs, got, c.audio)
+		}
+		if got := SubtitleInLanguages(m, c.langs); got != c.st {
+			t.Errorf("subtitle in %q: %d, want %d", c.langs, got, c.st)
+		}
+	}
+	for _, c := range []struct {
+		lang string
+		mine []string
+		want bool
+	}{
+		{"eng", nil, false},
+		{"eng", []string{"en"}, false},
+		{"fre", []string{"eng", "spa"}, true},
+		{"fra", []string{"eng", "fr"}, false},
+		{"", []string{"eng"}, false},
+		{"und", []string{"eng"}, false},
+	} {
+		if got := SubtitlesWanted(c.lang, c.mine); got != c.want {
+			t.Errorf("subtitles wanted with %q audio for %q: %v", c.lang, c.mine, got)
+		}
 	}
 }

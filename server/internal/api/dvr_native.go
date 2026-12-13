@@ -399,7 +399,7 @@ func (s *Service) playNative(w http.ResponseWriter, r *http.Request, a *access, 
 	}
 	// The device reads the storage itself; the relay token isn't needed.
 	pr.revoke()
-	plan, err := s.planPlay(v, ref, pr, profile, req, lim, func() string { return req.AudioLanguage })
+	plan, err := s.planPlay(v, ref, pr, profile, req, lim, req.audioLanguages)
 	if err != nil {
 		if errors.Is(err, playback.ErrUnplayable) || errors.Is(err, playback.ErrNoVideo) {
 			httpapi.Error(w, http.StatusUnsupportedMediaType, "unplayable", "this device can't play this item, even converted")

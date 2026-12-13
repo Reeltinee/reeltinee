@@ -7,6 +7,69 @@ under **Upgrading**.
 
 ## Unreleased
 
+## 1.19.1 (2026-12-13)
+
+Preferred audio and subtitle languages (older apps get the profile's or the
+device's language instead of the file's default track), HE-AAC channels on
+Apple TV again, a busy channel that says so and retries, a faster
+converted-channel start, and a Help link in Settings.
+
+No database changes: rolling back to 1.19.0 by digest works. Nothing to set.
+
+- **HE-AAC channels play on Apple TV 1.0.1 again.** The
+  Apple apps ask for a channel's raw stream but never say they decode
+  HE-AAC, so an HE-AAC channel got the converted ticket, whose fMP4 HLS the
+  tvOS app's live ingest refused at once (build 261211.2147 and
+  earlier). The apps' engine decodes HE-AAC v1 and v2 from the raw
+  MPEG-TS, so a `tvos` or `ios` ticket for such a channel now carries
+  `raw_url`. AAC Main still converts. Members: on Apple TV, channels that
+  said "Live source unavailable" (AMC, FX on a busy night and about 20
+  more) play again.
+
+- **Where a channel's start waits.** The `probed` log line for a channel now
+  splits the probe into its steps, each the time since the one before:
+  `to_request` (FFprobe starting), `to_answer` and `to_first_byte` (the
+  provider's wait), `to_join` (finding a picture to start from), and
+  `join_found`. What's left of `took` is FFprobe's own work. Nothing changes
+  for members.
+- **A converted channel's first segment is one second.** A channel the
+  server encodes (for a player that can't decode its video) asked FFmpeg for
+  a one-second first segment, but placed its first keyframe after two
+  seconds at 30 frames a second, so the first segment waited two seconds of
+  the broadcast. The encoder now places a keyframe at one second too. That
+  saves up to a second on these starts once the channel arrives in real time.
+  The playback fixtures' converted channel (`live-encode`) is remade. Members:
+  a converted channel can start up to a second sooner.
+- **A busy channel says so.** When a channel's source refuses it because
+  every connection it may open for the channel is in use (Dispatcharr's
+  "maximum connection limits reached", or a user's stream limit), the play
+  answers 503 `channel_busy` with `Retry-After: 5` instead of
+  `source_unavailable`, both when the channel is probed and when its
+  remembered probe skips that. The web player shows "All connections for
+  this channel are in use. Trying again…", asks again every 5 seconds for
+  about a minute, then suggests stopping the channel on another device or
+  trying again later.
+  - Members: a channel that is in use on other devices says so and tries
+    again by itself, instead of "Live source unavailable".
+- **Preferred languages, up to four each.** Each person can list up to four
+  audio languages and four subtitle languages in order (Settings, Playback):
+  films, episodes and channels start in the first one they have. Subtitles
+  gain a third choice, "Only when the audio isn't one of my languages". The
+  web player picks tracks the same way and names every track by its language.
+  `/api/v1/me/preferences` adds `audio_languages`, `subtitle_languages` and
+  `subtitles: "auto"`; `audio_language` and `subtitle_language` stay as the
+  lists' first entries, so older apps keep working. `POST /api/v1/playback`
+  takes the lists and `subtitles` too (server/README.md, Versions).
+  A play that names no language at all (apps released before the lists)
+  gets the profile's audio languages, else the device's `Accept-Language`,
+  instead of the file's default track.
+  - Members: a film whose first sound track is French plays in English for
+    an English speaker, on the Apple TV app already installed too.
+- **Help.** Settings › About has a Help link that opens the help pages on
+  reeltinee.app: short answers about signing in, live TV, picture and sound,
+  kids profiles and privacy, with the steps for each device.
+  - Members: Settings › About has a Help link to reeltinee.app/help.
+
 ## 1.19.0 (2026-12-12)
 
 Households and profiles in the database (switched off), the web app's

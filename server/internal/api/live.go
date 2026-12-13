@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/reeltinee/reeltinee/internal/httpapi"
@@ -487,15 +488,30 @@ func (s *Service) startLive(r *http.Request, a *access, ref source.Ref, v visibl
 		return nil, &channelError{status: http.StatusBadGateway, code: "source_unavailable",
 			msg: "the source gave no usable stream", channel: true}
 	}
+	// An upstream that refuses the channel as busy ends the wait for the
+	// probe or the first run at once: FFmpeg would keep asking again. A
+	// failed start's session revokes the token as it stops, so the
+	// refusal is kept here.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	var refused atomic.Bool
+	stopBusy := pb.Relay.whenBusy(token, func() {
+		refused.Store(true)
+		cancel()
+	})
+	defer stopBusy()
 	if !probed {
 		pb.Relay.share(token) // the ingest carries on with the probe's read
-		media, err = pb.Prober.Probe(r.Context(), relayed, token)
+		media, err = pb.Prober.Probe(ctx, relayed, token)
 		s.plays.endProbe(a.userID)
 		if err != nil {
+			busy := refused.Load()
 			revoke()
 			switch {
 			case r.Context().Err() != nil:
 				return nil, err
+			case busy:
+				return nil, channelBusy()
 			case errors.Is(err, playback.ErrNoVideo):
 				return nil, &channelError{status: http.StatusUnsupportedMediaType, code: "unplayable",
 					msg: "this channel has no video", channel: true}
@@ -564,15 +580,20 @@ func (s *Service) startLive(r *http.Request, a *access, ref source.Ref, v visibl
 		s.log.Warn("playback: passing the channel through failed, converting it", "source", v.id,
 			"err", redactText(strings.ReplaceAll(err.Error(), token, "[token]")))
 	}
-	sess, err := pb.Manager.StartLive(r.Context(), sr, lo)
+	sess, err := pb.Manager.StartLive(ctx, sr, lo)
 	if errors.Is(err, playback.ErrCapacity) && s.yieldLive(r.Context(), a.userID) {
-		sess, err = pb.Manager.StartLive(r.Context(), sr, lo)
+		sess, err = pb.Manager.StartLive(ctx, sr, lo)
 	}
 	if err != nil {
+		busy := refused.Load()
 		revoke()
 		s.plays.forgetProbe(key)
 		switch {
-		case r.Context().Err() != nil, errors.Is(err, playback.ErrCapacity), errors.Is(err, playback.ErrBusy),
+		case r.Context().Err() != nil:
+			return nil, err
+		case busy:
+			return nil, channelBusy()
+		case errors.Is(err, playback.ErrCapacity), errors.Is(err, playback.ErrBusy),
 			errors.Is(err, playback.ErrSourceBusy), errors.Is(err, playback.ErrClosed):
 			return nil, err
 		}
@@ -581,6 +602,14 @@ func (s *Service) startLive(r *http.Request, a *access, ref source.Ref, v visibl
 			msg: "the channel couldn't be started; try again later", channel: true}
 	}
 	return sess, nil
+}
+
+// channelBusy is a channel's start refused by its source because every
+// connection it may open for the channel is in use (Relay's upstreamBusy).
+// It counts as the channel's failure, so its backups are tried.
+func channelBusy() *channelError {
+	return &channelError{status: http.StatusServiceUnavailable, code: "channel_busy", retry: "5",
+		msg: "all connections for this channel are in use; try again in a moment", channel: true}
 }
 
 // liveRawOpts is what a channel's play asks of the Reeltinee engine: what
@@ -592,8 +621,22 @@ type liveRawOpts struct {
 }
 
 // liveRaw is req's liveRawOpts.
+//
+// The Apple apps never send raw_audio, but their engine plays a channel's
+// HE-AAC from the raw ingest (NewPlayerCaps.HEAACNoMain). Without this, an
+// HE-AAC channel got the converted ticket, fMP4 HLS, which the tvOS app
+// 1.0.1 up to build 261211.2147 refused at once.
 func (req PlayRequest) liveRaw() liveRawOpts {
-	return liveRawOpts{caps: req.newPlayerCaps(), maxHeight: req.MaxHeight}
+	caps := req.newPlayerCaps()
+	if appleClient(req.Client) {
+		caps.HEAACNoMain = true
+	}
+	return liveRawOpts{caps: caps, maxHeight: req.MaxHeight}
+}
+
+// appleClient says whether client names one of the Apple apps.
+func appleClient(client string) bool {
+	return client == "tvos" || client == "ios"
 }
 
 // liveRawUnplayable says why the Reeltinee engine can't play a channel

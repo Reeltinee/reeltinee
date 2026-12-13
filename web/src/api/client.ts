@@ -20,11 +20,14 @@ export const CSRF_HEADER = 'X-Reeltinee-CSRF';
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
-  constructor(status: number, code: string, message: string) {
+  /** The answer's Retry-After in seconds, when it gave one as a number. */
+  readonly retryAfter?: number;
+  constructor(status: number, code: string, message: string, retryAfter?: number) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    if (retryAfter !== undefined) this.retryAfter = retryAfter;
   }
 }
 
@@ -317,10 +320,12 @@ async function parse<T>(res: Response): Promise<T> {
   }
   if (!res.ok) {
     const e = (body as { error?: { code?: string; message?: string } } | undefined)?.error;
+    const after = res.headers?.get('Retry-After')?.trim() ?? '';
     throw new ApiError(
       res.status,
       e?.code ?? 'http_' + res.status,
       e?.message ?? `The server answered ${res.status}${res.statusText ? ' ' + res.statusText : ''}.`,
+      /^\d+$/.test(after) ? Number(after) : undefined,
     );
   }
   return body as T;

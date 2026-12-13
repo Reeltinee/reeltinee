@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"time"
@@ -25,10 +26,19 @@ import (
 // Preferences is GET and PATCH /api/v1/me/preferences' answer: every
 // preference, the defaults where the user chose nothing.
 type Preferences struct {
-	// AudioLanguage and SubtitleLanguage are language codes of 2 or 3
-	// letters, lower case; "" for the source's own default.
+	// AudioLanguages and SubtitleLanguages are the person's languages in
+	// the order they prefer them, at most maxPrefLanguages each, distinct
+	// language codes of 2 or 3 letters, lower case: a player starts the
+	// first of them a title has. Empty for the source's own default.
+	AudioLanguages    []string `json:"audio_languages"`
+	SubtitleLanguages []string `json:"subtitle_languages"`
+	// AudioLanguage and SubtitleLanguage mirror the first of the lists
+	// ("" when a list is empty), for apps from before the lists. Setting
+	// one puts its language first in its list; "" empties the list.
 	AudioLanguage string `json:"audio_language"`
-	// Subtitles is "off" or "on".
+	// Subtitles is "off", "on", or "auto": subtitles only when the audio
+	// playing isn't in one of the person's languages (AudioLanguages, or
+	// SubtitleLanguages while that is empty).
 	Subtitles        string `json:"subtitles"`
 	SubtitleLanguage string `json:"subtitle_language"`
 	AutoplayNext     bool   `json:"autoplay_next"`
@@ -76,10 +86,56 @@ type Preferences struct {
 const (
 	maxHiddenChannels = 2000
 	maxPrefString     = 200 // bytes: a channel ref, the guide category
+	maxPrefLanguages  = 4
 )
 
+// languageLists are the preference keys holding a list of languages, each
+// with the key of its single-language mirror.
+var languageLists = map[string]string{"audio_languages": "audio_language", "subtitle_languages": "subtitle_language"}
+
+// prefKeys are the keys of req in the order set applies them: a language
+// list after everything else, so that with both a list and its single
+// key in one change (or one stored object) the list wins.
+func prefKeys(req map[string]json.RawMessage) []string {
+	keys := slices.Sorted(maps.Keys(req))
+	slices.SortStableFunc(keys, func(a, b string) int {
+		_, la := languageLists[a]
+		_, lb := languageLists[b]
+		return cmpBool(la, lb)
+	})
+	return keys
+}
+
+func cmpBool(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return 1
+	}
+	return -1
+}
+
+// first is the first of list, "" if it is empty.
+func first(list []string) string {
+	if len(list) == 0 {
+		return ""
+	}
+	return list[0]
+}
+
+// putFirst is list with lang first: moved there if list has it, and at
+// most maxPrefLanguages long. An empty lang is an empty list.
+func putFirst(list []string, lang string) []string {
+	if lang == "" {
+		return []string{}
+	}
+	out := append([]string{lang}, slices.DeleteFunc(slices.Clone(list), func(l string) bool { return l == lang })...)
+	return out[:min(len(out), maxPrefLanguages)]
+}
+
 func defaultPreferences() Preferences {
-	return Preferences{Subtitles: "off", AutoplayNext: true, AutoSkipIntros: autoSkipDefault, SkipSeconds: 10, FavoritesFirst: true,
+	return Preferences{AudioLanguages: []string{}, SubtitleLanguages: []string{}, Subtitles: "off", AutoplayNext: true, AutoSkipIntros: autoSkipDefault, SkipSeconds: 10, FavoritesFirst: true,
 		HiddenChannels: []string{}, StartPage: "home", NewPlayer: true,
 		HomeRows: resolveHomeRows(nil), SportsTeams: []FollowedTeam{}, GuideCategories: []CategoryPref{}}
 }
@@ -109,6 +165,34 @@ func (p *Preferences) set(key string, raw json.RawMessage) error {
 		}
 		return &userError{key + ` must be a language code of 2 or 3 letters, or ""`}
 	}
+	languages := func(dst *[]string, mirror *string) error {
+		var in []string
+		if err := json.Unmarshal(raw, &in); err != nil || in == nil {
+			return &userError{key + " must be a list of language codes of 2 or 3 letters"}
+		}
+		out := make([]string, 0, len(in))
+		for _, v := range in {
+			code, ok := languageCode(v)
+			if !ok {
+				return &userError{key + " must be a list of language codes of 2 or 3 letters"}
+			}
+			if !slices.Contains(out, code) {
+				out = append(out, code)
+			}
+		}
+		if len(out) > maxPrefLanguages {
+			return &userError{fmt.Sprintf("%s takes at most %d languages", key, maxPrefLanguages)}
+		}
+		*dst, *mirror = out, first(out)
+		return nil
+	}
+	single := func(list *[]string, dst *string) error {
+		if err := language(dst); err != nil {
+			return err
+		}
+		*list = putFirst(*list, *dst)
+		return nil
+	}
 	boolean := func(dst *bool) error {
 		var v bool
 		if err := json.Unmarshal(raw, &v); err != nil {
@@ -130,11 +214,15 @@ func (p *Preferences) set(key string, raw json.RawMessage) error {
 	}
 	switch key {
 	case "audio_language":
-		return language(&p.AudioLanguage)
+		return single(&p.AudioLanguages, &p.AudioLanguage)
+	case "audio_languages":
+		return languages(&p.AudioLanguages, &p.AudioLanguage)
 	case "subtitles":
-		return str(&p.Subtitles, `"off" or "on"`, oneOf("off", "on"))
+		return str(&p.Subtitles, `"off", "on" or "auto"`, oneOf("off", "on", "auto"))
 	case "subtitle_language":
-		return language(&p.SubtitleLanguage)
+		return single(&p.SubtitleLanguages, &p.SubtitleLanguage)
+	case "subtitle_languages":
+		return languages(&p.SubtitleLanguages, &p.SubtitleLanguage)
 	case "autoplay_next":
 		return boolean(&p.AutoplayNext)
 	case "auto_skip_intros":
@@ -253,8 +341,8 @@ func (s *Service) preferences(ctx context.Context, q interface {
 		s.log.Warn("stored preferences unreadable; using the defaults", "user", userID, "err", err)
 		return p, nil
 	}
-	for key, v := range stored {
-		if err := p.set(key, v); err != nil {
+	for _, key := range prefKeys(stored) {
+		if err := p.set(key, stored[key]); err != nil {
 			s.log.Debug("stored preference ignored", "user", userID, "key", key, "err", err)
 		}
 	}
@@ -286,8 +374,8 @@ func (s *Service) changePreferences(ctx context.Context, userID string, req map[
 		if p, err = s.preferences(ctx, tx, userID); err != nil {
 			return err
 		}
-		for key, raw := range req {
-			if err := p.set(key, raw); err != nil {
+		for _, key := range prefKeys(req) {
+			if err := p.set(key, req[key]); err != nil {
 				return err
 			}
 		}

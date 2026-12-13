@@ -47,6 +47,13 @@ afterEach(() => {
 });
 
 describe('Settings, About', () => {
+  it('links to the help pages on the website', async () => {
+    setup(false);
+    const link = await screen.findByRole('link', { name: 'Open Reeltinee help' });
+    expect(link.getAttribute('href')).toBe('https://reeltinee.app/help/');
+    expect(link.getAttribute('rel')).toContain('noopener');
+  });
+
   it('sends the log with the server version and shows the code', async () => {
     recordLine('error', ['Authorization: Bearer ' + 'abcdefgh' + '12345678']);
     const f = setup(false);

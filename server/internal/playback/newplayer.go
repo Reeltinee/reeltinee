@@ -67,6 +67,11 @@ type NewPlayerCaps struct {
 	// whose headers say AAC Main too (raw_audio "he-aac", which the engine's
 	// host finds by decoding such a frame: webgpu/host/AudioSupport.ts).
 	HEAAC bool
+	// HEAACNoMain: HE-AAC v1 and v2 decode, but not ADTS headers that say
+	// AAC Main. The Apple apps' engine (AetherEngine, 7.68 and later)
+	// decodes HE-AAC from a live MPEG-TS stream through its audio bridge,
+	// but hands AAC Main to AudioToolbox, which doesn't decode it.
+	HEAACNoMain bool
 }
 
 // NewPlayerUnplayable says why the new player can't play m as a stream
@@ -142,14 +147,11 @@ func newPlayerUnplayable(m MediaInfo, audio int, subtitle *int, caps NewPlayerCa
 // AudioSpecificConfig names Main, which WebCodecs has no codec string for.
 // LTP, SSR and the low-delay profiles never do.
 func newPlayerAAC(container, profile string, caps NewPlayerCaps) bool {
-	if !caps.HEAAC {
-		return false
-	}
 	switch strings.ToLower(profile) {
 	case "he-aac", "he-aacv2":
-		return true
+		return caps.HEAAC || caps.HEAACNoMain
 	case "main":
-		return container == "ts"
+		return caps.HEAAC && container == "ts"
 	}
 	return false
 }

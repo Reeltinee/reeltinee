@@ -353,7 +353,7 @@ func (e Encoder) Args(j Job) ([]string, error) {
 		if j.Discontinuity {
 			flags += "+discont_start"
 		}
-		tail = []string{"-hls_init_time", "1", "-hls_flags", flags}
+		tail = []string{"-hls_init_time", liveInitSegment, "-hls_flags", flags}
 		if j.StartNumber > 0 {
 			tail = append(tail, "-start_number", strconv.Itoa(j.StartNumber))
 		}
@@ -379,6 +379,10 @@ func (e Encoder) Args(j Job) ([]string, error) {
 	args = append(args, tail...)
 	return append(args, f.Playlist), nil
 }
+
+// liveInitSegment is how long, in seconds, a channel's first segments are
+// (-hls_init_time); its encoder places a keyframe there too.
+const liveInitSegment = "1"
 
 // seconds formats d for -ss.
 func seconds(d time.Duration) string {
@@ -791,8 +795,15 @@ func (e Encoder) videoArgs(v VideoStream, p VideoPlan, seg string, live bool) (p
 		post = append(post, sdrTags...)
 	}
 	// A keyframe at every segment boundary, so each segment starts with
-	// one and is as long as asked.
-	post = append(post, "-g", "60", "-force_key_frames", "expr:gte(t,n_forced*"+seg+")")
+	// one and is as long as asked. A channel's first segment is cut at
+	// liveInitSegment (-hls_init_time), which also needs a keyframe there:
+	// without one the cut waited for the next (two seconds on, at 30 fps
+	// with -g 60), and a channel arrives no faster than it plays.
+	keys := "expr:gte(t,n_forced*" + seg + ")"
+	if live {
+		keys = "expr:if(eq(n_forced,1),gte(t," + liveInitSegment + "),gte(t,max(n_forced-1,0)*" + seg + "))"
+	}
+	post = append(post, "-g", "60", "-force_key_frames", keys)
 	return pre, post, nil
 }
 

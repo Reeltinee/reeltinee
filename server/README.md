@@ -482,8 +482,9 @@ The signed-in user's own account:
 
   | Preference | Values | Default |
   |---|---|---|
-  | `audio_language`, `subtitle_language` | a language code of 2 or 3 letters, or `""` | `""` |
-  | `subtitles` | `"off"`, `"on"` | `"off"` |
+  | `audio_languages`, `subtitle_languages` | up to 4 distinct language codes of 2 or 3 letters, in the order the person prefers them | `[]` |
+  | `audio_language`, `subtitle_language` | the first of its list, or `""`: setting one puts its language first in the list (at most 4 kept), and `""` empties it; with the list in the same change, the list wins | `""` |
+  | `subtitles` | `"off"`, `"on"`, `"auto"` (only when the audio playing isn't in one of the person's languages: `audio_languages`, or `subtitle_languages` when that is empty) | `"off"` |
   | `autoplay_next` | true, false | true |
   | `auto_skip_intros` | `"default"` (the server's `REELTINEE_AUTO_SKIP_INTROS`), `"on"`, `"off"` | `"default"` |
   | `skip_seconds` | 5, 10, 15, 30 (kept for old clients; no current client reads it) | 10 |
@@ -1166,9 +1167,11 @@ lists them as the source describes them, without probing, and chooses one
 for the device before probing anything: it decides on each version's
 metadata with the same rules as on a probe, and ranks them by
 
-1. a track in the viewer's `audio_language`, then a subtitle in their
-   `subtitle_language` (which counts in the decision: a text one is a remux,
-   a picture-based one a transcode);
+1. a track in the viewer's `audio_language` (with `audio_languages`, an
+   earlier language of the list first), then a subtitle in their
+   `subtitle_language` or `subtitle_languages` (which counts in the decision:
+   a text one is a remux, a picture-based one a transcode; with `"subtitles":
+   "auto"`, only for a version whose audio isn't in their languages);
 2. how it would play: direct, then video copied (a remux, the audio perhaps
    converted), then a version the source doesn't describe, then video
    converted, then one the device can't play at all;
@@ -1222,6 +1225,20 @@ item doesn't have; no fallback). Stream indexes are a version's own, so for
 such an item `audio` and `subtitle` count only with `version`; without it,
 `"audio_language"` and `"subtitle_language"` (ISO 639-2, as the tracks give
 them) pick the tracks of whichever version plays.
+
+Apps with a profile's language lists send them as `"audio_languages"` and
+`"subtitle_languages"`, in order (each stands in for its single language), and
+`"subtitles"`: the first language of a list the file has a track in wins.
+With `"on"`, the subtitle is in the first of the subtitle languages the file
+has, then of the audio languages; `"auto"` does the same only when the audio
+playing (the one picked, or named by `audio`) isn't in the viewer's languages
+(their audio languages, or their subtitle languages when they have none), and
+audio of unknown language counts as theirs; `"off"` shows none. Without
+`"subtitles"`, a subtitle plays when a subtitle language is named, as before.
+A play that names no language at all (no `audio_language`, `subtitle_language`,
+lists or `subtitles`, as from apps released before the lists) gets the profile's
+`audio_languages`, else the first four languages of its `Accept-Language`
+header, as its audio languages; its subtitles stay as it asked.
 
 When a device can't show a frame of the version it was given, the player
 asks again with those versions' IDs in `exclude_versions`. Reeltinee then
@@ -1620,7 +1637,13 @@ conversion), and each viewer's ticket counts toward their own per-user
 limit. An HDHomeRun gets no more live sessions than its `TunerCount`,
 counting channels still starting and sessions whose FFmpeg is still
 exiting; a new channel beyond that is a 503 `busy` ("every tuner of this
-source is in use"). When a source's settings change, its plays end (live
+source is in use"). A channel whose source itself refuses it because every
+connection it may open for it is in use (Dispatcharr's 503 "maximum
+connection limits reached", or its 429 for a user's stream limit) is a 503
+`channel_busy` with `Retry-After: 5`, whether the refusal comes while the
+channel is probed or, with its probe remembered, while it starts; the
+channel's backups are tried first. Players say so and ask again for about a
+minute. When a source's settings change, its plays end (live
 and otherwise), and its viewers start afresh with the new settings. The admin session list marks live tickets `"live": true`.
 
 **Start time behind a restreaming proxy.** How soon a channel starts

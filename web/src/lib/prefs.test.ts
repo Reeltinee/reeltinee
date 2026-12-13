@@ -16,7 +16,12 @@ import {
   setDeviceMaxHeight,
   shownChannels,
   subtitleLanguageOf,
+  audioLanguagesOf,
+  hasLanguageLists,
+  ownLanguagesOf,
+  subtitleLanguagesOf,
 } from './prefs';
+import { languageName, sameLanguage } from './languages';
 import { newPlayerWanted, setNewPlayerWanted } from './webgpu';
 
 const PATH = '/api/v1/me/preferences';
@@ -174,6 +179,41 @@ describe('preferences store', () => {
     expect(subtitleLanguageOf({ audio_language: 'fre', subtitle_language: 'spa' })).toBe('spa');
     expect(subtitleLanguageOf({ audio_language: 'fre', subtitle_language: '' })).toBe('fre');
     expect(subtitleLanguageOf({ audio_language: '', subtitle_language: '' })).toBe('eng');
+  });
+
+  it('reads the language lists of a server that has them, and none from an older one', () => {
+    const p = readPrefs({ audio_language: 'fre', audio_languages: ['fre', 'eng', 3], subtitle_languages: [], subtitles: 'auto' });
+    expect(p.audio_languages).toEqual(['fre', 'eng']);
+    expect(p.subtitle_languages).toEqual([]);
+    expect(p.subtitles).toBe('auto');
+    expect(hasLanguageLists(p)).toBe(true);
+    const old = readPrefs({ audio_language: 'fre', subtitle_language: 'spa', subtitles: 'on' });
+    expect(hasLanguageLists(old)).toBe(false);
+    expect('audio_languages' in old).toBe(false);
+    expect(audioLanguagesOf(old)).toEqual(['fre']);
+    expect(subtitleLanguagesOf(old)).toEqual(['spa']);
+  });
+
+  it('looks for subtitles in the subtitle languages, then the audio ones, else English', () => {
+    const p = { audio_language: 'fre', subtitle_language: 'spa', audio_languages: ['fre', 'eng'], subtitle_languages: ['spa', 'eng'] };
+    expect(subtitleLanguagesOf(p)).toEqual(['spa', 'eng', 'fre']);
+    expect(subtitleLanguagesOf({ ...p, audio_languages: [], subtitle_languages: [] })).toEqual(['eng']);
+    expect(ownLanguagesOf(p)).toEqual(['fre', 'eng']);
+    expect(ownLanguagesOf({ ...p, audio_languages: [] })).toEqual(['spa', 'eng']);
+  });
+});
+
+describe('language names', () => {
+  it('names any form of a code, and matches the forms', () => {
+    expect(languageName('fre')).toBe('French');
+    expect(languageName('fra')).toBe('French');
+    expect(languageName('de')).toBe('German');
+    expect(languageName('ukr')).toBe('Ukrainian');
+    expect(languageName('und')).toBe('');
+    expect(sameLanguage('fre', 'fr')).toBe(true);
+    expect(sameLanguage('ger', 'deu')).toBe(true);
+    expect(sameLanguage('eng', 'fre')).toBe(false);
+    expect(sameLanguage('und', 'und')).toBe(false);
   });
 });
 

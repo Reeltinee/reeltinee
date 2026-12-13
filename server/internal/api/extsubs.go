@@ -58,12 +58,14 @@ func (s *Service) externalSubtitlesOf(ctx context.Context, v visible, ref source
 // pickExternal is the external subtitle a play shows: the one the request
 // names by index, else, when no subtitle is chosen yet (asked is the index
 // the request named or the file's subtitle in the viewer's language, if
-// any), the best external one in that language. The index is -1 for none.
-func pickExternal(list []source.ExternalSubtitle, asked *int, language string) int {
+// any), the best external one in the first of the viewer's languages it
+// has (subtitles "auto" as in planPlay). The index is -1 for none.
+func pickExternal(list []source.ExternalSubtitle, asked *int, req PlayRequest, media playback.MediaInfo) int {
 	if asked != nil && slices.ContainsFunc(list, func(e source.ExternalSubtitle) bool { return e.Index == *asked }) {
 		return *asked
 	}
-	if asked != nil || language == "" {
+	langs := req.subtitleLanguages()
+	if asked != nil || len(langs) == 0 || !subtitlesWanted(req, media, req.Audio) {
 		return -1
 	}
 	m := playback.MediaInfo{}
@@ -71,7 +73,7 @@ func pickExternal(list []source.ExternalSubtitle, asked *int, language string) i
 		m.Subtitles = append(m.Subtitles, playback.SubtitleTrack{Index: e.Index, Language: e.Language, Title: e.Title,
 			Forced: e.Forced, Default: e.Default, Text: true})
 	}
-	return playback.SubtitleInLanguage(m, language)
+	return playback.SubtitleInLanguages(m, langs)
 }
 
 // externalTracks are t's external subtitles as ticket tracks.

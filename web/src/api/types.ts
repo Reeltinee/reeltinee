@@ -111,10 +111,17 @@ export interface ProfilePatch {
  * always answers with every key, a key never set at its default.
  */
 export interface Preferences {
-  /** "" for the title's own, or an ISO 639 code. */
+  /** "" for the title's own, or an ISO 639 code: the first of audio_languages on a server that has them. */
   audio_language: string;
-  subtitles: 'off' | 'on';
+  /** "auto": subtitles only when the audio isn't one of the person's languages (servers with the lists). */
+  subtitles: 'off' | 'on' | 'auto';
   subtitle_language: string;
+  /**
+   * The person's languages in the order they prefer them, up to four each.
+   * Absent from an older server, which keeps only the single languages.
+   */
+  audio_languages?: string[];
+  subtitle_languages?: string[];
   autoplay_next: boolean;
   /** Skip intros by themselves: "default" follows the server's setting (auto_skip_intros_default). */
   auto_skip_intros: AutoSkipPref;
@@ -767,6 +774,14 @@ export interface PlayRequest {
    */
   audio_language?: string;
   subtitle_language?: string;
+  /**
+   * The viewer's languages in order, and their subtitles preference
+   * (servers with the lists; an older one ignores them and goes by the
+   * single languages, sent too).
+   */
+  audio_languages?: string[];
+  subtitle_languages?: string[];
+  subtitles?: 'off' | 'on' | 'auto';
   /**
    * For the new player: a live channel also serves the session's raw
    * ingest (ticket.raw_url, probe_url), and a film or episode the new

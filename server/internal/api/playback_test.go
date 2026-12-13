@@ -162,6 +162,9 @@ type upstream struct {
 	// archive, if set, answers an archive request (fakearchive's
 	// /archive/...) with a body, or a status (body nil).
 	archive func(path string) ([]byte, int)
+	// refuse, if set, answers a live channel's stream (/live.ts) with a
+	// status and a body instead, when its status isn't 0.
+	refuse func() (int, string)
 }
 
 func newUpstream(t *testing.T) *upstream {
@@ -172,8 +175,16 @@ func newUpstream(t *testing.T) *upstream {
 	u.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u.mu.Lock()
 		u.seen = append(u.seen, r.Clone(context.Background()))
-		archive := u.archive
+		archive, refuse := u.archive, u.refuse
 		u.mu.Unlock()
+		if refuse != nil && r.URL.Path == "/live.ts" {
+			if status, body := refuse(); status != 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				w.Write([]byte(body))
+				return
+			}
+		}
 		if archive != nil && strings.HasPrefix(r.URL.Path, "/archive/") {
 			body, status := archive(r.URL.Path)
 			if body == nil {

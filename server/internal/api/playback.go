@@ -606,6 +606,20 @@ type PlayRequest struct {
 	// doesn't name one.
 	AudioLanguage    string `json:"audio_language,omitempty"`
 	SubtitleLanguage string `json:"subtitle_language,omitempty"`
+	// AudioLanguages and SubtitleLanguages are the viewer's languages in
+	// the order they prefer them (a profile's audio_languages and
+	// subtitle_languages): the first a track is in wins. Each stands in
+	// for its single language above when it has any.
+	AudioLanguages    []string `json:"audio_languages,omitempty"`
+	SubtitleLanguages []string `json:"subtitle_languages,omitempty"`
+	// Subtitles is the viewer's subtitles preference, sent by apps that
+	// have the language lists: "on" plays a subtitle track in the first
+	// of their subtitle languages the video has, then of their audio
+	// languages; "auto" does the same only when the audio playing isn't in
+	// their languages (their audio languages, or their subtitle languages
+	// with none); "off" plays none. Without it, a subtitle plays when
+	// SubtitleLanguage (or SubtitleLanguages) names one, as before.
+	Subtitles string `json:"subtitles,omitempty"`
 	// Catchup plays a past program of the channel Item from the
 	// channel's archive (see catchup.go); start_ms is then a position in
 	// the program.
@@ -911,6 +925,8 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 	if !ok {
 		return
 	}
+	// An app that sends no languages plays in the profile's (playlangs.go).
+	s.fillAudioLanguages(r.Context(), &req, a.profileID, r.Header.Get("Accept-Language"))
 	ref, v, ok := s.refIn(r.Context(), w, a, req.Item)
 	if !ok {
 		return
@@ -941,17 +957,22 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 		return
 	}
 	viewer := v.viewer(a.userID)
-	audioLanguage := func() string { return req.AudioLanguage }
+	audioLanguages := req.audioLanguages
 	detail := sync.OnceValue(func() source.Detail {
 		if isRec {
 			return source.Detail{}
 		}
 		return s.detailOf(r, v, ref, viewer)
 	})
-	if req.AudioLanguage == "" {
+	if len(req.audioLanguages()) == 0 {
 		// No language of the viewer's means the item's original one,
 		// where the source knows it.
-		audioLanguage = func() string { return detail().OriginalLanguage }
+		audioLanguages = func() []string {
+			if l := detail().OriginalLanguage; l != "" {
+				return []string{l}
+			}
+			return nil
+		}
 	}
 	// Streamed copies of an owned film or episode are looked for while
 	// it is opened (streamed.go).
@@ -968,7 +989,7 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 	// versions.
 	var one []source.Version
 	if !isRec {
-		if vc, ok = s.versionChoice(w, r, v, ref, viewer, profile, req, lim, audioLanguage, streamedReq); !ok {
+		if vc, ok = s.versionChoice(w, r, v, ref, viewer, profile, req, lim, audioLanguages, streamedReq); !ok {
 			return
 		}
 		if vc != nil && vc.single {
@@ -1115,7 +1136,7 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 		req.Audio, req.Subtitle = nil, nil
 	}
 	planOf := func(p probed) (playPlan, error) {
-		return s.planPlay(v, ref, p, profile, req, lim, audioLanguage)
+		return s.planPlay(v, ref, p, profile, req, lim, audioLanguages)
 	}
 	plan, err := planOf(pr)
 	if err != nil {
@@ -1165,7 +1186,7 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 			extVersion = one[0].ID
 		}
 		if extSubs = s.externalSubtitlesOf(r.Context(), v, ref, viewer, extVersion, media); len(extSubs) > 0 {
-			if i := pickExternal(extSubs, req.Subtitle, req.SubtitleLanguage); i >= 0 {
+			if i := pickExternal(extSubs, req.Subtitle, req, media); i >= 0 {
 				extSelected = &i
 			}
 		}
@@ -1357,29 +1378,89 @@ type playPlan struct {
 	notRaw          string
 }
 
+// audioLanguages are the viewer's audio languages in req, in order.
+func (req PlayRequest) audioLanguages() []string {
+	if len(req.AudioLanguages) > 0 {
+		return req.AudioLanguages
+	}
+	if req.AudioLanguage != "" {
+		return []string{req.AudioLanguage}
+	}
+	return nil
+}
+
+// subtitleLanguages are the languages req plays subtitles in, in order:
+// none with subtitles "off"; with "on" or "auto", the subtitle languages
+// and then the audio languages; without Subtitles, the subtitle
+// language(s) named.
+func (req PlayRequest) subtitleLanguages() []string {
+	langs := req.SubtitleLanguages
+	if len(langs) == 0 && req.SubtitleLanguage != "" {
+		langs = []string{req.SubtitleLanguage}
+	}
+	switch req.Subtitles {
+	case "off":
+		return nil
+	case "on", "auto":
+		return append(slices.Clone(langs), req.audioLanguages()...)
+	}
+	return langs
+}
+
+// ownLanguages are the languages whose audio needs no subtitles under
+// subtitles "auto": the audio languages, else the subtitle ones.
+func (req PlayRequest) ownLanguages() []string {
+	if l := req.audioLanguages(); len(l) > 0 {
+		return l
+	}
+	if len(req.SubtitleLanguages) > 0 {
+		return req.SubtitleLanguages
+	}
+	if req.SubtitleLanguage != "" {
+		return []string{req.SubtitleLanguage}
+	}
+	return nil
+}
+
+// subtitlesWanted reports whether req wants a subtitle track picked by
+// language for media playing the audio track audio (nil for its
+// default): with subtitles "auto", only if that track isn't in one of
+// the viewer's languages.
+func subtitlesWanted(req PlayRequest, media playback.MediaInfo, audio *int) bool {
+	if req.Subtitles != "auto" {
+		return true
+	}
+	i := media.DefaultAudio()
+	if audio != nil {
+		i = *audio
+	}
+	a, _ := media.AudioByIndex(i)
+	return playback.SubtitlesWanted(a.Language, req.ownLanguages())
+}
+
 // planPlay decides how the stream probed as p plays for req on the
 // device described by profile: the tracks in the viewer's languages
 // where req names none, then playback.Decide, then whether the new
 // player can play its file. It changes neither req nor profile.
 func (s *Service) planPlay(v visible, ref source.Ref, p probed, profile playback.DeviceProfile, req PlayRequest, lim PlaybackLimits,
-	audioLanguage func() string) (playPlan, error) {
+	audioLanguages func() []string) (playPlan, error) {
 	stream, media := p.stream, p.media
 	if media.Duration <= 0 {
 		media.Duration = stream.Duration
 	}
 	pl := playPlan{media: media, audio: req.Audio, subtitle: req.Subtitle}
 	if pl.audio == nil && len(media.Audio) > 1 {
-		if lang := audioLanguage(); lang != "" {
-			i := playback.AudioInLanguage(media, lang)
+		if langs := audioLanguages(); len(langs) > 0 {
+			i := playback.AudioInLanguages(media, langs)
 			if i >= 0 {
 				pl.audio = &i
 			}
-			s.log.Info("playback: audio language", "source", v.id, "item", ref.String(), "language", lang,
-				"original", req.AudioLanguage == "", "track", i, "default", media.DefaultAudio())
+			s.log.Info("playback: audio language", "source", v.id, "item", ref.String(), "languages", langs,
+				"original", len(req.audioLanguages()) == 0, "track", i, "default", media.DefaultAudio())
 		}
 	}
-	if pl.subtitle == nil && req.SubtitleLanguage != "" {
-		if i := playback.SubtitleInLanguage(media, req.SubtitleLanguage); i >= 0 {
+	if pl.subtitle == nil && subtitlesWanted(req, media, pl.audio) {
+		if i := playback.SubtitleInLanguages(media, req.subtitleLanguages()); i >= 0 {
 			pl.subtitle = &i
 		}
 	}
@@ -1676,11 +1757,11 @@ func (vc *versions) list() []MediaVersion {
 
 // versionChoice lists the item's versions, if its source has them, and
 // ranks them for the device (playback.RankVersions), or takes the one the
-// request names; audioLanguage is the language whose versions go first.
+// request names; audioLanguages are the languages whose versions go first.
 // It returns nil for an item with one version (or a source without
 // versions), which plays as before. On failure it has answered.
 func (s *Service) versionChoice(w http.ResponseWriter, r *http.Request, v visible, ref source.Ref, viewer source.Viewer,
-	profile playback.DeviceProfile, req PlayRequest, lim PlaybackLimits, audioLanguage func() string, streamedReq bool) (*versions, bool) {
+	profile playback.DeviceProfile, req PlayRequest, lim PlaybackLimits, audioLanguages func() []string, streamedReq bool) (*versions, bool) {
 	vr, ok := v.src.(source.Versioner)
 	if !ok || !source.Has(v.src, source.Play) {
 		if req.Version != "" && !streamedReq {
@@ -1717,7 +1798,8 @@ func (s *Service) versionChoice(w http.ResponseWriter, r *http.Request, v visibl
 	if len(all) <= 1 {
 		return &versions{all: all, single: true}, true
 	}
-	prefs := playback.VersionPrefs{AudioLanguage: audioLanguage(), SubtitleLanguage: req.SubtitleLanguage}
+	prefs := playback.VersionPrefs{AudioLanguages: audioLanguages(), SubtitleLanguages: req.subtitleLanguages(),
+		SubtitlesAuto: req.Subtitles == "auto"}
 	vc := &versions{all: all, order: playback.RankVersions(all, profile, lim.decideOptions(), prefs)}
 	if len(req.ExcludeVersions) > 0 {
 		vc.refused = len(req.ExcludeVersions)
