@@ -47,7 +47,8 @@ import (
 // request is made through that client, so every hop's address is checked
 // at connect time and every redirect is checked before it is followed;
 // FFmpeg sees no redirect, only the final answer. Range and If-Range are
-// forwarded, except to a playlist. The token lives as long as the playback session it was made
+// forwarded, except to a playlist, and except for a thumbnail's token,
+// whose stream is read in bounded pieces (relay_chunks.go). The token lives as long as the playback session it was made
 // for and is revoked when it ends.
 //
 // An HLS upstream is a playlist that names further URLs (variants,
@@ -59,10 +60,18 @@ import (
 // rewritten: a part of one (a 206 to FFmpeg's "Range: bytes=0-") would
 // name upstream URLs FFmpeg then read itself, so a playlist is fetched
 // without Range, and a part that isn't the whole is a 502. A URI that
-// isn't http(s) becomes a relay URL that is always 404. The source's
+// isn't http(s) becomes a relay URL that is always 404. Only a 2xx answer's
+// body reaches FFmpeg: of a 4xx or 5xx it gets the status alone, and
+// anything else (a redirect that names no target, which the client hands
+// back as an answer) is a 502. The source's
 // headers are sent only to the stream's own origin, the request's and
 // every redirect's (the stream client drops them on a redirect to another
 // origin); a segment on another host gets the User-Agent alone.
+//
+// Behind all that, the relay is also the HTTP proxy of the FFmpeg and
+// ffprobe processes it feeds (Env, and the recorder's -http_proxy): a
+// request one of them makes for any other address comes here too, where it
+// is refused and logged, rather than going out unchecked.
 
 // maxRelayPlaylist bounds a playlist the relay reads to rewrite.
 const maxRelayPlaylist = 16 << 20
@@ -80,6 +89,10 @@ type Relay struct {
 
 	mu      sync.Mutex
 	entries map[string]*relayEntry
+	// reads is the upstreams conversions are reading now, by URL, which
+	// seek-bar thumbnails of the same stream wait behind
+	// (relay_yield.go). Under mu.
+	reads map[string]*upstreamReads
 }
 
 type relayEntry struct {
@@ -111,6 +124,10 @@ type relayEntry struct {
 	// called once when it does. Both under Relay.mu.
 	busy   bool
 	onBusy func()
+	// chunks, for a token that makes seek-bar thumbnails, reads the
+	// stream in bounded, cached pieces (relay_chunks.go); nil for every
+	// other token.
+	chunks *chunkCache
 }
 
 // NewRelay listens on an ephemeral loopback port and serves the relay
@@ -125,7 +142,8 @@ func NewRelay(log *slog.Logger) (*Relay, error) {
 	}
 	key := make([]byte, 32)
 	rand.Read(key)
-	r := &Relay{ln: ln, base: "http://" + ln.Addr().String(), mac: key, log: log, entries: map[string]*relayEntry{}}
+	r := &Relay{ln: ln, base: "http://" + ln.Addr().String(), mac: key, log: log, entries: map[string]*relayEntry{},
+		reads: map[string]*upstreamReads{}}
 	r.srv = &http.Server{
 		Handler:           r,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -139,6 +157,13 @@ func NewRelay(log *slog.Logger) (*Relay, error) {
 // relay's own address, and nothing else on loopback, is allowed.
 func (r *Relay) Policy() source.URLPolicy {
 	return source.URLPolicy{AllowHosts: []string{r.ln.Addr().String()}}
+}
+
+// Env is the environment for the FFmpeg and ffprobe processes that read
+// from the relay (playback.Config.Env, Prober.Env): the relay as their
+// HTTP proxy for every host, so they can fetch nothing past it.
+func (r *Relay) Env() []string {
+	return []string{"http_proxy=" + r.base, "no_proxy="}
 }
 
 // Close stops serving and drops every token.
@@ -162,6 +187,18 @@ func (r *Relay) Close() error {
 // as FFmpeg should read it (the relay URL, no headers), the token (a
 // secret to redact from logs) and a function that revokes it.
 func (r *Relay) add(sourceID string, client *http.Client, s source.Stream) (source.Stream, string, func(), error) {
+	return r.addEntry(sourceID, client, s, false)
+}
+
+// addChunked is add for a token that only makes seek-bar thumbnails: its
+// stream is read from the upstream in bounded pieces, kept for the
+// token's other reads (relay_chunks.go), never with an open-ended range.
+// A playlist or a live stream is read as add reads it.
+func (r *Relay) addChunked(sourceID string, client *http.Client, s source.Stream) (source.Stream, string, func(), error) {
+	return r.addEntry(sourceID, client, s, true)
+}
+
+func (r *Relay) addEntry(sourceID string, client *http.Client, s source.Stream, chunked bool) (source.Stream, string, func(), error) {
 	u, err := url.Parse(s.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return source.Stream{}, "", nil, errors.New("relay: not an http(s) URL")
@@ -172,8 +209,11 @@ func (r *Relay) add(sourceID string, client *http.Client, s source.Stream) (sour
 	}
 	r.mu.Lock()
 	live := s.Live && s.Container != "hls" && !isPlaylistName(u.Path)
-	r.entries[token] = &relayEntry{client: client, upstream: u, header: s.Header.Clone(), pinned: s.Remote, sourceID: sourceID,
-		live: live}
+	e := &relayEntry{client: client, upstream: u, header: s.Header.Clone(), pinned: s.Remote, sourceID: sourceID, live: live}
+	if chunked && !s.Live && !s.Sequential && s.Container != "hls" && !isPlaylistName(u.Path) {
+		e.chunks = newChunkCache()
+	}
+	r.entries[token] = e
 	r.mu.Unlock()
 	out := s
 	out.URL = r.base + relayPrefix + token + "/0/media" + mediaExt(u.Path)
@@ -325,6 +365,12 @@ func sameOrigin(a, b *url.URL) bool {
 
 // ServeHTTP answers FFmpeg.
 func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	// A proxied request (see Env) names its host in the request line.
+	if h := req.URL.Host; h != "" && h != r.ln.Addr().String() {
+		r.log.Warn("relay: refused a request for another host", "host", h)
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	if req.Method != http.MethodGet && req.Method != http.MethodHead {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -346,6 +392,9 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		header.Set("User-Agent", ua)
 	}
 	if target == e.upstream && r.serveHeld(w, req, e, token, header) {
+		return
+	}
+	if target == e.upstream && e.chunks != nil && r.serveChunks(w, req, e, header) {
 		return
 	}
 	in := req.Header
@@ -407,7 +456,11 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			r.markBusy(token, e)
 		}
 	}
-	if resp.StatusCode/100 == 2 && req.Method == http.MethodGet && isPlaylist(resp, body) {
+	if resp.StatusCode/100 != 2 {
+		r.serveRefusal(w, e, resp)
+		return
+	}
+	if req.Method == http.MethodGet && isPlaylist(resp, body) {
 		if resp.StatusCode == http.StatusPartialContent && !wholeBody(resp.Header.Get("Content-Range")) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
@@ -443,7 +496,28 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	copyMediaHeaders(w.Header(), resp.Header, "")
 	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, body)
+	var src io.Reader = body
+	if target == e.upstream && e.chunks == nil && !e.live && req.Method == http.MethodGet {
+		reading, done := r.reading(target.String(), body)
+		defer done()
+		src = reading
+	}
+	io.Copy(w, src)
+}
+
+// serveRefusal answers FFmpeg for an upstream answer that isn't a 2xx,
+// without its body: FFmpeg reads the body of any status under 400 as the
+// stream, and that body would skip what a 2xx one goes through.
+func (r *Relay) serveRefusal(w http.ResponseWriter, e *relayEntry, resp *http.Response) {
+	status := resp.StatusCode
+	if status < 400 || status > 599 {
+		r.log.Warn("relay: upstream answered with neither media nor an error", "source", e.sourceID, "status", status)
+		status = http.StatusBadGateway
+	}
+	if v := resp.Header.Get("Content-Range"); v != "" && status == http.StatusRequestedRangeNotSatisfiable {
+		w.Header().Set("Content-Range", v)
+	}
+	w.WriteHeader(status)
 }
 
 // A busy channel.
@@ -653,8 +727,13 @@ func isPlaylist(resp *http.Response, body *bufio.Reader) bool {
 	if isPlaylistName(resp.Request.URL.Path) {
 		return true
 	}
-	// A byte-order mark or blank lines may come first.
 	head, _ := body.Peek(512)
+	return startsPlaylist(head)
+}
+
+// startsPlaylist reports whether a body that starts with head is an HLS
+// playlist. A byte-order mark or blank lines may come first.
+func startsPlaylist(head []byte) bool {
 	head = bytes.TrimLeft(bytes.TrimPrefix(head, []byte("\xef\xbb\xbf")), " \t\r\n")
 	return bytes.HasPrefix(head, []byte("#EXTM3U"))
 }

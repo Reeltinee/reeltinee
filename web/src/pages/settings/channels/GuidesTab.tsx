@@ -771,7 +771,7 @@ function ProgramFixesEditor() {
       </div>
       {(data?.sample ?? []).length > 0 && (
         <div class="rounded-lg bg-white/5 p-3">
-          <h3 class="text-xs font-semibold uppercase tracking-wide text-gray-400 mb-2">For example</h3>
+          <h3 class="text-xs font-semibold text-gray-400 mb-2">For example</h3>
           <ul class="text-sm space-y-0.5">
             {data!.sample.slice(0, 6).map((x, i) => (
               <li key={i}>

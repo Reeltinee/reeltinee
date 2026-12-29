@@ -257,7 +257,7 @@ export function TrackMenu(p: TrackMenuProps) {
     </button>
   );
   const heading = (text: string, extra = '') => (
-    <p class={'px-3 pt-2 pb-1 text-xs uppercase tracking-wide text-gray-400 ' + extra} aria-hidden="true">
+    <p class={'px-3 pt-2 pb-1 text-xs text-gray-400 ' + extra} aria-hidden="true">
       {text}
     </p>
   );
@@ -344,7 +344,7 @@ export function TrackMenu(p: TrackMenuProps) {
               >
                 ‹
               </button>
-              <p class="px-2 py-1 text-xs uppercase tracking-wide text-gray-400" aria-hidden="true">
+              <p class="px-2 py-1 text-xs text-gray-400" aria-hidden="true">
                 {PAGE_TITLE[page]}
               </p>
             </div>
@@ -501,7 +501,7 @@ export function TrackMenu(p: TrackMenuProps) {
               {versions.map((v, i) => (
                 <Fragment key={'v' + v.id}>
                   {v.streamed && !versions[i - 1]?.streamed && (
-                    <p data-testid="streamed-heading" class="px-3 pt-2 pb-1 mt-1 border-t border-white/10 text-xs uppercase tracking-wide text-gray-400" aria-hidden="true">
+                    <p data-testid="streamed-heading" class="px-3 pt-2 pb-1 mt-1 border-t border-white/10 text-xs text-gray-400" aria-hidden="true">
                       Streamed copies
                     </p>
                   )}

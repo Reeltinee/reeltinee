@@ -174,6 +174,32 @@ func (p *plays) forgetProbe(key string) {
 	delete(p.liveProbed, key)
 }
 
+// forgetProbeItem drops every cached probe of ref's channel. A live
+// probe's key (liveKey) adds the source build and account to the ref,
+// which the session's item key doesn't carry.
+func (p *plays) forgetProbeItem(ref source.Ref) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for key := range p.liveProbed {
+		parts := strings.SplitN(key, "\x00", 4)
+		if len(parts) == 4 && parts[0] == ref.Source && parts[3] == ref.Item {
+			delete(p.liveProbed, key)
+		}
+	}
+}
+
+// forgetLiveProbeByItem is the playback Manager's OnLiveAudioChanged hook:
+// it drops the channel's cached probe (keyed by liveKey) from the
+// session's item key (a source.Ref).
+func (s *Service) forgetLiveProbeByItem(itemKey string) {
+	ref, err := source.ParseRef(itemKey)
+	if err != nil {
+		s.plays.forgetProbe(itemKey)
+		return
+	}
+	s.plays.forgetProbeItem(ref)
+}
+
 // liveKey names what a live session plays: the source as loaded (a
 // reloaded source's sessions are never joined), the viewer's account on
 // it, the channel. Viewers with the same key may share one.
@@ -214,12 +240,13 @@ func joinable(profile playback.DeviceProfile, opts playback.DecideOptions, below
 // chooses among the stream's), nothing holds their picture's height or
 // bitrate (a master's variants aren't each checked), and they aren't the
 // new player (which reads a raw ingest a passed-through stream has none
-// of). Closed captions are in the video, for the player to show. The
+// of), and their audio isn't AAC the ingest converts to AAC-LC
+// (playback.LiveIngestMedia). Closed captions are in the video, for the player to show. The
 // server's passthrough setting (REELTINEE_PASSTHROUGH) is checked by the
 // caller: off, nothing is passed through.
 func passable(stream source.Stream, m playback.MediaInfo, d playback.Decision, profile playback.DeviceProfile,
 	opts playback.DecideOptions, raw bool) bool {
-	return !raw && (stream.Container == "hls" || m.Container == "hls") && d.Method == playback.Remux &&
+	return !raw && !m.IngestConverts() && (stream.Container == "hls" || m.Container == "hls") && d.Method == playback.Remux &&
 		(opts.Audio == nil || *opts.Audio == m.DefaultAudio()) && profile.MaxHeight == 0 && profile.MaxBitrate == 0 &&
 		!(opts.MaxHeightAll && opts.MaxHeight > 0)
 }
@@ -306,7 +333,7 @@ func (s *Service) playLive(w http.ResponseWriter, r *http.Request, a *access, re
 		decision.Subtitles = mine.Subtitles
 	}
 	t := &ticket{
-		id: id.New(), userID: a.userID, sessionID: sessionOf(r), ref: ref, src: v, title: s.titleOf(r.Context(), a, v, ref),
+		id: id.New(), userID: a.userID, profileID: a.profileID, sessionID: sessionOf(r), ref: ref, src: v, title: s.titleOf(r.Context(), a, v, ref),
 		method: decision.Method, reasons: decision.Reasons, started: time.Now(), session: sess, live: true,
 	}
 	// The raw ingest, for a player that decodes the channel in the
@@ -524,6 +551,9 @@ func (s *Service) startLive(r *http.Request, a *access, ref source.Ref, v visibl
 		s.plays.keepProbe(key, media)
 	}
 	media.Duration = 0
+	// What the ingest writes: AAC that isn't LC becomes AAC-LC, so the
+	// decision, the raw ingest and the ticket describe that.
+	media = playback.LiveIngestMedia(media)
 	decision, err := playback.Decide(media, false, profile, opts)
 	decision = playback.LiveRung(media, decision)
 	if err != nil {

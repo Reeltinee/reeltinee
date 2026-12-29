@@ -26,7 +26,20 @@ import (
 // writes to a fake bucket, with real FFmpeg reading the fake Dispatcharr's
 // paced live stream. The source keeps its Dispatcharr key, so Dispatcharr
 // is its old recorder.
+type deletionProbe struct {
+	recorder.Storage
+	onDelete func()
+}
+
+func (d *deletionProbe) DeletePrefix(ctx context.Context, key string) (int, error) {
+	if d.onDelete != nil {
+		d.onDelete()
+	}
+	return d.Storage.DeletePrefix(ctx, key)
+}
+
 type nativeFixture struct {
+	probe *deletionProbe
 	*fixture
 	d          *dispatcharrtest.Server
 	bucket     *objstoretest.Fake
@@ -65,14 +78,21 @@ func newNativeFixture(t *testing.T, opts ...func(*dispatcharrtest.Server)) *nati
 	t.Helper()
 	live := liveTS(t, "30")
 	ffmpeg, _ := exec.LookPath("ffmpeg")
+	return nativeSetup(t, ffmpeg, live, opts...)
+}
+
+// nativeSetup with no live data exercises scheduling without running a capture.
+func nativeSetup(t *testing.T, ffmpeg string, live []byte, opts ...func(*dispatcharrtest.Server)) *nativeFixture {
+	t.Helper()
 	x := &nativeFixture{bucket: objstoretest.New(t, "recs")}
 	cl, err := objstore.New(objstore.Config{Endpoint: x.bucket.Endpoint(), Region: objstoretest.Region, Bucket: "recs",
 		AccessKeyID: objstoretest.Key, SecretAccessKey: objstoretest.Secret, PathStyle: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	x.probe = &deletionProbe{Storage: recorder.NewS3Storage(cl)}
 	x.fixture = newFixtureWith(t, 0, mp4Probe, func(o *Options) {
-		o.DVRStorage, o.DVRPrefix, o.DVRFFmpeg = recorder.NewS3Storage(cl), "recordings/", ffmpeg
+		o.DVRStorage, o.DVRPrefix, o.DVRFFmpeg = x.probe, "recordings/", ffmpeg
 	}, "FAKE_MODE=forever")
 	now := time.Now()
 	x.flashStart = now.Add(-time.Minute).Truncate(time.Second)
@@ -101,10 +121,13 @@ func newNativeFixture(t *testing.T, opts ...func(*dispatcharrtest.Server)) *nati
 	x.src = decode[Source](t, w).ID
 	x.index()
 	x.flash, x.news = source.Ref{Source: x.src, Item: "live:9"}, source.Ref{Source: x.src, Item: "live:7"}
-	ctx, cancel := context.WithCancel(context.Background())
-	x.cancel, x.done = cancel, make(chan struct{})
-	go func() { x.svc.RunRecorder(ctx); close(x.done) }()
-	t.Cleanup(func() { cancel(); <-x.done })
+	t.Cleanup(x.svc.CloseRecorder)
+	if live != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		x.cancel, x.done = cancel, make(chan struct{})
+		go func() { x.svc.RunRecorder(ctx); close(x.done) }()
+		t.Cleanup(func() { cancel(); <-x.done })
+	}
 	expect(t, x.do("PUT", "/api/v1/admin/settings/dvr", x.root, map[string]any{"padding_before_min": 0, "padding_after_min": 0}),
 		http.StatusOK, "")
 	return x
@@ -363,9 +386,9 @@ func TestNativeSeriesChannelGone(t *testing.T) {
 	w := x.do("POST", "/api/v1/recordings", x.ann, map[string]any{"channel": x.news.String(),
 		"start": x.evening.UTC().Format(time.RFC3339), "series": "all"})
 	expect(t, w, http.StatusCreated, "")
-	for _, r := range x.scheduled() {
-		expect(t, x.do("DELETE", "/api/v1/recordings/"+r.ID, x.ann, nil), http.StatusNoContent, "")
-	}
+	// Not canceled, which would keep these airings off for good.
+	x.exec("DELETE FROM recordings")
+	x.exec("DELETE FROM native_recordings")
 	news := x.d.DropChannel(7)
 	x.index()
 	x.refreshGuides()
@@ -415,4 +438,124 @@ func TestNativeSyncWithDispatcharrDown(t *testing.T) {
 	x.svc.syncDVRNow(context.Background())
 	expect(t, x.do("GET", "/api/v1/recordings/"+old.ID, x.ann, nil), http.StatusNotFound, "")
 	expect(t, x.do("DELETE", "/api/v1/recordings/"+rec.ID, x.ann, nil), http.StatusNoContent, "")
+}
+
+// TestNativeSeriesQuota: a series rule's airings count against its owner's
+// quota of scheduled recordings, as single recordings do.
+func TestNativeSeriesQuota(t *testing.T) {
+	x := newNativeFixture(t)
+	expect(t, x.do("PUT", "/api/v1/admin/settings/dvr", x.root, map[string]any{"quota_recordings": 1}), http.StatusOK, "")
+	w := x.do("POST", "/api/v1/recordings", x.ann, map[string]any{"channel": x.news.String(),
+		"start": x.evening.UTC().Format(time.RFC3339), "series": "all"})
+	expect(t, w, http.StatusCreated, "")
+	x.svc.syncDVRNow(context.Background())
+	// Two airings fall within the day ahead; the quota allows one.
+	if list := x.scheduled(); len(list) != 1 {
+		t.Fatalf("scheduled %d airings over a quota of 1", len(list))
+	}
+	x.svc.syncDVRNow(context.Background())
+	if list := x.scheduled(); len(list) != 1 {
+		t.Fatalf("a second sync scheduled %d", len(list))
+	}
+}
+
+func TestNativeCancel(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		t.Run(map[bool]string{false: "airing", true: "series"}[whole], func(t *testing.T) {
+			x := nativeSetup(t, "", nil)
+			w := x.do("POST", "/api/v1/recordings", x.ann, map[string]any{"channel": x.news.String(), "start": x.evening.UTC().Format(time.RFC3339), "series": "all"})
+			expect(t, w, 201, "")
+			list := x.scheduled()
+			if len(list) != 2 {
+				t.Fatalf("scheduled %+v", list)
+			}
+			path := "/api/v1/recordings/" + list[0].ID
+			if whole {
+				path = "/api/v1/recording-series/" + list[0].Series
+				// A launch beat cancellation, before the DVR mirror caught up.
+				x.exec("UPDATE native_recordings SET state='recording' WHERE id=(SELECT upstream_id FROM recordings WHERE id=?)", list[1].ID)
+			}
+			called := false
+			x.probe.onDelete = func() {
+				called = true
+				if !x.svc.dvr.mu.TryLock() {
+					t.Error("delete holds the DVR lock")
+					return
+				}
+				x.svc.dvr.mu.Unlock()
+			}
+			expect(t, x.do("DELETE", path, x.ann, nil), 204, "")
+			if !whole && !called {
+				t.Error("missing storage delete")
+			}
+			for range 2 {
+				x.svc.syncDVRNow(t.Context())
+			}
+			if got := x.scheduled(); len(got) != 1 || got[0].ID != list[1].ID {
+				t.Errorf("after sync %+v", got)
+			}
+			if mark := x.guideMark(x.ann, x.news, "Evening", x.evening, x.evening); mark != nil {
+				t.Errorf("canceled airing marked %+v", mark)
+			}
+			var n int
+			if err := x.st.R.QueryRow("SELECT count(*) FROM native_recordings").Scan(&n); err != nil || n != 1 {
+				t.Fatalf("native jobs %d: %v", n, err)
+			}
+		})
+	}
+}
+
+// A failed DVR insert rolls back the job too, even for a single airing.
+func TestNativeScheduleRollback(t *testing.T) {
+	x := nativeSetup(t, "", nil)
+	rec := x.svc.recorderOf(x.svc.reg.get(x.src))
+	p := source.Programme{Title: "Evening", Start: x.evening, Stop: x.evening.Add(time.Hour)}
+	want := recRow{ID: newRecordingID(), SourceID: x.src, ChannelItem: x.news.Item, Start: p.Start, Stop: p.Stop, ProgStart: p.Start, ProgStop: p.Stop, UserID: "missing"}
+	if err := x.svc.scheduleRec(t.Context(), rec, &want, p); err == nil || want.UpstreamID == "" {
+		t.Fatalf("wanted a failed link after scheduling: %v", err)
+	}
+	var n int
+	if err := x.st.R.QueryRow("SELECT count(*) FROM native_recordings").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("native jobs %d: %v", n, err)
+	}
+}
+
+// Removing a source never deletes a recording: it is refused while there
+// are any. What was never recorded goes, its cleanup queued.
+func TestSourceRemovalKeepsRecordings(t *testing.T) {
+	f := newFixture(t, 0)
+	_, root := f.user("root", true)
+	src := f.playSource(root, "m3u", "tv")
+	add := func(id, state, why string, bytes int64) {
+		f.exec(`INSERT INTO native_recordings(id,source_id,channel_item,start,stop,state,bytes,error,created_at) VALUES (?,?,'one',1,101,?,?,?,1)`,
+			id, src, state, bytes, why)
+	}
+	add("n-done", "completed", "", 2_500_000_000)
+	add("n-now", "recording", "", 0)
+	add("n-later", "scheduled", "", 0)
+	add("n-going", "failed", "being deleted", 100)
+	path := "/api/v1/admin/sources/" + src
+	refused := func(want ...string) {
+		t.Helper()
+		w := f.do("DELETE", path, root, nil)
+		expect(t, w, 409, "source_has_recordings")
+		for _, s := range want {
+			if !strings.Contains(w.Body.String(), s) {
+				t.Errorf("no %q in %s", s, w.Body)
+			}
+		}
+		var rows, jobs int
+		if err := f.st.R.QueryRow("SELECT (SELECT count(*) FROM native_recordings), (SELECT count(*) FROM recording_cleanup)").Scan(&rows, &jobs); err != nil || rows == 0 || jobs != 0 {
+			t.Fatalf("after a refusal: %d recordings, %d cleanup jobs, %v", rows, jobs, err)
+		}
+	}
+	refused("2 recordings (2.5 GB), 1 in progress")
+	f.exec("DELETE FROM native_recordings WHERE id = 'n-done'")
+	refused("1 recording (0.0 GB), 1 in progress")
+	f.exec("DELETE FROM native_recordings WHERE id = 'n-now'")
+	expect(t, f.do("DELETE", path, root, nil), 204, "")
+	var jobs string
+	if err := f.st.R.QueryRow("SELECT min(id) || ' ' || max(id) FROM recording_cleanup").Scan(&jobs); err != nil || jobs != "n-going n-later" {
+		t.Fatalf("cleanup jobs %q, %v", jobs, err)
+	}
 }

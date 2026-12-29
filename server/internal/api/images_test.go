@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/reeltinee/reeltinee/internal/source"
 )
 
 // imageEnv is a scope env with an image cache and a source T, which the
@@ -282,5 +284,65 @@ func TestGuideImagesClientMadeOnce(t *testing.T) {
 	}
 	if !g1.strict || g1.maxRedirects != 3 || !g1.ownHeaders {
 		t.Fatalf("guide image guard = %+v, want strict, 3 redirects, own headers", g1)
+	}
+}
+
+// fakeSized scales its images the way Jellyfin does, by a maxWidth query.
+type fakeSized struct{ *fake }
+
+func (f fakeSized) ImageWidth(raw string, width int) string {
+	return raw + "?maxWidth=" + strconv.Itoa(width)
+}
+
+func init() {
+	source.Register("fakesized", func(c source.Config) (source.Source, error) {
+		s, err := newFake(c, "fakesized", source.Shared)
+		if err != nil {
+			return nil, err
+		}
+		return fakeSized{s.(*fake)}, nil
+	})
+}
+
+func TestImageWidthSteps(t *testing.T) {
+	for q, want := range map[string]int{"": 0, "x": 0, "-5": 0, "0": 0, "1": 160, "160": 160, "161": 240, "700": 960, "1280": 1280, "1281": 0, "9999": 0} {
+		if got := imageWidth(q); got != want {
+			t.Errorf("imageWidth(%q) = %d, want %d", q, got, want)
+		}
+	}
+}
+
+// ?w= asks a source that scales its images for the next step up, each size
+// its own cache entry; a source that can't scale sends the image as named.
+func TestImageWidth(t *testing.T) {
+	e := newImageEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write([]byte("PNG" + r.URL.RequestURI()))
+	})
+	sized := e.do("POST", "/api/v1/admin/sources", e.root, map[string]any{"kind": "fakesized", "name": "S",
+		"config": map[string]any{"url": e.up.URL + "/"}, "allow_hosts": []string{"127.0.0.1"}})
+	expect(t, sized, http.StatusCreated, "")
+	sid := decode[Source](t, sized).ID
+	get := func(id, w string) string {
+		t.Helper()
+		r := httptest.NewRequest("GET", e.svc.img.path(id, e.up.URL+"/p.jpg")+w, nil)
+		r.Header.Set("Authorization", "Bearer "+e.adult)
+		rec := httptest.NewRecorder()
+		e.api.ServeHTTP(rec, r)
+		expect(t, rec, http.StatusOK, "")
+		return rec.Body.String()
+	}
+	for w, want := range map[string]string{"": "PNG/p.jpg", "?w=200": "PNG/p.jpg?maxWidth=240", "?w=640": "PNG/p.jpg?maxWidth=640", "?w=4000": "PNG/p.jpg"} {
+		if got := get(sid, w); got != want {
+			t.Errorf("%q: %q, want %q", w, got, want)
+		}
+	}
+	// Asked again, each size comes from the cache.
+	get(sid, "?w=240")
+	if n := e.hits.Load(); n != 3 {
+		t.Errorf("%d upstream requests, want 3", n)
+	}
+	if got := get(e.tid, "?w=200"); got != "PNG/p.jpg" {
+		t.Errorf("a source that can't scale: %q", got)
 	}
 }

@@ -5,11 +5,10 @@
 // hidden. Each change is saved as it is made.
 //
 // A favorite channel is an item favorited (PUT /items/{ref}/favorite), as
-// a film is; which ones are comes from the home page's favorites row.
+// a film is (lib/channelStars.ts, shared with the guide's stars).
 
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { api, type Client, errorMessage } from '../../api/client';
-import { setFavorite } from '../../api/playback';
 import type { Category, Item, Page, Preferences } from '../../api/types';
 import { StarIcon } from '../../components/Icons';
 import {
@@ -26,12 +25,13 @@ import {
   SettingRow,
   Toggle,
 } from '../../components/ui';
+import { useChannelStars } from '../../lib/channelStars';
+import { liveStart, saveLiveStart, useTVLayout, type LiveStart } from '../../lib/liveTV';
 import { useGet } from '../../lib/hooks';
 import { type CategoryRow, categoryPrefs, editorRows, moveCategory } from '../../lib/guideCategories';
-import { DEFAULT_HOME_ROWS, homeRowAppOnly, homeRowLabel, homeRowListed, moveHomeRow } from '../../lib/homeRows';
+import { DEFAULT_HOME_ROWS, homeRowLabel, homeRowListed, moveHomeRow } from '../../lib/homeRows';
 import { savePrefs, usePrefs } from '../../lib/prefs';
 import { categoryLabel } from '../Library';
-import { useFavoriteChannels } from '../Guide';
 import { PrefsIntro } from './common';
 
 /** Channels per request, and the most asked for: a list longer than this is searched, not scrolled. */
@@ -79,7 +79,7 @@ const START_PAGES: { value: Preferences['start_page']; label: string }[] = [
   { value: 'home', label: 'Home' },
   { value: 'guide', label: 'Live TV guide' },
   { value: 'movies', label: 'Movies' },
-  { value: 'series', label: 'Series' },
+  { value: 'series', label: 'Shows' },
 ];
 
 const CLOCKS: { value: Preferences['clock']; label: string }[] = [
@@ -89,6 +89,8 @@ const CLOCKS: { value: Preferences['clock']; label: string }[] = [
 ];
 
 export function LiveSection({ client = api }: { client?: Client }) {
+  const tv = useTVLayout();
+  const [start, setStart] = useState(liveStart);
   const p = usePrefs();
   const save = (patch: Partial<Preferences>) => void savePrefs(patch);
   const cats = useGet<{ categories: Category[] }>('/categories', { kind: 'channel' }, client);
@@ -117,13 +119,18 @@ export function LiveSection({ client = api }: { client?: Client }) {
         </div>
       </section>
 
-      <HomeRowsPanel />
-
       <section class={SECTION} aria-labelledby="guide-title">
         <h2 id="guide-title" class={SECTION_TITLE}>
           TV guide
         </h2>
         <div class={SETTING_ROWS}>
+          {tv && <SettingRow id="live-start-label" label="Open Live TV On" hint="On this TV, Play always starts the channel shown on Home.">
+            <Choice<LiveStart> labelledBy="live-start-label" value={start} options={[
+              { value: 'guide', label: 'Guide' },
+              { value: 'channels', label: 'Channels' },
+              { value: 'last', label: 'Last channel' },
+            ]} onChange={value => { setStart(value); saveLiveStart(value); }} />
+          </SettingRow>}
           <SettingRow id="guide-category-label" htmlFor="guide-category-pref" label="Guide opens on" hint="The group of channels the guide shows first.">
             <select
               id="guide-category-pref"
@@ -146,8 +153,8 @@ export function LiveSection({ client = api }: { client?: Client }) {
           <SettingRow
             id="favorites-first-label"
             inline
-            label="Favorite channels first"
-            hint="Channels you star below come first in the guide."
+            label="Saved channels first"
+            hint="Channels you star, in the guide or below, come first in the guide."
           >
             <Toggle labelledBy="favorites-first-label" checked={p.favorites_first} onChange={(on) => save({ favorites_first: on })} />
           </SettingRow>
@@ -161,33 +168,20 @@ export function LiveSection({ client = api }: { client?: Client }) {
   );
 }
 
-/** The channels: a star for a favorite (when favorites come first), a switch to leave one out of the guide. */
+/** The channels: a star for a favorite, a switch to leave one out of the guide. */
 function ChannelsPanel({ client }: { client: Client }) {
   const p = usePrefs();
   const { channels, loading, error } = useChannels(client);
   const [text, setText] = useState('');
-  const known = useFavoriteChannels(p.favorites_first, client);
-  // Stars changed here, over what the server last said.
-  const [starred, setStarred] = useState<Record<string, boolean>>({});
-  const [starError, setStarError] = useState('');
+  const stars = useChannelStars(client);
   const hidden = useMemo(() => new Set(p.hidden_channels), [p.hidden_channels]);
   const found = useMemo(() => matchChannels(channels, text), [channels, text]);
-  const isFavorite = (ref: string) => starred[ref] ?? !!known?.has(ref);
 
   function show(ref: string, on: boolean) {
     const next = new Set(hidden);
     if (on) next.delete(ref);
     else next.add(ref);
     void savePrefs({ hidden_channels: [...next] });
-  }
-
-  function star(ref: string, on: boolean) {
-    setStarred((s) => ({ ...s, [ref]: on }));
-    setStarError('');
-    setFavorite(ref, on, client).catch((e: unknown) => {
-      setStarred((s) => ({ ...s, [ref]: !on }));
-      setStarError(errorMessage(e));
-    });
   }
 
   return (
@@ -207,9 +201,12 @@ function ChannelsPanel({ client }: { client: Client }) {
       </div>
       <p class="text-[13px] leading-snug text-gray-400 mb-3">
         Switch off a channel you never watch and it stays out of the guide and search.
-        {p.favorites_first && ' Star the ones you watch most.'}
+        Star the ones you watch most to find them under Saved in the guide.
       </p>
-      <ErrorBox class="mb-3">{error || starError}</ErrorBox>
+      <ErrorBox class="mb-3">{error || stars.saveError}</ErrorBox>
+      <ErrorBox class="mb-3" retry={stars.retry}>
+        {stars.loadError && `Your saved channels could not be loaded. ${stars.loadError}`}
+      </ErrorBox>
       <label class="sr-only" for="channel-search">
         Find a channel
       </label>
@@ -232,7 +229,7 @@ function ChannelsPanel({ client }: { client: Client }) {
         <ul class="max-h-[26rem] overflow-y-auto -mx-1 px-1 divide-y divide-white/8" aria-label="Channels">
           {found.slice(0, ROWS).map((c) => {
             const name = (c.number !== undefined ? c.number + ' ' : '') + c.title;
-            const fav = isFavorite(c.ref);
+            const fav = stars.has(c.ref);
             const shown = !hidden.has(c.ref);
             return (
               <li key={c.ref} class="flex items-center gap-3 min-h-14 py-1.5">
@@ -241,18 +238,17 @@ function ChannelsPanel({ client }: { client: Client }) {
                   <Poster src={c.image} alt="" class="max-w-full max-h-full object-contain" />
                 </span>
                 <span class={'flex-1 min-w-0 truncate text-[15px] ' + (shown ? '' : 'text-gray-500')}>{c.title}</span>
-                {p.favorites_first && (
-                  <button
-                    type="button"
-                    class={'chip relative flex-shrink-0 flex items-center justify-center w-9 h-9 rounded-full hover:bg-white/10 ' + (fav ? 'text-white' : 'text-gray-500')}
-                    aria-pressed={fav}
-                    aria-label={`${name}: favorite`}
-                    title={fav ? 'A favorite: first in the guide' : 'Make it a favorite'}
-                    onClick={() => star(c.ref, !fav)}
-                  >
-                    <StarIcon on={fav} />
-                  </button>
-                )}
+                <button
+                  type="button"
+                  class={'chip relative flex-shrink-0 flex items-center justify-center w-9 h-9 rounded-full hover:bg-white/10 disabled:invisible ' + (fav ? 'text-white' : 'text-gray-400')}
+                  disabled={!stars.ready}
+                  aria-pressed={fav}
+                  aria-label={`${name}: save`}
+                  title={fav ? 'Remove from Saved' : 'Save'}
+                  onClick={() => stars.star(c.ref, !fav, c.title)}
+                >
+                  <StarIcon on={fav} />
+                </button>
                 <Toggle label={`${name}: show in guide`} checked={shown} onChange={(on) => show(c.ref, on)} />
               </li>
             );
@@ -389,7 +385,7 @@ function GuideCategoriesPanel({ client }: { client: Client }) {
 }
 
 /** The Home rows: each with buttons to move it and a switch to show or hide it, and a way back to the default. */
-function HomeRowsPanel() {
+export function HomeRowsPanel() {
   const rows = usePrefs().home_rows;
   const save = (next: Preferences['home_rows']) => void savePrefs({ home_rows: next });
   // Rows from a newer server that this app can't name stay in the list it saves, unlisted.
@@ -405,23 +401,20 @@ function HomeRowsPanel() {
           Reset to default
         </button>
       </div>
-      <p class="text-[13px] leading-snug text-gray-400 mb-3">Choose which rows Home shows and in what order, on every device you sign in on.</p>
+      <PrefsIntro>Choose and reorder rows in Suggestions, Continue watching and Live TV across your devices.</PrefsIntro>
       <ul aria-label="Home rows" class="divide-y divide-white/8">
         {listed.map(({ r, i }, k) => {
           const name = homeRowLabel(r.id);
           return (
-            <li key={r.id} class="flex items-center gap-3 min-h-14 py-1.5">
-              <div class="flex-1 min-w-0 flex flex-col">
-                <span class={'truncate text-[15px] ' + (r.hidden ? 'text-gray-500' : '')}>{name}</span>
-                {homeRowAppOnly(r.id) && <span class="text-[12px] leading-tight text-gray-400">On Apple TV and iPhone</span>}
-              </div>
+            <li key={r.id} class="flex flex-wrap items-center gap-3 min-h-14 py-1.5">
+              <span class={'basis-full sm:flex-1 sm:basis-40 wrap-anywhere text-[15px] ' + (r.hidden ? 'text-gray-500' : '')}>{name}</span>
               <button type="button" class={BTN_SMALL} aria-label={`Move ${name} up`} disabled={k === 0} onClick={() => save(moveHomeRow(rows, i, -1))}>
                 Move up
               </button>
               <button type="button" class={BTN_SMALL} aria-label={`Move ${name} down`} disabled={k === listed.length - 1} onClick={() => save(moveHomeRow(rows, i, 1))}>
                 Move down
               </button>
-              <Toggle label={`${name}: show on Home`} checked={!r.hidden} onChange={(on) => save(rows.map((x) => (x.id === r.id ? { ...x, hidden: !on } : x)))} />
+              <Toggle label={`${name}: show row`} checked={!r.hidden} onChange={(on) => save(rows.map((x) => (x.id === r.id ? { ...x, hidden: !on } : x)))} />
             </li>
           );
         })}

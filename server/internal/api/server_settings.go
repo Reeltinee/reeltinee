@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/reeltinee/reeltinee/internal/assistant"
 	"github.com/reeltinee/reeltinee/internal/httpapi"
 	"github.com/reeltinee/reeltinee/internal/source/aiostreams"
 )
@@ -370,6 +371,11 @@ type ServerOverview struct {
 	Playback  ServerPlaybackInfo `json:"playback"`
 	SignIn    ServerSignInInfo   `json:"sign_in"`
 	Storage   ServerStorageInfo  `json:"storage"`
+	// DialogueSearch is dialogue search's state (dialogue.go).
+	DialogueSearch DialogueStatus `json:"dialogue_search"`
+	// Assistant is the "Describe it" assistant's month so far: whether it
+	// is on, what it has spent and its cap (internal/assistant).
+	Assistant assistant.Status `json:"assistant"`
 	// The playback limits, as in PlaybackSettingsBody.
 	PlaybackSettingsBody
 }
@@ -439,6 +445,16 @@ func (s *Service) serverOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	if n, ok := s.img.cache.bytes(); ok {
 		out.Storage.ImageCacheBytes = &n
+	}
+	if out.DialogueSearch, err = s.dialogueStatus(r.Context()); err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	if s.assistant != nil {
+		if out.Assistant, err = s.assistant.Status(r.Context()); err != nil {
+			s.internalError(w, r, err)
+			return
+		}
 	}
 	httpapi.JSON(w, http.StatusOK, out)
 }

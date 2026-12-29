@@ -26,6 +26,9 @@ func TestFFmpegArgsWhitelists(t *testing.T) {
 			t.Errorf("protocol %q allowed", p)
 		}
 	}
+	if p := val("-http_proxy"); p != "http://127.0.0.1:1" {
+		t.Errorf("the input's proxy is %q, not the relay", p)
+	}
 	formats := strings.Split(val("-format_whitelist"), ",")
 	for _, f := range []string{"dash", "concat", "image2", "file"} {
 		if slices.Contains(formats, f) {

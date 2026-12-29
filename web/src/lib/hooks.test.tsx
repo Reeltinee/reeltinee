@@ -1,8 +1,8 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/preact';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Client } from '../api/client';
 import { setFavorite } from '../api/playback';
-import { clearCache, clientMemo, forgetLists, useCursorList, useGet } from './hooks';
+import { clearCache, clientMemo, forgetLists, LatestSave, prefetchGet, useCursorList, useGet } from './hooks';
 
 afterEach(cleanup);
 
@@ -104,6 +104,21 @@ describe('clientMemo', () => {
 });
 
 describe('useCursorList', () => {
+  it('cancels pending channel pages when the filter changes and when the list closes', () => {
+    const get = vi.fn((_path: string, _opts: { signal?: AbortSignal }) => new Promise(() => {}));
+    const client = { get } as unknown as Client;
+    function Channels({ category }: { category: string }) {
+      useCursorList('/channels', { category }, 50, client);
+      return null;
+    }
+    const view = render(<Channels category="first" />);
+    view.rerender(<Channels category="second" />);
+    expect(get.mock.calls[0]![1].signal?.aborted).toBe(true);
+    expect(get.mock.calls[1]![1].signal?.aborted).toBe(false);
+    act(() => view.unmount());
+    expect(get.mock.calls[1]![1].signal?.aborted).toBe(true);
+  });
+
   it('shows the same pages again without asking', async () => {
     const client = fakeClient(() => Promise.resolve({ items: [{ ref: 'a' }, { ref: 'b' }] }));
     const first = render(<List client={client} />);
@@ -178,5 +193,75 @@ describe('forgetLists', () => {
     render(<List client={client} />);
     expect(screen.getByText('a,b done')).toBeTruthy();
     expect(client.get).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('LatestSave', () => {
+  it('saves one value at a time, skips one back to what the server has, and answers a failure with the confirmed value', async () => {
+    const sent: boolean[] = [];
+    const answers: Array<(ok: boolean) => void> = [];
+    const failed = vi.fn();
+    const s = new LatestSave<boolean>(
+      false,
+      (v) => {
+        sent.push(v);
+        return new Promise<void>((resolve, reject) => answers.push((ok) => (ok ? resolve() : reject(new Error('Offline')))));
+      },
+      failed,
+    );
+    s.want(true);
+    s.want(false);
+    expect(sent).toEqual([true]);
+    answers.shift()!(true);
+    // Saved true, then false is wanted: it goes next.
+    await vi.waitFor(() => expect(sent).toEqual([true, false]));
+    s.want(true);
+    answers.shift()!(false);
+    await vi.waitFor(() => expect(failed).toHaveBeenCalledWith(true, expect.any(Error)));
+    expect(sent).toEqual([true, false]);
+    // Back at what the server has: nothing to send.
+    s.want(true);
+    await Promise.resolve();
+    expect(sent).toEqual([true, false]);
+  });
+});
+
+describe('prefetchGet', () => {
+  it('fills the cache a page reads, which then shows it without asking again', async () => {
+    let n = 1;
+    const client = fakeClient(() => Promise.resolve({ n: n++ }));
+    await expect(prefetchGet('/items/a', client)).resolves.toEqual({ n: 1 });
+    // Already remembered: not asked for again.
+    await prefetchGet('/items/a', client);
+    expect(client.get).toHaveBeenCalledTimes(1);
+    const page = render(<Shows client={client} path="/items/a" />);
+    expect(screen.getByText('n=1')).toBeTruthy();
+    await Promise.resolve();
+    expect(client.get).toHaveBeenCalledTimes(1);
+    page.unmount();
+    // The prefetch counts once: the next visit asks again as usual.
+    render(<Shows client={client} path="/items/a" />);
+    await screen.findByText('n=2');
+    expect(client.get).toHaveBeenCalledTimes(2);
+  });
+
+  it('joins a page still waiting for the prefetch', async () => {
+    let answer: (v: unknown) => void = () => {};
+    const client = fakeClient(() => new Promise((ok) => (answer = ok)));
+    void prefetchGet('/items/b', client);
+    render(<Shows client={client} path="/items/b" />);
+    expect(screen.getByText('loading')).toBeTruthy();
+    answer({ n: 3 });
+    await screen.findByText('n=3');
+    expect(client.get).toHaveBeenCalledTimes(1);
+  });
+
+  it('resolves undefined when the GET fails, and the page asks again', async () => {
+    let fail = true;
+    const client = fakeClient(() => (fail ? Promise.reject(new Error('gone')) : Promise.resolve({ n: 4 })));
+    await expect(prefetchGet('/items/c', client)).resolves.toBeUndefined();
+    fail = false;
+    render(<Shows client={client} path="/items/c" />);
+    await screen.findByText('n=4');
   });
 });

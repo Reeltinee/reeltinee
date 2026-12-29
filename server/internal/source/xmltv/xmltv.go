@@ -41,31 +41,46 @@ type Guide struct {
 	Programmes []source.Programme
 }
 
+// Bound repeated values while decoding each element, before appending.
+type repeated[T any] []T
+
+func (v *repeated[T]) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	if len(*v) >= 128 {
+		return d.Skip()
+	}
+	var item T
+	if err := d.DecodeElement(&item, &start); err != nil {
+		return err
+	}
+	*v = append(*v, item)
+	return nil
+}
+
+type icon struct {
+	Src string `xml:"src,attr"`
+}
+
 // xmlChannel is one <channel> element. Names and LCNs are optional and may
 // repeat.
 type xmlChannel struct {
-	ID    string   `xml:"id,attr"`
-	Names []string `xml:"display-name"`
-	LCNs  []string `xml:"lcn"`
-	Icons []struct {
-		Src string `xml:"src,attr"`
-	} `xml:"icon"`
+	ID    string           `xml:"id,attr"`
+	Names repeated[string] `xml:"display-name"`
+	LCNs  repeated[string] `xml:"lcn"`
+	Icons repeated[icon]   `xml:"icon"`
 }
 
 // xmlProgramme is one <programme> element.
 type xmlProgramme struct {
-	Start   string   `xml:"start,attr"`
-	Stop    string   `xml:"stop,attr"`
-	Channel string   `xml:"channel,attr"`
-	Title   string   `xml:"title"`
-	Sub     string   `xml:"sub-title"`
-	Desc    string   `xml:"desc"`
-	Cats    []string `xml:"category"`
-	Icons   []struct {
-		Src string `xml:"src,attr"`
-	} `xml:"icon"`
-	Date        string   `xml:"date"`
-	EpisodeNums []string `xml:"episode-num"`
+	Start       string           `xml:"start,attr"`
+	Stop        string           `xml:"stop,attr"`
+	Channel     string           `xml:"channel,attr"`
+	Title       string           `xml:"title"`
+	Sub         string           `xml:"sub-title"`
+	Desc        string           `xml:"desc"`
+	Cats        repeated[string] `xml:"category"`
+	Icons       repeated[icon]   `xml:"icon"`
+	Date        string           `xml:"date"`
+	EpisodeNums repeated[string] `xml:"episode-num"`
 }
 
 const (
@@ -108,6 +123,9 @@ func Parse(r io.Reader) (Guide, error) { return ParseWith(r, Options{}) }
 // MaxProgrammes of them, each description cut to MaxDescription bytes, so
 // a feed's size doesn't decide how much memory its parse takes.
 func ParseWith(r io.Reader, o Options) (Guide, error) {
+	return parseLimited(r, o, 200_000)
+}
+func parseLimited(r io.Reader, o Options, limit int) (Guide, error) {
 	dec := newDecoder(r)
 	base := iconBase(o.BaseURL)
 	var out Guide
@@ -125,6 +143,9 @@ func ParseWith(r io.Reader, o Options) (Guide, error) {
 		}
 		switch se.Name.Local {
 		case "channel":
+			if len(out.Channels) >= limit {
+				return Guide{}, errors.New("xmltv: too many channels")
+			}
 			var xc xmlChannel
 			if err := dec.DecodeElement(&xc, &se); err != nil {
 				return Guide{}, err

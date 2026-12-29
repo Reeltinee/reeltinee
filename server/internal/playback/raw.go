@@ -683,16 +683,14 @@ func (s *Session) startHLS() error {
 	}()
 	r, err := s.startRun(0)
 	s.seekMu.Unlock()
+	deadline := time.Now().Add(m.c.StartTimeout)
 	if err == nil {
 		m.log.Info("playback: live encoder started for HLS", "session", s.id, "run", r.n)
-		err = s.waitReady(context.Background(), r, m.c.StartTimeout)
-		// A run that failed in Vulkan, or whose probe ended before the
-		// video's parameters, is replaced by its waiter (restartLive) or
-		// here, whichever comes first: wait for that one.
+		r, err = s.waitStarted(context.Background(), r, deadline, m.c.StartTimeout)
+		// A run that another try fixes is replaced by its waiter
+		// (restartLive) or here, whichever comes first: wait for that one.
 		if err != nil && s.retryable(r) {
-			_, err = s.retryRun(context.Background(), r, 0, m.c.StartTimeout)
-		} else if cur := s.current(); err != nil && cur != nil && cur != r && !cur.rawOnly {
-			err = s.waitReady(context.Background(), cur, m.c.StartTimeout)
+			_, err = s.retryRun(context.Background(), r, 0, deadline, m.c.StartTimeout)
 		}
 	}
 	switch {

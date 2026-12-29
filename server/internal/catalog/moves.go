@@ -38,10 +38,16 @@ var movedColumns = []movedColumn{
 	{"recording_series", "source_id", "channel_item", []string{"title"}},
 	{"recordings", "source_id", "channel_item", nil},
 	{"native_recordings", "source_id", "channel_item", nil},
+	// Dialogue search's index of a film or episode (its lines hang off the
+	// row, not the ID), and the series an episode's lines are found by.
+	{"dialogue_items", "source_id", "item_id", nil},
+	{"dialogue_items", "source_id", "catalog_item", nil},
 }
 
-// unkeyed tables have no unique key on the item column: every row moves.
-var unkeyed = map[string]bool{"recordings": true, "native_recordings": true}
+// unkeyed are the columns (table.column) no unique key covers: every row
+// moves.
+var unkeyed = map[string]bool{"recordings.channel_item": true, "native_recordings.channel_item": true,
+	"dialogue_items.catalog_item": true}
 
 // moveItems moves what is stored under a source's old item IDs to the new
 // ones, once per source and scheme (item_moves), when the source changed
@@ -93,7 +99,7 @@ func (c *Catalog) moveItems(ctx context.Context, src source.Source, m source.Ite
 	for _, col := range movedColumns {
 		if n := moved[col.table]; n > 0 {
 			args = append(args, col.table, n)
-			moved[col.table] = 0 // channel_backups is listed twice
+			moved[col.table] = 0 // a table listed twice (channel_backups) logs once
 		}
 	}
 	if n := moved["user_preferences"]; n > 0 {
@@ -111,7 +117,7 @@ func moveColumn(ctx context.Context, tx *sql.Tx, col movedColumn, sourceID, js s
 	q := `UPDATE ` + t + ` SET ` + it + ` = (SELECT j.value ->> 1 FROM json_each(?) j WHERE j.value ->> 0 = ` + t + `.` + it + `)
 		WHERE ` + s + ` = ? AND ` + it + ` IN (SELECT j.value ->> 0 FROM json_each(?) j)`
 	args := []any{js, sourceID, js}
-	if !unkeyed[t] {
+	if !unkeyed[t+"."+it] {
 		var same strings.Builder
 		for _, k := range col.keys {
 			same.WriteString(` AND x.` + k + ` = ` + t + `.` + k)

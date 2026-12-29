@@ -74,6 +74,8 @@ export interface ClientOptions {
   fetch?: typeof fetch;
   /** Runs when the session is gone for good (refresh failed). */
   onUnauthorized?: () => void;
+  /** Awaited before every refresh: none may cross a profile switch in another tab. */
+  beforeRefresh?: () => Promise<void>;
 }
 
 /** Codes of a 401 that a refresh may cure. */
@@ -84,6 +86,14 @@ export const REFRESH_RETRY_MS = 30_000;
 export class Client {
   private readonly fetchFn: typeof fetch;
   onUnauthorized: () => void;
+  beforeRefresh: () => Promise<void>;
+  /** Runs when a refresh finds that another tab switched profiles meanwhile. */
+  onSwitched: () => void = () => {};
+  /** A refresh is on its way to the server. */
+  refreshingNow = false;
+  /** hold() is on: refreshes wait. */
+  private held: Promise<void> | null = null;
+  private release: () => void = () => {};
   private refreshing: Promise<boolean> | null = null;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   /** The last refresh failed on the way (offline, a 5xx), not because the session is over. */
@@ -98,6 +108,7 @@ export class Client {
   constructor(opts: ClientOptions = {}) {
     this.fetchFn = opts.fetch ?? ((input, init) => fetch(input, init));
     this.onUnauthorized = opts.onUnauthorized ?? (() => {});
+    this.beforeRefresh = opts.beforeRefresh ?? (async () => {});
   }
 
   get<T>(path: string, opts: RequestOptions = {}): Promise<T> {
@@ -168,6 +179,10 @@ export class Client {
       if (REFRESHABLE.has(code)) {
         if (await this.refresh()) {
           res = await this.send(method, path, opts);
+        } else if (this.switchedAway) {
+          // The session goes on, on another profile: not signed out.
+          this.onSwitched();
+          return parse<T>(res);
         } else if (this.refreshFailedOnTheWay) {
           // The server is restarting or out of reach: still signed in.
           if (!this.refreshTimer) this.refreshAfter(REFRESH_RETRY_MS);
@@ -184,6 +199,7 @@ export class Client {
   /**
    * Aborts every request still on its way, as switching profiles does: an
    * answer for the profile being left must not land in the next one's pages.
+   * A refresh goes on: the server may have rotated the cookie already.
    */
   cancelPending(): void {
     this.pending.abort();
@@ -204,34 +220,73 @@ export class Client {
       body,
       credentials: 'same-origin',
       // A keepalive report outlives the page, and a switch too.
-      signal: opts.keepalive ? opts.signal : opts.signal ? AbortSignal.any([opts.signal, this.pending.signal]) : this.pending.signal,
+      signal: opts.keepalive || path === '/auth/refresh' ? opts.signal : opts.signal ? AbortSignal.any([opts.signal, this.pending.signal]) : this.pending.signal,
       ...(opts.keepalive ? { keepalive: true } : {}),
     });
   }
 
   /**
    * Swaps the refresh cookie for new tokens. Concurrent callers share one
-   * request. Resolves false when there is no session to refresh.
+   * request. Resolves false when there is no session to refresh. `now` goes
+   * ahead during hold(), for the switch that asked for it.
    */
-  refresh(): Promise<boolean> {
+  refresh(now = false): Promise<boolean> {
+    // One that waits for hold() to end mustn't keep back the one that ends it.
+    if (now && !this.refreshingNow) return this.sendRefresh();
     if (!this.refreshing) {
-      this.refreshing = this.send('POST', '/auth/refresh', {})
-        .then(async (res) => {
-          this.refreshFailedOnTheWay = res.status >= 500;
-          if (!res.ok) return false;
-          const t = (await res.json()) as TokenResponse;
-          this.scheduleRefresh(t.expires_in);
-          return true;
-        })
-        .catch(() => {
-          this.refreshFailedOnTheWay = true;
-          return false;
-        })
-        .finally(() => {
-          this.refreshing = null;
-        });
+      this.refreshing = this.refreshWhenFree().finally(() => {
+        this.refreshing = null;
+      });
     }
     return this.refreshing;
+  }
+
+  private async refreshWhenFree(): Promise<boolean> {
+    do {
+      await this.held;
+      await this.beforeRefresh();
+    } while (this.held);
+    return this.sendRefresh();
+  }
+
+  private async sendRefresh(): Promise<boolean> {
+    this.refreshingNow = true;
+    this.switchedAway = false;
+    try {
+      const res = await this.send('POST', '/auth/refresh', {});
+      this.refreshFailedOnTheWay = res.status >= 500;
+      if (!res.ok) {
+        this.switchedAway = res.status === 401 && (await peekCode(res)) === 'session_switched';
+        return false;
+      }
+      const t = (await res.json()) as TokenResponse;
+      this.scheduleRefresh(t.expires_in);
+      return true;
+    } catch {
+      this.refreshFailedOnTheWay = true;
+      return false;
+    } finally {
+      this.refreshingNow = false;
+      for (const done of this.drained.splice(0)) done();
+    }
+  }
+
+  /** The last refresh found the browser on another profile. */
+  switchedAway = false;
+  private drained: (() => void)[] = [];
+
+  /** Resolves when no refresh is on its way. */
+  refreshDone(): Promise<void> {
+    return this.refreshingNow ? new Promise((resolve) => this.drained.push(resolve)) : Promise.resolve();
+  }
+
+  /** Keeps refreshes from starting until free(). */
+  hold(): void {
+    if (!this.held) this.held = new Promise((resolve) => (this.release = resolve));
+  }
+  free(): void {
+    this.held = null;
+    this.release();
   }
 
   /**
@@ -249,6 +304,7 @@ export class Client {
   private refreshAfter(ms: number): void {
     const timer = setTimeout(() => {
       void this.refresh().then((ok) => {
+        if (!ok && this.switchedAway) this.onSwitched();
         if (!ok && this.refreshFailedOnTheWay && this.refreshTimer === timer) this.refreshAfter(REFRESH_RETRY_MS);
       });
     }, ms);

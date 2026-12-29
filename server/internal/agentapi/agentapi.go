@@ -230,7 +230,8 @@ func (s *Service) Provision(ctx context.Context) error {
 		err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE lower(username) = lower(?)`, t.User).Scan(&uid)
 		if errors.Is(err, sql.ErrNoRows) && strings.Contains(t.User, "@") {
 			var n int
-			if err = tx.QueryRowContext(ctx, `SELECT count(*), coalesce(min(id), '') FROM users WHERE email <> '' AND lower(email) = lower(?)`, t.User).Scan(&n, &uid); err == nil && n != 1 {
+			if err = tx.QueryRowContext(ctx, `SELECT count(*), coalesce(min(id), '') FROM (`+auth.UsersByEmailSQL+`) matches`,
+				strings.ToLower(strings.TrimSpace(t.User))).Scan(&n, &uid); err == nil && n != 1 {
 				if n > 1 && !s.unbound[t.Name] {
 					s.log.Warn("agent token's email belongs to several users; name the username", "agent", t.Name)
 				}

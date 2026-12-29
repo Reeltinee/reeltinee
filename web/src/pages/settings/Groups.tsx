@@ -6,6 +6,8 @@ import { api, ApiError } from '../../api/client';
 import type { Category, Group, Policy, Source } from '../../api/types';
 import { CloseIcon } from '../../components/Icons';
 import { Badge, BTN_DANGER, BTN_PRIMARY, BTN_SECONDARY, CHECKBOX, Field, INPUT, ROW, ROW_BODY, ROW_SUMMARY, SECTION, SECTION_TITLE, SELECT } from '../../components/ui';
+import { profilesOn } from '../../lib/profiles';
+import { useSession } from '../../lib/session';
 import { AdminError, type KnownUser, resolveUser, UserPicker } from './common';
 import { describePolicy, formToPolicy, type PolicyForm, policyToForm, RATING_CHOICES } from './policy';
 
@@ -24,13 +26,16 @@ export function GroupsSection({
   users: KnownUser[];
   error: unknown;
 }) {
+  const profiles = profilesOn(useSession().server);
   const name = (id: string) => sources.find((s) => s.id === id)?.name ?? id;
   return (
     <>
       <div id="groups" class={SECTION}>
         <h2 class={SECTION_TITLE}>Groups</h2>
         <p class="text-sm text-gray-400 mb-3">
-          A group's policy says which sources its members see and whether they are admins. A user sees what all their groups allow.
+          {profiles
+            ? 'Source and Kids limits here apply when a new login is created. Existing households and profiles keep their own limits. Group admin rights still apply.'
+            : "A group's policy says which sources its members see and whether they are admins. A user sees what all their groups allow."}
         </p>
         <AdminError err={error} />
         <ul class="space-y-2">
@@ -123,14 +128,14 @@ function PolicyEditor({
           </div>
         )}
       </fieldset>
-      <Field label="Preferred source kinds" htmlFor={id + '-prefer'} hint={`Best first, comma-separated: which copy of a film in several sources is listed. Kinds: ${kinds.join(', ')}.`}>
+      <Field label="Preferred source kinds" htmlFor={id + '-prefer'} hint={`Best first, comma-separated: which copy of a movie in several sources is listed. Kinds: ${kinds.join(', ')}.`}>
         <input
           id={id + '-prefer'}
           value={value.prefer}
           placeholder={kinds.slice(0, 2).join(', ')}
           autocomplete="off"
           onInput={(e) => onChange({ ...value, prefer: (e.target as HTMLInputElement).value })}
-          class={INPUT + ' text-sm'}
+          class={INPUT}
         />
       </Field>
       <KidsControls id={id} value={value} onChange={onChange} />
@@ -159,7 +164,7 @@ function KidsControls({ id, value, onChange }: { id: string; value: PolicyForm; 
       {value.kids && (
         <div class="ml-6 space-y-3">
           <Field label="Highest allowed rating" htmlFor={id + '-max-age'}>
-            <select id={id + '-max-age'} class={SELECT + ' text-sm'} value={String(value.maxAge)} onChange={(e) => onChange({ ...value, maxAge: Number((e.target as HTMLSelectElement).value) })}>
+            <select id={id + '-max-age'} class={SELECT} value={String(value.maxAge)} onChange={(e) => onChange({ ...value, maxAge: Number((e.target as HTMLSelectElement).value) })}>
               {RATING_CHOICES.map((r) => (
                 <option key={r.age} value={String(r.age)}>
                   {r.label}
@@ -173,7 +178,7 @@ function KidsControls({ id, value, onChange }: { id: string; value: PolicyForm; 
           </label>
           <fieldset>
             <legend class="block text-sm font-medium mb-1">Live TV categories</legend>
-            <p class="text-xs text-gray-400 mb-1">Only these categories show. None checked allows every category.</p>
+            <p class="text-xs text-gray-400 mb-1">Only these categories show. None checked means no live TV.</p>
             <div class="flex flex-wrap gap-x-4 gap-y-1">
               {all.length === 0 && <span class="text-xs text-gray-400">No categories yet.</span>}
               {all.map((n) => (
@@ -239,7 +244,7 @@ function GroupRow({
 
   return (
     <details class={ROW}>
-      <summary class={ROW_SUMMARY}>
+      <summary class={ROW_SUMMARY + ' flex-wrap'}>
         <div class="min-w-0">
           <span class="font-medium">{g.name}</span>
           {g.policy.admin && <Badge class="ml-2 !bg-white/85 !text-ink">admin</Badge>}
@@ -263,7 +268,7 @@ function GroupRow({
             });
           }}
         >
-          <div class="grid grid-cols-2 gap-3">
+          <div class="grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] gap-3">
             <Field label="Name" htmlFor={id + '-name'} required>
               <input id={id + '-name'} value={name} required maxLength={100} onInput={(e) => setName((e.target as HTMLInputElement).value)} class={INPUT} />
             </Field>
@@ -396,7 +401,7 @@ function AddGroup({ sources, kinds, onAdded }: { sources: Source[]; kinds: strin
 
   return (
     <details class={ROW}>
-      <summary class={ROW_SUMMARY}>
+      <summary class={ROW_SUMMARY + ' flex-wrap'}>
         <div>
           <span class="font-medium">Add group</span>
         </div>
@@ -404,7 +409,7 @@ function AddGroup({ sources, kinds, onAdded }: { sources: Source[]; kinds: strin
       </summary>
       <form onSubmit={submit} class={ROW_BODY + ' space-y-3'}>
         <AdminError err={err} />
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] gap-3">
           <Field label="Name" htmlFor="new-group-name" required>
             <input id="new-group-name" value={name} required maxLength={100} placeholder="family" onInput={(e) => setName((e.target as HTMLInputElement).value)} class={INPUT} />
           </Field>

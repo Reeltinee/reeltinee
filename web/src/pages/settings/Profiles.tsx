@@ -114,7 +114,7 @@ export function ProfilesSection({ client = api }: { client?: Client }) {
       <div class={SECTION}>
         <h2 class={SECTION_TITLE}>Profiles</h2>
         <p class="text-sm text-gray-400 mb-4 sm:max-w-prose">
-          Everyone in {list.household.name} has their own profile: their own Continue watching, favorites and settings. Any grown-up can change these.
+          Each profile in {list.household.name} has its own Continue watching, Saved and settings. Any grown-up can change these.
         </p>
         <ErrorBox class="mb-3">{error}</ErrorBox>
         <Notice class="mb-3">{note}</Notice>
@@ -193,7 +193,7 @@ export function ProfilesSection({ client = api }: { client?: Client }) {
           onPrimary={() => setRemoving(null)}
           onSecondary={() => void remove(removing)}
         >
-          <p class="text-sm text-gray-300 mt-2">Their watch history, favorites, settings and downloads go with them. The household's recordings stay.</p>
+          <p class="text-sm text-gray-300 mt-2">Their watch history, saved items, settings and downloads go with them. The household's recordings stay.</p>
         </ChoiceDialog>
       )}
     </>
@@ -380,7 +380,7 @@ export function ProfileForm({
   );
 }
 
-/** A kids profile's limits. Unlike a group's kids policy, no category checked means no live TV. */
+/** A kids profile's limits. No category checked means no live TV. */
 function KidsLimitsForm({ id, value, client, onChange }: { id: string; value: KidsLimits; client: Client; onChange: (l: KidsLimits) => void }) {
   const [names, setNames] = useState<string[]>([]);
   useEffect(() => {
@@ -397,7 +397,7 @@ function KidsLimitsForm({ id, value, client, onChange }: { id: string; value: Ki
       <Field label="Highest allowed rating" htmlFor={id + '-max-age'}>
         <select
           id={id + '-max-age'}
-          class={SELECT + ' text-sm sm:max-w-xs'}
+          class={SELECT + ' sm:max-w-xs'}
           value={String(value.max_age)}
           onChange={(e) => onChange({ ...value, max_age: Number((e.target as HTMLSelectElement).value) })}
         >
@@ -450,9 +450,16 @@ function OtherPin({ client, profile, onChanged }: { client: Client; profile: Pro
   const [done, setDone] = useState('');
   const [busy, setBusy] = useState(false);
   const id = 'op-' + profile.id;
+  const { me } = useSession();
+  const pairedPin = (me?.session?.method === 'pairing' || !!me?.grant) && me?.profile?.pin_set;
+  const [current, setCurrent] = useState('');
 
   async function save(next: string | null) {
     setDone('');
+    if (pairedPin && current.length !== 4) {
+      setError('Enter your own four-digit PIN.');
+      return;
+    }
     if (next !== null && !/^[0-9]{4}$/.test(next)) {
       setError('A PIN is 4 digits.');
       return;
@@ -460,7 +467,8 @@ function OtherPin({ client, profile, onChanged }: { client: Client; profile: Pro
     setError('');
     setBusy(true);
     try {
-      await setProfilePin(profile.id, next, client);
+      await setProfilePin(profile.id, next, client, pairedPin ? current : undefined);
+      setCurrent('');
       setPin('');
       setDone(next === null ? `${profile.name}'s PIN is off.` : `${profile.name}'s PIN is set.`);
       onChanged(next !== null);
@@ -482,6 +490,12 @@ function OtherPin({ client, profile, onChanged }: { client: Client; profile: Pro
       <ErrorBox class="mb-2">{error}</ErrorBox>
       <Notice class="mb-2">{done}</Notice>
       <div class="flex flex-wrap items-end gap-2">
+        {pairedPin && (
+          <Field label="Your current PIN" htmlFor={id + '-current'}>
+            <input id={id + '-current'} type="password" inputMode="numeric" autocomplete="off" maxLength={4}
+              value={current} onInput={(e) => setCurrent(e.currentTarget.value.replace(/[^0-9]/g, ''))} class={INPUT} />
+          </Field>
+        )}
         <div class="w-40">
           <Field label={profile.pin_set ? `New PIN for ${profile.name}` : `PIN for ${profile.name}`} htmlFor={id}>
             <input

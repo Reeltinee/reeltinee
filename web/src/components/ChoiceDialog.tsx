@@ -1,15 +1,17 @@
 import type { ComponentChildren } from 'preact';
-import { useLayoutEffect, useRef } from 'preact/hooks';
+import { useId, useLayoutEffect, useRef } from 'preact/hooks';
 import { BTN_PRIMARY, BTN_SECONDARY } from './ui';
 
-export function ChoiceDialog({ title, children, primary, secondary, onPrimary, onSecondary }: {
+export function ChoiceDialog({ title, description, children, primary, secondary, onPrimary, onSecondary }: {
   title: string;
+  description?: string;
   children?: ComponentChildren;
   primary: string;
   secondary: string;
   onPrimary: () => void;
   onSecondary: () => void;
 }) {
+  const descriptionId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const first = useRef<HTMLButtonElement>(null);
   const second = useRef<HTMLButtonElement>(null);
@@ -30,6 +32,7 @@ export function ChoiceDialog({ title, children, primary, secondary, onPrimary, o
     <dialog
       ref={dialog}
       aria-label={title}
+      aria-describedby={description ? descriptionId : undefined}
       aria-modal="true"
       class="popover m-auto max-w-[min(90vw,24rem)] p-4 text-white backdrop:bg-black/60"
       onCancel={(e) => {
@@ -48,6 +51,7 @@ export function ChoiceDialog({ title, children, primary, secondary, onPrimary, o
       }}
     >
       <h2 class="font-semibold">{title}</h2>
+      {description && <p id={descriptionId} class="mt-2 text-sm text-gray-300 [overflow-wrap:anywhere]">{description}</p>}
       {children}
       <div class="flex flex-wrap gap-2 mt-3">
         <button ref={first} type="button" class={BTN_PRIMARY} onClick={onPrimary}>{primary}</button>

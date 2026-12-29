@@ -11,11 +11,13 @@ afterEach(() => {
 });
 
 describe('Appearance', () => {
-  it('offers the two themes, Mid-Century Modern chosen by default, and switches at once', () => {
+  it('offers the three themes, Color Tiles chosen by default, and switches at once', () => {
     render(<AppearanceSection />);
+    const tiles = screen.getByRole('radio', { name: 'Color Tiles' });
     const mcm = screen.getByRole('radio', { name: 'Mid-Century Modern' });
     const sunset = screen.getByRole('radio', { name: 'Sunset Matinee' });
-    expect(mcm.getAttribute('aria-checked')).toBe('true');
+    expect(tiles.getAttribute('aria-checked')).toBe('true');
+    expect(mcm.getAttribute('aria-checked')).toBe('false');
     expect(sunset.getAttribute('aria-checked')).toBe('false');
 
     fireEvent.click(sunset);
@@ -37,7 +39,6 @@ describe('Appearance', () => {
 
   it('links the typefaces’ licenses', () => {
     render(<AppearanceSection />);
-    expect(screen.getByRole('link', { name: 'Barlow Condensed' }).getAttribute('href')).toBe('/licenses/Barlow-Condensed-OFL.txt');
-    expect(screen.getByRole('link', { name: 'DM Sans' }).getAttribute('href')).toBe('/licenses/DM-Sans-OFL.txt');
+    expect(screen.getByRole('link', { name: 'Bricolage Grotesque' }).getAttribute('href')).toBe('/licenses/BricolageGrotesque-OFL.txt');
   });
 });

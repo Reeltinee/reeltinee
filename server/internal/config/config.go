@@ -8,6 +8,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"net/url"
 	"os"
@@ -74,6 +75,12 @@ type Config struct {
 	// such rows Home shows (0 for none, at most 5).
 	Recommendations    bool
 	RecommendationRows int
+	// CommunitySkipTimes asks IntroDB and SkipDB for skip markers where
+	// a title's source has none.
+	CommunitySkipTimes bool
+	// DialogueSearch indexes films' and episodes' subtitles so Search
+	// finds a remembered line (REELTINEE_DIALOGUE_SEARCH; on by default).
+	DialogueSearch bool
 
 	// LogKeepDays is how long a log a member's app sent (Settings, About,
 	// Send Log; api/diagnostics.go) is kept, 1 to 90 days.
@@ -104,6 +111,49 @@ type Config struct {
 	// APNs sends "Ready for you" items to iPhones and iPads (see
 	// internal/push); off unless the key file, key ID and team ID are set.
 	APNs APNs
+
+	// Assistant is "Describe it": members find a title by describing it
+	// (internal/assistant); off unless an Anthropic API key is set.
+	Assistant Assistant
+}
+
+// MaxAssistantCapUSD is the most REELTINEE_ASSISTANT_MONTHLY_CAP_USD may be.
+// Raising it is a change to this code, not to a setting.
+const MaxAssistantCapUSD = 15
+
+// Assistant is the "Describe it" assistant's settings
+// (REELTINEE_ANTHROPIC_API_KEY or REELTINEE_ANTHROPIC_API_KEY_FILE, and
+// REELTINEE_ASSISTANT_MONTHLY_CAP_USD).
+type Assistant struct {
+	// APIKey is the Anthropic API key, or KeyFile a file holding it (read
+	// once at start by Key). A secret: never logged, never in an error.
+	APIKey, KeyFile string
+	// MonthlyCapUSD is the most the assistant may spend in a UTC calendar
+	// month, in US dollars: more than 0, at most MaxAssistantCapUSD.
+	MonthlyCapUSD float64
+}
+
+// On reports whether a key is configured.
+func (a Assistant) On() bool { return a.APIKey != "" || a.KeyFile != "" }
+
+// Key is the API key: APIKey, or KeyFile's contents trimmed. An error
+// names the file, never what it holds.
+func (a Assistant) Key() (string, error) {
+	if a.APIKey != "" {
+		return a.APIKey, nil
+	}
+	if a.KeyFile == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(a.KeyFile)
+	if err != nil {
+		return "", fmt.Errorf("REELTINEE_ANTHROPIC_API_KEY_FILE: %w", err)
+	}
+	k := strings.TrimSpace(string(b))
+	if k == "" {
+		return "", errors.New("REELTINEE_ANTHROPIC_API_KEY_FILE: the file is empty")
+	}
+	return k, nil
 }
 
 // Downloads are the offline downloads' settings a server starts with
@@ -217,6 +267,14 @@ type Playback struct {
 	// the owned copy would need one: it saves the GPU, not the upload.
 	// Off by default; off, the owned copy always wins.
 	PreferStreamed bool
+	// StreamedTrickplay makes seek-bar preview thumbnails of a streamed
+	// copy that has none, a sheet at a time as players ask, each
+	// thumbnail read from one keyframe of the stream. On by default.
+	// TrickplayCacheDir keeps the sheets (DataDir/trickplay unless set),
+	// up to TrickplayCacheMB MiB; 0 for no cap.
+	StreamedTrickplay bool
+	TrickplayCacheDir string
+	TrickplayCacheMB  int
 	// AutoSkipIntros skips an episode's intro by itself, for everyone who
 	// hasn't chosen otherwise in their own settings. Off
 	// by default: players offer a Skip intro button.
@@ -333,7 +391,12 @@ func Load(getenv func(string) string) (Config, error) {
 			ClientID:     get("REELTINEE_OIDC_CLIENT_ID", ""),
 			ClientSecret: get("REELTINEE_OIDC_CLIENT_SECRET", ""),
 		},
-		MDBListAPIKey:  get("REELTINEE_MDBLIST_API_KEY", ""),
+		MDBListAPIKey: get("REELTINEE_MDBLIST_API_KEY", ""),
+		Assistant: Assistant{
+			// A secret: never logged, never repeated in an error.
+			APIKey:  get("REELTINEE_ANTHROPIC_API_KEY", ""),
+			KeyFile: get("REELTINEE_ANTHROPIC_API_KEY_FILE", ""),
+		},
 		SeerrURL:       get("REELTINEE_SEERR_URL", ""),
 		SeerrTokenFile: get("REELTINEE_SEERR_TOKEN_FILE", ""),
 		APNs: APNs{
@@ -380,11 +443,28 @@ func Load(getenv func(string) string) (Config, error) {
 	c.ImageCacheDir = get("REELTINEE_IMAGE_CACHE_DIR", filepath.Join(c.DataDir, "images"))
 	c.ImageCacheMB = count("REELTINEE_IMAGE_CACHE_MB", 512)
 	c.Recommendations = boolean("REELTINEE_RECOMMENDATIONS", true)
+	c.CommunitySkipTimes = boolean("REELTINEE_COMMUNITY_SKIP_TIMES", true)
+	c.DialogueSearch = boolean("REELTINEE_DIALOGUE_SEARCH", true)
 	if c.RecommendationRows = count("REELTINEE_RECOMMENDATION_ROWS", 1); c.RecommendationRows > 5 {
 		errs = append(errs, fmt.Errorf("REELTINEE_RECOMMENDATION_ROWS: want 0 to 5, got %d", c.RecommendationRows))
 	}
 	if c.LogKeepDays = count("REELTINEE_LOG_KEEP_DAYS", 14); c.LogKeepDays < 1 || c.LogKeepDays > 90 {
 		errs = append(errs, fmt.Errorf("REELTINEE_LOG_KEEP_DAYS: want 1 to 90, got %d", c.LogKeepDays))
+	}
+	if c.Assistant.APIKey != "" && c.Assistant.KeyFile != "" {
+		errs = append(errs, errors.New("REELTINEE_ANTHROPIC_API_KEY and REELTINEE_ANTHROPIC_API_KEY_FILE: set one, not both"))
+	}
+	c.Assistant.MonthlyCapUSD = MaxAssistantCapUSD
+	if v := get("REELTINEE_ASSISTANT_MONTHLY_CAP_USD", ""); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		switch {
+		case err != nil || math.IsNaN(f) || math.IsInf(f, 0):
+			errs = append(errs, fmt.Errorf("REELTINEE_ASSISTANT_MONTHLY_CAP_USD: want US dollars such as 5 or 7.50, got %q", v))
+		case f <= 0 || f > MaxAssistantCapUSD:
+			errs = append(errs, fmt.Errorf("REELTINEE_ASSISTANT_MONTHLY_CAP_USD: want more than 0 and at most %d (raising the most is a code change), got %q", MaxAssistantCapUSD, v))
+		default:
+			c.Assistant.MonthlyCapUSD = f
+		}
 	}
 	if c.DatabaseURL != "" && !strings.HasPrefix(c.DatabaseURL, "postgres://") && !strings.HasPrefix(c.DatabaseURL, "postgresql://") {
 		// The value may hold a password: not repeated.
@@ -409,6 +489,9 @@ func Load(getenv func(string) string) (Config, error) {
 	c.Playback.MaxHeight = count("REELTINEE_MAX_HEIGHT", defaultHeight)
 	c.Playback.MaxHeightAppliesTo = strings.ToLower(get("REELTINEE_MAX_HEIGHT_APPLIES_TO", MaxHeightConversions))
 	c.Playback.PreferStreamed = boolean("REELTINEE_PREFER_STREAMED", false)
+	c.Playback.StreamedTrickplay = boolean("REELTINEE_STREAMED_TRICKPLAY", true)
+	c.Playback.TrickplayCacheDir = get("REELTINEE_TRICKPLAY_CACHE_DIR", filepath.Join(c.DataDir, "trickplay"))
+	c.Playback.TrickplayCacheMB = count("REELTINEE_TRICKPLAY_CACHE_MB", 1024)
 	c.Playback.AutoSkipIntros = boolean("REELTINEE_AUTO_SKIP_INTROS", false)
 	c.Playback.Passthrough = boolean("REELTINEE_PASSTHROUGH", true)
 	c.Playback.LiveWarm = strings.ToLower(get("REELTINEE_LIVE_WARM", LiveWarmLimited))

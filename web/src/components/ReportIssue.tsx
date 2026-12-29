@@ -38,7 +38,7 @@ export function ReportIssue({ itemRef, client = api }: { itemRef: string; client
   };
 
   return (
-    <div class="self-start space-y-2">
+    <div class="self-start min-w-0 max-w-full space-y-2">
       <button {...NAV} ref={trigger} type="button" class={BTN_SMALL} aria-expanded={open} disabled={busy} onClick={() => {
         setStatus('');
         setOpen(!open);
@@ -73,9 +73,9 @@ export function ReportIssue({ itemRef, client = api }: { itemRef: string; client
             Message (optional)
             <textarea {...NAV} onKeyDown={(e) => {
               if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') e.stopPropagation();
-            }} class="field block w-full mt-1" rows={3} maxLength={MAX_MESSAGE_LENGTH} value={message} disabled={busy} onInput={(e) => setMessage(e.currentTarget.value)} />
+            }} class="field block w-full min-w-0 max-w-full mt-1" rows={3} maxLength={MAX_MESSAGE_LENGTH} value={message} disabled={busy} onInput={(e) => setMessage(e.currentTarget.value)} />
           </label>
-          <div class="flex gap-2">
+          <div class="flex flex-wrap gap-2">
             <button {...NAV} type="submit" class={BTN_SMALL} disabled={busy}>Send report</button>
             <button {...NAV} type="button" class={BTN_SMALL} disabled={busy} onClick={() => {
               setStatus('');

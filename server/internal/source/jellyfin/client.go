@@ -58,6 +58,7 @@ const (
 	epSimilar                       // items like an item
 	epLocalTrailers                 // an item's trailer files
 	epNextUp                        // the next episode of each series the user watches
+	epXRay                          // who is on screen in a media source; the X-Ray plugin's, Jellyfin only
 )
 
 // flavor is what differs between Jellyfin and Emby (which Jellyfin forked
@@ -89,11 +90,13 @@ type flavor struct {
 	// id checks a user or item ID and returns it in the form paths use.
 	id func(string) (string, bool)
 	// progress writes the viewer's place in an item: played, or at ticks.
-	progress func(ctx context.Context, c *client, v source.Viewer, item string, played bool, at int64, idle bool) error
+	progress func(ctx context.Context, c *client, v source.Viewer, item string, played bool, at int64, idle bool, watched string) error
 	// segments reads where an item's intro, recap and credits are.
 	segments func(ctx context.Context, c *client, v source.Viewer, item string) ([]source.Segment, error)
 	// trickplay: the server makes trickplay thumbnails (Jellyfin 10.9+).
 	trickplay bool
+	// xray: the server can have the X-Ray plugin (onscreen.go).
+	xray bool
 	// tokenHeader, if set, carries the key too, beside Authorization.
 	tokenHeader string
 	// playSession puts PlaybackInfo's PlaySessionId on stream URLs.
@@ -106,6 +109,7 @@ var jellyfinFlavor = flavor{
 	progress:  jellyfinProgress,
 	segments:  jellyfinSegments,
 	trickplay: true,
+	xray:      true,
 	path: func(ep endpoint, user, item string) (string, url.Values) {
 		q := url.Values{}
 		if user != "" {
@@ -146,6 +150,10 @@ var jellyfinFlavor = flavor{
 			return "/Items/" + item + "/LocalTrailers", q
 		case epNextUp:
 			return "/Shows/NextUp", q
+		case epXRay:
+			// The plugin takes no userId: it goes by the key, which it
+			// treats as an admin. OnScreen checks the viewer first.
+			return "/XRay/Items/" + item, url.Values{}
 		}
 		panic("jellyfin: unknown endpoint")
 	},

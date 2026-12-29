@@ -9,7 +9,7 @@ import (
 	"github.com/reeltinee/reeltinee/internal/source"
 )
 
-// Home's rows for the owner's 2026-12-01 layout ("A + favourites, top rated"): Start a series, Top rated you
+// Home's default rows: Start a series, Top rated you
 // haven't seen, and recently added split into New films and New episodes.
 
 func homeRowItems(t *testing.T, e *landingEnv, id string) []HomeItem {

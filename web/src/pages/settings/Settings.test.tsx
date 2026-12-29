@@ -31,6 +31,7 @@ describe('Settings', () => {
     expect(settingsTab('/settings')).toBe('playback');
     expect(settingsTab('/settings/playback')).toBe('playback');
     expect(settingsTab('/settings/live')).toBe('live');
+    expect(settingsTab('/settings/home')).toBe('home');
     expect(settingsTab('/settings/account')).toBe('account');
     expect(settingsTab('/settings/server')).toBe('server');
     expect(settingsTab('/settings/users')).toBe('users');
@@ -41,7 +42,7 @@ describe('Settings', () => {
 
   it('gives everyone their preferences and account', () => {
     renderSettings('playback', false);
-    expect(tabs()).toEqual(['Playback', 'Live TV & Home', 'Appearance', 'Account', 'About']);
+    expect(tabs()).toEqual(['Appearance', 'Playback', 'Live TV', 'Home rows', 'Account', 'About']);
     expect(screen.getByRole('link', { name: 'Playback' }).getAttribute('aria-current')).toBe('page');
     expect(screen.getByRole('heading', { name: 'Sound and subtitles' })).toBeTruthy();
   });
@@ -56,7 +57,7 @@ describe('Settings', () => {
 
   it('gives admins the server, sources, channels, groups, users and agents too', () => {
     renderSettings('account', true);
-    expect(tabs()).toEqual(['Playback', 'Live TV & Home', 'Appearance', 'Account', 'About', 'Server', 'DVR', 'Downloads', 'Sources', 'Channels & guide', 'Groups', 'Users', 'Agents']);
+    expect(tabs()).toEqual(['Appearance', 'Playback', 'Live TV', 'Home rows', 'Account', 'About', 'Server', 'DVR', 'Downloads', 'Sources', 'Channels & guide', 'Groups', 'Users', 'Households', 'Agents']);
     expect(screen.getByRole('link', { name: 'Channels & guide' }).getAttribute('href')).toBe('/settings/channels');
     expect(screen.getByRole('link', { name: 'Account' }).getAttribute('aria-current')).toBe('page');
     expect(screen.getByRole('link', { name: 'Server' }).getAttribute('href')).toBe('/settings/server');

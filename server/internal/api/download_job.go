@@ -14,6 +14,7 @@ import (
 	"github.com/reeltinee/reeltinee/internal/auth"
 	"github.com/reeltinee/reeltinee/internal/playback"
 	"github.com/reeltinee/reeltinee/internal/source"
+	"github.com/reeltinee/reeltinee/internal/store"
 )
 
 // The download worker, on the leading server: it makes each queued copy
@@ -107,26 +108,25 @@ func (s *Service) RunDownloads(ctx context.Context) {
 		return
 	}
 	s.log.Info("downloads: worker running", "storage", s.dl.storage.Kind())
-	// A copy an earlier leader (or this server, before a restart) was
-	// making starts over.
-	now := time.Now().Unix()
-	if _, err := s.st.W.ExecContext(ctx, `UPDATE download_files SET delete_at = ? WHERE prefix IN
-		(SELECT files_prefix FROM downloads WHERE state = ? AND files_prefix <> '')`, now, downloadPreparing); err != nil && ctx.Err() == nil {
-		s.log.Warn("downloads: dropping unfinished copies' files failed", "err", err)
-	}
-	if _, err := s.st.W.ExecContext(ctx, `UPDATE downloads SET state = ?, progress = 0, files_prefix = '' WHERE state = ?`,
-		downloadQueued, downloadPreparing); err != nil && ctx.Err() == nil {
-		s.log.Warn("downloads: resetting unfinished copies failed", "err", err)
-	}
+	term := s.cluster.Term()
 	tick := time.NewTicker(downloadTick)
 	defer tick.Stop()
 	var swept time.Time
 	for {
-		if time.Since(swept) >= downloadSweepEvery {
-			s.sweepDownloads(ctx)
-			swept = time.Now()
-		}
-		for ctx.Err() == nil && s.nextDownload(ctx) {
+		// The worker runs one copy at a time. A preparing row here is
+		// left over from a restart or a failed requeue. Retry on every pass.
+		if err := s.resetDownloads(ctx, term); err != nil {
+			if ctx.Err() != nil || errors.Is(err, store.ErrFenced) {
+				return
+			}
+			s.log.Warn("downloads: resetting unfinished copies failed", "err", err)
+		} else {
+			if time.Since(swept) >= downloadSweepEvery {
+				s.sweepDownloads(ctx)
+				swept = time.Now()
+			}
+			for ctx.Err() == nil && s.nextDownload(ctx) {
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -135,6 +135,20 @@ func (s *Service) RunDownloads(ctx context.Context) {
 		case <-tick.C:
 		}
 	}
+}
+
+func (s *Service) resetDownloads(ctx context.Context, term store.Term) error {
+	return s.st.Tx(ctx, func(tx *sql.Tx) error {
+		if err := term.Check(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE download_files SET delete_at=? WHERE prefix IN
+ (SELECT files_prefix FROM downloads WHERE state=? AND files_prefix<>'')`, time.Now().Unix(), downloadPreparing); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE downloads SET state=?,progress=0,files_prefix='' WHERE state=?`, downloadQueued, downloadPreparing)
+		return err
+	})
 }
 
 // nextDownload makes the oldest queued copy, if downloads are on: true
@@ -156,7 +170,7 @@ func (s *Service) nextDownload(ctx context.Context) bool {
 		return false
 	}
 	x := rows[0]
-	err = s.makeDownload(ctx, x, set)
+	err = s.makeDownload(ctx, &x, set)
 	switch {
 	case err == nil:
 		return true
@@ -167,24 +181,21 @@ func (s *Service) nextDownload(ctx context.Context) bool {
 		return true
 	case errors.Is(err, errRefused):
 		// Downloads turned off, or the member no longer allowed, mid-copy.
-		s.requeueDownload(context.WithoutCancel(ctx), x.id, false, "")
+		s.requeueDownload(context.WithoutCancel(ctx), x, false, false, "")
 		return false
 	case errors.Is(err, playback.ErrYielded):
 		s.log.Info("downloads: copy paused for a play; it starts over later", "download", x.id)
-		s.requeueDownload(context.WithoutCancel(ctx), x.id, false, "")
+		s.requeueDownload(context.WithoutCancel(ctx), x, false, false, "")
 		return false
 	case ctx.Err() != nil:
 		// The server is stopping or lost the lead: the next leader starts it over.
-		s.requeueDownload(context.WithoutCancel(ctx), x.id, false, "")
+		s.requeueDownload(context.WithoutCancel(ctx), x, false, false, "")
 		return false
 	}
 	var je *jobError
 	permanent := errors.As(err, &je) && je.permanent
 	s.log.Warn("downloads: copy failed", "download", x.id, "user", x.userID, "permanent", permanent, "err", redactText(err.Error()))
-	s.requeueDownload(ctx, x.id, true, err.Error())
-	if permanent {
-		_, _ = s.st.W.ExecContext(ctx, `UPDATE downloads SET state = ? WHERE id = ?`, downloadFailed, x.id)
-	}
+	s.requeueDownload(ctx, x, true, permanent, err.Error())
 	// The next try waits for the next tick: a source that is down
 	// shouldn't spend every attempt at once.
 	return false
@@ -199,22 +210,31 @@ var (
 
 // requeueDownload puts id back in the queue (or fails it, once it has
 // been tried maxDownloadAttempts times), dropping the files written.
-func (s *Service) requeueDownload(ctx context.Context, downloadID string, attempt bool, msg string) {
+func (s *Service) requeueDownload(ctx context.Context, x downloadRow, attempt, permanent bool, msg string) {
 	now := time.Now()
 	inc := 0
 	if attempt {
 		inc = 1
 	}
-	_, err := s.st.W.ExecContext(ctx, `UPDATE downloads SET
-		attempts = attempts + ?,
-		state = CASE WHEN attempts + ? >= ? THEN ? ELSE ? END,
-		error = ?, progress = 0, playlist = '', files_prefix = '', updated_at = ? WHERE id = ?`,
-		inc, inc, maxDownloadAttempts, downloadFailed, downloadQueued, clip(userMessage(msg), 300), now.Unix(), downloadID)
-	if err == nil {
-		err = s.dropDownloadFiles(ctx, downloadID, now)
-	}
+	err := s.st.Tx(ctx, func(tx *sql.Tx) error {
+		// Before claiming a prefix only the original queued request can fail.
+		// After the claim the prefix uniquely identifies this worker's attempt.
+		res, err := tx.ExecContext(ctx, `UPDATE downloads SET
+ attempts=attempts+?, state=CASE WHEN ?=1 OR attempts+? >= ? THEN ? ELSE ? END,
+ error=?, progress=0, playlist='', files_prefix='', updated_at=?
+ WHERE id=? AND height=? AND state=? AND files_prefix=?`,
+			inc, permanent, inc, maxDownloadAttempts, downloadFailed, downloadQueued, clip(userMessage(msg), 300), now.Unix(), x.id, x.height, x.state, x.filesPrefix)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 || x.filesPrefix == "" {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE download_files SET delete_at=? WHERE download_id=? AND prefix=?`, now.Unix(), x.id, x.filesPrefix)
+		return err
+	})
 	if err != nil {
-		s.log.Warn("downloads: requeue failed", "download", downloadID, "err", err)
+		s.log.Warn("downloads: requeue failed", "download", x.id, "err", err)
 	}
 }
 
@@ -244,7 +264,7 @@ func (s *Service) downloadUser(ctx context.Context, userID, profileID string) (*
 }
 
 // makeDownload makes x's copy and uploads it.
-func (s *Service) makeDownload(ctx context.Context, x downloadRow, set DownloadSettings) error {
+func (s *Service) makeDownload(ctx context.Context, x *downloadRow, set DownloadSettings) error {
 	on, allowed, err := s.mayDownload(ctx, x.userID)
 	if err != nil {
 		return err
@@ -303,13 +323,16 @@ func (s *Service) makeDownload(ctx context.Context, x downloadRow, set DownloadS
 	now := time.Now()
 	prefix := s.newDownloadPrefix(x.id)
 	res, err := s.st.W.ExecContext(ctx, `UPDATE downloads SET state = ?, progress = 0, error = '', files_prefix = ?,
-		updated_at = ? WHERE id = ? AND state = ?`, downloadPreparing, prefix, now.Unix(), x.id, downloadQueued)
+		updated_at = ? WHERE id = ? AND state = ? AND height = ?`, downloadPreparing, prefix, now.Unix(), x.id, downloadQueued, x.height)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return nil // deleted or changed meanwhile
+		// Deleted or changed meanwhile: asked again at another height
+		// while this run probed, it is made at that one next.
+		return nil
 	}
+	x.state, x.filesPrefix = downloadPreparing, prefix
 	if _, err := s.st.W.ExecContext(ctx, `INSERT INTO download_files (prefix, download_id, delete_at) VALUES (?, ?, ?)`,
 		prefix, x.id, now.Add(downloadPartialKeep).Unix()); err != nil {
 		return err

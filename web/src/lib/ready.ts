@@ -1,5 +1,5 @@
 // "Ready for you" (GET /me/notifications): what became ready for the person
-// since they last looked, which the Home tab shows as a badge. Home marks it
+// since they last looked, shown on the Suggestions tile. Suggestions marks it
 // seen when it opens; the items themselves are Home's ready_for_you row.
 //
 // One count for the whole app, asked again every few minutes and whenever
@@ -8,18 +8,17 @@
 
 import { useEffect, useState } from 'preact/hooks';
 import { api, type Client } from '../api/client';
-import type { Notifications } from '../api/types';
+import type { HomeItem, Notifications } from '../api/types';
 
 /** How often the count is asked again while the app is open. */
 export const READY_POLL_MS = 3 * 60_000;
 
-let unseen = 0;
+let unseen = new Set<string>();
 let unsupported = false;
 let inFlight: Promise<void> | null = null;
 const listeners = new Set<() => void>();
 
-function set(n: number) {
-  if (n === unseen) return;
+function set(n: Set<string>) {
   unseen = n;
   for (const l of listeners) l();
 }
@@ -30,7 +29,7 @@ export function refreshReady(client: Client = api): Promise<void> {
   if (inFlight) return inFlight;
   inFlight = client
     .get<Notifications>('/me/notifications')
-    .then((n) => set(Math.max(0, n.unseen | 0)))
+    .then(n => set(new Set((n.items ?? []).filter(item => !item.seen).map(item => item.id))))
     .catch((e: unknown) => {
       if ((e as { status?: number }).status === 404) unsupported = true;
     })
@@ -40,10 +39,10 @@ export function refreshReady(client: Client = api): Promise<void> {
   return inFlight;
 }
 
-/** Home opened: everything is seen. */
+/** Suggestions opened: everything is seen. */
 export function markReadySeen(client: Client = api): void {
   if (unsupported) return;
-  set(0);
+  set(new Set());
   client.post('/me/notifications/seen').catch(() => {});
 }
 
@@ -53,9 +52,11 @@ export function dismissReady(id: string, client: Client = api): Promise<void> {
 }
 
 /** The unseen count, kept fresh while a component using it is mounted. */
-export function useReadyCount(client: Client = api): number {
+export function useReadyCount(client: Client, visible: HomeItem[]): number {
+  const enabled = visible.length > 0;
   const [n, setN] = useState(unseen);
   useEffect(() => {
+    if (!enabled) return;
     const on = () => setN(unseen);
     listeners.add(on);
     on();
@@ -70,13 +71,13 @@ export function useReadyCount(client: Client = api): number {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', visible);
     };
-  }, [client]);
-  return n;
+  }, [client, enabled]);
+  return visible.filter(item => item.ready && n.has(item.ready.id)).length;
 }
 
 /** Tests: forget everything. */
 export function resetReady(): void {
-  unseen = 0;
+  unseen = new Set();
   unsupported = false;
   inFlight = null;
 }

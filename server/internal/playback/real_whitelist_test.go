@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,7 +62,8 @@ func TestRealFormatWhitelist(t *testing.T) {
 	up := httptest.NewServer(http.FileServer(http.Dir(dir)))
 	defer up.Close()
 	u, _ := url.Parse(up.URL)
-	p := &Prober{FFprobe: ffprobe, Timeout: 20 * time.Second, Policy: source.URLPolicy{AllowHosts: []string{u.Host}}}
+	p := &Prober{FFprobe: ffprobe, Timeout: 20 * time.Second, Policy: source.URLPolicy{AllowHosts: []string{u.Host}},
+		Env: relayEnv(up.URL)}
 	for _, c := range []struct{ path, container string }{
 		{"m.mkv", "mkv"}, {"m.mp4", "mp4"}, {"m.mov", "mp4"}, {"m.flv", "flv"}, {"m.avi", "avi"},
 		{"m.mpg", "mpeg"}, {"m.wmv", "asf"}, {"m.m2ts", "ts"},
@@ -75,5 +78,39 @@ func TestRealFormatWhitelist(t *testing.T) {
 		if m, err := p.Probe(context.Background(), source.Stream{URL: up.URL + "/" + path}); err == nil {
 			t.Errorf("%s probed outside the whitelist: %+v", path, m)
 		}
+	}
+}
+
+// With the relay as its proxy (api.Relay.Env), a request ffprobe makes for
+// any other host, which only a playlist the relay didn't rewrite could name,
+// goes to the relay and never to that host.
+func TestRealProxyKeepsRequestsOnTheRelay(t *testing.T) {
+	_, ffprobe := realTools(t)
+	var strayed atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { strayed.Add(1) }))
+	defer other.Close()
+	var mu sync.Mutex
+	proxied := map[string]bool{}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h := r.URL.Host; h != r.Host || h == other.Listener.Addr().String() {
+			mu.Lock()
+			proxied[h] = true
+			mu.Unlock()
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		w.Write([]byte("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n" + other.URL + "/s.ts\n#EXT-X-ENDLIST\n"))
+	}))
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	p := &Prober{FFprobe: ffprobe, Timeout: 20 * time.Second, Policy: source.URLPolicy{AllowHosts: []string{u.Host}}, Env: relayEnv(up.URL)}
+	if m, err := p.Probe(context.Background(), source.Stream{URL: up.URL + "/x.m3u8", Container: "hls"}); err == nil {
+		t.Errorf("probed: %+v", m)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if n := strayed.Load(); n != 0 || !proxied[other.Listener.Addr().String()] {
+		t.Errorf("%d requests reached the other host; the relay was asked for %v", n, proxied)
 	}
 }

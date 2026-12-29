@@ -49,8 +49,9 @@ type aioFixture struct {
 	slowRelease chan struct{}
 
 	mu sync.Mutex
-	// coldDelay delays the addon's answer to a search for "cold".
-	coldDelay time.Duration
+	// coldHold, if set, holds the addon's answer to a search for "cold"
+	// until it is closed.
+	coldHold chan struct{}
 	// streamReqs are the stream requests the addon answered, by path.
 	streamReqs []string
 }
@@ -123,9 +124,11 @@ func newAIOFixture(t *testing.T) *aioFixture {
 		case "/catalog/movie/f00dbabe.tmdb.search/search=cold.json":
 			// A cold TMDB search: it answers, but late.
 			x.mu.Lock()
-			d := x.coldDelay
+			hold := x.coldHold
 			x.mu.Unlock()
-			time.Sleep(d)
+			if hold != nil {
+				<-hold
+			}
 			js(map[string]any{"metas": []any{
 				map[string]any{"id": "tmdb:8000001", "type": "movie", "name": "Cold One", "releaseInfo": "2001"},
 				map[string]any{"id": "tmdb:8000002", "type": "movie", "name": "Cold Two", "releaseInfo": "2002"},
@@ -133,15 +136,15 @@ func newAIOFixture(t *testing.T) *aioFixture {
 			}})
 		case "/catalog/movie/f00dbabe.tmdb.search/search=heat.json":
 			js(map[string]any{"metas": []any{heat, map[string]any{"id": "tt9999991", "type": "movie", "name": "Heat Wave"}}})
-		case "/catalog/movie/f00dbabe.tmdb.search/search=odyssey.json":
-			// The library's The Odyssey (2026) under two other TMDB
-			// records, as on staging; then another year's and one with
+		case "/catalog/movie/f00dbabe.tmdb.search/search=comet.json":
+			// The library's The Paper Comet (2026) under two other TMDB
+			// records; then another year's and one with
 			// no year, which are other films as far as anyone can tell.
 			js(map[string]any{"metas": []any{
-				map[string]any{"id": "tmdb:1756234", "type": "movie", "name": "The Odyssey", "year": 2026},
-				map[string]any{"id": "tmdb:1698863", "type": "movie", "name": "The Odyssey", "releaseInfo": "2026"},
-				map[string]any{"id": "tmdb:5000097", "type": "movie", "name": "The Odyssey", "releaseInfo": "1997"},
-				map[string]any{"id": "tmdb:5000000", "type": "movie", "name": "The Odyssey"},
+				map[string]any{"id": "tmdb:9000011", "type": "movie", "name": "The Paper Comet", "year": 2026},
+				map[string]any{"id": "tmdb:9000012", "type": "movie", "name": "The Paper Comet", "releaseInfo": "2026"},
+				map[string]any{"id": "tmdb:5000097", "type": "movie", "name": "The Paper Comet", "releaseInfo": "1997"},
+				map[string]any{"id": "tmdb:5000000", "type": "movie", "name": "The Paper Comet"},
 			}})
 		case "/catalog/movie/f00dbabe.tmdb.search/search=moana.json":
 			// The library's Moana (2026) by another TMDB ID; then Moana
@@ -400,8 +403,11 @@ func TestAIOStreamsColdSearchIncomplete(t *testing.T) {
 	old := sourceSearchTimeout
 	sourceSearchTimeout = 100 * time.Millisecond
 	t.Cleanup(func() { sourceSearchTimeout = old })
+	hold := make(chan struct{})
+	answer := sync.OnceFunc(func() { close(hold) })
+	defer answer()
 	x.mu.Lock()
-	x.coldDelay = 500 * time.Millisecond
+	x.coldHold = hold
 	x.mu.Unlock()
 	search := func(query string) Items {
 		t.Helper()
@@ -418,7 +424,8 @@ func TestAIOStreamsColdSearchIncomplete(t *testing.T) {
 		t.Fatalf("cold show more: %v, incomplete %v, more %v", titles(r.Items), r.Incomplete, r.More)
 	}
 	// The catalog's search went on, and answers the same search.
-	time.Sleep(time.Second)
+	answer()
+	waitLateSearches(t, x.svc)
 	r = search("q=cold&limit=50")
 	if got := titles(r.Items); !slices.Equal(got, []string{"Cold One", "Cold Two", "Cold Three"}) || r.Incomplete || len(r.More) != 0 {
 		t.Errorf("warm search: %v, incomplete %v, more %v", got, r.Incomplete, r.More)
@@ -431,15 +438,15 @@ func TestAIOStreamsColdSearchIncomplete(t *testing.T) {
 
 // A streamed search result for a film the library holds is dropped when
 // its title and year match the library's copy, though its provider IDs
-// don't (The Odyssey on staging, 2026-11-18); streamed results for one
+// don't; streamed results for one
 // film are kept once; another year's film, or one with no year, is kept.
 // Owned tells the library's results from the streamed ones.
 func TestAIOStreamsSearchSameTitle(t *testing.T) {
 	x := newAIOFixture(t)
-	// A media library (Plex, say) holding The Odyssey and Moana (2026).
+	// A media library (Plex, say) holding The Paper Comet and Moana (2026).
 	setCatalog("aioown", "", source.Catalog{Items: []source.Item{
-		{ID: "own-odyssey", Kind: source.KindMovie, Title: "The Odyssey", Year: 2026, Category: "c1",
-			ProviderIDs: source.ProviderIDs{"tmdb": "1368337", "imdb": "tt33764258"}},
+		{ID: "own-comet", Kind: source.KindMovie, Title: "The Paper Comet", Year: 2026, Category: "c1",
+			ProviderIDs: source.ProviderIDs{"tmdb": "9000013", "imdb": "tt9999981"}},
 		{ID: "own-moana", Kind: source.KindMovie, Title: "Moana", Year: 2026, Category: "c1", ProviderIDs: source.ProviderIDs{"tmdb": "1087192"}},
 	}})
 	own := x.playSource(x.root, "fakesharedlib", "aioown")
@@ -465,8 +472,8 @@ func TestAIOStreamsSearchSameTitle(t *testing.T) {
 		}
 		return out
 	}
-	if got, want := search("odyssey"), []hit{{"The Odyssey", 2026, true}, {"The Odyssey", 1997, false}, {"The Odyssey", 0, false}}; !slices.Equal(got, want) {
-		t.Errorf("odyssey %v, want %v", got, want)
+	if got, want := search("comet"), []hit{{"The Paper Comet", 2026, true}, {"The Paper Comet", 1997, false}, {"The Paper Comet", 0, false}}; !slices.Equal(got, want) {
+		t.Errorf("comet %v, want %v", got, want)
 	}
 	if got, want := search("moana"), []hit{{"Moana", 2026, true}, {"Moana", 2016, false}}; !slices.Equal(got, want) {
 		t.Errorf("moana %v, want %v", got, want)

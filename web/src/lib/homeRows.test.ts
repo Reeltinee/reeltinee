@@ -15,7 +15,7 @@ describe('home rows', () => {
       { id: 'new_films', hidden: false },
     ]);
     expect(homeRowIds(got)).toEqual(['new_films']);
-    expect(homeRowIds(readHomeRows([{ id: 'trending_movies' }, { id: 'new_films' }]))).toEqual(['new_films']);
+    expect(homeRowIds(readHomeRows([{ id: 'trending_movies' }, { id: 'new_films' }]))).toEqual(['trending_movies', 'new_films']);
   });
 
   it('lists the visible rows in order', () => {
@@ -24,9 +24,9 @@ describe('home rows', () => {
 
   it('moves a row, and stops at the ends', () => {
     const ids = (r: { id: string }[]) => r.map((x) => x.id);
-    expect(ids(moveHomeRow(DEFAULT_HOME_ROWS, 1, -1)).slice(0, 2)).toEqual(['favorites', 'continue_watching']);
-    const future = [{ id: 'a_future_row', hidden: false }, { id: 'favorites', hidden: false }, { id: 'later_row', hidden: false }, { id: 'new_films', hidden: false }];
-    expect(ids(moveHomeRow(future, 1, 1))).toEqual(['a_future_row', 'new_films', 'later_row', 'favorites']);
+    expect(ids(moveHomeRow(DEFAULT_HOME_ROWS, 2, -1)).slice(0, 3)).toEqual(['ready_for_you', 'favorites', 'continue_watching']);
+    const future = [{ id: 'a_future_row', hidden: false }, { id: 'ready_for_you', hidden: false }, { id: 'later_row', hidden: false }, { id: 'new_films', hidden: false }];
+    expect(ids(moveHomeRow(future, 1, 1))).toEqual(['a_future_row', 'new_films', 'later_row', 'ready_for_you']);
     expect(moveHomeRow(future, 1, -1)).toEqual(future);
     expect(moveHomeRow(DEFAULT_HOME_ROWS, 0, -1)).toEqual(DEFAULT_HOME_ROWS);
     expect(moveHomeRow(DEFAULT_HOME_ROWS, DEFAULT_HOME_ROWS.length - 1, 1)).toEqual(DEFAULT_HOME_ROWS);
@@ -39,16 +39,16 @@ describe('home rows', () => {
     expect(homeRowLabel('collections')).toBe('Collections');
     expect(homeRowLabel('todays_pick')).toBe("Today's pick");
     expect(homeRowLabel('because_you_watched')).toBe('Because you watched');
-    expect(readHomeRows([{ id: 'because_you_watched', hidden: true }, { id: 'favorites' }])).toEqual([
+    expect(readHomeRows([{ id: 'because_you_watched', hidden: true }, { id: 'ready_for_you' }])).toEqual([
       { id: 'because_you_watched', hidden: true },
-      { id: 'favorites', hidden: false },
+      { id: 'ready_for_you', hidden: false },
     ]);
   });
 
   it("shows Because you watched and Today's pick last when an older server never lists them, unless every listed row is hidden", () => {
-    expect(homeRowOrder([{ id: 'favorites', hidden: false }, { id: 'new_films', hidden: true }])).toEqual(['favorites', 'because_you_watched', 'todays_pick']);
-    expect(homeRowOrder([{ id: 'because_you_watched', hidden: true }, { id: 'favorites', hidden: false }])).toEqual(['favorites', 'todays_pick']);
-    expect(homeRowOrder([{ id: 'because_you_watched', hidden: false }, { id: 'todays_pick', hidden: true }, { id: 'favorites', hidden: false }])).toEqual(['because_you_watched', 'favorites']);
-    expect(homeRowOrder([{ id: 'favorites', hidden: true }])).toEqual([]);
+    expect(homeRowOrder([{ id: 'ready_for_you', hidden: false }, { id: 'new_films', hidden: true }])).toEqual(['ready_for_you', 'because_you_watched', 'todays_pick']);
+    expect(homeRowOrder([{ id: 'because_you_watched', hidden: true }, { id: 'ready_for_you', hidden: false }])).toEqual(['ready_for_you', 'todays_pick']);
+    expect(homeRowOrder([{ id: 'because_you_watched', hidden: false }, { id: 'todays_pick', hidden: true }, { id: 'ready_for_you', hidden: false }])).toEqual(['because_you_watched', 'ready_for_you']);
+    expect(homeRowOrder([{ id: 'ready_for_you', hidden: true }])).toEqual([]);
   });
 });

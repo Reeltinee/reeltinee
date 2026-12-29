@@ -579,3 +579,22 @@ func TestNewManagerCleansLeftovers(t *testing.T) {
 		t.Error("no work directory accepted")
 	}
 }
+
+func TestReapAfterJoin(t *testing.T) {
+	m := &Manager{c: Config{IdleTimeout: time.Minute}, log: slog.Default(), sessions: map[string]*Session{}}
+	scan := time.Now()
+	s := &Session{id: "channel", m: m, refs: 1, live: &LiveOptions{Key: "live"}, lastAccess: scan.Add(-time.Hour), dir: t.TempDir()}
+	m.sessions[s.id] = s
+	// The scan has selected s. Join it while an earlier candidate is stopping.
+	if got, ok := m.JoinLive("live", func(MediaInfo, Decision) bool { return true }); !ok || got != s {
+		t.Fatal("join failed")
+	}
+	m.stopIdle(s, scan)
+	if s.stopped || m.sessions[s.id] != s {
+		t.Fatal("stale scan stopped a joined stream")
+	}
+	m.stopIdle(s, s.lastAccess.Add(2*time.Minute))
+	if !s.stopped || m.sessions[s.id] != nil {
+		t.Fatal("later scan did not stop idle stream")
+	}
+}

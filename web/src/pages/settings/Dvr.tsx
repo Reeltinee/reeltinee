@@ -144,7 +144,7 @@ function DvrForm({ initial, client }: { initial: DVRSettingsState; client: Clien
         </h2>
         <p class="text-[13px] leading-snug text-gray-400 mb-2">
           {state.recorders.length
-            ? `Records through ${state.recorders.map((r) => r.source.name).join(', ')}. ${state.recordings} recordings, ${bytes(state.bytes)}.`
+            ? `Records through ${state.recorders.map((r) => r.source.name).join(', ')}. ${state.recordings} recording${state.recordings === 1 ? '' : 's'}, ${bytes(state.bytes)}.`
             : "No source can record yet: set REELTINEE_DVR_STORAGE for Reeltinee's own recorder, or give a Dispatcharr source its DVR API key under Sources."}
         </p>
         <AdminError err={failure} />
@@ -159,7 +159,7 @@ function DvrForm({ initial, client }: { initial: DVRSettingsState; client: Clien
             'Shared: everyone who can see the channel. Private: whoever recorded it, and admins.',
             select('visibility', [['shared', 'Shared'], ['private', 'Private'], ['per_recording', 'Chosen per recording']]),
           )}
-          {row('series', 'Series recordings', 'Record every airing of a program on a channel.', toggle('series'))}
+          {row('series', 'Recurring recordings', 'Record every airing of a program on a channel.', toggle('series'))}
           {row(
             'commercial_skip',
             'Commercials',

@@ -92,9 +92,9 @@
 // viewer pressed Try again) is counted per item, with each play's first,
 // for the page's life: at most RETRIES_PER_PATH of a kind (raw, as it is,
 // another version, converted) and RETRIES_TOTAL in all within RETRY_WINDOW_MS, each after
-// a growing wait (retryPlan). Past that the play stops with GAVE_UP and
-// no Try again, rather than starting a conversion every few seconds
-//. A ticket let go of is ended once (endTicket), never twice, and
+// a growing wait (retryPlan). Past that the play stops with GAVE_UP.
+// A manual Retry on live TV can still start a fresh ticket.
+// A ticket let go of is ended once (endTicket), never twice, and
 // one that failed is ended at once, freeing its conversion. A switch the
 // viewer asks for (a track, a version, the new player) isn't counted.
 //
@@ -176,8 +176,8 @@
 // state.channelBusy, which the page shows as CHANNEL_BUSY, and asks again
 // after the answer's Retry-After (CHANNEL_BUSY_RETRY_MS without one) until
 // a ticket comes or CHANNEL_BUSY_LIMIT_MS have passed since the first busy
-// answer: then the error is CHANNEL_BUSY_GAVE_UP, with Try again. These
-// asks aren't counted as retries.
+// answer. Then show the server's reason and offer Retry. These asks
+// aren't counted as retries.
 //
 // Stalls: a ticket that keeps stopping to load (STALLS stalls of over
 // STALL_MS within STALL_WINDOW_MS, once it has played STALL_GRACE_MS and
@@ -270,7 +270,7 @@ export const RECONNECT_DELAYS_MS = [0, 3000, 5000, 10_000, 20_000, 30_000];
 export const RECONNECT_LIMIT_MS = 5 * 60_000;
 /** What the player shows while a busy channel is asked for again (see Busy channels above). */
 export const CHANNEL_BUSY = 'All connections for this channel are in use. Trying again…';
-/** state.error when a channel stayed busy past CHANNEL_BUSY_LIMIT_MS. */
+/** Fallback when the channel stayed busy without an explanation. */
 export const CHANNEL_BUSY_GAVE_UP =
   'All connections for this channel are still in use. Stop the channel on another device, or try again later.';
 /** How often a busy channel is asked for again, unless the server's Retry-After says otherwise. */
@@ -319,9 +319,9 @@ export function reconnectRetries(e: unknown): boolean {
   return e instanceof ApiError && (e.status === 404 || e.status >= 500) && e.code !== 'busy';
 }
 
-/** The server's words for a ticket it ended on purpose, as a sentence. */
-function endedMessage(e: ApiError): string {
-  const m = e.message.trim() || 'this play was stopped';
+/** The server's reason for a stopped play, as a sentence. */
+export function playbackSentence(message: string): string {
+  const m = message.trim() || 'this play was stopped';
   return m.charAt(0).toUpperCase() + m.slice(1) + (/[.!?]$/.test(m) ? '' : '.');
 }
 
@@ -345,6 +345,8 @@ export interface NewPlayerOptions {
 
 export interface ControllerOptions {
   item: string;
+  /** Known before the first ticket for a channel opened from the guide. */
+  channel?: boolean;
   /** Where to start, in item milliseconds. */
   startMs: number;
   /** A past program on the channel item: the ticket is the program's, positions from its start. */
@@ -736,6 +738,8 @@ export class PlaybackController {
   private landing: { timer: ReturnType<typeof setInterval>; done: (ok: boolean) => void } | null = null;
   /** The video was playing when an HLS seek paused it (holdForSeek): it plays again once the seek is answered. */
   private holding = false;
+  private casting = false;
+  private resumeEngineStart?: () => void;
   private stopped = false;
   /** Watched to the end: the viewer moved on to the next episode from the credits. */
   private finished = false;
@@ -828,6 +832,7 @@ export class PlaybackController {
   private subOffsetTimer: ReturnType<typeof setTimeout> | null = null;
   /** The language of a subtitle just downloaded, to show its file from the next ticket (restartWithSubtitles). */
   private newSubtitleIn: string | undefined;
+  private readonly tunerRequests = new Set<Promise<unknown>>();
   /** The tickets ended (DELETEd, or ended by the server): none is ended twice. */
   private readonly endedTickets = new Set<string>();
   /** Whether a ticket has been asked for yet: the first counts toward the item's retries. */
@@ -984,7 +989,7 @@ export class PlaybackController {
     const fromMs = this.opts.catchup ? 0 : this.carriedFromMs;
     let t: Ticket;
     try {
-      t = await startPlayback(
+      const opening = startPlayback(
         {
           item: this.opts.item,
           start_ms: Math.max(0, Math.round(startMs)),
@@ -1011,6 +1016,12 @@ export class PlaybackController {
         },
         this.client,
       );
+      this.tunerRequests.add(opening);
+      try {
+        t = await opening;
+      } finally {
+        this.tunerRequests.delete(opening);
+      }
     } catch (e) {
       if (this.stopped) return;
       if (this.reconnectSince === null && channelBusy(e, this.isChannel())) {
@@ -1019,7 +1030,7 @@ export class PlaybackController {
       }
       if (lostKind(e) === 'away') {
         // The server is restarting or can't take it yet: wait and ask again.
-        this.reconnect(null, startMs, false);
+        this.reconnect(null, startMs, false, e);
         return;
       }
       if (this.reconnectSince !== null && reconnectRetries(e)) {
@@ -1038,14 +1049,14 @@ export class PlaybackController {
             this.set({ subtitle: null });
           }
         }
-        this.reconnect(null, startMs, false);
+        this.reconnect(null, startMs, false, e);
         return;
       }
       if (e instanceof ApiError && e.status === 409 && e.code === 'recording_in_progress' && this.opts.onRecordingInProgress) {
         this.opts.onRecordingInProgress();
       } else if (notAired(e) && this.opts.onLiveEdge) {
         void this.goLive();
-      } else this.fail(startError(e), !(e instanceof ApiError && e.code === 'busy'));
+      } else this.fail(this.channelReason(e, startError(e)), !(e instanceof ApiError && e.code === 'busy'));
       return;
     }
     if (t.live && !this.opts.catchup) this.wasChannel = true;
@@ -1115,7 +1126,7 @@ export class PlaybackController {
       return;
     }
     // Stopped, or another ticket took over (the new player gave way).
-    if (this.stopped || this.s.ticket !== t) return;
+    if (this.stopped || this.s.ticket !== t || this.s.phase === 'error') return;
     this.set({ phase: 'ready' });
     this.startTimer();
     this.showSubtitle();
@@ -1153,7 +1164,9 @@ export class PlaybackController {
   private endTicket(t: Ticket, atMs?: number, keepalive = false): Promise<void> {
     if (this.endedTickets.has(t.id)) return Promise.resolve();
     this.endedTickets.add(t.id);
-    return stopPlayback(t.id, t.live ? undefined : atMs, this.client, keepalive).catch(() => {});
+    const release = stopPlayback(t.id, t.live ? undefined : atMs, this.client, keepalive).catch(() => {});
+    this.tunerRequests.add(release);
+    return release.finally(() => this.tunerRequests.delete(release));
   }
 
   /** The item's retries are spent: the play stops, saying so, with nothing more to try. */
@@ -1227,6 +1240,7 @@ export class PlaybackController {
   private clearEngineStartTimer() {
     if (this.engineStartTimer) clearTimeout(this.engineStartTimer);
     this.engineStartTimer = null;
+    this.resumeEngineStart = undefined;
   }
 
   /** Stops polling the new player's media clock, and the wait on its loading. */
@@ -1248,6 +1262,10 @@ export class PlaybackController {
       if (!v.ended && this.s.phase === 'ready') void this.report();
     });
     this.listen('play', () => {
+      if (this.casting) {
+        v.pause();
+        return;
+      }
       if (this.holding) {
         // Played by someone else (hls.js, the browser) during a seek's
         // hold: it holds until the jump (releaseHold).
@@ -1263,6 +1281,11 @@ export class PlaybackController {
     });
     this.listen('waiting', () => this.onWaiting());
     this.listen('playing', () => {
+      // Native HLS can already be playing while attachment is finishing.
+      // The WebGPU engine has its own first-frame check.
+      if (this.s.phase === 'starting' && this.s.ticket === t && this.s.mode === 'native') {
+        this.set({ phase: 'ready' });
+      }
       this.playingSince ??= Date.now();
       this.clearStall();
       this.reconnected();
@@ -1533,6 +1556,13 @@ export class PlaybackController {
     const stale = () => this.stopped || gen !== this.engineGen || this.s.ticket !== t;
     try {
       const engine = await np.load();
+      // start() itself plays, before we have controls to pause it.
+      while (!stale() && this.casting) {
+        await new Promise<void>((resolve) => {
+          this.engineCancel = this.resumeEngineStart = resolve;
+        });
+        if (stale()) return true;
+      }
       const surface = np.surface();
       if (stale()) return true;
       if (!engine) {
@@ -1604,7 +1634,7 @@ export class PlaybackController {
       };
       /** A player with a clock starts only by its clock moving; 'playing' is not enough. */
       const pollStart = () => {
-        if (started || gen !== this.engineGen || this.stopped) return;
+        if (this.casting || started || gen !== this.engineGen || this.stopped) return;
         if (clockAdvanced()) settle();
       };
       const onStatus = (status: EngineStatus, detail: string | null) => {
@@ -1622,7 +1652,7 @@ export class PlaybackController {
         if (status === 'loading' && started && previous !== 'loading') this.health?.h.loading();
         if (status === 'failed' && this.health) this.health.end = 'failed';
         if (status === 'ended' && this.health) this.health.end = 'ended';
-        if (status === 'loading' && started && !this.engineLoadingTimer) {
+        if (!this.casting && status === 'loading' && started && !this.engineLoadingTimer) {
           this.engineLoadingTimer = setTimeout(() => {
             this.engineLoadingTimer = null;
             if (gen !== this.engineGen || this.stopped) return;
@@ -1644,7 +1674,7 @@ export class PlaybackController {
           // The copy's playlist ran out before the program's end (the
           // archive is still being read, or stopped): go on from here.
           this.renewCopy(t, this.positionMs());
-        } else if (status === 'ended' && file) void this.onEnded();
+        } else if (status === 'ended') void this.onEnded();
       };
       // It has newPlayerStartMs from here until its media clock advances:
       // 'playing' alone can come before a frame is drawn. A stop or fallback
@@ -1668,7 +1698,7 @@ export class PlaybackController {
       };
       const deadline = new Promise<null>((resolve) => {
         this.engineCancel = () => resolve(null);
-        this.engineStartTimer = setTimeout(() => {
+        const expired = () => {
           this.engineStartTimer = null;
           if (gen !== this.engineGen || this.stopped || started) return;
           this.clearEngineStartPoll();
@@ -1688,7 +1718,11 @@ export class PlaybackController {
             return;
           }
           resolve(null);
-        }, this.opts.newPlayerStartMs ?? (file ? NEW_PLAYER_START_MS : NEW_PLAYER_LIVE_START_MS));
+        };
+        this.resumeEngineStart = () => {
+          this.engineStartTimer = setTimeout(expired, this.opts.newPlayerStartMs ?? (file ? NEW_PLAYER_START_MS : NEW_PLAYER_LIVE_START_MS));
+        };
+        this.resumeEngineStart();
       });
       const audio = t.tracks.audio.find((a) => a.selected)?.index;
       const onCaptions = (text: string) => {
@@ -1718,6 +1752,7 @@ export class PlaybackController {
         throw new Error(notStarted(false));
       }
       this.engine = player;
+      if (this.casting) player.pause();
       player.setVolume(this.video.volume);
       player.setMuted(this.video.muted);
       if (typeof player.currentTime === 'function') {
@@ -2223,7 +2258,7 @@ export class PlaybackController {
 
   private play() {
     // Held for a seek: releaseHold plays once the jump lands.
-    if (this.holding) return;
+    if (this.holding || this.casting) return;
     const p = this.video.play();
     // Autoplay may be refused (no gesture yet); the person presses play.
     if (p && typeof p.catch === 'function') p.catch(() => {});
@@ -2241,7 +2276,7 @@ export class PlaybackController {
     const at = t.live ? 0 : this.positionMs();
     this.lastMs = at;
     // A direct play (the new player's file too) holds nothing on the server to let go of.
-    if (this.s.mode !== 'direct' && !this.engineFile && this.video.paused && this.pausedAt !== null &&
+    if (!this.casting && this.s.mode !== 'direct' && !this.engineFile && this.video.paused && this.pausedAt !== null &&
         Date.now() - this.pausedAt >= (this.opts.pauseLimitMs ?? 10 * 60_000)) {
       this.park(t, at);
       return;
@@ -2289,10 +2324,10 @@ export class PlaybackController {
       // Ended there already: nothing to end again, nor to start.
       this.endedTickets.add(t.id);
       this.reconnectSince = null;
-      this.fail(e instanceof ApiError ? endedMessage(e) : 'This play was stopped on the server.', false);
+      this.fail(e instanceof ApiError ? playbackSentence(e.message) : 'This play was stopped on the server.', false);
       return;
     }
-    this.reconnect(t, atMs, kind === 'gone');
+    this.reconnect(t, atMs, kind === 'gone', e);
   }
 
   /**
@@ -2301,7 +2336,7 @@ export class PlaybackController {
    * it no more), the last frame kept on screen, and a new ticket asked for
    * after the next wait.
    */
-  private reconnect(t: Ticket | null, atMs: number, gone: boolean) {
+  private reconnect(t: Ticket | null, atMs: number, gone: boolean, cause: unknown) {
     if (this.stopped || (t && this.s.ticket !== t)) return;
     const live = t ? t.live : this.live;
     const at = live ? 0 : atMs;
@@ -2328,7 +2363,7 @@ export class PlaybackController {
     if (Date.now() - this.reconnectSince >= RECONNECT_LIMIT_MS) {
       this.reconnectSince = null;
       this.set({ ticket: null, mode: null });
-      this.fail(RECONNECT_GAVE_UP, false);
+      this.fail(this.channelReason(cause, RECONNECT_GAVE_UP), false);
       return;
     }
     this.set({ phase: 'starting', ticket: null, mode: null, error: '', reconnecting: true });
@@ -2346,14 +2381,18 @@ export class PlaybackController {
   /** Whether the item is known to be a channel played live: a ticket of this play was, or the guide lists it. */
   private isChannel(): boolean {
     if (this.opts.catchup || this.opts.trailer) return false;
-    return this.wasChannel || channelOrder().includes(this.opts.item);
+    return !!this.opts.channel || this.wasChannel || channelOrder().includes(this.opts.item);
+  }
+
+  private channelReason(cause: unknown, fallback: string) {
+    return this.isChannel() && cause instanceof ApiError && cause.message.trim() ? errorMessage(cause) : fallback;
   }
 
   /**
    * The channel is busy (e): say so, and ask again after the server's
    * Retry-After (CHANNEL_BUSY_RETRY_MS if it gave none) until
    * CHANNEL_BUSY_LIMIT_MS have passed since the first busy answer, then
-   * stop with CHANNEL_BUSY_GAVE_UP (see Busy channels above).
+   * show the final refusal (see Busy channels above).
    */
   private waitForChannel(e: ApiError) {
     const now = Date.now();
@@ -2361,7 +2400,7 @@ export class PlaybackController {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     if (now - this.busySince >= CHANNEL_BUSY_LIMIT_MS) {
-      this.fail(CHANNEL_BUSY_GAVE_UP, false);
+      this.fail(e.message.trim() ? errorMessage(e) : CHANNEL_BUSY_GAVE_UP, false);
       return;
     }
     this.set({ phase: 'starting', ticket: null, mode: null, error: '', channelBusy: true });
@@ -2420,7 +2459,25 @@ export class PlaybackController {
     void this.endTicket(t, at);
   }
 
+  // Keep the receiver's ticket alive but silence all local transports,
+  // including late autoplay and media keys outside the player's controls.
+  setCasting(active: boolean) {
+    if (this.casting === active) return;
+    this.casting = active;
+    if (active) {
+      if (this.engineStartTimer) clearTimeout(this.engineStartTimer);
+      this.engineStartTimer = null;
+      if (this.engineLoadingTimer) clearTimeout(this.engineLoadingTimer);
+      this.engineLoadingTimer = null;
+      this.video.pause();
+      this.engine?.pause();
+    } else {
+      this.resumeEngineStart?.();
+    }
+  }
+
   togglePlay() {
+    if (this.casting) return;
     if (this.s.phase === 'parked') {
       void this.start(this.lastMs);
       return;
@@ -2435,6 +2492,28 @@ export class PlaybackController {
     if (this.s.phase !== 'ready') return;
     if (this.video.paused || this.video.ended) this.play();
     else this.video.pause();
+  }
+
+  /**
+   * Whether the speed can change now: a library item or catch-up program
+   * playing in the browser's player. Live plays at the stream's pace, and
+   * the Reeltinee engine has no speed of its own to set.
+   */
+  canSetRate(): boolean {
+    const t = this.s.ticket;
+    return !!t && !t.live && this.s.phase === 'ready' && this.s.mode !== null && this.s.mode !== 'webgpu';
+  }
+
+  /** The playback speed (1 is normal). */
+  get rate(): number {
+    return this.video.playbackRate || 1;
+  }
+
+  /** Sets the playback speed when canSetRate(); the answer is whether it did. */
+  setRate(rate: number): boolean {
+    if (!this.canSetRate()) return false;
+    this.video.playbackRate = rate;
+    return true;
   }
 
   /**
@@ -2765,8 +2844,9 @@ export class PlaybackController {
       this.seekTo(at + 1500);
       return;
     }
-    // A live stream that ends has no position to record.
-    this.lastMs = t?.live ? 0 : t ? t.duration_ms : this.positionMs();
+    // Live TV has no natural ending. Keep the player open for another choice.
+    if (t?.live) return this.fail('The live stream ended.', false);
+    this.lastMs = t ? t.duration_ms : this.positionMs();
     this.set({ phase: 'ended' });
     await this.stop();
   }
@@ -2827,6 +2907,15 @@ export class PlaybackController {
     }
     if (this.stopped) return;
     await this.start(at, failed || afterError);
+  }
+
+  /** A viewer can ask for a fresh live ticket even after automatic retries
+   * ran out. Keep their limit in place for any further automatic attempts. */
+  async restartChannel() {
+    if (this.stopped || this.s.phase !== 'error') return;
+    this.set({ phase: 'starting', ticket: null, mode: null, error: '' });
+    await bounded(Promise.allSettled(this.tunerRequests), 8000, []);
+    if (!this.stopped) await this.start(0);
   }
 
   /** Switches to an audio track: a new ticket at the current position, unless it is the one playing. */
@@ -3171,6 +3260,18 @@ export class PlaybackController {
     this.wentLive = true;
     await this.stop();
     this.opts.onLiveEdge();
+  }
+
+  /** A late POST on a stopped controller queues its DELETE before the
+   * next turn. Keep both in the handoff, even across a viewer's retry.
+   * Ordinary Back and Close never have to wait for this. */
+  stopForArchive(): Promise<boolean> {
+    void this.stop();
+    const drain = async () => {
+      while (this.tunerRequests.size) await Promise.allSettled(this.tunerRequests);
+      return true;
+    };
+    return bounded(drain(), 8000, false);
   }
 
   /**

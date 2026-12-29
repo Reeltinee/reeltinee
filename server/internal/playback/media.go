@@ -119,6 +119,11 @@ type AudioTrack struct {
 	Title      string
 	Default    bool
 	Bitrate    int64
+	// IngestFrom is the AAC profile (or, for AC-3 and MPEG audio, the
+	// codec) a live channel's track had before its ingest converted it to
+	// AAC-LC (LiveIngestMedia); "" for a track
+	// played as the source sends it.
+	IngestFrom string
 }
 
 // SubtitleTrack describes one subtitle stream.

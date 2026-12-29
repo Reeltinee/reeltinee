@@ -53,7 +53,7 @@ describe('Keep in the library', () => {
     // Another title: the page keeps details it has fetched.
     const get = answer({ '/items/src%3Af2': { ...film(false), ref: 'src:f2' } });
     render(<MovieDetail ref_="src:f2" />);
-    await screen.findByRole('button', { name: /Favorite/ });
+    await screen.findByRole('button', { name: /Save/ });
     expect(get.mock.calls.some(([p]) => String(p).endsWith('/keep'))).toBe(false);
   });
 
@@ -76,7 +76,7 @@ describe('Keep in the library', () => {
   it('stays out of the way when requests are down', async () => {
     answer({ '/items/src%3Af1': film(true), '/items/src%3Af1/keep': new ApiError(502, 'keep_unavailable', 'down') });
     render(<MovieDetail ref_="src:f1" />);
-    await screen.findByRole('button', { name: /Favorite/ });
+    await screen.findByRole('button', { name: /Save/ });
     expect(screen.queryByLabelText('Keep in the library')).toBeNull();
   });
 });

@@ -406,6 +406,37 @@ describe('PlaybackController, new player', () => {
     await c.stop();
   });
 
+  it('waits to start a local engine until the receiver lets go', async () => {
+    const { c, engine } = setup();
+    c.setCasting(true);
+    const opening = c.start();
+    await vi.waitFor(() => expect(c.state.ticket).toBeTruthy());
+    await vi.advanceTimersByTimeAsync(NEW_PLAYER_LIVE_START_MS);
+    expect(engine.starts).toHaveLength(0);
+    c.setCasting(false);
+    await opening;
+    expect(engine.starts).toHaveLength(1);
+    await c.stop();
+  });
+
+  it('pauses a late engine without counting the Cast hold as a failed start', async () => {
+    const { c, engine } = setup();
+    engine.hang = true;
+    const opening = c.start();
+    await vi.waitFor(() => expect(engine.starts).toHaveLength(1));
+    c.setCasting(true);
+    await vi.advanceTimersByTimeAsync(NEW_PLAYER_LIVE_START_MS);
+    engine.release();
+    await opening;
+    expect(engine.players[0]!.pause).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(NEW_PLAYER_LIVE_START_MS);
+    expect(c.state.mode).toBe('webgpu');
+    c.setCasting(false);
+    await vi.advanceTimersByTimeAsync(NEW_PLAYER_LIVE_START_MS);
+    expect(c.state.mode).toBe('hls.js');
+    await c.stop();
+  });
+
   it('falls back when the new player starts but never shows a frame', async () => {
     const engine = new FakeEngine();
     const { c } = setup({ engine });

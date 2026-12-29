@@ -49,7 +49,7 @@ func play(t *testing.T, s *Service, ticketID, userID string, lim PlaybackLimits)
 	if err != nil {
 		return nil, nil, err
 	}
-	tk := &ticket{id: ticketID, userID: userID, started: time.Now().Add(-time.Minute)} // past quietEnd's window
+	tk := &ticket{id: ticketID, userID: userID, started: s.fleet.now().Add(-time.Minute)} // past quietEnd's window
 	tk.ctx, tk.cancel = context.WithCancel(context.Background())
 	return tk, res.commit(tk, lim.MaxPerUser), nil
 }
@@ -126,10 +126,12 @@ func TestFleetPerUserLimitEndsTheOldestElsewhere(t *testing.T) {
 	ss := fleetServers(t, "a", "b")
 	a, b := ss[0], ss[1]
 	lim := PlaybackLimits{MaxPerUser: 1}
+	now := time.Now()
+	a.fleet.now = func() time.Time { return now.Add(-time.Second) }
+	b.fleet.now = func() time.Time { return now }
 	if _, _, err := play(t, a, "old", "u1", lim); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(1100 * time.Millisecond) // rows keep seconds
 	_, evict, err := play(t, b, "new", "u1", lim)
 	if err != nil {
 		t.Fatal(err)
@@ -152,7 +154,24 @@ func TestFleetPerUserLimitEndsTheOldestElsewhere(t *testing.T) {
 		t.Fatal("the new play was ended")
 	}
 	var rows int
-	a.st.R.QueryRow(`SELECT count(*) FROM cluster_plays WHERE instance = 'a'`).Scan(&rows)
+	// Ticket teardown runs alongside the rewrite. Its snapshot can
+	// still include the old ticket, but it must no longer count.
+	if err := a.st.R.QueryRow(`SELECT count(*) FROM cluster_plays WHERE instance = 'a' AND ended = ''`).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("a has %d active rows after ending the ticket: %v", rows, err)
+	}
+	// Teardown wakes RunFleet before returning. Its next snapshot must
+	// remove the row without waiting for the periodic refresh.
+	select {
+	case <-a.fleet.poke:
+	default:
+		t.Fatal("ending the ticket did not wake RunFleet")
+	}
+	if err := a.syncFleet(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.st.R.QueryRow(`SELECT count(*) FROM cluster_plays WHERE instance = 'a'`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
 	if rows != 0 {
 		t.Fatalf("a keeps %d rows for an ended ticket", rows)
 	}

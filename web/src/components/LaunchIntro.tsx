@@ -28,12 +28,13 @@ const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce
 
 /** The scene's colors per theme (LAUNCH.md, Scene). */
 const SCENES: Record<Theme, { sky: [string, string, string]; band: string; trees: string; ground: string; face: string; cream: string; swoosh: string }> = {
+  colorTiles: { sky: ['#17140F', '#294A85', '#5B2C4C'], band: '#C03A2A', trees: '#2B2720', ground: '#17140F', face: '#D94A3A', cream: '#F8ECDD', swoosh: '#D94A3A' },
   midCenturyModern: { sky: ['#102B2D', '#0E5A5A', '#0E7C7B'], band: '#E9774A', trees: '#15484A', ground: '#0B2022', face: '#D94A3A', cream: '#F7E9DB', swoosh: '#D94A3A' },
   sunsetMatinee: { sky: ['#201521', '#3B1E47', '#5A2A6C'], band: '#C54E30', trees: '#36243D', ground: '#170F18', face: '#C54E30', cream: '#F6E8D6', swoosh: '#C54E30' },
 };
 const GOLD = '#F6B347';
 /** The launch color: the first frame is exactly it, whatever the theme. */
-const INK = '#102B2D';
+const INK = 'var(--rt-background)';
 
 const STARS: [number, number][] = [
   [0.08, 0.12], [0.22, 0.32], [0.36, 0.08], [0.5, 0.22], [0.64, 0.06], [0.78, 0.3], [0.9, 0.14], [0.15, 0.55], [0.86, 0.52],

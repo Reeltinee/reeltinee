@@ -19,9 +19,8 @@ import (
 	"github.com/reeltinee/reeltinee/internal/objstore"
 )
 
-// Storage is where recordings are written (owner, 2026-12-02: "not just
-// object storage but file systems"): an S3 bucket (S3Storage) or a
-// directory (DirStorage), a local disk or a mounted one (NFS, a volume).
+// Storage is where recordings are written, object storage or a
+// file system: an S3 bucket (S3Storage) or a directory (DirStorage), a local disk or a mounted one (NFS, a volume).
 // Keys are slash-separated: <prefix><recording>/<name>.
 type Storage interface {
 	// Put writes key whole.

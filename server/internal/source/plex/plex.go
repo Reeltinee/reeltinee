@@ -438,3 +438,23 @@ func (s *Source) ImageHeader(raw string) http.Header {
 	s.c.setAuth(h)
 	return h
 }
+
+// ImageWidth asks Plex's photo transcoder for an image of this server at
+// most width pixels wide, its height scaled to match so the picture keeps
+// its shape (imageURL asks for both, and minSize fills the box).
+func (s *Source) ImageWidth(raw string, width int) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || !s.c.onServer(u) || !strings.HasSuffix(u.Path, "/photo/:/transcode") {
+		return raw
+	}
+	q := u.Query()
+	w, errW := strconv.Atoi(q.Get("width"))
+	h, errH := strconv.Atoi(q.Get("height"))
+	if errW != nil || errH != nil || w <= width || width <= 0 {
+		return raw
+	}
+	q.Set("width", strconv.Itoa(width))
+	q.Set("height", strconv.Itoa(max(1, h*width/w)))
+	u.RawQuery = q.Encode()
+	return u.String()
+}

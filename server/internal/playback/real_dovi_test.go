@@ -35,9 +35,9 @@ var appleTV = DeviceProfile{
 // A Dolby Vision film with an HDR10 base layer (profile 8.1, the usual
 // 4K WEB release) remuxed for a device that lists HDR10 but not Dolby
 // Vision is copied without its Dolby Vision metadata. FFmpeg's fMP4 muxer
-// writes no Dolby Vision box, and Apple TV's player never asked for the
-// first segment of a copy that kept the RPU NAL units in a plain hvc1
-// track (2026-12-12): the play waited 45 s for the app to give up.
+// writes no Dolby Vision box, and Apple TV's player never asks for the
+// first segment of a copy that keeps the RPU NAL units in a plain hvc1
+// track: the play waits for the app to give up.
 func TestRealRemuxDolbyVisionProfile81(t *testing.T) {
 	ffmpeg, ffprobe := realTools(t)
 	dir := t.TempDir()

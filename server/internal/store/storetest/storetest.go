@@ -1,7 +1,6 @@
 // Package storetest gives tests a fresh database: a SQLite file by
 // default, or a Postgres database when REELTINEE_TEST_POSTGRES names a
-// server, so the same tests run against both backends (server-ci runs
-// them twice).
+// server, so the same tests run against both backends.
 //
 // REELTINEE_TEST_POSTGRES is a postgres:// URL with the right to create
 // databases (the postgres database of a throwaway server, say). Each test

@@ -58,7 +58,7 @@ export function Login({ next }: { next: string }) {
       } catch {
         // Private browsing: nothing to remember.
       }
-      setMe(me ?? (await api.get('/me')));
+      setMe(server && !server.capabilities?.includes('profiles') && me ? me : await api.get('/me'));
       navigate(dest, { replace: true });
     } catch (err) {
       setError(loginError(err));
@@ -67,8 +67,8 @@ export function Login({ next }: { next: string }) {
   }
 
   return (
-    <main class="drive-in h-full flex items-center justify-center p-4 overflow-y-auto">
-      <div class="w-full max-w-sm p-6 sm:p-8 rounded-[24px] bg-ink/90 border border-white/10 shadow-xl shadow-black/40 backdrop-blur">
+    <main class="bg-ink h-full flex flex-col p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] overflow-y-auto">
+      <div class="login-card m-auto shrink-0 w-full max-w-sm p-6 sm:p-8 rounded-[24px] bg-surface border border-white/10">
         <h1 class="flex justify-center">
           <Wordmark class="h-14" large />
         </h1>

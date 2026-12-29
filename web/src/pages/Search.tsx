@@ -14,6 +14,16 @@
 // results may be missing and offers to search again, rather than presenting a short
 // list as all there is (a cold "man" showed 7 films; 44 match).
 //
+// With the server's dialogue_search capability, a search of 3 characters or
+// more (2 of them letters) also asks for lines spoken in films and episodes
+// (components/DialogueLines.tsx), shown as Lines under the titles. Like the
+// title search it is asked after a pause in typing:
+// a line matches whole words only, so a half-typed word would find nothing.
+//
+// With the server's assistant capability, a "Describe it" switch beside the
+// title shows components/DescribeIt.tsx in place of the title search: the
+// person describes what they want and picks Play or Open from the answer.
+//
 // As on Now in the guide, the cards follow the clock: when what is on now
 // ends, the same search is fetched again quietly (the results stay put and
 // no loading shows), once for each earliest stop. The clock stops while the
@@ -21,18 +31,22 @@
 
 import { pageTitle } from '../brand/theme';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { Item, Items } from '../api/types';
+import type { DialogueHits, Item, Items } from '../api/types';
 import type { Loaded } from '../lib/hooks';
+import { assistantOn, DescribeIt } from '../components/DescribeIt';
+import { DialogueLines, dialogueOn, dialogueQuery } from '../components/DialogueLines';
 import { BTN_PRIMARY, BTN_SECONDARY, ChannelCard, chip, ErrorBox, INPUT, PageTitle, POSTER_GRID, PosterCard } from '../components/ui';
-import { MINUTE, setChannelOrder } from '../lib/guide';
+import { MINUTE, setNumberedLineup } from '../lib/guide';
 import { useClock, useGet } from '../lib/hooks';
+import { returnOrigin } from '../lib/passage';
 import { usePrefs } from '../lib/prefs';
 import { navigate } from '../lib/router';
+import { useSession } from '../lib/session';
 
 const KINDS = [
   { value: 'channel', label: 'Live TV', heading: 'Live TV', id: 'live-results', short: 'Live TV' },
   { value: 'movie', label: 'Movies', heading: 'Movies', id: 'vod-results', short: 'Movies' },
-  { value: 'series', label: 'Series', heading: 'Series', id: 'series-results', short: 'Series' },
+  { value: 'series', label: 'Shows', heading: 'Shows', id: 'series-results', short: 'Shows' },
 ] as const;
 
 /** How many results a search asks for, and how many "Show more" asks for one kind. */
@@ -57,15 +71,43 @@ export function Search({ query }: { query: URLSearchParams }) {
   const [text, setText] = useState(q);
   const [checked, setChecked] = useState(kinds);
 
-  useEffect(() => setText(q), [q]);
+  const pending = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const filter = query.get('kinds');
+  useEffect(() => {
+    clearTimeout(pending.current);
+    if (text.trim() !== q) setText(q);
+    setChecked(parseKinds(filter));
+    return () => clearTimeout(pending.current);
+  }, [q, filter]);
+
+  function edit(next: string) {
+    next = next.slice(0, 200);
+    setText(next);
+    clearTimeout(pending.current);
+    pending.current = setTimeout(() => go(next, checked), 250);
+  }
   useEffect(() => {
     document.title = pageTitle('Search');
   }, []);
 
   const res = useGet<Items>(q ? '/search' : null, { q, kinds: kindsParam(kinds), limit });
+  // Lines spoken in films and episodes; an error (an older server) shows none.
+  const { server } = useSession();
+  const describable = assistantOn(server);
+  const [describing, setDescribing] = useState(false);
+  const lines = useGet<DialogueHits>(dialogueOn(server) && dialogueQuery(q) ? '/search/dialogue' : null, { q });
+  const hits = lines.loadedKey === '/search/dialogue?' + JSON.stringify({ q }) ? (lines.data?.hits ?? []) : [];
   // The kinds "Show more" was pressed for, for this search only.
   const searchKey = q + '|' + kindsParam(kinds);
-  const [shown, setShown] = useState<{ key: string; kinds: Set<string> }>({ key: '', kinds: new Set() });
+  const [shown, setShown] = useState(() => {
+    const saved = history.state?.expandedSearch;
+    return { key: searchKey, kinds: new Set<string>(saved?.key === searchKey ? saved.kinds : []) };
+  });
+  function expand(kind: string) {
+    const kinds = [...expanded, kind];
+    history.replaceState({ ...history.state, expandedSearch: { key: searchKey, kinds } }, '');
+    setShown({ key: searchKey, kinds: new Set(kinds) });
+  }
   const expanded = shown.key === searchKey ? shown.kinds : new Set<string>();
   const moreOf = (k: string) => ({ q, kinds: k, limit: SEARCH_MORE_LIMIT });
   const moreRes: Record<string, ReturnType<typeof useGet<Items>>> = {
@@ -99,7 +141,7 @@ export function Search({ query }: { query: URLSearchParams }) {
 
   // A source that hadn't answered in time (a cold streaming catalog) goes on searching on the
   // server: ask again a few times, a few seconds apart, without clearing what is shown
-  // ("Blade Runner" showed "No results"). A kind's Show more alike.
+  // (it showed "No results"). A kind's Show more alike.
   // Not once every kind asked for is shown from its own Show more.
   const main = useRetryIncomplete(res, key, !!q && [...kinds].some((k) => !expanded.has(k)));
   const moreRetry: Record<string, Retry> = {
@@ -114,24 +156,25 @@ export function Search({ query }: { query: URLSearchParams }) {
   const searchAgain = () => retries.forEach((r) => r.partial && r.again());
 
   function go(t: string, ks: Set<string>) {
+    clearTimeout(pending.current);
     const p = new URLSearchParams();
     if (t.trim()) p.set('q', t.trim());
     const k = kindsParam(ks);
     if (k) p.set('kinds', k);
-    navigate('/search' + (p.toString() ? '?' + p : ''), { replace: !!q });
+    navigate('/search' + (p.toString() ? '?' + p : ''), { replace: true });
   }
 
   const byKind: Record<string, Item[]> = { channel: [], movie: [], series: [] };
   // Channels the person hid from the guide stay out of the results too.
   const visible = (it: Item) => it.kind !== 'channel' || !hidden.includes(it.ref);
-  const found = (res.data?.items ?? []).filter(visible);
+  const found = loadedKey === key ? (res.data?.items ?? []).filter(visible) : [];
   for (const it of found) byKind[it.kind]?.push(it);
   // A kind shown in full, once its "Show more" answer is in, takes the place of its first results.
   const hasMore: Record<string, boolean> = {};
   const moreLoading: Record<string, boolean> = {};
   for (const k of KINDS) {
     const m = moreRes[k.value]!;
-    const full = expanded.has(k.value) && m.data && !m.loading ? m.data : undefined;
+    const full = expanded.has(k.value) && m.loadedKey === '/search?' + JSON.stringify(moreOf(k.value)) && m.data && !m.loading ? m.data : undefined;
     if (full) {
       const items = full.items.filter((it) => it.kind === k.value && visible(it));
       // An incomplete answer may hold fewer than the first page found: keep those, and add its others.
@@ -148,19 +191,41 @@ export function Search({ query }: { query: URLSearchParams }) {
   const listed = KINDS.filter((k) => byKind[k.value]!.length || hasMore[k.value] || moreLoading[k.value]);
   const total = KINDS.reduce((n, k) => n + byKind[k.value]!.length, 0);
 
-  return (
-    <div class="flex flex-col h-full min-h-0 min-w-0">
-      <PageTitle class="mb-4">Search</PageTitle>
+  const modes = describable && (
+    <div class="flex flex-wrap gap-2 mb-4 text-sm" role="group" aria-label="Search by">
+      <button type="button" class={chip(!describing)} aria-pressed={!describing} onClick={() => setDescribing(false)}>
+        Titles
+      </button>
+      <button type="button" class={chip(describing)} aria-pressed={describing} onClick={() => { clearTimeout(pending.current); setDescribing(true); }}>
+        Describe it
+      </button>
+    </div>
+  );
+  if (describable && describing) {
+    return (
+      <div class="search-page">
+        <PageTitle class="place-name">Search</PageTitle>
+        {modes}
+        <div class="flex-1 min-h-0 overflow-auto scroll-ring-safe">
+          <DescribeIt />
+        </div>
+      </div>
+    );
+  }
 
+  return (
+    <div class="search-page">
+      <PageTitle class="place-name">Search</PageTitle>
+      <div class="search-columns">
       <form
         role="search"
-        class="mb-6"
+        class="min-w-0"
         onSubmit={(e) => {
           e.preventDefault();
           go(text, checked);
         }}
       >
-        <div class="flex items-center gap-2 max-w-xl mb-3">
+        <div class="flex flex-wrap items-center gap-2 max-w-xl mb-3">
           <label for="search-q" class="sr-only">
             Search
           </label>
@@ -169,24 +234,32 @@ export function Search({ query }: { query: URLSearchParams }) {
             type="search"
             name="q"
             value={text}
-            onInput={(e) => setText((e.target as HTMLInputElement).value)}
-            placeholder="Search..."
+            onInput={(e) => edit(e.currentTarget.value)}
+            placeholder="Movies, shows and channels"
             maxLength={200}
-            autofocus
-            class={INPUT + ' flex-1 h-11'}
+            autofocus={!returnOrigin()}
+            class={INPUT + ' grow basis-32 h-11'}
           />
           <button type="submit" class={BTN_PRIMARY + ' h-11'}>
             Search
           </button>
         </div>
+        <div class="letters" aria-label="Keyboard" role="group">
+          {Array.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890').map((letter) =>
+            <button key={letter} type="button" onClick={() => edit(text + letter)}>{letter}</button>)}
+          <button type="button" onClick={() => edit(text + ' ')}>Space</button>
+          <button type="button" onClick={() => edit(Array.from(text).slice(0, -1).join(''))} aria-label="Backspace">⌫</button>
+          <button type="button" onClick={() => edit('')}>Clear</button>
+        </div>
+        {modes}
         <fieldset class="flex flex-wrap items-center gap-2 text-sm">
           <legend class="sr-only">Search in</legend>
           {KINDS.map((k) => (
             // A filter chip: the checkbox is still there (hidden, focusable), the label draws its state.
-            <label key={k.value} class={chip(checked.has(k.value)) + ' cursor-pointer has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-white has-[:focus-visible]:outline-offset-2'}>
+            <label key={k.value} class={chip(checked.has(k.value)) + ' cursor-pointer'}>
               <input
                 type="checkbox"
-                class="sr-only"
+                class="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
                 checked={checked.has(k.value)}
                 onChange={(e) => {
                   const next = new Set(checked);
@@ -194,7 +267,7 @@ export function Search({ query }: { query: URLSearchParams }) {
                   else next.delete(k.value);
                   if (next.size === 0) return;
                   setChecked(next);
-                  if (q) go(text, next);
+                  if (text || q) go(text, next);
                 }}
               />
               {k.label}
@@ -203,22 +276,27 @@ export function Search({ query }: { query: URLSearchParams }) {
         </fieldset>
       </form>
 
-      <div class="flex-1 min-h-0 overflow-auto scroll-ring-safe">
-        <ErrorBox class="mb-4" retry={res.reload}>{res.error}</ErrorBox>
+      <div class="search-results" aria-live="polite">
+        {q && <ErrorBox class="mb-4" retry={res.reload}>{res.error}</ErrorBox>}
         {q && res.loading && (
           <p class="text-gray-400" role="status">
             Searching…
           </p>
         )}
-        {q && !res.loading && res.data && (
+        {q && loadedKey === key && !res.loading && res.data && (
           <>
-            {total > 0 && (
-              <div class="flex gap-4 mb-4 text-sm font-semibold">
+            {total + hits.length > 0 && (
+              <div class="flex flex-wrap gap-4 mb-4 text-sm font-semibold">
                 {listed.map((k) => (
                   <a key={k.value} href={'#' + k.id} class="py-2 -my-2 text-gray-400 hover:text-white">
                     {k.short} ({byKind[k.value]!.length})
                   </a>
                 ))}
+                {hits.length > 0 && (
+                  <a href="#lines-results" class="py-2 -my-2 text-gray-400 hover:text-white">
+                    Lines ({hits.length})
+                  </a>
+                )}
               </div>
             )}
             {listed.map((k) => (
@@ -234,7 +312,7 @@ export function Search({ query }: { query: URLSearchParams }) {
                         key={it.ref}
                         item={it}
                         now={now}
-                        onPlay={() => setChannelOrder(byKind.channel!.map((c) => c.ref))}
+                        onPlay={() => setNumberedLineup(byKind.channel!)}
                       />
                     ))}
                   </div>
@@ -253,7 +331,7 @@ export function Search({ query }: { query: URLSearchParams }) {
                     type="button"
                     class={BTN_SECONDARY + ' mt-3'}
                     aria-label={'Show more ' + k.heading}
-                    onClick={() => setShown({ key: searchKey, kinds: new Set([...expanded, k.value]) })}
+                    onClick={() => expand(k.value)}
                   >
                     Show more
                   </button>
@@ -265,12 +343,15 @@ export function Search({ query }: { query: URLSearchParams }) {
                 )}
               </section>
             ))}
+            {hits.length > 0 && <DialogueLines hits={hits} q={q} />}
             {searching && (
               <p class="text-gray-400" role="status">
                 {SEARCHING_TEXT}
               </p>
             )}
-            {total === 0 && !searching && <p class="text-gray-400">No results found for "{q}"</p>}
+            {total === 0 && hits.length === 0 && !searching && !lines.loading && (
+              <p class="text-gray-400">No results found for "{q}"</p>
+            )}
             {partial && (
               <div class="flex flex-wrap items-center gap-3 text-gray-400" role="status">
                 <p>{PARTIAL_TEXT}</p>
@@ -281,6 +362,7 @@ export function Search({ query }: { query: URLSearchParams }) {
             )}
           </>
         )}
+      </div>
       </div>
     </div>
   );

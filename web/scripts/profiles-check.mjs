@@ -6,8 +6,11 @@
 // - with the capability off, no picker and no person in the header;
 // - "Who's watching?" at launch, Sam's PIN, and no picker again in the tab;
 // - the header's person and its menu, Settings, Profiles and its add form;
-// - switching to Mia: the header follows, another tab follows too (leaving
-//   its player), Settings waits for a grown-up's PIN, and leaving Mia takes one;
+// - switching to Mia: the header follows, another tab leaves its player and
+//   asks who is watching, Settings waits for a grown-up's PIN, and leaving
+//   Mia takes one;
+// - a switch whose answers are lost: everything is covered, nothing opens
+//   without a PIN, and it can be finished;
 // - axe-core (WCAG 2.x A/AA) on the picker, the menu, Profiles and the kids lock.
 //
 //   npm run build && node scripts/profiles-check.mjs        (from web/, with Playwright installed)
@@ -39,6 +42,8 @@ function household(on) {
   const grown = fixture('me-grown-up');
   const PINS = { pr_01JF3QA: '4821' };
   let active = list.active_profile_id;
+  let prepared = null;
+  let made = 0;
   const me = () => {
     if (!on) return { ...grown, household: undefined, profile: undefined, permissions: undefined, grant: undefined };
     const p = list.profiles.find((x) => x.id === active);
@@ -70,8 +75,19 @@ function household(on) {
           if (!body.pin) return err(403, 'grown_up_pin_required', "leaving a kids profile needs a grown-up's PIN");
           if (!Object.values(PINS).includes(body.pin)) return err(403, 'wrong_pin', 'wrong PIN');
         }
-        active = to.id;
-        return { json: { expires_in: 900, refresh_expires_in: 2592000, session_id: 's2', user: me() } };
+        prepared = { token: 'ks_' + ++made, to: to.id, done: false };
+        return { json: { switch_token: prepared.token, expires_in: 120, profile: to } };
+      }
+      if (path === '/profiles/switch/confirm') {
+        if (body.switch_token !== prepared?.token) return err(404, 'switch_not_found', 'no such switch');
+        prepared.done = true;
+        active = prepared.to;
+        return { json: { expires_in: 900, refresh_expires_in: 2592000, session_id: prepared.token, user: me() } };
+      }
+      if (path === '/profiles/switch/cancel') {
+        const status = body.switch_token !== prepared?.token ? 'unknown' : prepared.done ? 'committed' : 'canceled';
+        if (status === 'canceled') prepared = null;
+        return { json: { status } };
       }
       if (path === '/me/pin/verify') return body.pin === PINS[active] ? { status: 204 } : err(403, 'wrong_pin', 'wrong PIN');
       if (path === '/profiles/grown-up-pin/verify') return Object.values(PINS).includes(body.pin) ? { status: 204 } : err(403, 'wrong_pin', 'wrong PIN');
@@ -105,13 +121,16 @@ function check(ok, what) {
   if (!ok) failures.push(what);
 }
 
-async function context(browser, w, on) {
+/** net.down: what a request comes to while the connection is out, by its path; null lets it through. */
+async function context(browser, w, on, net = { down: () => null }) {
   const ctx = await browser.newContext({ viewport: { width: w.width, height: w.height }, isMobile: w.phone, hasTouch: w.phone, reducedMotion: 'reduce' });
   const h = household(on);
   await ctx.route('**/api/v1/**', (route) => {
     const req = route.request();
     const p = new URL(req.url()).pathname.replace('/api/v1', '');
     if (p.startsWith('/image')) return route.fulfill({ status: 404, body: '' });
+    const lost = net.down(p);
+    if (lost === 'request') return route.abort();
     let body;
     try {
       body = req.postDataJSON() ?? {};
@@ -119,6 +138,7 @@ async function context(browser, w, on) {
       body = {};
     }
     const r = h.handle(req.method(), p, body);
+    if (lost === 'answer') return route.abort();
     return r.json !== undefined ? route.fulfill({ status: r.status ?? 200, json: r.json }) : route.fulfill({ status: r.status ?? 204, body: '' });
   });
   // No launch intro (lib/intro.ts): it covers the first load.
@@ -148,9 +168,10 @@ async function shot(page, name) {
   await page.screenshot({ path: join(OUT, name + '.png') });
 }
 
+/** Types in the dialog on top; one below it can't be used. */
 async function enterPin(page, pin) {
-  await page.getByLabel('PIN', { exact: true }).fill(pin);
-  await page.getByRole('button', { name: 'Continue' }).click();
+  await page.getByLabel('PIN', { exact: true }).last().fill(pin);
+  await page.getByRole('button', { name: 'Continue' }).last().click();
 }
 
 const visible = (page, name) => page.getByRole('button', { name }).locator('visible=true');
@@ -178,7 +199,8 @@ try {
       await ctx.close();
     }
 
-    const ctx = await context(browser, w, true);
+    const net = { down: () => null };
+    const ctx = await context(browser, w, true, net);
     const page = await ctx.newPage();
     const errors = [];
     page.on('pageerror', (e) => errors.push(String(e)));
@@ -245,8 +267,10 @@ try {
     check(true, tag('the header follows the switch to Mia'));
     await other.waitForURL(origin + '/', { timeout: 5000 }).catch(() => {});
     check(new URL(other.url()).pathname === '/', tag(`the other tab left its player (${new URL(other.url()).pathname})`));
+    // It asks who is watching, as every tab does once its session has changed (lib/profiles.ts wantsPicker).
+    await other.getByRole('button', { name: 'Mia Kids' }).click();
     await visible(other, 'Mia, profile menu').waitFor({ timeout: 5000 }).catch(() => {});
-    check((await visible(other, 'Mia, profile menu').count()) > 0, tag('the other tab follows the switch'));
+    check((await visible(other, 'Mia, profile menu').count()) > 0, tag('the other tab is on Mia too'));
     await other.close();
 
     // The kids lock on Settings.
@@ -269,6 +293,45 @@ try {
     await enterPin(page, '4821');
     await visible(page, 'Alex, profile menu').waitFor();
     check(true, tag("leaving Mia took a grown-up's PIN"));
+
+    // A switch whose answers are lost: from Alex to Mia, then back with a grown-up's PIN.
+    await visible(page, 'Alex, profile menu').click();
+    await page.getByRole('menuitem', { name: 'Switch profile' }).click();
+    await page.getByRole('button', { name: 'Mia Kids' }).click();
+    await visible(page, 'Mia, profile menu').waitFor();
+    await visible(page, 'Mia, profile menu').click();
+    await page.getByRole('menuitem', { name: 'Switch profile' }).click();
+    await page.getByRole('button', { name: 'Alex', exact: true }).click();
+    net.down = (p) => (p.endsWith('/confirm') ? 'answer' : null);
+    await enterPin(page, '4821');
+    const cover = page.locator('dialog[aria-labelledby="switch-title"]');
+    await page.getByRole('heading', { name: 'Switching to Alex…' }).waitFor();
+    const covers = await page.evaluate(() => {
+      const c = document.querySelector('dialog[aria-labelledby="switch-title"]');
+      const r = c.getBoundingClientRect();
+      const at = [[2, 2], [window.innerWidth / 2, window.innerHeight / 2], [window.innerWidth - 2, window.innerHeight - 2]];
+      return r.width >= window.innerWidth && r.height >= window.innerHeight && at.every(([x, y]) => c.contains(document.elementFromPoint(x, y))) && window.getComputedStyle(c).backgroundColor;
+    });
+    check(covers && !/, 0(\.\d+)?\)$/.test(covers), tag(`the whole page is covered, the PIN dialog too (${covers})`));
+    await page.getByRole('button', { name: 'Try again' }).waitFor({ timeout: 40000 });
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    check(await cover.isVisible(), tag("Escape doesn't uncover the page"));
+    await shot(page, `${w.name}-7-lost`);
+    await axeCheck(page, tag('no connection'), 'dialog[aria-labelledby="switch-title"]');
+    net.down = () => null;
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await page.getByRole('heading', { name: "This is Alex's profile now" }).waitFor();
+    check((await visible(page, 'Alex, profile menu').count()) === 0, tag('a late switch out of kids waits for a PIN'));
+    await shot(page, `${w.name}-8-gate`);
+    await axeCheck(page, tag('gate'), 'dialog[aria-labelledby="switch-title"]');
+    await page.reload();
+    await page.getByRole('heading', { name: "This is Alex's profile now" }).waitFor();
+    await page.getByRole('button', { name: "Enter a grown-up's PIN" }).click();
+    await enterPin(page, '4821');
+    await visible(page, 'Alex, profile menu').waitFor();
+    check(true, tag('and opens with it, after a reload too'));
     check(errors.length === 0, tag(`no page errors ${errors.join('; ')}`));
     await ctx.close();
   }

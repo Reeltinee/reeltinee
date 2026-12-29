@@ -48,7 +48,14 @@ type liveIngest struct {
 	// seam is the jump that restarted the pipeline into this run, if one
 	// did (Session.seam).
 	seam *clockSeam
-	err  error // the ingest's exit; read after done
+	// audioWant is the audio format this run should write
+	// (Session.ingestMedia's mapped track), nil if none is known; audio
+	// says whether the run maps an audio track at all, video whether it
+	// maps a video one.
+	audioWant *audioSig
+	mapsAudio bool
+	mapsVideo bool
+	err       error // the ingest's exit; read after done
 
 	// The raw segmenter (raw.go), if a viewer asked for the raw ingest:
 	// it gets a copy of what the encoder gets, without ever holding the
@@ -99,6 +106,21 @@ func (s *Session) newLiveIngest(ctx context.Context, r *run, enc *exec.Cmd, args
 	g := &liveIngest{s: s, r: r, done: make(chan struct{})}
 	s.mu.Lock()
 	g.seam, s.seam = s.seam, nil
+	g.mapsVideo = s.media.Video != nil
+	if idx := s.decision.Audio.Index; idx >= 0 {
+		media := s.media
+		if s.ingestMedia != nil {
+			media = *s.ingestMedia
+		}
+		if a, ok := media.AudioByIndex(idx); ok {
+			if sig, ok := expectedAudioSig(a); ok {
+				// Only a format the watch reads (AAC-LC, AC-3, MPEG
+				// audio) is watched for starvation: the PTS of
+				// anything else (Opus, DTS) never reaches it.
+				g.audioWant, g.mapsAudio = &sig, true
+			}
+		}
+	}
 	s.mu.Unlock()
 	var err error
 	pipe := func(rd, wr **os.File) {
@@ -220,6 +242,7 @@ func (g *liveIngest) copy() {
 	}
 	g.video, g.audio = nil, nil
 	var w ptsWatch
+	aw := audioWatch{want: g.audioWant, mapsVideo: g.mapsVideo}
 	kf := newKeyframeScan()
 	// A run restarted for a jump skips the source's replay of the old
 	// clock (seamGate).
@@ -273,6 +296,32 @@ func (g *liveIngest) copy() {
 						restarting.Store(true)
 					}
 				})
+				if !restarting.Load() {
+					aw.feed(b, func(pid int, from, to audioSig) bool {
+						if restarting.Load() {
+							return true
+						}
+						if g.s.sourceAudioChanged(g.r, pid, from, to) {
+							restarting.Store(true)
+							return true
+						}
+						return false
+					})
+				}
+				if !restarting.Load() && g.mapsAudio && aw.starved() {
+					if g.s.sourceAudioStopped(g.r) {
+						restarting.Store(true)
+					} else {
+						aw.rearm()
+					}
+				}
+				if !restarting.Load() && g.mapsVideo && aw.videoStarved() {
+					if g.s.sourceVideoStopped(g.r) {
+						restarting.Store(true)
+					} else {
+						aw.rearmVideo()
+					}
+				}
 			}
 			if len(b) > 0 {
 				for _, k := range sinks {
@@ -296,14 +345,18 @@ func (g *liveIngest) copy() {
 }
 
 // watchSilence restarts the pipeline once the ingest's output has been
-// silent for Config.LiveSilence (see waitingSince in copy), until done is
-// closed. With the restart budget spent it says so once per silence and
-// tries again as the budget allows.
+// silent for Config.LiveSilence (see waitingSince in copy), or once the
+// run has written no new segment for Config.LiveOutputStall while the
+// source still sent, until done is closed. With the restart budget spent
+// it says so once per silence or stall and tries again as the budget
+// allows.
 func (g *liveIngest) watchSilence(waitingSince *atomic.Int64, restarting *atomic.Bool, done <-chan struct{}) {
-	limit := g.s.m.c.LiveSilence
-	tick := time.NewTicker(min(time.Second, limit/4))
+	limit, stall := g.s.m.c.LiveSilence, g.s.m.c.LiveOutputStall
+	tick := time.NewTicker(min(time.Second, limit/4, stall/4))
 	defer tick.Stop()
 	warned := int64(0)
+	// The newest segment the run's playlist listed, and when it first did.
+	newest, newestAt, stallWarned := "", time.Time{}, time.Time{}
 	for {
 		select {
 		case <-done:
@@ -312,8 +365,25 @@ func (g *liveIngest) watchSilence(waitingSince *atomic.Int64, restarting *atomic
 			return
 		case <-tick.C:
 		}
+		if restarting.Load() {
+			continue
+		}
 		since := waitingSince.Load()
-		if since == 0 || restarting.Load() {
+		now := time.Now()
+		if name, ok := g.newestSegment(); ok && name != newest {
+			newest, newestAt = name, now
+		}
+		// The source still sends (no read has waited long: a full silence
+		// is the check below's), but no new segment came for stall.
+		if !newestAt.IsZero() && now.Sub(newestAt) >= stall &&
+			(since == 0 || now.Sub(time.Unix(0, since)) < min(limit, stall)/2) {
+			if g.s.sourceOutputStalled(g.r, now.Sub(newestAt), stallWarned != newestAt) {
+				restarting.Store(true)
+				return
+			}
+			stallWarned = newestAt
+		}
+		if since == 0 {
 			continue
 		}
 		silent := time.Since(time.Unix(0, since))
@@ -519,6 +589,65 @@ func (s *Session) sourceJumped(r *run, d time.Duration, seam clockSeam) bool {
 	return true
 }
 
+// sourceAudioChanged is called by run r's copy when the audio it writes on
+// pid changed format. It restarts the pipeline for the new format if the
+// restart budget allows and reports whether a restart is under way.
+func (s *Session) sourceAudioChanged(r *run, pid int, from, to audioSig) bool {
+	m := s.m
+	if !s.permitRestart(time.Now()) {
+		return false // the watch reports it again, and the next try may be allowed
+	}
+	m.log.Warn("playback: live source audio changed", "session", s.id, "run", r.n, "pid", pid,
+		"from", from.short(), "to", to.short())
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		s.restartLiveFor(r, "source audio changed", nil, &to)
+	}()
+	return true
+}
+
+// sourceAudioStopped is called by run r's copy when its audio stopped while
+// the video runs on (audioWatch.starved): the source's audio most likely
+// changed codec under a converting ingest. It restarts the pipeline, which
+// reads the source's audio afresh, if the restart budget allows, and
+// reports whether a restart is under way.
+func (s *Session) sourceAudioStopped(r *run) bool {
+	m := s.m
+	if !s.permitRestart(time.Now()) {
+		m.log.Warn("playback: live source audio stopped but the restart budget is spent", "session", s.id, "run", r.n)
+		return false
+	}
+	m.log.Warn("playback: live source audio stopped while the video runs", "session", s.id, "run", r.n)
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		s.restartLiveFor(r, "source audio stopped", nil, &audioSig{})
+	}()
+	return true
+}
+
+// sourceVideoStopped is called by run r's copy when its video stopped
+// while the audio runs on (audioWatch.videoStarved): after an upstream
+// reconnect the mpegts demuxer most likely saw new PIDs, so the mapped
+// video stream stopped receiving packets. It restarts the pipeline, which
+// reads the source's streams afresh, if the restart budget allows, and
+// reports whether a restart is under way.
+func (s *Session) sourceVideoStopped(r *run) bool {
+	m := s.m
+	if !s.permitRestart(time.Now()) {
+		m.log.Warn("playback: live source video stopped but the restart budget is spent", "session", s.id, "run", r.n)
+		return false
+	}
+	m.log.Warn("playback: live source video stopped while the audio runs", "session", s.id, "run", r.n)
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		s.restartLive(r, "source video stopped")
+	}()
+	return true
+}
+
 // sourceSilent is called by run r's copy when the source has sent nothing
 // for silent. It restarts the pipeline if the restart budget allows and
 // reports whether a restart is under way; warn logs a refusal.
@@ -536,6 +665,48 @@ func (s *Session) sourceSilent(r *run, silent time.Duration, warn bool) bool {
 	go func() {
 		defer m.wg.Done()
 		s.restartLive(r, "source went silent")
+	}()
+	return true
+}
+
+// newestSegment is the name of the last segment the run's playlist lists:
+// the encoder's, or for a raw-only run its raw segmenter's. ok is false
+// while there is none (or no segmenter).
+func (g *liveIngest) newestSegment() (name string, ok bool) {
+	playlist := g.r.files.Playlist
+	if g.r.rawOnly {
+		k := g.currentRaw()
+		if k == nil {
+			return "", false
+		}
+		playlist = k.playlist
+	}
+	p, err := readPlaylist(filepath.Join(g.s.dir, playlist))
+	if err != nil || len(p.Segments) == 0 {
+		return "", false
+	}
+	return p.Segments[len(p.Segments)-1].Name, true
+}
+
+// sourceOutputStalled is called by run r's ingest when the run has written
+// no new segment for still while its source sent on. It restarts the
+// pipeline if the restart budget allows and reports whether a restart is
+// under way; warn logs a refusal.
+func (s *Session) sourceOutputStalled(r *run, still time.Duration, warn bool) bool {
+	m := s.m
+	if !s.permitRestart(time.Now()) {
+		if warn {
+			m.log.Warn("playback: live output stalled but the restart budget is spent", "session", s.id, "run", r.n,
+				"still", still.Round(time.Second))
+		}
+		return false
+	}
+	m.log.Warn("playback: live output stalled while the source sends, reconnecting", "session", s.id, "run", r.n,
+		"still", still.Round(time.Second))
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		s.restartLive(r, "output stalled")
 	}()
 	return true
 }
@@ -576,6 +747,15 @@ func (s *Session) restartLive(r *run, reason string) { s.restartLiveAt(r, reason
 // seam, if not nil: the new run's ingest skips the source's replay of the
 // old clock (seamGate).
 func (s *Session) restartLiveAt(r *run, reason string, seam *clockSeam) {
+	s.restartLiveFor(r, reason, seam, nil)
+}
+
+// restartLiveFor is restartLiveAt for a change in the source's audio, if
+// audio is not nil: its format, or the zero audioSig when the audio stopped
+// and its new format is unknown. The channel's cached probe is dropped
+// (Config.OnLiveAudioChanged) and the new run's ingest writes the format
+// the session began with (applyAudioSignature).
+func (s *Session) restartLiveFor(r *run, reason string, seam *clockSeam, audio *audioSig) {
 	s.seekMu.Lock()
 	defer s.seekMu.Unlock()
 	s.mu.Lock()
@@ -585,7 +765,24 @@ func (s *Session) restartLiveAt(r *run, reason string, seam *clockSeam) {
 	}
 	s.busy++
 	s.seam = seam
+	if audio != nil && audio.Kind != "" {
+		base := s.media
+		if s.ingestMedia != nil {
+			base = *s.ingestMedia
+		}
+		if next, _, _, ok := applyAudioSignature(base, s.decision.Audio.Index, *audio); ok {
+			s.ingestMedia = &next
+		}
+	}
 	s.mu.Unlock()
+	if audio != nil {
+		s.m.mu.Lock()
+		hook := s.m.c.OnLiveAudioChanged
+		s.m.mu.Unlock()
+		if hook != nil {
+			hook(s.itemKey)
+		}
+	}
 	defer func() {
 		s.mu.Lock()
 		s.busy--

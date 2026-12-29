@@ -3,7 +3,7 @@ import { ApiError } from '../api/client';
 import { pairError } from './Pair';
 
 describe('pairError', () => {
-  // Owner rule 5: an expired code says exactly that, with the steps.
+  // An expired code says exactly that, with the steps.
   it('says an expired code expired, and how to get a new one', () => {
     const msg = pairError(new ApiError(410, 'pairing_expired', 'gone'));
     expect(msg).toMatch(/^That code has expired\./);

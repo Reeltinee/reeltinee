@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -319,12 +320,43 @@ func TestLiveRestartsOnSourceJump(t *testing.T) {
 	assertNoSecrets(t, "logs", logs)
 }
 
+// A channel whose video stops while its audio keeps coming (after an
+// upstream reconnect moved the video PIDs) restarts the pipeline by itself.
+func TestLiveRestartsWhenVideoStops(t *testing.T) {
+	checkGoroutines(t)
+	tm := newManager(t, "forever", nil, "FAKE_DELAY=10ms", "FAKE_INGEST_AUDIO=1", "FAKE_INGEST_VIDEO_STOP=30")
+	s, err := tm.StartLive(context.Background(), liveRequest(t, "ann", liveMedia(), chrome), LiveOptions{Key: "k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	deadline := time.Now().Add(10 * time.Second)
+	// The new run may start before the restart is logged: wait for both.
+	for len(ingestRuns(t, tm.fake)) < 2 || !strings.Contains(tm.logs.String(), `reason="source video stopped"`) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no restart after the video stopped; logs:\n%s", tm.logs.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	logs := tm.logs.String()
+	if !strings.Contains(logs, "live source video stopped while the audio runs") ||
+		!strings.Contains(logs, `reason="source video stopped"`) {
+		t.Errorf("logs:\n%s", logs)
+	}
+	if _, ok := tm.Get(s.ID()); !ok {
+		t.Fatal("the session ended")
+	}
+	if n := len(ingestRuns(t, tm.fake)); n != 2 {
+		t.Errorf("%d ingests, want 2", n)
+	}
+}
+
 // A source switched to another provider mid-stream, its clock 335 s
 // behind: the restarted ingest first gets Dispatcharr's replay of the
 // seconds before the switch, the jump in it once more. The new run skips
 // the replay instead of jumping again, so one switch costs one restart
 // and the budget's cooldown never refuses the replayed jump (which
-// stalled a member's channel 52 s on 2026-12-12).
+// would stall the channel).
 func TestLiveSourceSwitchReplayRestartsOnce(t *testing.T) {
 	checkGoroutines(t)
 	tm := newManager(t, "forever", nil, "FAKE_PTS_JUMP=15", "FAKE_PTS_JUMP_SECONDS=-335", "FAKE_PTS_REPLAY=40")
@@ -334,7 +366,7 @@ func TestLiveSourceSwitchReplayRestartsOnce(t *testing.T) {
 	}
 	defer s.Stop()
 	deadline := time.Now().Add(5 * time.Second)
-	for len(ingestRuns(t, tm.fake)) < 2 {
+	for s.current().n < 2 || len(ingestRuns(t, tm.fake)) < 2 {
 		if time.Now().After(deadline) {
 			t.Fatalf("no restart; logs:\n%s", tm.logs.String())
 		}
@@ -343,8 +375,19 @@ func TestLiveSourceSwitchReplayRestartsOnce(t *testing.T) {
 	if err := s.waitReady(context.Background(), s.current(), 5*time.Second); err != nil || s.current().n != 2 {
 		t.Fatalf("restarted run: %v", err)
 	}
-	// Past the replay (40 packets 20 ms apart) and a while on.
-	time.Sleep(2 * time.Second)
+	// Past the replay, its jump and a second of the new clock. Stopping
+	// then waits until the session has read all of it.
+	deadline = time.Now().Add(30 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(tm.fake, "replayed")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the replay didn't end; logs:\n%s", tm.logs.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	s.Stop()
 	logs := tm.logs.String()
 	if n := strings.Count(logs, "live source timestamps jumped"); n != 1 {
 		t.Errorf("%d jumps logged, want 1:\n%s", n, logs)

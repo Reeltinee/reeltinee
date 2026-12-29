@@ -107,7 +107,7 @@ function UserRow({ user: u, self, onChange, onDelete }: { user: AdminUser; self:
 
   return (
     <details class={ROW}>
-      <summary class={ROW_SUMMARY}>
+      <summary class={ROW_SUMMARY + ' flex-wrap'}>
         <div class="min-w-0">
           <span class={'font-medium' + (u.disabled ? ' text-gray-400 line-through' : '')}>{u.username}</span>
           {u.display_name && <span class="ml-2 text-sm text-gray-400">{u.display_name}</span>}
@@ -173,7 +173,7 @@ function UserRow({ user: u, self, onChange, onDelete }: { user: AdminUser; self:
             });
           }}
         >
-          <div class="grid grid-cols-2 gap-3">
+          <div class="grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] gap-3">
             <Field label="Display name" htmlFor={id + '-name'}>
               <input
                 id={id + '-name'}
@@ -308,7 +308,7 @@ function AddUser({ onAdded }: { onAdded: (u: AdminUser) => void }) {
 
   return (
     <details class={ROW}>
-      <summary class={ROW_SUMMARY}>
+      <summary class={ROW_SUMMARY + ' flex-wrap'}>
         <div>
           <span class="font-medium">Add user</span>
           <div class="text-sm text-gray-400">A local account that signs in with a password</div>
@@ -317,7 +317,7 @@ function AddUser({ onAdded }: { onAdded: (u: AdminUser) => void }) {
       </summary>
       <form onSubmit={submit} class={ROW_BODY + ' space-y-3'}>
         <AdminError err={err} />
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] gap-3">
           <Field label="Username" htmlFor="new-user-name" required hint="a-z, 0-9, '.', '_', '-'">
             <input
               id="new-user-name"

@@ -118,6 +118,9 @@ func (x *Xtream) get(ctx context.Context, rawurl string) ([]byte, int, error) {
 	if tooLarge {
 		return nil, resp.StatusCode, fmt.Errorf("xtream: %w: response too large", source.ErrUnavailable)
 	}
+	if resp.StatusCode == http.StatusOK && !source.JSONWithinLimit(body, 500_000) {
+		return nil, resp.StatusCode, fmt.Errorf("xtream: too many response entries: %w", source.ErrUnavailable)
+	}
 	return body, resp.StatusCode, nil
 }
 

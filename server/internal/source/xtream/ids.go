@@ -21,9 +21,9 @@ func shortID(s string) string {
 	return s[:max] + "..."
 }
 
-// digits reports whether s is non-empty and all ASCII digits.
+// digits reports whether s is a canonical nonnegative decimal integer.
 func digits(s string) bool {
-	if s == "" {
+	if s == "" || len(s) > 1 && s[0] == '0' {
 		return false
 	}
 	for i := 0; i < len(s); i++ {

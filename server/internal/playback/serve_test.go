@@ -83,7 +83,9 @@ func TestServePlaylists(t *testing.T) {
 // A subtitle rendition is the video's playlist with the track's
 // segments, each cut from the whole-file WebVTT along its media segment.
 func TestServeSubtitleRendition(t *testing.T) {
-	tm, s := startServed(t, "forever", nil)
+	// The start waits for two segments, and no more come: the two playlists
+	// compared below are of the same video.
+	tm, s := startServed(t, "stall", nil, "FAKE_SEGMENTS=2")
 	w := get(t, func(w http.ResponseWriter, r *http.Request) { tm.ServePlaylist(w, r, s.ID(), "sub0.m3u8", nil) })
 	video := get(t, func(w http.ResponseWriter, r *http.Request) { tm.ServePlaylist(w, r, s.ID(), VideoPlaylist, nil) })
 	want := subtitlePlaylist(video.Body.String(), FilesFor(1), 0)

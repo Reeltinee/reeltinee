@@ -146,10 +146,10 @@ describe('Continue Watching', () => {
     ],
   });
 
-  it("asks about this browser's recent channels and the server's, else on_now, less the hidden", () => {
-    expect(rowLiveRefs(home(), ['r1', 's1'], ['p1'])).toEqual(['r1', 's1']);
-    expect(rowLiveRefs(home(), [], ['s1'])).toEqual(['p1', 'f1']);
-    expect(rowLiveRefs(home(), [], ['s1', 'p1'])).toEqual(['f1']);
+  it("uses browser recents only without a personal row, excluding hidden channels", () => {
+    expect(rowLiveRefs(home(), ['r1', 's1'], ['p1'])).toEqual(['s1']);
+    expect(rowLiveRefs(home(), [], ['s1'])).toEqual([]);
+    expect(rowLiveRefs(home(), ['r1'], ['s1'])).toEqual([]);
     expect(rowLiveRefs(undefined, ['r1'], [])).toEqual(['r1']);
     expect(rowLiveRefs({ rows: [] }, ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'], [])).toHaveLength(LIVE_IN_ROW * 2);
   });

@@ -4,7 +4,7 @@
 // 404 profiles_off and the app keeps one person per sign-in.
 
 import { api, ApiError, type Client } from './client';
-import type { Profile, ProfileCreate, ProfileGrant, ProfileList, ProfilePatch, TokenResponse } from './types';
+import type { Profile, ProfileCreate, ProfileGrant, ProfileList, ProfilePatch, SwitchFate, SwitchPrepared, TokenResponse } from './types';
 
 /** GET /profiles: the household's profiles this device may switch to, oldest first. */
 export function getProfiles(c: Client = api, signal?: AbortSignal): Promise<ProfileList> {
@@ -12,14 +12,24 @@ export function getProfiles(c: Client = api, signal?: AbortSignal): Promise<Prof
 }
 
 /**
- * POST /profiles/switch: replaces the session with one on the profile (new
- * cookies; the old session ends at once). `pin` is the one PIN the switch
- * needs, if any: the target grown-up's, or a grown-up's to leave a kids profile.
+ * POST /profiles/switch with prepare: checks that this session may switch,
+ * and changes nothing. `pin` is the one PIN the switch needs, if any: the
+ * target grown-up's, or a grown-up's to leave a kids profile.
  */
-export async function switchProfile(profileId: string, pin?: string, c: Client = api): Promise<TokenResponse> {
-  const t = await c.post<TokenResponse>('/profiles/switch', pin ? { profile_id: profileId, pin } : { profile_id: profileId });
+export function prepareSwitch(profileId: string, pin?: string, c: Client = api): Promise<SwitchPrepared> {
+  return c.post<SwitchPrepared>('/profiles/switch', { profile_id: profileId, ...(pin ? { pin } : {}), prepare: true });
+}
+
+/** POST /profiles/switch/confirm: makes a prepared switch (new cookies), or gives its answer again. */
+export async function confirmSwitch(token: string, c: Client = api, signal?: AbortSignal): Promise<TokenResponse> {
+  const t = await c.post<TokenResponse>('/profiles/switch/confirm', { switch_token: token }, { noAuthRetry: true, signal });
   c.scheduleRefresh(t.expires_in);
   return t;
+}
+
+/** POST /profiles/switch/cancel: makes sure a prepared switch can't happen, or says that it has. */
+export async function cancelSwitch(token: string, c: Client = api, signal?: AbortSignal): Promise<SwitchFate> {
+  return (await c.post<{ status: SwitchFate }>('/profiles/switch/cancel', { switch_token: token }, { noAuthRetry: true, signal })).status;
 }
 
 export function createProfile(p: ProfileCreate, c: Client = api): Promise<Profile> {
@@ -35,8 +45,8 @@ export function deleteProfile(id: string, c: Client = api): Promise<void> {
 }
 
 /** PUT /profiles/{id}/pin: a grown-up sets (or clears, null) another grown-up's PIN. */
-export function setProfilePin(id: string, pin: string | null, c: Client = api): Promise<void> {
-  return c.put<void>('/profiles/' + encodeURIComponent(id) + '/pin', { pin });
+export function setProfilePin(id: string, pin: string | null, c: Client = api, current?: string): Promise<void> {
+  return c.put<void>('/profiles/' + encodeURIComponent(id) + '/pin', { pin, current_pin: current });
 }
 
 /** POST /profiles/grown-up-pin/verify: whether a PIN is any grown-up's in the household. Grants nothing. */
@@ -81,6 +91,8 @@ export function profileError(e: unknown): string | null {
       return "This is the last grown-up PIN, and leaving a kids profile needs one. Set another grown-up's PIN first.";
     case 'last_grown_up':
       return 'A household needs at least one grown-up profile.';
+    case 'kids_login_default':
+      return "A login starts on this kids profile. An admin must remove the child's login before you can remove this profile.";
     case 'profile_active':
       return "That's the profile you're using. Switch to another profile first.";
     case 'profile_limit':
@@ -89,6 +101,12 @@ export function profileError(e: unknown): string | null {
       return 'There are no kids profiles yet. Add one in Settings, Profiles first.';
     case 'kids_profile':
       return "A kids profile can't do that. Ask a grown-up.";
+    case 'switch_changed':
+      return "The household's profiles have changed. Choose again.";
+    case 'switch_expired':
+    case 'switch_not_found':
+    case 'switch_not_yours':
+      return "The switch didn't happen. Choose the profile again.";
     case 'profile_not_found':
       return "That profile isn't here any more.";
     case 'profile_not_allowed':

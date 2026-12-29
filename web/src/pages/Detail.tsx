@@ -1,28 +1,27 @@
-// Film and series title pages: the backdrop, the title and what it is, a
-// large Resume (or Play) with how far through it is (for a title yet to
-// come out, when it does and a big Favorite instead), the story and who's
-// in it, review scores, Favorite, Mark played and the trailer, Keep in the
-// library for a streamed title (components/Keep.tsx); for a series,
-// season chips over that season's episodes; then more like it (the server's
-// suggestions, else more of the same genre).
-
-import { pageTitle } from '../brand/theme';
-import { type ComponentChildren, Fragment } from 'preact';
-import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
-import { ApiError, errorMessage } from '../api/client';
+import { CardTitle } from '../components/CardTitle';
+import { pageTitle, useTheme, themeTokens } from '../brand/theme';
+import { type ComponentChildren } from 'preact';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { ApiError } from '../api/client';
 import { setFavorite, setPlayed } from '../api/playback';
+import { usePreparePlay } from '../lib/prepare';
 import type { Detail as DetailT, Home, HomeItem, Item, Items } from '../api/types';
 import { BackIcon, CheckIcon, PlayIcon, PlusIcon } from '../components/Icons';
 import { KeepBlock } from '../components/Keep';
 import { ReportIssue } from '../components/ReportIssue';
-import { percent, SimilarShelf } from '../components/Shelf';
+import { SimilarShelf } from '../components/Shelf';
 import { TrailerDialog } from '../components/Trailer';
-import { Artwork, Badge, chip, ErrorBox, GUTTER, Loading, NAV, playHref, Progress, tint } from '../components/ui';
-import { comingLabel, rating, ratingLabels, runtime, span, youtubeID } from '../lib/format';
-import { useGet } from '../lib/hooks';
-import { Link } from '../lib/router';
+import { Artwork, Badge, chip, ErrorBox, GUTTER, Loading, NAV, playHref, Progress } from '../components/ui';
+import { watchVisibility } from '../lib/visibility';
+import { airDate, comingLabel, episodeNumbers, rating, ratingLabels, runtime, span, youtubeID } from '../lib/format';
+import { useGet, useInstantToggle } from '../lib/hooks';
+import { TITLE_SIZES } from '../lib/images';
+import { titleGround } from '../lib/titleGround';
+import { returnOrigin } from '../lib/passage';
+import { back, Link } from '../lib/router';
 import { arrowNav } from '../lib/spatial';
-import { Allowed } from '../components/Profiles';
+import { allowed } from '../lib/profiles';
+import { useSession } from '../lib/session';
 
 type Kind = 'movie' | 'series';
 
@@ -32,19 +31,7 @@ const SECONDARY = 'btn-outline flex items-center justify-center h-11 px-6 rounde
 /** Back where the page was opened from, or to Home when it was opened directly. */
 function BackButton() {
   return (
-    <Link
-      href="/"
-      aria-label="Back"
-      onClick={(e) => {
-        if (window.history.length > 1) {
-          e.preventDefault();
-          window.history.back();
-        }
-      }}
-      class="sm:hidden absolute top-[calc(0.75rem+env(safe-area-inset-top))] left-3 w-11 h-11 rounded-full bg-ink/60 flex items-center justify-center text-white"
-    >
-      <BackIcon />
-    </Link>
+    <button class="close-place" aria-label="Back" onClick={back}><BackIcon /></button>
   );
 }
 
@@ -54,7 +41,7 @@ function BackButton() {
  */
 function Unavailable({ kind, failure, error, retry }: { kind: Kind; failure: unknown; error: string; retry: () => void }) {
   const missing = !error || (failure instanceof ApiError && failure.status === 404);
-  const what = kind === 'movie' ? 'movie' : 'series';
+  const what = kind === 'movie' ? 'movie' : 'show';
   return (
     <div class={'pt-[calc(4rem+env(safe-area-inset-top))] sm:pt-[calc(5rem+env(safe-area-inset-top))] ' + GUTTER}>
       <BackButton />
@@ -73,21 +60,31 @@ function Unavailable({ kind, failure, error, retry }: { kind: Kind; failure: unk
   );
 }
 
-/** The backdrop, or with none the poster's colors blurred over the title's tint. */
-function Backdrop({ d }: { d: DetailT }) {
-  const [failed, setFailed] = useState('');
-  const wide = d.backdrop && failed !== d.backdrop ? d.backdrop : undefined;
-  return (
-    <div class="relative h-[280px] sm:h-[clamp(380px,60svh,560px)] overflow-hidden" style={{ backgroundColor: tint(d.title, 20) }}>
-      {wide ? (
-        <img src={wide} alt="" class="absolute inset-0 w-full h-full object-cover object-[50%_20%]" decoding="async" onError={() => setFailed(wide)} />
-      ) : (
-        d.image && <img src={d.image} alt="" class="absolute inset-0 w-full h-full object-cover scale-125 blur-2xl opacity-50" decoding="async" />
-      )}
-      <div class="detail-shade absolute inset-0" />
-      <BackButton />
-    </div>
-  );
+function useGround(src?: string) {
+  const { text, background } = themeTokens(useTheme());
+  const poster = useRef<HTMLDivElement>(null);
+  const [color, setColor] = useState(background);
+  useEffect(() => {
+    setColor(background);
+    const img = poster.current?.querySelector('img');
+    if (!img) return;
+    const sample = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 12;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      try {
+        ctx.drawImage(img, 0, 0, 12, 12);
+        setColor(titleGround(ctx.getImageData(0, 0, 12, 12).data, text) ?? background);
+      } catch {
+        // If pixels are unavailable, keep this theme's ink.
+      }
+    };
+    if (img.complete && img.naturalWidth) sample();
+    else img.addEventListener('load', sample, { once: true });
+    return () => img.removeEventListener('load', sample);
+  }, [src, text, background]);
+  return { color, poster };
 }
 
 function Meta({ d, kind }: { d: DetailT; kind: Kind }) {
@@ -108,13 +105,8 @@ function Meta({ d, kind }: { d: DetailT; kind: Kind }) {
     d.streams ? <span>Streams, may take a few seconds to start</span> : null,
   ].filter(Boolean);
   return (
-    <p class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] sm:text-[15px] text-gray-300">
-      {parts.map((p, i) => (
-        <Fragment key={i}>
-          {i > 0 && <span aria-hidden="true">·</span>}
-          {p}
-        </Fragment>
-      ))}
+    <p class="fact-list flex flex-wrap items-center gap-y-1 text-[13px] sm:text-[15px] text-gray-300">
+      {parts.map((p, i) => <span key={i}>{p}</span>)}
     </p>
   );
 }
@@ -142,7 +134,7 @@ function ResumeBlock({ href, label, startHref, atMs, totalMs }: { href: string; 
   const left = totalMs ? span(totalMs - atMs, true) : '';
   return (
     <div class="flex flex-col gap-3 sm:max-w-md">
-      <Link {...NAV} href={href} class={PRIMARY}>
+      <Link {...NAV} href={href} data-return-key="resume" class={PRIMARY}>
         <PlayIcon />
         {label}
       </Link>
@@ -159,7 +151,7 @@ function ResumeBlock({ href, label, startHref, atMs, totalMs }: { href: string; 
   );
 }
 
-const ACTION = 'flex flex-col items-center gap-1.5 min-w-16 min-h-11 px-2 py-1.5 rounded-lg text-[11px] sm:text-xs disabled:opacity-50 hover:bg-white/10 ';
+const ACTION = 'title-action flex items-center gap-1.5 min-w-16 min-h-11 px-2 py-1.5 rounded-lg text-[11px] sm:text-xs disabled:opacity-50 hover:bg-white/10 ';
 
 /**
  * Trailer: the source's own trailer file in Reeltinee's player, else the
@@ -192,13 +184,11 @@ function TrailerAction({ d }: { d: DetailT }) {
 
 function Action({
   pressed,
-  busy,
   onClick,
   icon,
   children,
 }: {
   pressed: boolean;
-  busy: boolean;
   onClick: () => void;
   icon: ComponentChildren;
   children: ComponentChildren;
@@ -208,7 +198,6 @@ function Action({
       {...NAV}
       type="button"
       aria-pressed={pressed}
-      disabled={busy}
       onClick={onClick}
       class={ACTION + (pressed ? 'text-white' : 'text-gray-300')}
     >
@@ -223,21 +212,7 @@ function Action({
  * Favorite as the one big button, to keep it for then.
  */
 function ComingBlock({ d, when }: { d: DetailT; when: string }) {
-  const [fav, setF] = useState(!!d.favorite);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const toggle = async () => {
-    setBusy(true);
-    setError('');
-    try {
-      await setFavorite(d.ref, !fav);
-      setF(!fav);
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const { on: fav, error, toggle } = useInstantToggle(!!d.favorite, (on) => setFavorite(d.ref, on));
   return (
     <div class="flex flex-col gap-3 sm:max-w-md">
       <p class="text-lg sm:text-xl font-bold text-amber-200">Coming {when}</p>
@@ -245,14 +220,13 @@ function ComingBlock({ d, when }: { d: DetailT; when: string }) {
         {...NAV}
         type="button"
         aria-pressed={fav}
-        disabled={busy}
-        onClick={() => void toggle()}
-        class={PRIMARY + ' sm:self-start disabled:opacity-60'}
+        onClick={toggle}
+        class={PRIMARY + ' sm:self-start'}
       >
         {fav ? <CheckIcon class="w-5 h-5" /> : <PlusIcon class="w-5 h-5" />}
-        Favorite
+        {fav ? 'Saved' : 'Save'}
       </button>
-      {fav && <p class="text-xs sm:text-sm text-gray-400">In your favorites, for when it comes out.</p>}
+      {fav && <p class="text-xs sm:text-sm text-gray-400">Saved for when it comes out.</p>}
       {error && (
         <p role="alert" class="text-sm text-red-300">
           {error}
@@ -263,58 +237,55 @@ function ComingBlock({ d, when }: { d: DetailT; when: string }) {
 }
 
 /**
- * Favorite (and for a film, Mark played), each starting from the details;
+ * Favorite (and for a film, Mark watched), each starting from the details;
  * for a title yet to come out (coming), only the trailer: its Favorite is
  * ComingBlock's.
  */
 function Marks({ d, kind, coming }: { d: DetailT; kind: Kind; coming: boolean }) {
-  const [played, setP] = useState(!!d.played);
-  const [fav, setF] = useState(!!d.favorite);
-  const [busy, setBusy] = useState('');
-  const [error, setError] = useState('');
-  const run = async (what: string, fn: () => Promise<void>, done: () => void) => {
-    setBusy(what);
-    setError('');
-    try {
-      await fn();
-      done();
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setBusy('');
-    }
-  };
+  // Each flips when pressed and is saved behind it, so the page answers at
+  // once; a save that fails puts back what the server has and says why.
+  const fav = useInstantToggle(!!d.favorite, (on) => setFavorite(d.ref, on));
+  const { me } = useSession();
+  const keep = d.keep && allowed(me, 'keep');
+  const report = d.report_issue && allowed(me, 'report_problems');
+  const played = useInstantToggle(!!d.played, (on) => setPlayed(d.ref, on));
+  const error = fav.error || played.error;
   return (
-    <div>
-      <div class="flex justify-around sm:justify-start sm:gap-6">
+    <>
         {!coming && (
           <Action
-            pressed={fav}
-            busy={busy === 'fav'}
-            onClick={() => void run('fav', () => setFavorite(d.ref, !fav), () => setF(!fav))}
-            icon={fav ? <CheckIcon class="w-[22px] h-[22px]" /> : <PlusIcon class="w-[22px] h-[22px]" />}
+            pressed={fav.on}
+            onClick={fav.toggle}
+            icon={fav.on ? <CheckIcon class="w-[22px] h-[22px]" /> : <PlusIcon class="w-[22px] h-[22px]" />}
           >
-            Favorite
+            {fav.on ? 'Saved' : 'Save'}
           </Action>
         )}
-        {kind === 'movie' && !coming && (
-          <Action
-            pressed={played}
-            busy={busy === 'played'}
-            onClick={() => void run('played', () => setPlayed(d.ref, !played), () => setP(!played))}
-            icon={<CheckIcon class={'w-[22px] h-[22px]' + (played ? ' text-green-400' : '')} />}
-          >
-            {played ? 'Played' : 'Mark played'}
-          </Action>
+        {((kind === 'movie' && !coming) || d.local_trailers?.length || youtubeID(d.trailer) || keep || report) && (
+          <details class="more-actions">
+            <summary {...NAV}>More</summary>
+            <div class="more-body">
+              {kind === 'movie' && !coming && (
+                <Action
+                  pressed={played.on}
+                  onClick={played.toggle}
+                  icon={<CheckIcon class={'w-[22px] h-[22px]' + (played.on ? ' text-green-400' : '')} />}
+                >
+                  {played.on ? 'Mark unwatched' : 'Mark watched'}
+                </Action>
+              )}
+              <TrailerAction d={d} />
+              {keep && <KeepBlock itemRef={d.ref} />}
+              {report && <ReportIssue key={d.ref} itemRef={d.ref} />}
+            </div>
+          </details>
         )}
-        <TrailerAction d={d} />
-      </div>
       {error && (
         <p role="alert" class="mt-2 text-sm text-red-300">
           {error}
         </p>
       )}
-    </div>
+    </>
   );
 }
 
@@ -343,52 +314,29 @@ function People({ d }: { d: DetailT }) {
  */
 function TitlePage({ d, kind, play, children }: { d: DetailT; kind: Kind; play: ComponentChildren; children?: ComponentChildren }) {
   const genre = d.genres?.[0];
-  // Not out yet: when it is, and Favorite, where Play would be.
   const when = comingLabel(d);
+  const { color, poster } = useGround(d.image || d.backdrop);
   return (
-    <article class="min-w-0 pb-10" onKeyDown={arrowNav}>
-      <Backdrop d={d} />
-      <div class={'relative -mt-9 sm:-mt-48 flex gap-8 ' + GUTTER}>
-        {d.image && (
-          <div class="hidden md:block relative w-48 lg:w-56 flex-shrink-0 self-start aspect-[2/3] rounded-lg overflow-hidden shadow-2xl shadow-black/60">
-            <Artwork src={d.image} title={d.title} named={false} />
-          </div>
-        )}
-        <div class="flex flex-col gap-3 sm:gap-4 min-w-0 max-w-2xl">
-          <h1 class="text-[32px] sm:text-5xl font-bold leading-[1.02] break-words">{d.title}</h1>
-          <Meta d={d} kind={kind} />
-          <Scores d={d} />
-          {/* Keyed on the details' values: an answer newer than a remembered one shows, not the remembered one. */}
-          {when ? <ComingBlock key={`${d.ref}|${!!d.favorite}`} d={d} when={when} /> : play}
-          {d.overview && <p class="text-sm sm:text-base leading-normal text-gray-300">{d.overview}</p>}
-          <People d={d} />
-          {d.also_in && d.also_in.length > 0 && (
-            <p class="text-xs sm:text-sm text-gray-400">
-              <span class="text-gray-500">Also in</span> {d.also_in.map((c) => c.source.name).join(', ')}
-            </p>
-          )}
-          {d.partial && (
-            <p class="text-sm text-yellow-300" role="status">
-              {d.source.name} couldn't be reached, so only some details are shown.
-            </p>
-          )}
-          <Marks key={`${d.ref}|${!!d.favorite}|${!!d.played}`} d={d} kind={kind} coming={!!when} />
-          {d.keep && (
-            <Allowed what="keep">
-              <KeepBlock itemRef={d.ref} />
-            </Allowed>
-          )}
-          {d.report_issue && (
-            <Allowed what="report_problems">
-              <ReportIssue key={d.ref} itemRef={d.ref} />
-            </Allowed>
-          )}
-        </div>
+    <article class="title-page" style={{ backgroundColor: color }} onKeyDown={arrowNav}>
+      <BackButton />
+      <div ref={poster} class="title-poster">
+        <Artwork src={d.image || d.backdrop} title={d.title} named={false} sizes={TITLE_SIZES} class="object-contain" />
       </div>
+      <div class="title-facts">
+        <h1 class="display">{d.title}</h1>
+        <Meta d={d} kind={kind} />
+        <Scores d={d} />
+      </div>
+      {d.overview && <p class="story">{d.overview}</p>}
+      <div class="title-actions">
+        {when ? <ComingBlock key={d.ref + String(d.favorite)} d={d} when={when} /> : play}
+        <Marks key={d.ref + String(d.favorite) + String(d.played)} d={d} kind={kind} coming={!!when} />
+      </div>
+      {d.partial && <p role="status">{d.source.name} couldn't be reached, so only some details are shown.</p>}
       {children}
-      <div class="mt-8">
-        <SimilarShelf id="more-like-this" title="More like this" kind={kind} itemRef={d.ref} genre={genre} />
-      </div>
+      <SimilarShelf id="more-like-this" title="More like this" kind={kind} itemRef={d.ref} genre={genre} />
+      <People d={d} />
+      {!!d.also_in?.length && <p>Also in {d.also_in.map((c) => c.source.name).join(', ')}</p>}
     </article>
   );
 }
@@ -402,6 +350,8 @@ function useTitle(t: string | undefined) {
 export function MovieDetail({ ref_ }: { ref_: string }) {
   const d = useGet<DetailT>('/items/' + encodeURIComponent(ref_));
   useTitle(d.data?.title ?? 'Movie');
+  // A moment on the page warms its play (lib/prepare).
+  usePreparePlay(d.data ? ref_ : undefined);
   if (d.loading) return <Loading what="movie" />;
   if (!d.data)
     return (
@@ -458,17 +408,22 @@ export function SeriesDetail({ ref_ }: { ref_: string }) {
   const d = useGet<DetailT>('/items/' + enc);
   const seasons = useGet<Items>('/series/' + enc + '/seasons');
   const home = useGet<Home>('/home');
-  useTitle(d.data?.title ?? 'Series');
+  useTitle(d.data?.title ?? 'Show');
 
   const list = useMemo(() => seasons.data?.items ?? [], [seasons.data]);
   const offer = playOf(home.data, ref_, list);
-  const [picked, setPicked] = useState('');
+  const [picked, setPicked] = useState(() => returnOrigin()?.scope ?? '');
   // Until one is picked, the season of the episode being watched or next, else the first.
-  const season = list.find((s) => s.ref === picked) ?? list.find((s) => s.ref === offer?.item.parent) ?? list[0];
-  const eps = useGet<Items>(season ? `/series/${enc}/seasons/${encodeURIComponent(season.ref)}/episodes` : null);
-  const episodes = eps.data?.items ?? [];
+  const offeredSeason = list.find(s => s.ref === offer?.item.parent)
+    ?? (offer?.item.season != null ? list.find(s => s.number === offer.item.season) : undefined);
+  const season = list.find((s) => s.ref === picked) ?? offeredSeason ?? list[0];
+  const episodePath = season ? `/series/${enc}/seasons/${encodeURIComponent(season.ref)}/episodes` : null;
+  const eps = useGet<Items>(episodePath);
+  const episodes = episodePath && eps.loadedKey === episodePath + '?{}' ? eps.data?.items ?? [] : [];
+  // A moment on the page warms the play its Play button starts (lib/prepare).
+  usePreparePlay(d.data && !home.loading ? (offer?.item.ref ?? (season?.ref === list[0]?.ref ? episodes[0]?.ref : undefined)) : undefined);
 
-  if (d.loading) return <Loading what="series" />;
+  if (d.loading) return <Loading what="show" />;
   if (!d.data)
     return (
       <Unavailable kind="series" failure={d.failure} error={d.error} retry={d.reload} />
@@ -481,7 +436,7 @@ export function SeriesDetail({ ref_ }: { ref_: string }) {
   const play = resume ? (
     <ResumeBlock
       href={playHref(resume.ref, at)}
-      label={`Resume ${resume.number ? `E${resume.number} ` : ''}from ${span(at)}`}
+      label={`Resume from ${span(at)}${resume.number ? ' · ' + episodeCode(resume, offeredSeason) : ''}`}
       startHref={playHref(resume.ref, 0)}
       atMs={at}
       totalMs={resume.duration_ms || undefined}
@@ -538,10 +493,10 @@ export function SeriesDetail({ ref_ }: { ref_: string }) {
                 Loading...
               </p>
             ) : (
-              <ul class="grid gap-3 lg:grid-cols-2" aria-label={season ? seasonName(season) : undefined}>
+              <ul class="episodes" data-return-scope={season?.ref} aria-label={season ? seasonName(season) : undefined}>
                 {episodes.map((ep) => (
                   <li key={ep.ref}>
-                    <Episode ep={ep} series={s.title} resume={resume?.ref === ep.ref ? resume : undefined} />
+                    <Episode ep={ep} season={season?.number} series={s.title} resume={resume?.ref === ep.ref ? resume : undefined} />
                   </li>
                 ))}
               </ul>
@@ -553,25 +508,45 @@ export function SeriesDetail({ ref_ }: { ref_: string }) {
   );
 }
 
-function Episode({ ep, series, resume }: { ep: Item; series: string; resume?: HomeItem }) {
-  const left = resume?.duration_ms ? span(resume.duration_ms - (resume.position_ms ?? 0), true) : '';
+function Episode({ ep, season, series, resume }: { ep: Item; season?: number; series: string; resume?: HomeItem }) {
+  // The season list carries the date but not runtime or resume state.
+  // Only ask about cards that stay on screen, sharing cached detail GETs.
+  const caption = useRef<HTMLSpanElement>(null);
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    if (resume?.duration_ms || !caption.current || visible || typeof IntersectionObserver === 'undefined') return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = watchVisibility(caption.current, shown => {
+      clearTimeout(timer);
+      if (shown) timer = setTimeout(() => setVisible(true), 180);
+    });
+    return () => { clearTimeout(timer); stop(); };
+  }, [visible, resume?.duration_ms]);
+  const detail = useGet<DetailT>(visible ? '/items/' + encodeURIComponent(ep.ref) : null).data;
+  const duration = resume?.duration_ms || (detail?.runtime_seconds ?? 0) * 1000;
+  const at = resume?.position_ms ?? (detail?.resume_seconds ?? 0) * 1000;
+  const left = at > 0 && duration > at ? span(duration - at, true) : '';
+  const facts = [airDate(ep.released || detail?.released), runtime(duration / 1000)].filter(Boolean).join(' · ');
   return (
     <Link
       {...NAV}
+      data-return-key={'episode/' + ep.ref}
       href={playHref(ep.ref)}
       class="card flex gap-3 items-center rounded-lg p-1 -m-1 hover:bg-white/5"
+      onFocus={() => {
+        // Older TV browsers without visibility observers can still load the focused episode.
+        if (typeof IntersectionObserver === 'undefined' && !resume?.duration_ms) setVisible(true);
+      }}
       title={`${series} — ${ep.title}`}
     >
       <span class="relative flex-shrink-0 w-[132px] aspect-video rounded-lg overflow-hidden bg-white/5">
-        <Artwork src={ep.image} title={ep.title} named={false} />
-        {resume && <Progress pct={percent(resume)} />}
+        <Artwork src={ep.image} title={ep.title} named={false} sizes="auto, 132px" />
+        {left && <Progress pct={at / duration * 100} />}
       </span>
-      <span class="min-w-0">
-        <span class="block text-sm font-semibold line-clamp-2">
-          {ep.number !== undefined ? `${ep.number}. ` : ''}
-          {ep.title}
-        </span>
-        {left && <span class="block text-xs text-gray-400 mt-0.5">{left} left</span>}
+      <span ref={caption} class="min-w-0">
+        <CardTitle>{[episodeNumbers(season, ep.number), ep.title].filter(Boolean).join(' · ')}</CardTitle>
+        {facts && <span class="block text-sm mt-0.5">{facts}</span>}
+        {left && <span class="block text-sm mt-0.5">{left} left</span>}
       </span>
     </Link>
   );

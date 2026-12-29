@@ -41,6 +41,7 @@ type fakeIdP struct {
 	wrongNonce    bool   // sign ID tokens with a nonce that isn't the request's
 	down          bool   // every endpoint answers 503
 	noRefresh     bool   // issue no refresh token
+	authTimeUnix  int64  // seconds since Unix epoch when set
 	noAuthTime    bool   // leave auth_time out of ID tokens
 	infoNoGroups  bool   // leave groups out of userinfo
 	tokenGroups   bool   // put groups in ID tokens
@@ -224,6 +225,9 @@ func (p *fakeIdP) token(w http.ResponseWriter, r *http.Request) {
 		}
 		if nonce != "" {
 			c["nonce"] = nonce
+		}
+		if p.authTimeUnix != 0 {
+			c["auth_time"] = p.authTimeUnix
 		}
 		if p.noAuthTime {
 			delete(c, "auth_time")

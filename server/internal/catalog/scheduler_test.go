@@ -114,17 +114,18 @@ func TestSchedulerReschedule(t *testing.T) {
 	x := xtream("x")
 	c, _ := setup(t, x)
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	// x was indexed just now, before this run of the server: with the
-	// six-hour default it isn't due again.
-	mustIndex(t, c, x)
 	var mu sync.Mutex
+	now := time.Now().Truncate(time.Second)
+	c.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	mustIndex(t, c, x)
 	every := time.Duration(0)
+	listed := 0
 	sch := &Scheduler{
 		Catalog: c,
 		Targets: func(context.Context) ([]Target, error) {
 			mu.Lock()
 			defer mu.Unlock()
+			listed++
 			return []Target{{Source: x, Every: every}}, nil
 		},
 		SharedEvery: 6 * time.Hour,
@@ -133,34 +134,89 @@ func TestSchedulerReschedule(t *testing.T) {
 	}
 	done := make(chan error)
 	go func() { done <- sch.Run(ctx) }()
-	time.Sleep(30 * time.Millisecond)
-	if n := x.Calls(); n != 1 {
-		t.Fatalf("listed %d times before any run was due, want once", n)
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+
+	// Advance only between completed runs. Two polls ensure the scheduler
+	// finished a pass with the new clock and interval, even if nothing ran.
+	check := func(advance, interval time.Duration, reschedule bool, calls int, due time.Time) {
+		t.Helper()
+		mu.Lock()
+		now = now.Add(advance)
+		every = interval
+		from := listed
+		mu.Unlock()
+		if reschedule {
+			sch.Reschedule("x")
+		}
+		eventually(t, "two scheduler passes", func() bool { mu.Lock(); defer mu.Unlock(); return listed >= from+2 })
+		eventually(t, fmt.Sprintf("%d listings, next due %v", calls, due), func() bool {
+			sch.mu.Lock()
+			defer sch.mu.Unlock()
+			return !sch.running["x"] && sch.next["x"].Equal(due) && x.Calls() == calls
+		})
+	}
+	start := now
+	check(0, 0, false, 1, start.Add(6*time.Hour))
+	// Changing the target alone leaves the six-hour plan in place.
+	check(time.Hour, time.Hour, false, 1, start.Add(6*time.Hour))
+	check(0, time.Hour, true, 2, start.Add(2*time.Hour))
+	check(time.Hour, time.Hour, false, 3, start.Add(3*time.Hour))
+	// Returning to the default cancels the next hourly run.
+	check(0, 0, true, 3, start.Add(8*time.Hour))
+	check(time.Hour, 0, false, 3, start.Add(8*time.Hour))
+}
+
+// A pass can have read the old interval just before the admin's change.
+// The wake from Reschedule must still plan from the new one.
+func TestRescheduleDuringTargets(t *testing.T) {
+	x := xtream("x")
+	c, _ := setup(t, x)
+	now := time.Now().Truncate(time.Second)
+	c.now = func() time.Time { return now }
+	every := 6 * time.Hour
+	sch := &Scheduler{Catalog: c, Jitter: -1}
+	sch.Targets = func(context.Context) ([]Target, error) {
+		old := every
+		if every == 6*time.Hour {
+			every = time.Hour
+			sch.Reschedule("x")
+		}
+		return []Target{{Source: x, Every: old}}, nil
+	}
+	sch.init()
+	last := map[string]time.Time{"x": now}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 1)
+	pass := func() { sch.startDue(t.Context(), last, sem, &wg); wg.Wait() }
+	pass()
+	select {
+	case <-sch.wake:
+		pass()
+	default:
+		t.Fatal("Reschedule did not wake the scheduler")
+	}
+	if due := sch.next["x"]; !due.Equal(now.Add(time.Hour)) {
+		t.Fatalf("next due in %v after reschedule, want 1h", due.Sub(now))
 	}
 
-	// An admin sets a 20 ms schedule: without Reschedule the source
-	// would wait out the six hours already planned.
-	mu.Lock()
-	every = 20 * time.Millisecond
-	mu.Unlock()
-	time.Sleep(30 * time.Millisecond)
-	if n := x.Calls(); n != 1 {
-		t.Fatalf("listed %d times before Reschedule, want once", n)
-	}
+	// A change while indexing must also survive the completion of the
+	// run, which still knows only the old interval.
+	x.block = make(chan struct{})
+	sch.Trigger("x")
+	sch.Reschedule("x") // must leave the trigger due now
+	sch.startDue(t.Context(), last, sem, &wg)
+	every = 2 * time.Hour
 	sch.Reschedule("x")
-	eventually(t, "runs on the new schedule", func() bool { return x.Calls() >= 3 })
-
-	// Back to the default: the next run is six hours after the last.
-	mu.Lock()
-	every = 0
-	mu.Unlock()
-	sch.Reschedule("x")
-	time.Sleep(30 * time.Millisecond)
-	n := x.Calls()
-	time.Sleep(60 * time.Millisecond)
-	if m := x.Calls(); m > n+1 {
-		t.Errorf("listed %d more times after the schedule went back to six hours", m-n)
+	sch.startDue(t.Context(), last, sem, &wg)
+	close(x.block)
+	wg.Wait()
+	pass()
+	if due := sch.next["x"]; x.Calls() != 1 || !due.Equal(now.Add(every)) {
+		t.Fatalf("%d runs, next due in %v, want one run and 2h", x.Calls(), due.Sub(now))
 	}
-	cancel()
-	<-done
 }

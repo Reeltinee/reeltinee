@@ -1,5 +1,7 @@
+import { canAdmin } from '../../lib/profiles';
 // About: this server's name and version, a link to the help pages on the
-// project's website, and Send Log, which sends this
+// project's website, the credits the skip-time databases' license asks
+// for, and Send Log, which sends this
 // device's setup and recent log to the server (lib/sendLog.ts) when the
 // member asks, and shows a short code for them to quote. Admins also see
 // the logs members sent, to read, download or delete.
@@ -60,8 +62,41 @@ export function AboutSection({ client = api }: { client?: Client }) {
           Open {APP_NAME} help
         </a>
       </section>
+      <section class={SECTION} aria-labelledby="data-title">
+        <h2 id="data-title" class={SECTION_TITLE}>
+          Data sources
+        </h2>
+        <p class="text-sm text-gray-300 mb-2">
+          Where the library has no intro or credits markers, skip buttons can come from community skip-time databases. The server asks them; this device never
+          does.
+        </p>
+        <ul class="text-sm text-gray-300 list-disc pl-5 space-y-1">
+          <li>
+            Contains data from IntroDB (
+            <a class={LINK} href="https://introdb.app" target="_blank" rel="noopener noreferrer">
+              introdb.app
+            </a>
+            ), available under the{' '}
+            <a class={LINK} href="https://opendatacommons.org/licenses/odbl/1-0/" target="_blank" rel="noopener noreferrer">
+              ODbL
+            </a>
+            .
+          </li>
+          <li>
+            Contains data from SkipDB (
+            <a class={LINK} href="https://skipdb.tv" target="_blank" rel="noopener noreferrer">
+              skipdb.tv
+            </a>
+            ), available under the{' '}
+            <a class={LINK} href="https://opendatacommons.org/licenses/odbl/1-0/" target="_blank" rel="noopener noreferrer">
+              ODbL
+            </a>
+            .
+          </li>
+        </ul>
+      </section>
       <SendLogSection client={client} version={version} />
-      {me?.is_admin && <SentLogsSection client={client} />}
+      {canAdmin(me) && <SentLogsSection client={client} />}
     </div>
   );
 }

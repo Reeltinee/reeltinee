@@ -35,6 +35,7 @@ describe('Groups kids profile', () => {
       expect(el).not.toBeNull();
       return el;
     })) as HTMLSelectElement;
+    expect(row.textContent).toContain('None checked means no live TV.');
     expect(Array.from(select.options).map((o) => o.textContent)).toEqual(['All ages', '7+', '10+', '13+', '16+']);
     fireEvent.change(select, { target: { value: '10' } });
     fireEvent.click(screen.getByLabelText('Allow titles without a rating'));

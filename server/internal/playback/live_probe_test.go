@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// h264Live is a 720p60 H.264 channel, as ESPN 2 is.
+// h264Live is a 720p60 H.264 channel.
 func h264Live() MediaInfo {
 	m := liveMedia()
 	m.Video.Codec, m.Video.Profile, m.Video.Interlaced, m.Video.Width, m.Video.Height = "h264", "High", false, 1280, 720
@@ -59,7 +59,7 @@ func TestLiveLongProbeAtStart(t *testing.T) {
 
 // The same when a session started for the new player alone gets its
 // encoder: the usual player's playlist waits for the second run instead
-// of failing (the 503 behind the owner's fallback on ESPN 2).
+// of failing with a 503.
 func TestLiveLongProbeEnableHLS(t *testing.T) {
 	checkGoroutines(t)
 	exe, err := os.Executable()

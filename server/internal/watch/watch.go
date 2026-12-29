@@ -7,6 +7,7 @@ package watch
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -68,6 +69,10 @@ func (s *Store) Put(ctx context.Context, userID string, ref source.Ref, p source
 	if playedRule(p) {
 		played, positionMs = 1, 0
 	}
+	when := s.now()
+	if !p.WatchedAt.IsZero() && p.WatchedAt.Before(when) {
+		when = p.WatchedAt
+	}
 	_, err := s.st.W.ExecContext(ctx, `INSERT INTO watch_state
 			(profile_id, source_id, item_id, position_ms, duration_ms, played, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -75,8 +80,9 @@ func (s *Store) Put(ctx context.Context, userID string, ref source.Ref, p source
 			position_ms = excluded.position_ms,
 			duration_ms = excluded.duration_ms,
 			played      = excluded.played,
-			updated_at  = CASE WHEN ? = 1 THEN watch_state.updated_at ELSE excluded.updated_at END`,
-		userID, ref.Source, ref.Item, positionMs, durationMs, played, s.now().Unix(), p.Idle)
+			updated_at  = CASE WHEN ? = 1 THEN watch_state.updated_at ELSE excluded.updated_at END
+		WHERE ? = 1 OR watch_state.updated_at <= excluded.updated_at`,
+		userID, ref.Source, ref.Item, positionMs, durationMs, played, when.Unix(), p.Idle, p.WatchedAt.IsZero())
 	return err
 }
 
@@ -281,4 +287,37 @@ func (s *Store) Updated(ctx context.Context, userID string, ref source.Ref) (at 
 		return time.Time{}, false, err
 	}
 	return time.Unix(unix, 0), true, nil
+}
+
+// Positions looks up one profile's positions for a list of items in one read.
+func (s *Store) Positions(ctx context.Context, profile string, refs []source.Ref) (map[source.Ref]source.Position, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	pairs := make([][2]string, len(refs))
+	for i, r := range refs {
+		pairs[i] = [2]string{r.Source, r.Item}
+	}
+	data, err := json.Marshal(pairs)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.st.R.QueryContext(ctx, `SELECT w.source_id,w.item_id,w.position_ms,w.duration_ms,w.played
+ FROM json_each(?) k JOIN watch_state w ON w.source_id=k.value ->> 0 AND w.item_id=k.value ->> 1
+ WHERE w.profile_id=?`, string(data), profile)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[source.Ref]source.Position)
+	for rows.Next() {
+		var r source.Ref
+		var at, duration int64
+		var played bool
+		if err := rows.Scan(&r.Source, &r.Item, &at, &duration, &played); err != nil {
+			return nil, err
+		}
+		out[r] = source.Position{At: time.Duration(at) * time.Millisecond, Duration: time.Duration(duration) * time.Millisecond, Played: played}
+	}
+	return out, rows.Err()
 }

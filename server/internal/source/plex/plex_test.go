@@ -743,3 +743,31 @@ func TestSimilar(t *testing.T) {
 		t.Errorf("unknown item: %v", err)
 	}
 }
+
+func TestImageWidth(t *testing.T) {
+	s, _, srv := newTest(t)
+	cat, err := s.List(context.Background(), viewer, []source.ItemKind{source.KindMovie})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := cat.Items[0].Image
+	u, _ := url.Parse(s.ImageWidth(raw, 160))
+	q := u.Query()
+	orig, _ := url.Parse(raw)
+	ow, _ := strconv.Atoi(orig.Query().Get("width"))
+	oh, _ := strconv.Atoi(orig.Query().Get("height"))
+	if q.Get("width") != "160" || q.Get("height") != strconv.Itoa(oh*160/ow) || q.Get("url") != orig.Query().Get("url") || u.Host != orig.Host {
+		t.Errorf("160 wide: %s from %s", u, raw)
+	}
+	if s.ImageHeader(u.String()) == nil {
+		t.Error("no token for the scaled image")
+	}
+	for _, other := range []string{"http://elsewhere.example/photo/:/transcode?url=x&width=400&height=600", srv.URL + "/library/metadata/101/thumb/1"} {
+		if got := s.ImageWidth(other, 160); got != other {
+			t.Errorf("%s became %s", other, got)
+		}
+	}
+	if got := s.ImageWidth(raw, 4000); got != raw {
+		t.Errorf("no wider: %s became %s", raw, got)
+	}
+}

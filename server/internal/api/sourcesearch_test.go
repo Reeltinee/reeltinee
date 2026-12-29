@@ -18,7 +18,7 @@ func TestPartialSearchIsNotKept(t *testing.T) {
 	runs := 0
 	run := func(context.Context) ([]source.Item, error) {
 		runs++
-		return []source.Item{{ID: "s1", Kind: source.KindSeries, Title: "Blade Runner 2099"}},
+		return []source.Item{{ID: "s1", Kind: source.KindSeries, Title: "Harbor Lights"}},
 			fmt.Errorf("%w: films timed out", source.ErrPartial)
 	}
 	e := l.get("k", run)

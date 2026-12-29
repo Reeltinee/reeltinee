@@ -79,6 +79,10 @@ type itemDTO struct {
 	// OfficialRating is the age rating as the metadata writes it ("PG-13",
 	// "TV-MA", "DE-12"); empty for none.
 	OfficialRating string `json:"OfficialRating"`
+	// MediaSources come with a single item's answer (GET /Items/{id}):
+	// its versions and their streams, as PlaybackInfo lists them, without
+	// starting anything (textsubs.go reads them).
+	MediaSources []mediaSource `json:"MediaSources"`
 }
 
 type personDTO struct {

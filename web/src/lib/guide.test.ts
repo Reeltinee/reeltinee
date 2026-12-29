@@ -24,6 +24,8 @@ import {
   nowLeft,
   REACH_MS,
   setChannelOrder,
+  channelLabels,
+  setLineup,
   stepChannel,
   WINDOW_MS,
 } from './guide';
@@ -150,6 +152,17 @@ describe('channel order', () => {
     expect(stepChannel('a', -1, refs)).toBe('c');
     expect(stepChannel('x', 1, refs)).toBeNull();
     expect(stepChannel('a', 1, ['a'])).toBeNull();
+  });
+
+  it('steps through this lineup without persisting display names', () => {
+    setLineup(['One', 'Two', 'Three'].map((title, index) => ({
+      ref: String(index), kind: 'channel', title, source: { id: 'a', name: 'A', kind: 'm3u' },
+    })));
+    expect(channelLabels('0', 1)).toEqual(['Three', 'One', 'Two']);
+    expect(channelLabels('2', -1)).toEqual(['One', 'Three', 'Two']);
+    expect(sessionStorage.getItem('reeltinee:guide-order')).not.toContain('One');
+    setChannelOrder([]);
+    expect(channelLabels('0', 1)).toEqual([]);
   });
 
   it('keeps the order the guide set', () => {

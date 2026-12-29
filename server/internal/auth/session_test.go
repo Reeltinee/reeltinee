@@ -722,3 +722,29 @@ func TestLegacyCookieNames(t *testing.T) {
 	jar := []*http.Cookie{c[accessCookie], c[refreshCookie]}
 	expect(t, e.do(req{method: "GET", path: "/api/v1/me", cookies: jar}), 200, "")
 }
+
+// Model a revocation between the password check and the write transaction
+// with a frozen read view and a current writer. No scheduling assumptions.
+func TestLoginRecheckInTransaction(t *testing.T) {
+	e := newEnv(t)
+	id := e.user("ana", "password-test", false)
+	var hash string
+	if err := e.st.R.QueryRow("SELECT hash FROM passwords WHERE user_id=?", id).Scan(&hash); err != nil {
+		t.Fatal(err)
+	}
+	before := newEnv(t)
+	before.exec("INSERT INTO users(id,username) VALUES(?,'ana')", id)
+	before.exec("INSERT INTO passwords(user_id,hash,updated_at) VALUES(?,?,0)", id, hash)
+	e.exec("UPDATE users SET oidc_revoked_at=1 WHERE id=?", id)
+	saved := e.st.R
+	defer func() { e.st.R = saved }()
+	e.st.R = before.st.R
+	w := e.do(req{method: "POST", path: "/api/v1/auth/login", body: LoginRequest{Username: "ana", Password: "password-test"}})
+	if w.Code != 403 {
+		t.Errorf("login status %d", w.Code)
+	}
+	var n int
+	if err := saved.QueryRow("SELECT count(*) FROM sessions WHERE user_id=?", id).Scan(&n); err != nil || n != 0 {
+		t.Errorf("sessions %d, err %v", n, err)
+	}
+}

@@ -94,16 +94,19 @@ var passClient = &http.Client{
 type passState struct {
 	root *url.URL // the stream's playlist, as the session was given it
 
-	mu    sync.Mutex
-	names map[string]string // name → upstream URL
-	byURL map[string]string // upstream URL → name
-	order []string          // names, oldest first
-	next  int
-	lists map[string]*passFetch // upstream URL → its playlist's last fetch
-	segs  map[string]*passFetch // name → a segment's fetch in flight
-	// failing is when the stream's fetches began failing; zero while they
-	// succeed.
-	failing time.Time
+	mu     sync.Mutex
+	names  map[string]string    // name → upstream URL
+	byURL  map[string]string    // upstream URL (with its range, if any) → name
+	ranges map[string]passRange // name → the upstream URL's byte range, if any
+	order  []string             // names, oldest first
+	next   int
+	lists  map[string]*passFetch // upstream URL → its playlist's last fetch
+	segs   map[string]*passFetch // name → a segment's fetch in flight
+	// failing and segFailing are when the stream's playlist fetches, and
+	// its segment fetches, began failing; zero while they succeed. Each
+	// is kept apart: a provider can keep answering for its playlists while
+	// every segment it lists fails.
+	failing, segFailing time.Time
 	// pruned is when kept segments were last pruned (prune).
 	pruned time.Time
 }
@@ -122,7 +125,8 @@ func newPassState(root string) (*passState, error) {
 		return nil, errors.New("playback: a pass session needs an http(s) URL")
 	}
 	return &passState{root: u, names: map[string]string{}, byURL: map[string]string{},
-		lists: map[string]*passFetch{}, segs: map[string]*passFetch{}}, nil
+		ranges: map[string]passRange{}, lists: map[string]*passFetch{},
+		segs: map[string]*passFetch{}}, nil
 }
 
 // StartPass begins a pass session for a live HLS stream (see above), with
@@ -150,7 +154,17 @@ func (m *Manager) StartPass(ctx context.Context, req StartRequest, lo LiveOption
 // name is the name s serves upstream URL u under, made if new: kind is
 // ".m3u8" for a playlist, else the segment's extension.
 func (p *passState) name(u *url.URL, kind string, dir string) string {
-	key := u.String()
+	return p.nameOf(u, kind, dir, nil)
+}
+
+// nameRange is name for byte range br of u: a different range of the same
+// URL is a different object, fetched and kept on its own.
+func (p *passState) nameRange(u *url.URL, kind, dir string, br *passRange) string {
+	return p.nameOf(u, kind, dir, br)
+}
+
+func (p *passState) nameOf(u *url.URL, kind, dir string, br *passRange) string {
+	key := passKey(u.String(), br)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if n, ok := p.byURL[key]; ok {
@@ -165,17 +179,41 @@ func (p *passState) name(u *url.URL, kind string, dir string) string {
 	}
 	p.next++
 	n := "p" + strconv.Itoa(p.next) + kind
-	p.names[n], p.byURL[key] = key, n
+	p.names[n], p.byURL[key] = u.String(), n
+	if br != nil {
+		p.ranges[n] = *br
+	}
 	p.order = append(p.order, n)
 	for len(p.order) > passKeep {
 		old := p.order[0]
 		p.order = p.order[1:]
-		delete(p.byURL, p.names[old])
+		var oldRange *passRange
+		if r, ok := p.ranges[old]; ok {
+			oldRange = &r
+		}
+		delete(p.byURL, passKey(p.names[old], oldRange))
 		delete(p.lists, p.names[old])
+		delete(p.ranges, old)
 		delete(p.names, old)
 		os.Remove(filepath.Join(dir, old))
 	}
 	return n
+}
+
+// passKey is byURL's key for upstream URL u and its byte range, if any.
+func passKey(u string, br *passRange) string {
+	if br == nil {
+		return u
+	}
+	return u + "\x00" + strconv.FormatInt(br.length, 10) + "@" + strconv.FormatInt(br.offset, 10)
+}
+
+// byteRange is name's byte range, if it names one.
+func (p *passState) byteRange(name string) (passRange, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	br, ok := p.ranges[name]
+	return br, ok
 }
 
 // upstream is the URL name stands for, if s named one.
@@ -199,19 +237,19 @@ func (p *passState) touch(name string) {
 	}
 }
 
-// failed notes a fetch's outcome and reports whether the stream has failed
-// for passFailFor.
-func (p *passState) failed(err error) bool {
+// failed notes a fetch's outcome in since (p.failing or p.segFailing) and
+// reports whether those fetches have failed for passFailFor.
+func (p *passState) failed(since *time.Time, err error) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err == nil {
-		p.failing = time.Time{}
+		*since = time.Time{}
 		return false
 	}
-	if p.failing.IsZero() {
-		p.failing = time.Now()
+	if since.IsZero() {
+		*since = time.Now()
 	}
-	return time.Since(p.failing) >= passFailFor
+	return time.Since(*since) >= passFailFor
 }
 
 // list is the playlist at upstream URL u as s serves it, its URIs named
@@ -236,7 +274,7 @@ func (s *Session) passList(ctx context.Context, u string) (string, error) {
 		f.body, f.err = s.fetchPlaylist(u)
 		f.at = time.Now()
 		close(f.done)
-		if p.failed(f.err) {
+		if p.failed(&p.failing, f.err) {
 			s.m.log.Warn("playback: passed-through stream failing, ending the session", "session", s.id,
 				"err", s.redactor.Text(f.err.Error()))
 			go s.Stop()
@@ -279,13 +317,13 @@ func (s *Session) fetchPlaylist(u string) (string, error) {
 	if len(b) > passMaxPlaylist || !strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(string(b), "\ufeff")), "#EXTM3U") {
 		return "", errors.New("playlist: not an HLS playlist")
 	}
-	return passRewrite(string(b), func(uri, kind string) string {
+	return passRewriteRanges(string(b), func(uri, kind string, br *passRange) string {
 		ref, err := base.Parse(uri)
 		if err != nil || !sameServer(ref, s.pass.root) {
 			// Only what the relay names (it rewrote every URI to itself).
 			return "p0.ts"
 		}
-		return s.pass.name(ref, kind, s.dir)
+		return s.pass.nameRange(ref, kind, s.dir, br)
 	}), nil
 }
 
@@ -329,29 +367,147 @@ func passURITag(tag string, master bool) string {
 //   - a tag with a plain value keeps it only if it names no URL, and
 //     EXTINF keeps its duration alone.
 func passRewrite(s string, name func(uri, kind string) string) string {
+	return passRewriteMode(s, func(uri, kind string, _ *passRange) string { return name(uri, kind) }, false)
+}
+
+// passRewriteRanges is passRewrite for a media playlist: a byte-range
+// entry is named as its own byte range, and its BYTERANGE tag (and an
+// EXT-X-MAP's BYTERANGE attribute) goes, since the named object is that
+// whole range.
+func passRewriteRanges(s string, name func(uri, kind string, br *passRange) string) string {
+	return passRewriteMode(s, name, true)
+}
+
+func passRewriteMode(s string, name func(uri, kind string, br *passRange) string, ranged bool) string {
 	master := strings.Contains(s, "#EXT-X-STREAM-INF") || strings.Contains(s, "#EXT-X-MEDIA:")
 	lines := strings.FieldsFunc(s, func(r rune) bool { return r == '\n' || r == '\r' || r == 0 })
 	out := lines[:0]
+	var pending *passPendingRange
+	var lastURI string
+	var lastRange passRange
+	var hasLast bool
 	for _, line := range lines {
 		t := strings.TrimSpace(line)
 		switch {
 		case t == "":
 			continue
 		case strings.HasPrefix(t, "#"):
+			if ranged && strings.HasPrefix(t, "#EXT-X-BYTERANGE:") {
+				l, o, has, ok := parsePassByteRange(strings.TrimPrefix(t, "#EXT-X-BYTERANGE:"))
+				if ok {
+					pending = &passPendingRange{length: l, offset: o, hasOffset: has}
+				} else {
+					pending = nil
+				}
+				continue
+			}
+			tagLine := t
 			var ok bool
-			if t, ok = passTag(t, func(uri string) string { return name(uri, passURITag(t, master)) }); !ok {
+			if t, ok = passTagMode(t, func(uri string, br *passRange) string {
+				return name(uri, passURITag(tagLine, master), br)
+			}, ranged); !ok {
 				continue
 			}
 		default:
+			raw := t
 			kind := ""
 			if master {
 				kind = ".m3u8"
 			}
-			t = name(t, kind)
+			var br *passRange
+			if ranged && pending != nil {
+				p := pending
+				pending = nil
+				if kind == "" {
+					off := p.offset
+					valid := p.hasOffset
+					if !valid && hasLast && lastURI == raw && lastRange.offset <= passMaxInt64-lastRange.length {
+						off = lastRange.offset + lastRange.length
+						valid = true
+					}
+					if valid && validPassRange(p.length, off) {
+						r := passRange{offset: off, length: p.length}
+						br = &r
+					}
+				}
+			}
+			t = name(raw, kind, br)
+			if ranged && kind == "" {
+				if br != nil {
+					lastURI, lastRange, hasLast = raw, *br, true
+				} else {
+					lastURI, lastRange, hasLast = "", passRange{}, false
+				}
+			}
 		}
 		out = append(out, t)
 	}
 	return strings.Join(out, "\n") + "\n"
+}
+
+const passMaxInt64 = 1<<63 - 1
+
+// passRange is a byte range of an upstream object.
+type passRange struct {
+	offset int64
+	length int64
+}
+
+func (r passRange) end() int64 { return r.offset + r.length - 1 }
+
+func validPassRange(length, offset int64) bool {
+	return length > 0 && offset >= 0 && length-1 <= passMaxInt64-offset
+}
+
+// parsePassByteRange parses "<length>[@<offset>]"; hasOffset is false
+// when the offset is left to the previous media segment's range.
+func parsePassByteRange(s string) (length, offset int64, hasOffset, ok bool) {
+	s = strings.TrimSpace(s)
+	lenStr, offStr, has := strings.Cut(s, "@")
+	length, ok = parsePassInt(lenStr)
+	if !ok || length <= 0 {
+		return 0, 0, false, false
+	}
+	if has {
+		offset, ok = parsePassInt(offStr)
+		if !ok || !validPassRange(length, offset) {
+			return 0, 0, false, false
+		}
+		return length, offset, true, true
+	}
+	if !validPassRange(length, 0) {
+		return 0, 0, false, false
+	}
+	return length, 0, false, true
+}
+
+func parsePassInt(s string) (int64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	return n, err == nil
+}
+
+func parsePassMapRange(s string) (passRange, bool) {
+	length, offset, has, ok := parsePassByteRange(s)
+	if !ok {
+		return passRange{}, false
+	}
+	if !has {
+		offset = 0
+	}
+	return passRange{offset: offset, length: length}, true
+}
+
+type passPendingRange struct {
+	length, offset int64
+	hasOffset      bool
 }
 
 // passTags are the tags a passed-through playlist keeps: true for those
@@ -375,6 +531,10 @@ var (
 // passTag is tag line t as passRewrite keeps it, its URI attributes
 // renamed with rename; ok is false if it goes.
 func passTag(t string, rename func(string) string) (string, bool) {
+	return passTagMode(t, func(uri string, _ *passRange) string { return rename(uri) }, false)
+}
+
+func passTagMode(t string, rename func(uri string, br *passRange) string, ranged bool) (string, bool) {
 	tag, rest, hasValue := strings.Cut(t, ":")
 	attrs, known := passTags[tag]
 	switch {
@@ -399,7 +559,11 @@ func passTag(t string, rename func(string) string) (string, bool) {
 	case strings.ContainsRune(rest, '\\'):
 		return "", false
 	}
-	var kept []string
+	type rawAttr struct {
+		key, val string
+		quoted   bool
+	}
+	var list []rawAttr
 	p := 0
 	for {
 		for p < len(rest) && (rest[p] == ' ' || rest[p] == '\t' || rest[p] == ',') {
@@ -434,11 +598,29 @@ func passTag(t string, rename func(string) string) (string, bool) {
 			val = rest[p : p+end]
 			p += end
 		}
+		list = append(list, rawAttr{key: key, val: val, quoted: quoted})
+	}
+	var br *passRange
+	if ranged && tag == "#EXT-X-MAP" {
+		for _, a := range list {
+			if a.key == "BYTERANGE" {
+				if r, ok := parsePassMapRange(a.val); ok {
+					br = &r
+				}
+				break
+			}
+		}
+	}
+	var kept []string
+	for _, a := range list {
+		key, val, quoted := a.key, a.val, a.quoted
 		switch {
 		case key == "X-ASSET-URI", key == "X-ASSET-LIST":
 			return "", false // an interstitial: its assets are fetched off the relay
 		case key == "URI":
-			kept = append(kept, `URI="`+rename(val)+`"`)
+			kept = append(kept, `URI="`+rename(val, br)+`"`)
+		case ranged && tag == "#EXT-X-MAP" && key == "BYTERANGE" && br != nil:
+			// The renamed URI is this range itself.
 		case strings.Contains(val, "://"), !quoted && !passPlainSafe.MatchString(val):
 			// Drop it: a URL no one renames, or an unquoted value that
 			// isn't a plain number, enum or resolution.
@@ -558,8 +740,16 @@ func (s *Session) fetchSegment(ctx context.Context, name, up, file string) error
 		f = &passFetch{done: make(chan struct{})}
 		p.segs[name] = f
 		p.mu.Unlock()
-		f.err = s.download(up, file)
-		p.failed(f.err)
+		var br *passRange
+		if r, ok := p.byteRange(name); ok {
+			br = &r
+		}
+		f.err = s.download(up, file, br)
+		if p.failed(&p.segFailing, f.err) {
+			s.m.log.Warn("playback: passed-through stream's segments failing, ending the session", "session", s.id,
+				"err", s.redactor.Text(f.err.Error()))
+			go s.Stop()
+		}
 		p.mu.Lock()
 		delete(p.segs, name)
 		p.mu.Unlock()
@@ -575,20 +765,38 @@ func (s *Session) fetchSegment(ctx context.Context, name, up, file string) error
 	}
 }
 
-// download writes what up answers to file, whole or not at all.
-func (s *Session) download(up, file string) error {
+// download writes what up answers to file, whole or not at all. When br
+// is not nil it asks for that byte range, which must answer 206 with the
+// range's exact Content-Range and length.
+func (s *Session) download(up, file string, br *passRange) error {
+	if br != nil && br.length > passMaxSegment {
+		return fmt.Errorf("segment: over %d MiB", passMaxSegment>>20)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), passFetchTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, up, nil)
 	if err != nil {
 		return err
 	}
+	if br != nil {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", br.offset, br.end()))
+	}
 	resp, err := passClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
+	if br != nil {
+		if resp.StatusCode != http.StatusPartialContent {
+			return fmt.Errorf("segment: range: HTTP %d", resp.StatusCode)
+		}
+		if err := checkPassContentRange(resp.Header.Get("Content-Range"), *br); err != nil {
+			return err
+		}
+		if resp.ContentLength >= 0 && resp.ContentLength != br.length {
+			return fmt.Errorf("segment: range length %d, want %d", resp.ContentLength, br.length)
+		}
+	} else if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("segment: HTTP %d", resp.StatusCode)
 	}
 	tmp := file + ".part"
@@ -597,9 +805,16 @@ func (s *Session) download(up, file string) error {
 		return err
 	}
 	var n int64
-	n, err = io.Copy(out, io.LimitReader(resp.Body, passMaxSegment+1))
-	if err == nil && n > passMaxSegment {
-		err = fmt.Errorf("segment: over %d MiB", passMaxSegment>>20)
+	if br != nil {
+		n, err = io.Copy(out, io.LimitReader(resp.Body, br.length+1))
+		if err == nil && n != br.length {
+			err = fmt.Errorf("segment: range length %d, want %d", n, br.length)
+		}
+	} else {
+		n, err = io.Copy(out, io.LimitReader(resp.Body, passMaxSegment+1))
+		if err == nil && n > passMaxSegment {
+			err = fmt.Errorf("segment: over %d MiB", passMaxSegment>>20)
+		}
 	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
@@ -611,4 +826,34 @@ func (s *Session) download(up, file string) error {
 		os.Remove(tmp)
 	}
 	return err
+}
+
+// checkPassContentRange verifies a 206's Content-Range is exactly br of
+// some object not shorter than it.
+func checkPassContentRange(h string, br passRange) error {
+	h = strings.TrimSpace(h)
+	const prefix = "bytes "
+	if !strings.HasPrefix(h, prefix) {
+		return fmt.Errorf("segment: range: Content-Range %q", h)
+	}
+	span, total, ok := strings.Cut(strings.TrimPrefix(h, prefix), "/")
+	if !ok {
+		return fmt.Errorf("segment: range: Content-Range %q", h)
+	}
+	startS, endS, ok := strings.Cut(span, "-")
+	if !ok {
+		return fmt.Errorf("segment: range: Content-Range %q", h)
+	}
+	start, err1 := strconv.ParseInt(startS, 10, 64)
+	end, err2 := strconv.ParseInt(endS, 10, 64)
+	if err1 != nil || err2 != nil || start != br.offset || end != br.end() {
+		return fmt.Errorf("segment: range: Content-Range %q, want bytes %d-%d", h, br.offset, br.end())
+	}
+	if total != "*" {
+		n, err := strconv.ParseInt(total, 10, 64)
+		if err != nil || n <= end {
+			return fmt.Errorf("segment: range: Content-Range %q", h)
+		}
+	}
+	return nil
 }

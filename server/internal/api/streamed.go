@@ -159,6 +159,14 @@ func (s *Service) streamedQuery(ctx context.Context, a *access, v visible, ref s
 	if !source.IsLibrary(v.src) {
 		return source.StreamQuery{}, false
 	}
+	return s.titleQuery(ctx, a, v, ref, viewer, detail)
+}
+
+// titleQuery is the title ref is, by its exact provider IDs, from any
+// source that knows them: a film's from the index (or else its source's
+// detail), an episode's series' and its numbers. ok is false for an item
+// that has none, or isn't a film or an episode.
+func (s *Service) titleQuery(ctx context.Context, a *access, v visible, ref source.Ref, viewer source.Viewer, detail func() source.Detail) (source.StreamQuery, bool) {
 	idsOf := func(itemID string, d func() (source.Detail, error)) source.ProviderIDs {
 		e, err := s.cat.Get(ctx, a.catalog, catalog.ItemKey{SourceID: v.id, ViewKey: v.scope.ViewKey, ItemID: itemID})
 		if err == nil && len(e.ProviderIDs) > 0 {
@@ -455,7 +463,7 @@ func (s *Service) probeStreamed(r *http.Request, a *access, ref source.Ref, sv *
 		// a client kept): the ticket names it as the source does now.
 		sv.vid, sv.id = stream.FoundID, streamedID(sv.src.id, sv.q, stream.FoundID)
 	}
-	pr, f := s.probeStream(r, sv.src, ref, stream)
+	pr, f := s.probeStreamKeyed(r, sv.src, ref, stream, mediaKey(sv.src.id, ref, sv.id))
 	if f != nil {
 		if f.status != 0 {
 			s.log.Warn("playback: streamed version failed", "source", sv.src.id, "item", ref.String(), "version", sv.id, "error", f.code)

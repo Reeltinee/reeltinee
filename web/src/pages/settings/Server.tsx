@@ -91,6 +91,7 @@ function Overview({ s }: { s: AdminServer }) {
       (s.storage.image_cache_bytes !== undefined ? bytes(s.storage.image_cache_bytes) + ' used of ' : 'Up to ') +
         bytes(s.storage.image_cache_limit_bytes),
     ],
+    ['Describe it', s.assistant?.on && assistantWords(s.assistant)],
   ];
   return (
     <section class={SECTION} aria-labelledby="overview-title">
@@ -112,6 +113,13 @@ function Overview({ s }: { s: AdminServer }) {
       </dl>
     </section>
   );
+}
+
+/** "$0.42 of $15.00 this month (310 calls)", and resting once at the cap. */
+export function assistantWords(a: NonNullable<AdminServer['assistant']>): string {
+  const usd = (n: number) => '$' + n.toFixed(2);
+  const calls = a.calls === 1 ? '1 call' : `${a.calls} calls`;
+  return `${usd(a.spent_usd)} of ${usd(a.cap_usd)} this month (${calls})` + (a.resting ? '; resting until next month' : '');
 }
 
 /** What a play is at: "paused at 12:04", "live", "at 1:02:03". */
@@ -168,7 +176,7 @@ function Watching({ client }: { client: Client }) {
                   <span class="text-[15px] font-medium truncate">{s.item.title || s.item.ref}</span>
                   {s.live && (
                     <Badge tone="live" class="flex-shrink-0">
-                      LIVE
+                      Live
                     </Badge>
                   )}
                 </div>

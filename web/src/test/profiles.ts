@@ -20,6 +20,11 @@ export const fixtures = {
   serverOff: (): ServerInfo => ({ ...copy<ServerInfo>(server), capabilities: [] }),
   meGrownUp: () => copy<Me>(meGrownUp),
   meKids: () => copy<Me>(meKids),
+  meWithoutRecord: () => {
+    const me = copy<Me>(meGrownUp);
+    me.permissions!.record = false;
+    return me;
+  },
   profiles: () => copy<ProfileList>(profiles),
   profilesKidsGrant: () => copy<ProfileList>(profilesKidsGrant),
   switchResponse: () => copy<TokenResponse>(switchResponse),

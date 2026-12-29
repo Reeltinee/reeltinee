@@ -1,21 +1,30 @@
 // The record buttons of a guide program, shared by the guide's details
-// panel and the player's now/next: Record, Record series, and Cancel or
-// Stop series once it will record. They show only when the DVR is on, the
+// panel and the player's now/next: Record, Record all episodes, and Cancel or
+// Cancel rule once it will record. They show only when the DVR is on, the
 // caller may record and the channel can be recorded (the server's
 // recordable). What the server says (a conflict, a quota) shows beside them.
 
 import { useState } from 'preact/hooks';
-import { api, type Client, errorMessage } from '../api/client';
+import { api, ApiError, type Client, errorMessage } from '../api/client';
 import { deleteRecording, deleteSeries, scheduleRecording, stopRecording } from '../api/dvr';
 import type { DVRInfo, Programme, ProgrammeRecording, Recording, RecordingSeries } from '../api/types';
-import { type MarkChange, recordableAt, scheduledBy, sharedDVRConfirmation, stateLabel, upcoming } from '../lib/dvr';
+import { type MarkChange, recordableAt, scheduledBy, stateLabel, upcoming } from '../lib/dvr';
 import { forgetGets, useGet } from '../lib/hooks';
-import { ChoiceDialog } from './ChoiceDialog';
-import { Badge, BTN_SMALL } from './ui';
+import { allowed, onKidsProfile } from '../lib/profiles';
+import { useSession } from '../lib/session';
+import { Link } from '../lib/router';
+import { removalAction, useDVRConfirmation } from './DVRConfirmation';
+import { Badge, BTN_SMALL, playHref } from './ui';
 
-/** GET /dvr, remembered across pages; undefined until it answers or while the DVR can't be asked. */
+/** GET /dvr, refreshed on entry; undefined until it answers or while the DVR can't be asked. */
 export function useDVR(client: Client = api, enabled = true): DVRInfo | undefined {
-  return useGet<DVRInfo>(enabled ? '/dvr' : null, undefined, client).data;
+  return useGet<DVRInfo>(enabled ? '/dvr' : null, undefined, client, { fresh: true }).data;
+}
+
+/** Kids can play recordings, but cannot change the DVR even on a shared account. */
+export function useMayRecord(info: DVRInfo | undefined) {
+  const { me } = useSession();
+  return !!info?.enabled && info.can_record && !me?.kids && !onKidsProfile(me) && allowed(me, 'record');
 }
 
 /** The red dot of a program that will record, or is recording. */
@@ -26,7 +35,7 @@ export function RecordDot({ mark }: { mark: ProgrammeRecording | undefined }) {
     <span
       data-testid="record-dot"
       class={'inline-block w-2 h-2 rounded-full bg-red-500 mr-1.5 align-middle' + (now ? ' animate-pulse' : '')}
-      title={now ? 'Recording' : mark!.series ? 'Series recording' : 'Will record'}
+      title={now ? 'Recording' : mark!.series ? 'Recurring recording' : 'Will record'}
       aria-hidden="true"
     />
   );
@@ -51,6 +60,7 @@ export function RecordControls({
   onChange,
   class: cls = '',
   buttonClass = BTN_SMALL,
+  sheet = false,
   client = api,
 }: {
   info: DVRInfo | undefined;
@@ -63,21 +73,28 @@ export function RecordControls({
   class?: string;
   /** The buttons' look: small ones in a panel, the hero's larger ones in the guide. */
   buttonClass?: string;
+  /** The phone sheet also offers playback and the full set of DVR choices. */
+  sheet?: boolean;
   client?: Client;
 }) {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<{ text: string; bad: boolean } | null>(null);
   const [shared, setShared] = useState(true);
-  const [confirm, setConfirm] = useState<{ title: string; action: string; run: () => void }>();
+  const { ask, dialog } = useDVRConfirmation();
   // A guide mark names the recording or rule. The DVR lists carry ownership and permissions:
   // asked afresh, but shared for a while by the next programmes the hero shows (forgotten at a change, below).
   const recs = useGet<{ recordings: Recording[] }>(mark?.id ? '/recordings' : null, undefined, client, DVR_LISTS);
   const rules = useGet<{ series: RecordingSeries[] }>(mark?.series ? '/recording-series' : null, undefined, client, DVR_LISTS);
   const recording = recs.data?.recordings?.find((r) => r.id === mark?.id);
   const rule = rules.data?.series?.find((s) => s.id === mark?.series);
-  const target = mark?.series ? rule : recording;
+  // The guide can stay open across an airing boundary. Use the more recent
+  // DVR answer for both the question and the request it authorizes.
+  const state = recording?.state ?? mark?.state;
+  const retryRecording = mark?.id && !recs.loading && (recs.error || !recording);
+  const retryRule = mark?.series && !rules.loading && (rules.error || !rule);
   const attribution = [...new Set([scheduledBy(recording), scheduledBy(rule)].filter(Boolean))];
-  const canSchedule = !!info?.enabled && info.can_record && recordable;
+  const mayRecord = useMayRecord(info);
+  const canSchedule = mayRecord && recordable;
   if (!mark && !canSchedule) return null;
 
   const run = async (f: () => Promise<string>) => {
@@ -86,13 +103,14 @@ export function RecordControls({
     try {
       setNote({ text: await f(), bad: false });
     } catch (e) {
+      if (e instanceof ApiError && e.code === 'recording_started') recs.reload();
       setNote({ text: errorMessage(e), bad: true });
     } finally {
       forgetDVRLists(client);
       setBusy(false);
     }
   };
-  const schedule = (series?: 'all') =>
+  const schedule = (series?: 'all' | 'new') =>
     run(async () => {
       const r = await scheduleRecording(
         { channel, start: programme.start, series, shared: info?.choose_visibility ? shared : undefined },
@@ -103,52 +121,69 @@ export function RecordControls({
         onChange({ kind: 'airing', channel, start: programme.start, mark: { id: r.recording.id, state: r.recording.state } });
       }
       const warn = (r.warnings ?? []).map((w) => w.message).join(' ');
-      return warn || (series ? 'Recording every airing.' : r.recording?.state === 'recording' ? 'Recording now.' : 'Will record.');
+      return warn || (r.recording?.state === 'recording' ? 'Recording now' : 'Recording scheduled');
     });
-  const cancel = (id: string) =>
+  const cancel = (id: string, state: Recording['state'], keep: boolean) =>
     run(async () => {
-      if (mark?.state === 'recording' && info?.stop) {
+      if (keep) {
         // The server stops it and keeps what was recorded.
         const got = await stopRecording(id, client);
+        recs.reload();
         onChange({ kind: 'airing', channel, start: programme.start, mark: { id: got.id, state: got.state } });
         return got.state === 'recording' ? 'Stopping; what was recorded is kept.' : 'Stopped; what was recorded is kept.';
       }
-      await deleteRecording(id, client);
+      await deleteRecording(id, state, client);
       onChange({ kind: 'airing', channel, start: programme.start, mark: null });
-      return mark?.state === 'recording' ? 'Stopped and deleted.' : 'Canceled.';
+      return state === 'recording' ? 'Stopped and deleted.' : state === 'scheduled' ? 'Canceled.' : 'Deleted.';
     });
   const stopSeries = (id: string) =>
     run(async () => {
       await deleteSeries(id, client);
       onChange({ kind: 'series', channel, title: programme.title, id: null });
-      return 'Series stopped; recorded episodes stay.';
+      return 'Rule canceled. Recorded episodes stay.';
     });
 
-  const askCancel = (id: string, series: boolean) => {
-    const action = series ? 'Stop series' : mark?.state === 'recording' ? 'Stop recording' : 'Cancel recording';
-    const perform = () => void (series ? stopSeries(id) : cancel(id));
-    const title = target ? sharedDVRConfirmation(target, 'Cancel') : '';
-    if (title) setConfirm({ title, action, run: perform });
-    else perform();
-  };
-
-  // Until the lists answer, offer it as before: the server refuses what the member may not delete.
-  const canDelete = target?.can_delete ?? true;
   const open = recordableAt(programme, now);
   const buttons = [];
-  if (mark?.series && canDelete) {
+  const removeClass = sheet ? 'btn btn-danger h-11' : buttonClass;
+  if (sheet && recording?.item) {
     buttons.push(
-      <button key="stop" type="button" class={buttonClass} disabled={busy} onClick={() => askCancel(mark.series!, true)}>
-        Stop series
+      <Link key="play" href={playHref(recording.item, recording.played ? 0 : (recording.position_ms ?? 0))} class={buttonClass}>
+        Play
+      </Link>,
+    );
+  }
+  if (mayRecord && mark?.series && rule?.can_delete === true) {
+    const id = mark.series;
+    buttons.push(
+      <button key="seriesCancel" type="button" class={removeClass} disabled={busy || rules.loading || !rule || !!rules.error}
+        onClick={() => ask({ action: 'Cancel rule', name: programme.title, entry: rule, run: () => void stopSeries(id) })}>
+        Cancel rule
       </button>,
     );
-  } else if (!mark?.series && mark?.id && canDelete && upcoming(mark)) {
-    buttons.push(
-      <button key="cancel" type="button" class={buttonClass} disabled={busy} onClick={() => askCancel(mark.id!, false)}>
-        {mark.state === 'recording' ? 'Stop recording' : 'Cancel recording'}
-      </button>,
-    );
-  } else if (!mark && canSchedule && open) {
+  }
+  if (mayRecord && mark?.id && state && state !== 'series' && recording?.can_delete === true && (sheet || (!mark.series && upcoming(mark)))) {
+    const id = mark.id;
+    const canKeep = state === 'recording' && info?.stop;
+    const action = removalAction(state);
+    if (canKeep) {
+      buttons.push(
+        <button key="keep" type="button" class={buttonClass} disabled={busy || recs.loading || !recording || !!recs.error}
+          onClick={() => ask({ action: 'Stop recording', name: programme.title, entry: recording, run: () => void cancel(id, state, true) })}>
+          Stop recording
+        </button>,
+      );
+    }
+    if (!canKeep || sheet) {
+      buttons.push(
+        <button key="remove" type="button" class={removeClass} disabled={busy || recs.loading || !recording || !!recs.error}
+          onClick={() => ask({ action, name: programme.title, entry: recording, run: () => void cancel(id, state, false) })}>
+          {action}
+        </button>,
+      );
+    }
+  }
+  if (!mark && canSchedule && open) {
     buttons.push(
       <button key="rec" type="button" class={buttonClass} data-record="" disabled={busy} onClick={() => void schedule()}>
         <span class="inline-block w-2 h-2 rounded-full bg-red-500 mr-1.5" aria-hidden="true" />
@@ -158,45 +193,48 @@ export function RecordControls({
     if (info?.series) {
       buttons.push(
         <button key="series" type="button" class={buttonClass} disabled={busy} onClick={() => void schedule('all')}>
-          Record series
+          Record all episodes
         </button>,
       );
+      if (sheet) {
+        buttons.push(
+          <button key="new" type="button" class={buttonClass} disabled={busy} onClick={() => void schedule('new')}>
+            Record new episodes
+          </button>,
+        );
+      }
     }
   }
   if (!buttons.length && !mark && !note) return null;
 
   return (
     <div class={'flex flex-wrap items-center gap-2 ' + cls} data-testid="record-controls">
-      {mark && (
-        <Badge tone={upcoming(mark) ? 'red' : 'gray'} class="text-[11px]">
-          {stateLabel(mark.state)}
+      {state && (
+        <Badge tone={upcoming({ state }) ? 'red' : 'gray'} class="text-[11px]">
+          {stateLabel(state)}
         </Badge>
       )}
       {attribution.map((by) => <span key={by} class="text-xs text-gray-300">{by}</span>)}
       {buttons}
-      {confirm && (
-        <ChoiceDialog
-          title={confirm.title}
-          primary="Cancel"
-          secondary={confirm.action}
-          onPrimary={() => setConfirm(undefined)}
-          onSecondary={() => {
-            setConfirm(undefined);
-            confirm.run();
-          }}
-        />
+      {(retryRecording || retryRule) && (
+        <span class="text-sm text-gray-300" role="alert">
+          Couldn't check the recording details.{' '}
+          <button type="button" class="underline min-h-11" onClick={() => {
+            if (retryRecording) recs.reload();
+            if (retryRule) rules.reload();
+          }}>Try again</button>
+        </span>
       )}
+      {dialog}
       {!mark && open && info?.choose_visibility && (
-        <label class="text-xs text-gray-300 flex items-center gap-1">
+        <label class={sheet ? 'min-h-11 flex items-center gap-2 text-sm' : 'text-xs text-gray-300 flex items-center gap-1'}>
           <input type="checkbox" checked={shared} onChange={(e) => setShared((e.target as HTMLInputElement).checked)} />
           Shared
         </label>
       )}
-      {note && (
-        <span role="status" class={'text-xs ' + (note.bad ? 'text-red-300' : 'text-gray-300')}>
-          {note.text}
-        </span>
-      )}
+      <span role="status" class={note ? 'text-sm ' + (note.bad ? 'text-red-300' : 'text-gray-300') : 'sr-only'}>
+        {note?.text}
+      </span>
     </div>
   );
 }

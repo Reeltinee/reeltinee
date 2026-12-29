@@ -61,7 +61,7 @@
               "cookieAuth": []
             }
           ],
-          "description": "Every household, its logins, how many profiles it has and its narrowing of the server's sources. Answers 404 profiles_off while the profiles capability is off.",
+          "description": "Every household, its logins, how many profiles it has and its narrowing of the server's sources. Works while the profiles capability is off too, to choose households to merge.",
           "responses": {
             "200": {
               "description": "OK.",
@@ -72,6 +72,122 @@
                   }
                 }
               }
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            },
+            "500": {
+              "$ref": "#/components/responses/InternalServerError"
+            }
+          }
+        }
+      },
+      "/api/v1/admin/households/merge": {
+        "post": {
+          "summary": "Merge households",
+          "tags": [
+            "Profiles"
+          ],
+          "x-reeltinee-admin": true,
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "description": "Moves every login, profile, recording and series rule of the merge_ids households into household_id, as previewed; digest is the preview's. Every sign-in of the households ends, the caller's too if it is one of them (signed_out). No login, profile or history is combined or removed. 409 preview_changed when anything the preview showed has changed, 409 merge_blocked when the preview had blockers, 503 busy while the DVR is. Answers 404 profiles_off while the profiles capability is off.",
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HouseholdMergeRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "OK.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HouseholdMergeResult"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            },
+            "409": {
+              "$ref": "#/components/responses/Conflict"
+            },
+            "500": {
+              "$ref": "#/components/responses/InternalServerError"
+            },
+            "503": {
+              "$ref": "#/components/responses/ServiceUnavailable"
+            }
+          }
+        }
+      },
+      "/api/v1/admin/households/merge/preview": {
+        "post": {
+          "summary": "Preview a household merge",
+          "tags": [
+            "Profiles"
+          ],
+          "x-reeltinee-admin": true,
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "description": "What merging the merge_ids households into household_id would do; writes nothing. Works while the profiles capability is off too, with the limits switching it on would give. can_merge is false while there are blockers (grown_up_needed, grown_up_pin_needed, profile_limit, sources_empty).",
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HouseholdMergeRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "OK.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/MergePreview"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
             },
             "401": {
               "$ref": "#/components/responses/Unauthorized"
@@ -245,7 +361,7 @@
           "tags": [
             "Profiles"
           ],
-          "description": "Replaces the session with one on the profile: new tokens (cookies for a cookie session), the old ones revoked and their plays ended. A grown-up with a PIN needs it (403 pin_required); leaving a kids profile needs a grown-up's PIN (403 grown_up_pin_required); wrong is 403 wrong_pin, counted per device (429 rate_limited). Outside a kids-grant TV's grant is 403 profile_not_allowed. user is the new session's GET /me. Answers 404 profiles_off while the profiles capability is off (server/docs/profiles.md).",
+          "description": "Replaces the session with one on the profile: new tokens (cookies for a cookie session), the old ones revoked and their plays ended. A grown-up with a PIN needs it (403 pin_required); leaving a kids profile needs a grown-up's PIN (403 grown_up_pin_required); wrong is 403 wrong_pin, counted per device (429 rate_limited). With prepare, nothing changes yet: the answer is a SwitchPrepared, whose token /profiles/switch/confirm takes, so a lost answer can be asked for again. Outside a kids-grant TV's grant is 403 profile_not_allowed. user is the new session's GET /me. Answers 404 profiles_off while the profiles capability is off (server/docs/profiles.md).",
           "security": [
             {
               "bearerAuth": []
@@ -270,7 +386,14 @@
               "content": {
                 "application/json": {
                   "schema": {
-                    "$ref": "#/components/schemas/TokenResponse"
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/TokenResponse"
+                      },
+                      {
+                        "$ref": "#/components/schemas/SwitchPrepared"
+                      }
+                    ]
                   }
                 }
               }
@@ -289,6 +412,106 @@
             },
             "429": {
               "$ref": "#/components/responses/TooManyRequests"
+            },
+            "500": {
+              "$ref": "#/components/responses/InternalServerError"
+            },
+            "503": {
+              "$ref": "#/components/responses/ServiceUnavailable"
+            }
+          }
+        }
+      },
+      "/api/v1/profiles/switch/confirm": {
+        "post": {
+          "summary": "Confirm a prepared switch",
+          "tags": [
+            "Profiles"
+          ],
+          "description": "The second step of a switch asked with prepare: replaces the session with one on the profile. The switch token is the proof; a browser also needs the refresh cookie it had then. Safe to send again: for 30 seconds, and until the new tokens have been refreshed, it gives the same session again. 404 switch_not_found (canceled, or its sign-in has ended), 410 switch_expired (after two minutes), 409 switch_changed (the household has changed), 409 switch_committed (done, and too late to repeat), 403 switch_not_yours (another browser's). Never a 401. Answers 404 profiles_off while the profiles capability is off (server/docs/profiles.md).",
+          "security": [],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwitchTokenRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Switched.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/TokenResponse"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            },
+            "409": {
+              "$ref": "#/components/responses/Conflict"
+            },
+            "410": {
+              "$ref": "#/components/responses/Gone"
+            },
+            "500": {
+              "$ref": "#/components/responses/InternalServerError"
+            },
+            "503": {
+              "$ref": "#/components/responses/ServiceUnavailable"
+            }
+          }
+        }
+      },
+      "/api/v1/profiles/switch/cancel": {
+        "post": {
+          "summary": "Cancel a prepared switch",
+          "tags": [
+            "Profiles"
+          ],
+          "description": "Says for good what became of a prepared switch: canceled (it can't happen anymore), committed (it has happened) or unknown (no such switch waits, so it can't happen anymore either). Safe to send again. Answers 404 profiles_off while the profiles capability is off (server/docs/profiles.md).",
+          "security": [],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwitchTokenRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "What became of it.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SwitchCancelResponse"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
             },
             "500": {
               "$ref": "#/components/responses/InternalServerError"
@@ -960,6 +1183,195 @@
         }
       }
     },
+    "/api/v1/admin/households/{household}/invitations": {
+      "get": {
+        "summary": "Pending household invitations",
+        "tags": [
+          "Profiles"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "expires_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "household",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      "post": {
+        "summary": "Invite a grown-up for seven days",
+        "tags": [
+          "Profiles"
+        ],
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "token": {
+                      "type": "string",
+                      "description": "Shown once. Use only in the link fragment."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "household",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/admin/households/{household}/invitations/{id}": {
+      "delete": {
+        "summary": "Revoke an invitation",
+        "tags": [
+          "Profiles"
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          }
+        },
+        "x-reeltinee-admin": true,
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "household",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/invitations/accept": {
+      "post": {
+        "summary": "Join as a new grown-up with a password",
+        "tags": [
+          "Profiles"
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          }
+        },
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "username",
+                  "password",
+                  "token"
+                ],
+                "properties": {
+                  "username": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "password": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "token": {
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/auth/login": {
       "post": {
         "summary": "Sign in with a password",
@@ -1015,7 +1427,7 @@
         "tags": [
           "Auth"
         ],
-        "description": "Takes the refresh token from the JSON body, or from the refresh cookie for browsers. Rotates the token.",
+        "description": "Takes the refresh token from the JSON body, or from the refresh cookie for browsers. Rotates the token. A refresh cookie that a profile switch replaced answers 401 session_switched and leaves the browser's new cookies alone.",
         "requestBody": {
           "required": false,
           "content": {
@@ -2666,6 +3078,140 @@
         }
       }
     },
+    "/api/v1/search/dialogue": {
+      "get": {
+        "summary": "Search dialogue",
+        "tags": [
+          "Library"
+        ],
+        "description": "Finds lines spoken in the films and episodes the caller may see, from one text subtitle of each that the server has indexed (REELTINEE_DIALOGUE_SEARCH, on by default; GET /api/v1/server lists the dialogue_search capability while it is on). A line matches when it holds every word of q (words are runs of letters and digits, compared without case or accents); lines holding the words as one phrase come first. The same access rules as GET /api/v1/search apply, kids profiles' age limits included: an episode's line is found by whoever may see its series. Indexing a library the first time takes hours, so early answers are partial. 404 dialogue_search_off while it is off.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "The line as remembered, 3 to 200 characters, at least 2 of them letters.",
+            "required": true,
+            "schema": {
+              "minLength": 3,
+              "maxLength": 200,
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum lines, 1 to 20 (20 by default).",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "maximum": 20,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DialogueHits"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/assistant": {
+      "post": {
+        "summary": "Describe it",
+        "tags": [
+          "Library"
+        ],
+        "description": "Finds a film, series or episode from the member's description (\"the episode where they go to the beach\", \"that space film with the robot\") or a remembered line, among what the caller may see, and answers with a short reply and actions for the app to perform: play an item (from start_ms when set) or open its page. The server never starts playback itself. A language model (Anthropic's Messages API) reads the library through the same routes and access rules as the caller's own app, kids profiles' limits included, and only items it found that way are ever actions. Only while GET /api/v1/server lists the assistant capability (the server has an Anthropic API key); 404 assistant_off otherwise. Each member (login) may ask 20 times an hour and 100 a day (429 rate_limited, with Retry-After); a request takes at most 30 seconds. Once the month's spending (UTC calendar month) has reached the server's cap, the answer is 200 with resting true and the reply \"The assistant is resting until next month.\", and no model is asked. conversation continues an earlier answer's conversation, kept in memory for 10 minutes after its last use and up to 5 turns; an unknown, expired or another person's id starts a new one. 409 conversation_busy while that conversation is still answering; 502 assistant_unavailable when the model couldn't be reached.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssistantRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssistantResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          }
+        }
+      }
+    },
     "/api/v1/categories": {
       "get": {
         "summary": "List categories",
@@ -3843,6 +4389,66 @@
         }
       }
     },
+    "/api/v1/playback/prepare": {
+      "post": {
+        "summary": "Warm up a play",
+        "tags": [
+          "Playback"
+        ],
+        "description": "Takes the body of POST /api/v1/playback and does what a play does before it starts anything: it looks the item up, lists its versions, asks for its streamed copies and probes the version it would play. It makes no ticket and starts no conversion, so it counts against no play limit. The next play of the same version within 5 minutes uses the probe instead of probing again. Send it when a play is likely: a title page open for a moment, a Continue Watching card pointed at or focused. Channels, past programs, recordings and trailers are answered at once with prepared false. A user may have 2 prepares running; one more is answered at once with prepared false. Limited to 20 at once, then one every 3 seconds per user (429 rate_limited). Errors are those of POST /api/v1/playback; clients ignore them.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlayRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "What was warmed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "prepared"
+                  ],
+                  "properties": {
+                    "prepared": {
+                      "type": "boolean",
+                      "description": "Whether the play was warmed."
+                    },
+                    "method": {
+                      "type": "string",
+                      "enum": [
+                        "direct",
+                        "remux",
+                        "transcode"
+                      ],
+                      "description": "How it would play, when it was warmed."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many prepares."
+          }
+        }
+      }
+    },
     "/api/v1/playback/{id}/seek": {
       "post": {
         "summary": "Seek a playback session",
@@ -4071,7 +4677,7 @@
         "tags": [
           "Playback"
         ],
-        "description": "One sheet of the preview thumbnails a ticket's trickplay describes, for a seek bar. The caller must own the ticket; a ticket without trickplay, another user's ticket and an index past the last sheet are 404. The sheet is fetched through the source's image guard, so it has an image type, a strong ETag and a private Cache-Control, and a request whose If-None-Match names that ETag is answered 304.",
+        "description": "One sheet of the preview thumbnails a ticket's trickplay describes, for a seek bar. The caller must own the ticket; a ticket without trickplay, another user's ticket and an index past the last sheet are 404. The sheet is fetched through the source's image guard, so it has an image type, a strong ETag and a private Cache-Control, and a request whose If-None-Match names that ETag is answered 304. A streamed copy with no sheets of its own has sheets the server makes from the stream when first asked for (REELTINEE_STREAMED_TRICKPLAY), which can take several seconds; one it can't make is 502 trickplay_unavailable.",
         "security": [
           {
             "bearerAuth": []
@@ -4114,6 +4720,64 @@
           },
           "304": {
             "description": "The sheet is the one If-None-Match names; no body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/TicketGone"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/playback/{id}/on-screen": {
+      "get": {
+        "summary": "Who is on screen, and when",
+        "tags": [
+          "Playback"
+        ],
+        "description": "The people in the version the ticket plays, and the scenes they are in, from the X-Ray plugin of a Jellyfin that has it. Ask once per ticket, when its on_screen is true. The caller must own the ticket. The server checks that the viewer may see the title at Jellyfin before it asks the plugin. people and scenes are empty when there is no plugin, no result yet, or none for this title; cast then has the title's leading actors. A streamed copy gets the scenes of the owned version within 2 seconds of its length, and the cast when no owned version is that close. Names come from face recognition and can be wrong or missing.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Playback session ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The people and scenes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OnScreen"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -11692,6 +12356,474 @@
             }
           }
         },
+        "HouseholdMergeRequest": {
+          "type": "object",
+          "required": [
+            "household_id",
+            "merge_ids"
+          ],
+          "properties": {
+            "household_id": {
+              "type": "string",
+              "description": "The household that stays."
+            },
+            "merge_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "The households that join it."
+            },
+            "name": {
+              "type": "string",
+              "description": "Renames it; it keeps its name without one."
+            },
+            "sources": {
+              "description": "What the merged household sees: \"intersection\" (the default: what every one of them may see), \"all\", or a list of source ids.",
+              "oneOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "intersection",
+                    "all"
+                  ]
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            },
+            "digest": {
+              "type": "string",
+              "description": "The preview's; needed to merge."
+            }
+          }
+        },
+        "MergePreview": {
+          "type": "object",
+          "required": [
+            "digest",
+            "can_merge",
+            "profiles_on",
+            "household",
+            "logins",
+            "profiles",
+            "recordings",
+            "ends",
+            "blockers",
+            "warnings"
+          ],
+          "properties": {
+            "digest": {
+              "type": "string"
+            },
+            "can_merge": {
+              "type": "boolean"
+            },
+            "profiles_on": {
+              "type": "boolean"
+            },
+            "household": {
+              "$ref": "#/components/schemas/MergeHousehold"
+            },
+            "logins": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/MergeLogin"
+              }
+            },
+            "profiles": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/MergeProfile"
+              }
+            },
+            "recordings": {
+              "$ref": "#/components/schemas/MergeRecordings"
+            },
+            "ends": {
+              "$ref": "#/components/schemas/MergeEnds"
+            },
+            "blockers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/MergeNote"
+              }
+            },
+            "warnings": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/MergeNote"
+              }
+            }
+          }
+        },
+        "MergeHousehold": {
+          "type": "object",
+          "required": [
+            "id",
+            "name",
+            "sources"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "sources": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              },
+              "description": "The household's narrowing of the server's sources; null for all."
+            }
+          }
+        },
+        "MergeSource": {
+          "type": "object",
+          "required": [
+            "id",
+            "name"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          }
+        },
+        "MergeDevice": {
+          "type": "object",
+          "required": [
+            "name",
+            "kind",
+            "paired",
+            "last_seen_at"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "paired": {
+              "type": "boolean"
+            },
+            "last_seen_at": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        },
+        "MergeLogin": {
+          "type": "object",
+          "required": [
+            "id",
+            "username",
+            "display_name",
+            "admin",
+            "disabled",
+            "from_household_id",
+            "default_profile_id",
+            "sources_gained",
+            "sources_lost",
+            "devices",
+            "downloads"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "username": {
+              "type": "string"
+            },
+            "display_name": {
+              "type": "string"
+            },
+            "admin": {
+              "type": "boolean"
+            },
+            "disabled": {
+              "type": "boolean"
+            },
+            "from_household_id": {
+              "type": "string"
+            },
+            "default_profile_id": {
+              "type": "string"
+            },
+            "sources_gained": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/MergeSource"
+              }
+            },
+            "sources_lost": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/MergeSource"
+              }
+            },
+            "devices": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/MergeDevice"
+              },
+              "description": "The sign-ins that end."
+            },
+            "downloads": {
+              "type": "integer"
+            }
+          }
+        },
+        "MergeProfile": {
+          "type": "object",
+          "required": [
+            "id",
+            "name",
+            "kind",
+            "avatar",
+            "color",
+            "pin_set",
+            "kids_limits",
+            "from_household_id",
+            "login_ids",
+            "history",
+            "favorites",
+            "upstream_history"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "grown_up",
+                "kids"
+              ]
+            },
+            "avatar": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "color": {
+              "type": "string"
+            },
+            "pin_set": {
+              "type": "boolean"
+            },
+            "kids_limits": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/KidsLimits"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "from_household_id": {
+              "type": "string"
+            },
+            "login_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "The logins that start on it."
+            },
+            "history": {
+              "type": "integer"
+            },
+            "favorites": {
+              "type": "integer"
+            },
+            "upstream_history": {
+              "type": "boolean",
+              "description": "Its login keeps watch state in its own library account, which only that login's sign-ins show."
+            }
+          }
+        },
+        "MergeRecordings": {
+          "type": "object",
+          "required": [
+            "total",
+            "newly_visible",
+            "private",
+            "in_progress",
+            "series",
+            "items",
+            "rules"
+          ],
+          "properties": {
+            "total": {
+              "type": "integer"
+            },
+            "newly_visible": {
+              "type": "integer"
+            },
+            "private": {
+              "type": "integer"
+            },
+            "in_progress": {
+              "type": "integer"
+            },
+            "series": {
+              "type": "integer"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/MergeRecording"
+              }
+            },
+            "rules": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/MergeRule"
+              }
+            }
+          }
+        },
+        "MergeRecording": {
+          "type": "object",
+          "required": [
+            "id",
+            "title",
+            "from_household_id",
+            "private",
+            "in_progress"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "from_household_id": {
+              "type": "string"
+            },
+            "private": {
+              "type": "boolean",
+              "description": "One login alone sees it today."
+            },
+            "in_progress": {
+              "type": "boolean"
+            }
+          }
+        },
+        "MergeRule": {
+          "type": "object",
+          "required": [
+            "id",
+            "title",
+            "from_household_id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "from_household_id": {
+              "type": "string"
+            }
+          }
+        },
+        "MergeEnds": {
+          "type": "object",
+          "required": [
+            "sessions",
+            "paired",
+            "pairings",
+            "push_devices",
+            "own_session"
+          ],
+          "properties": {
+            "sessions": {
+              "type": "integer"
+            },
+            "paired": {
+              "type": "integer"
+            },
+            "pairings": {
+              "type": "integer"
+            },
+            "push_devices": {
+              "type": "integer"
+            },
+            "own_session": {
+              "type": "boolean"
+            }
+          }
+        },
+        "MergeNote": {
+          "type": "object",
+          "required": [
+            "code",
+            "message",
+            "profile_ids",
+            "login_ids"
+          ],
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "profile_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "login_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "HouseholdMergeResult": {
+          "type": "object",
+          "required": [
+            "household",
+            "sessions_ended",
+            "signed_out"
+          ],
+          "properties": {
+            "household": {
+              "$ref": "#/components/schemas/AdminHousehold"
+            },
+            "sessions_ended": {
+              "type": "integer"
+            },
+            "signed_out": {
+              "type": "boolean"
+            }
+          }
+        },
         "HouseholdSourcesRequest": {
           "type": "object",
           "required": [
@@ -11804,6 +12936,7 @@
             "active_profile_id"
           ],
           "properties": {
+            "kids_pin_exempt": { "type": "boolean", "description": "Kids profile in a household with no grown-up." },
             "household": {
               "$ref": "#/components/schemas/Household"
             },
@@ -11838,6 +12971,58 @@
             "pin": {
               "type": "string",
               "description": "The one PIN the switch needs, if any."
+            },
+            "prepare": {
+              "type": "boolean",
+              "description": "Only prepare it: the answer is a SwitchPrepared."
+            }
+          }
+        },
+        "SwitchPrepared": {
+          "type": "object",
+          "required": [
+            "switch_token",
+            "expires_in",
+            "profile"
+          ],
+          "properties": {
+            "switch_token": {
+              "type": "string",
+              "description": "Confirms or cancels this switch. A secret: whoever has it can switch."
+            },
+            "expires_in": {
+              "type": "integer",
+              "description": "Seconds."
+            },
+            "profile": {
+              "$ref": "#/components/schemas/Profile"
+            }
+          }
+        },
+        "SwitchTokenRequest": {
+          "type": "object",
+          "required": [
+            "switch_token"
+          ],
+          "properties": {
+            "switch_token": {
+              "type": "string"
+            }
+          }
+        },
+        "SwitchCancelResponse": {
+          "type": "object",
+          "required": [
+            "status"
+          ],
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "canceled",
+                "committed",
+                "unknown"
+              ]
             }
           }
         },
@@ -12082,7 +13267,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Optional features switched on, such as profiles (server/docs/profiles.md). Always present; unknown names count as absent."
+            "description": "Optional features switched on, such as profiles (server/docs/profiles.md), dialogue_search (GET /api/v1/search/dialogue) and assistant (POST /api/v1/assistant). Always present; unknown names count as absent."
           }
         }
       },
@@ -12409,6 +13594,177 @@
           "next": {
             "type": "string",
             "description": "Opaque cursor for the next page."
+          }
+        }
+      },
+      "AssistantRequest": {
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "description": "The member's description, 1 to 500 characters."
+          },
+          "conversation": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "An earlier answer's conversation, for a follow-up; absent or empty starts one."
+          }
+        }
+      },
+      "AssistantResponse": {
+        "type": "object",
+        "required": [
+          "reply",
+          "actions",
+          "conversation"
+        ],
+        "properties": {
+          "reply": {
+            "type": "string",
+            "description": "One or two short sentences for the member, plain text."
+          },
+          "actions": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "$ref": "#/components/schemas/AssistantAction"
+            },
+            "description": "What the app offers, best first; empty when nothing fits."
+          },
+          "conversation": {
+            "type": "string",
+            "description": "The id to send with a follow-up; empty when the conversation can't go on."
+          },
+          "resting": {
+            "type": "boolean",
+            "description": "Set when the month's spending has reached the server's cap: no model was asked."
+          }
+        }
+      },
+      "AssistantAction": {
+        "type": "object",
+        "required": [
+          "type",
+          "item"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "play",
+              "open"
+            ],
+            "description": "play a film or episode (POST /api/v1/playback, from start_ms if set, else as the app would); open the title's page. A series is only ever opened."
+          },
+          "item": {
+            "type": "object",
+            "required": [
+              "ref",
+              "kind",
+              "title"
+            ],
+            "properties": {
+              "ref": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "movie",
+                  "series",
+                  "episode"
+                ]
+              },
+              "title": {
+                "type": "string"
+              },
+              "year": {
+                "type": "integer"
+              },
+              "image": {
+                "type": "string",
+                "description": "A path on this server (GET /api/v1/images/...)."
+              },
+              "series": {
+                "type": "string",
+                "description": "An episode's series ref."
+              },
+              "series_title": {
+                "type": "string"
+              },
+              "season": {
+                "type": "integer"
+              },
+              "episode": {
+                "type": "integer"
+              }
+            }
+          },
+          "start_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "For play: where to start, in milliseconds (a found line's moment)."
+          }
+        }
+      },
+      "DialogueHits": {
+        "type": "object",
+        "required": [
+          "hits"
+        ],
+        "properties": {
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DialogueHit"
+            },
+            "description": "At most limit lines, phrase matches first, each best first."
+          }
+        }
+      },
+      "DialogueHit": {
+        "type": "object",
+        "required": [
+          "item",
+          "start_ms",
+          "end_ms",
+          "line",
+          "phrase"
+        ],
+        "properties": {
+          "item": {
+            "$ref": "#/components/schemas/Item",
+            "description": "The film or episode; an episode has series, series_title, season and number. To play from the line, start playback (POST /api/v1/playback) with start_ms a little before it."
+          },
+          "start_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the line is spoken, in milliseconds from the start."
+          },
+          "end_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "line": {
+            "type": "string",
+            "description": "The line, without markup."
+          },
+          "before": {
+            "type": "string",
+            "description": "The line before it; absent at the start."
+          },
+          "after": {
+            "type": "string",
+            "description": "The line after it; absent at the end."
+          },
+          "phrase": {
+            "type": "boolean",
+            "description": "True when the line has the words as typed, in that order."
           }
         }
       },
@@ -13374,6 +14730,10 @@
             "$ref": "#/components/schemas/Trickplay",
             "description": "The preview thumbnails of the version playing, for a seek bar to show on hover. Absent when the source has none (only Jellyfin 10.9+ makes them) and on a channel. A streamed copy shows those of the owned version within 2 seconds of its length, and none when no owned version is that close."
           },
+          "on_screen": {
+            "type": "boolean",
+            "description": "GET /api/v1/playback/{id}/on-screen may say who is on screen in the version playing (Jellyfin with the X-Ray plugin), or else who is in the title. Absent when it never can: another source, a channel, a recording or a trailer."
+          },
           "raw_url": {
             "type": "string",
             "description": "On a channel's ticket asked for with raw: a signed live HLS playlist of the channel's MPEG-TS as the source sends it (copied, 1-second segments, the last two minutes). Absent when the server couldn't start it; play url instead. On a movie or episode played from its file for raw: url itself, the original file, read with Range."
@@ -13381,6 +14741,62 @@
           "probe_url": {
             "type": "string",
             "description": "With raw_url: a signed URL answering ffprobe's JSON about the raw ingest's third newest segment, or about the file of a movie or episode (without format.filename); add kind=streams (format and streams) or kind=frame (the first video frame)."
+          }
+        }
+      },
+      "OnScreen": {
+        "type": "object",
+        "description": "Who is on screen, and when. At item time t, show the people of the scene where start_ms <= t < end_ms; between scenes nobody is known.",
+        "required": [
+          "people",
+          "scenes"
+        ],
+        "properties": {
+          "preview": {
+            "type": "boolean",
+            "description": "A rough first result: ask again the next time the title plays."
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Person"
+            }
+          },
+          "cast": {
+            "type": "array",
+            "description": "Only without scenes: up to 12 of the title's actors, leading roles first. They may or may not be on screen, so show them as the cast.",
+            "items": {
+              "$ref": "#/components/schemas/Person"
+            }
+          },
+          "scenes": {
+            "type": "array",
+            "description": "In item positions, in order.",
+            "items": {
+              "type": "object",
+              "required": [
+                "start_ms",
+                "end_ms",
+                "people"
+              ],
+              "properties": {
+                "start_ms": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "end_ms": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "people": {
+                  "type": "array",
+                  "description": "Places in people, counted from 0, leading roles first.",
+                  "items": {
+                    "type": "integer"
+                  }
+                }
+              }
+            }
           }
         }
       },
@@ -13445,6 +14861,14 @@
           "end_ms": {
             "format": "int64",
             "type": "integer"
+          },
+          "credit": {
+            "type": "string",
+            "description": "The community skip-time database the marker came from (IntroDB or SkipDB), when the source had none. Absent for the source's own markers. Such a marker is never auto-skipped."
+          },
+          "credit_text": {
+            "type": "string",
+            "description": "The attribution that database's license (ODbL) asks for, for the player to show with the button."
           }
         }
       },
@@ -14426,6 +15850,7 @@
           "is_admin"
         ],
         "properties": {
+          "kids_pin_exempt": { "type": "boolean", "description": "Kids profile in a household with no grown-up." },
           "id": {
             "type": "string"
           },
@@ -14934,6 +16359,8 @@
           "playback",
           "sign_in",
           "storage",
+          "dialogue_search",
+          "assistant",
           "settings",
           "defaults",
           "overridden"
@@ -15050,6 +16477,67 @@
                 "type": "integer",
                 "format": "int64",
                 "description": "The image cache's size now; absent with no cache."
+              }
+            }
+          },
+          "dialogue_search": {
+            "type": "object",
+            "description": "Dialogue search (REELTINEE_DIALOGUE_SEARCH): whether it is on, how many films and episodes have lines indexed (titles) and how many lines, and how many items the indexer has looked at (seen; those with no usable text subtitle, or streamed from elsewhere, count here only).",
+            "required": [
+              "on",
+              "titles",
+              "lines",
+              "seen"
+            ],
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "titles": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "lines": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "seen": {
+                "type": "integer",
+                "format": "int64"
+              }
+            }
+          },
+          "assistant": {
+            "type": "object",
+            "description": "The \"Describe it\" assistant (POST /api/v1/assistant): whether it is on (an Anthropic API key is set), the UTC calendar month, what it has spent so far this month and its cap (REELTINEE_ASSISTANT_MONTHLY_CAP_USD) in US dollars, its model calls this month, and whether it is resting (the month's spending has reached the cap).",
+            "required": [
+              "on",
+              "month",
+              "spent_usd",
+              "cap_usd",
+              "calls",
+              "resting"
+            ],
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "month": {
+                "type": "string",
+                "description": "YYYY-MM, UTC."
+              },
+              "spent_usd": {
+                "type": "number"
+              },
+              "cap_usd": {
+                "type": "number"
+              },
+              "calls": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "resting": {
+                "type": "boolean"
               }
             }
           },

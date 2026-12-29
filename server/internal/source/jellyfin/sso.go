@@ -12,7 +12,7 @@ import (
 	"github.com/reeltinee/reeltinee/internal/source"
 )
 
-// The SSO plugin (homelab jellyfin-plugin-sso) links an OpenID identity to
+// The SSO plugin (jellyfin-plugin-sso) links an OpenID identity to
 // a Jellyfin user. Its admin lookup, POST /sso/OID/AdminLookup/{provider}
 // with {"sub": ...}, answers {"user_id": ...} for the user the subject is
 // linked to, and 404 when it isn't (or for an administrator, which is

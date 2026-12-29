@@ -1,5 +1,5 @@
 // Settings, after templates/settings.html. Everyone has their own
-// preferences (Playback, Live TV & Home), this device's Appearance and
+// preferences (Playback, Live TV and Home rows), this device's Appearance and
 // their account, and About (Send Log); admins also the server, sources, groups and users. Each is its own page, linked by a
 // row of tabs (pills, which scroll sideways on a phone rather than clip).
 
@@ -18,22 +18,24 @@ import { AppearanceSection } from './Appearance';
 import { mergeUsers } from './common';
 import { DownloadsSection } from './Downloads';
 import { DvrSection } from './Dvr';
+import { Households } from './Households';
 import { GroupsSection } from './Groups';
-import { LiveSection } from './Live';
+import { HomeRowsPanel, LiveSection } from './Live';
 import { PlaybackSection } from './Playback';
 import { ProfilesSection } from './Profiles';
-import { canManageProfiles, profilesOn } from '../../lib/profiles';
+import { canAdmin, canManageProfiles, profilesOn } from '../../lib/profiles';
 import { ServerSection } from './Server';
 import { SourcesSection } from './Sources';
 import { UsersSection } from './Users';
 
-export type Tab = 'profiles' | 'playback' | 'live' | 'appearance' | 'account' | 'server' | 'dvr' | 'downloads' | 'sources' | 'groups' | 'users' | 'agents' | 'about';
+export type Tab = 'households' | 'profiles' | 'playback' | 'live' | 'home' | 'appearance' | 'account' | 'server' | 'dvr' | 'downloads' | 'sources' | 'groups' | 'users' | 'agents' | 'about';
 type AdminTab = 'sources' | 'groups' | 'users';
 
 export const TABS: { tab: Tab; href: string; label: string; admin: boolean; profiles?: boolean }[] = [
-  { tab: 'playback', href: '/settings', label: 'Playback', admin: false },
-  { tab: 'live', href: '/settings/live', label: 'Live TV & Home', admin: false },
   { tab: 'appearance', href: '/settings/appearance', label: 'Appearance', admin: false },
+  { tab: 'playback', href: '/settings', label: 'Playback', admin: false },
+  { tab: 'live', href: '/settings/live', label: 'Live TV', admin: false },
+  { tab: 'home', href: '/settings/home', label: 'Home rows', admin: false },
   { tab: 'account', href: '/settings/account', label: 'Account', admin: false },
   // Only with the server's profiles capability, for a grown-up.
   { tab: 'profiles', href: '/settings/profiles', label: 'Profiles', admin: false, profiles: true },
@@ -44,10 +46,11 @@ export const TABS: { tab: Tab; href: string; label: string; admin: boolean; prof
   { tab: 'sources', href: '/settings/sources', label: 'Sources', admin: true },
   { tab: 'groups', href: '/settings/groups', label: 'Groups', admin: true },
   { tab: 'users', href: '/settings/users', label: 'Users', admin: true },
+  { tab: 'households', href: '/settings/households', label: 'Households', admin: true },
   { tab: 'agents', href: '/settings/agents', label: 'Agents', admin: true },
 ];
 
-/** The tab a /settings path shows, or null for none; /settings itself is the first. */
+/** The tab a /settings path shows, or null for none; /settings itself keeps opening Playback. */
 export function settingsTab(path: string): Tab | null {
   if (path === '/settings' || path === '/settings/playback') return 'playback';
   return TABS.find((t) => t.href === path)?.tab ?? null;
@@ -55,10 +58,10 @@ export function settingsTab(path: string): Tab | null {
 
 export function Settings({ tab }: { tab: Tab }) {
   const { me, server } = useSession();
-  const admin = !!me?.is_admin;
+  const admin = canAdmin(me);
   const profiles = profilesOn(server) && canManageProfiles(me);
   const has = (t: (typeof TABS)[number]) => (admin || !t.admin) && (profiles || !t.profiles);
-  // An admin's page asked for by someone who isn't one, or Profiles without them: their own first page.
+  // An admin's page asked for by someone who isn't one, or Profiles without them: their own playback preferences.
   const asked = TABS.find((t) => t.tab === tab);
   const shown = !asked || has(asked) ? tab : 'playback';
 
@@ -97,12 +100,14 @@ export function Settings({ tab }: { tab: Tab }) {
       </nav>
       {shown === 'playback' && <PlaybackSection />}
       {shown === 'live' && <LiveSection />}
+      {shown === 'home' && <HomeRowsPanel />}
       {shown === 'appearance' && <AppearanceSection />}
       {shown === 'account' && <AccountSection />}
       {shown === 'profiles' && <ProfilesSection />}
       {shown === 'server' && <ServerSection />}
       {shown === 'dvr' && <DvrSection />}
       {shown === 'downloads' && <DownloadsSection />}
+      {shown === 'households' && <Households />}
       {shown === 'agents' && <AgentsSection />}
       {shown === 'about' && <AboutSection />}
       {(shown === 'sources' || shown === 'groups' || shown === 'users') && <AdminPages tab={shown} />}

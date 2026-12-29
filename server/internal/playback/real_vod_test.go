@@ -219,7 +219,7 @@ func runRealVOD(t *testing.T, c vodCase) vodResult {
 	policy := source.URLPolicy{AllowHosts: []string{u.Hostname()}}
 	stream := source.Stream{URL: srv.URL + "/" + c.file, DirectOK: c.directOK}
 
-	m, err := (&Prober{FFprobe: ffprobe, Policy: policy}).Probe(context.Background(), stream)
+	m, err := (&Prober{FFprobe: ffprobe, Policy: policy, Env: relayEnv(srv.URL)}).Probe(context.Background(), stream)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +248,7 @@ func runRealVOD(t *testing.T, c vodCase) vodResult {
 	}
 
 	logs := &syncBuffer{}
-	mgr, err := NewManager(Config{FFmpeg: ffmpeg, WorkDir: t.TempDir(), Policy: policy,
+	mgr, err := NewManager(Config{FFmpeg: ffmpeg, WorkDir: t.TempDir(), Policy: policy, Env: relayEnv(srv.URL),
 		Encoder: Encoder{Accel: Software}, SegmentDuration: 2 * time.Second, StartTimeout: 40 * time.Second,
 		Log: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
 	if err != nil {

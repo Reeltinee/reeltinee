@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/reeltinee/reeltinee/internal/id"
 	"github.com/reeltinee/reeltinee/internal/source"
 	"github.com/reeltinee/reeltinee/internal/source/dispatcharr/dispatcharrtest"
 	_ "github.com/reeltinee/reeltinee/internal/source/xtream"
@@ -521,5 +522,127 @@ func TestDVRSeriesNumbered(t *testing.T) {
 	expect(t, x.do("DELETE", "/api/v1/recording-series/"+res.Series.ID, x.ann, nil), http.StatusNoContent, "")
 	if len(x.d.Rules()) != 0 {
 		t.Fatalf("rule left %+v", x.d.Rules())
+	}
+}
+
+// TestDVRRecordingNotesItsProfile: a recording notes the profile that
+// scheduled it, not its login's default, and its Ready-for-you item goes
+// to that profile.
+func TestDVRRecordingNotesItsProfile(t *testing.T) {
+	x := newDVRFixture(t)
+	x.svc.profiles = true
+	var hh string
+	if err := x.st.R.QueryRow(`SELECT household_id FROM household_logins WHERE user_id = ?`, x.annID).Scan(&hh); err != nil {
+		t.Fatal(err)
+	}
+	alex := id.New()
+	x.exec(`INSERT INTO profiles (id, household_id, name, created_at) VALUES (?, ?, 'Alex', ?)`, alex, hh, time.Now().Unix())
+	r := x.record(x.profileSession(x.annID, alex), x.news, x.evening, nil).Recording
+	if r == nil {
+		t.Fatal("not scheduled")
+	}
+	if n := x.count(`SELECT count(*) FROM recordings WHERE id = ? AND profile_id = ?`, r.ID, alex); n != 1 {
+		t.Fatal("the recording doesn't note the profile that scheduled it")
+	}
+	recs, err := x.svc.queryRecs(context.Background(), `WHERE r.id = ?`, r.ID)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("%v %v", recs, err)
+	}
+	x.svc.notifyRecording(context.Background(), recs[0], source.RecordingCompleted)
+	if n := x.count(`SELECT count(*) FROM notifications WHERE profile_id = ? AND kind = ?`, alex, notifyRecording); n != 1 {
+		t.Error("the finished recording's item didn't reach the profile that scheduled it")
+	}
+	if n := x.count(`SELECT count(*) FROM notifications WHERE profile_id = ?`, x.annID); n != 0 {
+		t.Error("the finished recording's item went to the login's default profile")
+	}
+}
+
+func TestPeakAndGuide(t *testing.T) {
+	x := newDVRFixture(t)
+	x.settings(map[string]any{"max_concurrent": 3})
+	first := x.record(x.ann, x.news, x.evening, nil).Recording.ID
+	second := x.record(x.ann, x.news, x.tomorrow, nil).Recording.ID
+	middle := x.record(x.ann, x.sports, x.game, nil).Recording.ID
+	x.settings(map[string]any{"max_concurrent": 2})
+	ctx := t.Context()
+	a, err := x.svc.accessFor(ctx, x.annID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := x.svc.dvrViewFor(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := x.evening.Unix()
+	x.exec("UPDATE recordings SET start=?,stop=? WHERE id=?", start, start+3600, first)
+	x.exec("UPDATE recordings SET start=?,stop=? WHERE id=?", start, start+7200, middle)
+	for _, triple := range []bool{false, true} {
+		pivot := start + 3600
+		if triple {
+			pivot--
+		}
+		x.exec("UPDATE recordings SET start=?,stop=? WHERE id=?", pivot, start+7200, second)
+		list, err := x.svc.visibleRecs(ctx, d, nil)
+		if err != nil || len(list) != 3 {
+			t.Fatalf("list %d: %v", len(list), err)
+		}
+		for _, r := range list {
+			if r.ID == middle && (r.Conflict != triple || r.Overlaps != 2) {
+				t.Errorf("triple=%t, conflict=%t overlaps=%d", triple, r.Conflict, r.Overlaps)
+			}
+		}
+	}
+	idx := guideIndex{"news.us": {{Title: "Long", Start: x.evening, Stop: x.evening.Add(2 * time.Hour)}, {Title: "Update", Start: x.evening.Add(time.Hour), Stop: x.evening.Add(90 * time.Minute)}}}
+	for minute, want := range map[int]string{45: "Long", 75: "Update", 100: "Long"} {
+		nn, ok, err := x.svc.nowNext(ctx, a, x.news, a.sources[x.src], idx, true, x.evening.Add(time.Duration(minute)*time.Minute))
+		if err != nil || !ok || nn.Now == nil || nn.Now.Title != want {
+			t.Errorf("at %d got %+v, want %s: %v", minute, nn.Now, want, err)
+		}
+	}
+}
+
+func TestRecordingHistoryBatch(t *testing.T) {
+	x := newDVRFixture(t)
+	ctx := t.Context()
+	a, err := x.svc.accessFor(ctx, x.annID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := x.svc.dvrViewFor(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= homeRow+2; i++ {
+		start := x.now.Add(time.Duration(i) * time.Minute)
+		key := strconv.Itoa(i)
+		r := recRow{ID: key, UpstreamID: key, SourceID: x.src, UserID: x.annID, ChannelItem: x.news.Item, Title: key, State: source.RecordingCompleted, Start: start, Stop: start.Add(time.Hour), ProgStart: start, ProgStop: start.Add(time.Hour), CreatedAt: start}
+		if i == 0 {
+			r.State = source.RecordingScheduled
+		}
+		if err := x.svc.insertRec(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		ref := source.Ref{Source: x.src, Item: source.RecordingItem(key)}
+		if err := x.svc.watch.Put(ctx, a.profileID, ref, source.Position{At: time.Duration(i) * time.Second, Duration: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := x.svc.visibleRecs(ctx, d, nil)
+	if err != nil || len(list) != homeRow+3 || list[0].ID != "0" {
+		t.Fatalf("list %d: %v", len(list), err)
+	}
+	for i, r := range list[1:] {
+		if r.Overlaps != 0 || r.PositionMs != int64(homeRow+2-i)*1000 || r.ChannelName != "News" {
+			t.Fatalf("row %d: %d overlaps, %d ms, %q", i, r.Overlaps, r.PositionMs, r.ChannelName)
+		}
+	}
+	row, err := x.svc.recordingsRow(ctx, a)
+	if err != nil || len(row) != homeRow {
+		t.Fatalf("home row %d: %v", len(row), err)
+	}
+	for i, r := range row {
+		if r.Ref != list[i+1].Item || r.PositionMs != list[i+1].PositionMs || r.Parent != x.news.String() {
+			t.Fatalf("home row %d mismatch", i)
+		}
 	}
 }

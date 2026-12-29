@@ -1,6 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SportsGame, SportsView } from '../api/types';
+import * as passage from '../lib/passage';
+import { channelOrder, setChannelOrder } from '../lib/guide';
 import { forgetPrefs, prefs } from '../lib/prefs';
 import { forgetLogos } from '../lib/sportsLogos';
 import { json, routedFetch } from '../test/fakes';
@@ -120,6 +122,7 @@ describe('Sports', () => {
     const card = screen.getByRole('button', { name: /^Harbor City Gulls at Ridgeback Foxes/ }).closest('li')!;
     expect(within(card).getByText('24')).toBeTruthy();
     expect(within(card).getByText('4:12 · 3rd')).toBeTruthy();
+    expect(card.querySelector('.card .card-title')?.textContent).toContain('Harbor City Gulls');
     expect(within(card).getByRole('button', { name: 'Watch on 12 Sports One HD' })).toBeTruthy();
     // A guide-only game shows no score, and says so with a source on.
     const owls = screen.getByRole('button', { name: /^Northgate Owls versus Mesa Rattlers/ }).closest('li')!;
@@ -130,6 +133,23 @@ describe('Sports', () => {
     const panel = screen.getByRole('complementary', { name: 'The game' });
     await waitFor(() => expect(within(panel).getByText('Total yards')).toBeTruthy());
     expect(within(panel).getByRole('button', { name: /Sports One HD/ })).toBeTruthy();
+  });
+
+  it('removes hidden channels from the game card and its panel', async () => {
+    await givePrefs({ hidden_channels: ['src:c12'] });
+    setup();
+    await screen.findByRole('button', { name: 'Watch on 48 Metro East' });
+    expect(screen.queryByText(/Sports One HD/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Sports One HD/ })).toBeNull();
+  });
+
+  it('does not reuse an unrelated lineup for a game', async () => {
+    await givePrefs();
+    setChannelOrder(['src:c12', 'unrelated']);
+    setup();
+    fireEvent.click(await screen.findByRole('button', { name: 'Watch on 12 Sports One HD' }));
+    expect(channelOrder()).toEqual(['src:c12']);
+    setChannelOrder([]);
   });
 
   it('filters by chip', async () => {
@@ -195,6 +215,20 @@ describe('Sports', () => {
     const owls = (await screen.findByRole('button', { name: /^Northgate Owls/ })).closest('li')!;
     expect(within(owls).queryByText(/No score/)).toBeNull();
     expect(screen.getByText('Channels matched from your guide')).toBeTruthy();
+  });
+
+  it('restores the selected final and its replay panel alongside live games', async () => {
+    await givePrefs();
+    const origin = vi.spyOn(passage, 'returnOrigin').mockReturnValue({
+      parent: '/sports', href: '', returnKey: 'game/' + final.id, scope: 'live', scroll: 0, index: 0, pictures: [],
+    });
+    try {
+      setup({ finals: [final] });
+      const card = await screen.findByRole('button', { name: /^Glacier Bay Wolves/ });
+      expect(card.getAttribute('aria-pressed')).toBe('true');
+      const panel = screen.getByRole('complementary', { name: 'The game' });
+      expect(within(panel).getByRole('button', { name: /Ice Network/ })).toBeTruthy();
+    } finally { origin.mockRestore(); }
   });
 
   it('asks for the finals and lists them, most recent first, under Finals', async () => {

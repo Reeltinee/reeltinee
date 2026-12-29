@@ -26,6 +26,8 @@ var blobSeed = []struct {
 	{"pairings", "code_hash", "id"},
 	{"pairings", "secret_hash", "id"},
 	{"agent_tokens", "hash", "id"},
+	{"household_invitations", "token_hash", "id"},
+	{"profile_switches", "token_hash", "expires_at"},
 }
 
 // loadCopyFixture fills a store from testdata/copy_fixture.sql. Its ?
@@ -97,7 +99,7 @@ func sqliteFixtureTables(t testing.TB, st *store.Store) []string {
 	t.Helper()
 	rows, err := st.R.Query(`SELECT name FROM sqlite_schema
 		WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
-		AND name NOT LIKE 'catalog_fts%' AND name NOT IN ('schema_migrations', 'cluster_plays', 'rate_limits', 'cluster_lease')
+		AND name NOT LIKE 'catalog_fts%' AND name NOT LIKE 'dialogue_fts%' AND name NOT IN ('schema_migrations', 'cluster_plays', 'rate_limits', 'cluster_lease')
 		ORDER BY name`)
 	if err != nil {
 		t.Fatal(err)
@@ -274,7 +276,7 @@ func compareTables(t *testing.T, a, b *store.Store) {
 // TestCopyRoundTripThroughPostgres copies the fixture SQLite -> Postgres ->
 // SQLite and finds every row unchanged; the Postgres copy answers a title
 // search and numbers new catalog rows after the copied ones. It runs where
-// REELTINEE_TEST_POSTGRES names a server (server-ci's server-postgres job).
+// REELTINEE_TEST_POSTGRES names a server.
 func TestCopyRoundTripThroughPostgres(t *testing.T) {
 	if !storetest.Postgres() {
 		t.Skip("needs " + storetest.Env)
@@ -310,6 +312,16 @@ func TestCopyRoundTripThroughPostgres(t *testing.T) {
 	}
 	if items == 0 || indexed != items {
 		t.Errorf("%d catalog items, %d in the search index", items, indexed)
+	}
+	var cues, lines int
+	if err := pg.R.QueryRow(`SELECT count(*) FROM dialogue_cues`).Scan(&cues); err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.R.QueryRow(`SELECT count(*) FROM dialogue_fts`).Scan(&lines); err != nil {
+		t.Fatal(err)
+	}
+	if cues == 0 || lines != cues {
+		t.Errorf("%d dialogue cues, %d in the dialogue index", cues, lines)
 	}
 	var next, top int64
 	if err := pg.R.QueryRow(`SELECT max(id) FROM catalog_items`).Scan(&top); err != nil {

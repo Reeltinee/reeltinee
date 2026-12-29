@@ -28,6 +28,11 @@ export function onKidsProfile(me: Pick<Me, 'profile'> | null | undefined): boole
   return me?.profile?.kind === 'kids';
 }
 
+/** Admin pages follow the active session. Only legacy servers use the login flag. */
+export function canAdmin(me: Pick<Me, 'permissions' | 'profile' | 'is_admin'> | null | undefined): boolean {
+  return me?.permissions?.admin ?? (!me?.profile && !!me?.is_admin);
+}
+
 /** May this session add, change and remove profiles: a grown-up's. */
 export function canManageProfiles(me: Pick<Me, 'profile' | 'permissions'> | null | undefined): boolean {
   return !!me?.profile && (me.permissions?.manage_profiles ?? me.profile.kind === 'grown_up');
@@ -102,8 +107,8 @@ const session = () => sessionStorage;
 const local = () => localStorage;
 
 /** Remembers that someone chose who's watching in this tab. */
-export function notePicked(profileId: string): void {
-  write(session, PICKED_KEY, profileId);
+export function notePicked(profileId: string, sessionId = ''): void {
+  write(session, PICKED_KEY, sessionId ? sessionId + '/' + profileId : profileId);
   noteActive();
 }
 
@@ -128,9 +133,14 @@ export function noteActive(now = Date.now()): void {
  * from, once in each browser session (a new tab of the same session keeps
  * the pick), and again after about 4 hours away when this device asks for it.
  */
-export function wantsPicker(profiles: readonly Profile[], now = Date.now()): boolean {
+export function wantsPicker(profiles: readonly Profile[], now = Date.now(), active?: string, sessionId?: string): boolean {
   if (profiles.length < 2) return false;
-  if (read(session, PICKED_KEY) === null) return true;
+  const picked = read(session, PICKED_KEY);
+  if (!picked || (active && picked !== (sessionId ? sessionId + '/' + active : active))) return true;
+  return idleExpired(now);
+}
+
+export function idleExpired(now = Date.now()): boolean {
   if (!askAfterIdle()) return false;
   const last = Number(read(local, LAST_ACTIVE_KEY) ?? '0');
   return last > 0 && now - last >= IDLE_ASK_MS;

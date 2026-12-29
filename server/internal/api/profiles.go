@@ -43,7 +43,7 @@ func (s *Service) grownUp(h http.HandlerFunc) http.HandlerFunc {
 // kidsProfile reports whether profiles are on and ctx's active profile is a
 // kids profile.
 func (s *Service) kidsProfile(ctx context.Context) bool {
-	return s.profiles && auth.SessionFrom(ctx).Kids()
+	return s.profiles && auth.ActiveKids(ctx)
 }
 
 // profileScope is what a profile changes about a login's access, with
@@ -57,6 +57,7 @@ type profileScope struct {
 	// isDefault: the profile is its login's default, the one upstream watch
 	// state (a library source's own) belongs to.
 	isDefault bool
+	missing   bool // the login has a household but its active profile is gone
 }
 
 // scopeOf reads profile's scope for login userID.
@@ -73,7 +74,14 @@ func (s *Service) scopeOf(ctx context.Context, userID, profileID string) (profil
 		FROM profiles p JOIN households h ON h.id = p.household_id WHERE p.id = ?`, userID, profileID).
 		Scan(&sc.householdID, &kind, &limits, &narrowed, &def)
 	if errors.Is(err, sql.ErrNoRows) {
-		// No profile (a login the upgrade hasn't reached): today's rules.
+		// Only logins the upgrade hasn't reached may use the old fallback.
+		var linked bool
+		if err := s.st.R.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM household_logins WHERE user_id = ?)", userID).Scan(&linked); err != nil {
+			return sc, err
+		}
+		if linked {
+			return profileScope{missing: true, sources: &[]string{}}, nil
+		}
 		return profileScope{isDefault: true}, nil
 	}
 	if err != nil {
@@ -142,7 +150,9 @@ type HouseholdSourcesRequest struct {
 }
 
 func (s *Service) registerProfiles(admin, change func(string, http.HandlerFunc)) {
-	admin("GET /api/v1/admin/households", s.profilesOnly(s.listHouseholds))
+	// Before profiles are on too: choosing whom to merge starts here.
+	admin("GET /api/v1/admin/households", s.listHouseholds)
+	s.registerHouseholdMerge(admin, change)
 	change("PUT /api/v1/admin/households/{id}/sources", s.profilesOnly(s.putHouseholdSources))
 }
 
@@ -158,15 +168,23 @@ func (s *Service) profilesOnly(h http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Service) listHouseholds(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	rows, err := s.st.R.QueryContext(ctx, `SELECT h.id, h.name, h.sources,
-		(SELECT count(*) FROM profiles p WHERE p.household_id = h.id)
-		FROM households h ORDER BY h.name, h.id`)
+	list, err := s.households(r.Context())
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
-	list := AdminHouseholdList{Items: []AdminHousehold{}}
+	httpapi.JSON(w, http.StatusOK, AdminHouseholdList{Items: list})
+}
+
+// households are every household, by name.
+func (s *Service) households(ctx context.Context) ([]AdminHousehold, error) {
+	rows, err := s.st.R.QueryContext(ctx, `SELECT h.id, h.name, h.sources,
+		(SELECT count(*) FROM profiles p WHERE p.household_id = h.id)
+		FROM households h ORDER BY h.name, h.id`)
+	if err != nil {
+		return nil, err
+	}
+	list := []AdminHousehold{}
 	index := map[string]int{}
 	for rows.Next() {
 		var (
@@ -175,8 +193,7 @@ func (s *Service) listHouseholds(w http.ResponseWriter, r *http.Request) {
 		)
 		if err := rows.Scan(&h.ID, &h.Name, &sources, &h.Profiles); err != nil {
 			rows.Close()
-			s.internalError(w, r, err)
-			return
+			return nil, err
 		}
 		if sources.Valid {
 			ids := []string{}
@@ -184,37 +201,33 @@ func (s *Service) listHouseholds(w http.ResponseWriter, r *http.Request) {
 			h.Sources = &ids
 		}
 		h.Logins = []UserBrief{}
-		index[h.ID] = len(list.Items)
-		list.Items = append(list.Items, h)
+		index[h.ID] = len(list)
+		list = append(list, h)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		s.internalError(w, r, err)
-		return
+		return nil, err
 	}
 	rows, err = s.st.R.QueryContext(ctx, `SELECT hl.household_id, u.id, u.username
 		FROM household_logins hl JOIN users u ON u.id = hl.user_id ORDER BY u.username`)
 	if err != nil {
-		s.internalError(w, r, err)
-		return
+		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var hh string
 		var u UserBrief
 		if err := rows.Scan(&hh, &u.ID, &u.Username); err != nil {
-			s.internalError(w, r, err)
-			return
+			return nil, err
 		}
 		if i, ok := index[hh]; ok {
-			list.Items[i].Logins = append(list.Items[i].Logins, u)
+			list[i].Logins = append(list[i].Logins, u)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		s.internalError(w, r, err)
-		return
+		return nil, err
 	}
-	httpapi.JSON(w, http.StatusOK, list)
+	return list, nil
 }
 
 func (s *Service) putHouseholdSources(w http.ResponseWriter, r *http.Request) {
@@ -263,10 +276,12 @@ func (s *Service) putHouseholdSources(w http.ResponseWriter, r *http.Request) {
 // profile switch just ended (auth.OnSessionReplaced): their players get
 // 409 ticket_ended. Another server's plays from it stop at their next media
 // request, which finds the session gone.
-func (s *Service) EndSessionPlays(sessionID string) {
+func (s *Service) EndSessionPlays(sessionID string) { s.endSessionPlays(sessionID, "switched profile") }
+
+func (s *Service) endSessionPlays(sessionID, why string) {
 	for _, t := range s.plays.all() {
 		if t.sessionID == sessionID {
-			s.endTicket(context.Background(), t, "switched profile")
+			s.endTicket(context.Background(), t, why)
 		}
 	}
 }

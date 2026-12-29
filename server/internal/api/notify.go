@@ -270,8 +270,10 @@ func (s *Service) pushNote(nid string, n note) {
 		// A device's registration follows its session's active profile;
 		// one with no profile noted is its login's default's.
 		rows, err := s.st.R.QueryContext(ctx, `SELECT d.token, d.sandbox FROM push_devices d
+ JOIN sessions s ON s.id=d.session_id AND s.user_id=d.user_id
+ JOIN users u ON u.id=d.user_id
 			LEFT JOIN household_logins hl ON hl.user_id = d.user_id
-			WHERE COALESCE(d.profile_id, hl.default_profile_id, d.user_id) = ?`, n.profileID)
+			WHERE COALESCE(d.profile_id, hl.default_profile_id, d.user_id) = ? AND s.expires_at > ? AND u.disabled=0 AND u.oidc_revoked_at IS NULL`, n.profileID, time.Now().Unix())
 		if err != nil {
 			s.log.Warn("push: devices", "err", err)
 			return
@@ -341,7 +343,7 @@ func (s *Service) readyRow(ctx context.Context, a *access) ([]HomeItem, error) {
 	return out, nil
 }
 
-// notifyRecording is a finished recording's item, for the person who
+// notifyRecording is a finished recording's item, for the profile that
 // scheduled it (dvr_sync.go). A recording the person stopped themselves
 // isn't news to them.
 func (s *Service) notifyRecording(ctx context.Context, x recRow, state source.RecordingState) {
@@ -354,7 +356,13 @@ func (s *Service) notifyRecording(ctx context.Context, x recRow, state source.Re
 		title += ": " + x.Subtitle
 	}
 	ref := source.Ref{Source: x.SourceID, Item: source.RecordingItem(x.UpstreamID)}.String()
-	if _, err := s.notify(ctx, note{profileID: x.UserID, kind: notifyRecording, dedup: "recording:" + x.ID,
+	// The profile that scheduled it; a row from before profiles has none,
+	// and its login's id is its default profile's.
+	profileID := x.ProfileID
+	if profileID == "" {
+		profileID = x.UserID
+	}
+	if _, err := s.notify(ctx, note{profileID: profileID, kind: notifyRecording, dedup: "recording:" + x.ID,
 		title: title, body: body, ref: ref}); err != nil {
 		s.log.Warn("ready for you: recording", "recording", x.ID, "err", err)
 	}
@@ -416,7 +424,7 @@ func (s *Service) forgetNotifications(ctx context.Context) {
 	}{
 		{`DELETE FROM notifications WHERE created_at < ?`, now.Add(-notifyForget)},
 		{`DELETE FROM keep_requests WHERE COALESCE(ready_at, requested_at) < ?`, now.Add(-keepPending)},
-		{`DELETE FROM push_devices WHERE seen_at < ?`, now.Add(-pushDeviceIdle)},
+		{`DELETE FROM push_devices WHERE seen_at < ? OR NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=push_devices.session_id)`, now.Add(-pushDeviceIdle)},
 	} {
 		if _, err := s.st.W.ExecContext(ctx, q.sql, q.at.Unix()); err != nil && ctx.Err() == nil {
 			s.log.Warn("ready for you: cleanup", "err", err)

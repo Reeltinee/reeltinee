@@ -106,8 +106,8 @@ func embyID(id string) (string, bool) {
 // sent back with only the position changed. (/Sessions/Playing/Stopped
 // would record a position only for a session signed in as the user, and
 // applies the server's resume thresholds; an API key has no user.)
-func embyProgress(ctx context.Context, c *client, v source.Viewer, item string, played bool, at int64, idle bool) error {
-	if played {
+func embyProgress(ctx context.Context, c *client, v source.Viewer, item string, played bool, at int64, idle bool, watched string) error {
+	if played && watched == "" {
 		return c.call(ctx, http.MethodPost, epPlayed, v, item, nil, nil, nil)
 	}
 	var d struct {
@@ -120,12 +120,19 @@ func embyProgress(ctx context.Context, c *client, v source.Viewer, item string, 
 	if ud == nil {
 		ud = map[string]json.RawMessage{}
 	}
+	if played {
+		at = 0
+		ud["Played"] = json.RawMessage("true")
+	}
 	t, _ := json.Marshal(at)
 	ud["PlaybackPositionTicks"] = t
 	// Emby's resume list is ordered by it, as Jellyfin's is
 	// (jellyfinProgress); an idle write sends back the one it read.
 	if !idle {
-		now, _ := json.Marshal(lastPlayedNow())
+		if watched == "" {
+			watched = lastPlayedNow()
+		}
+		now, _ := json.Marshal(watched)
 		ud["LastPlayedDate"] = now
 	}
 	return c.call(ctx, http.MethodPost, epUserData, v, item, nil, ud, nil)

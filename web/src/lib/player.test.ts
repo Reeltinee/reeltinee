@@ -4,7 +4,6 @@ import { ApiError } from '../api/client';
 import { FakeEngine, FakeHls, FakeVideo, FakeVTTCue, json, noContent, routedFetch, ticket } from '../test/fakes';
 import {
   autoSkipEntered,
-  CHANNEL_BUSY_GAVE_UP,
   CHANNEL_BUSY_LIMIT_MS,
   CHANNEL_BUSY_RETRY_MS,
   channelBusy,
@@ -419,7 +418,7 @@ describe('PlaybackController, HLS', () => {
     // An auto-skip seeks as the ticket comes, before hls.js has read the
     // playlist and the video has started: the hold used to wait for the
     // video to play, so the intro played with its sound until the server
-    // answered (0.7-1.4 s on production, the whole wait here).
+    // answered (the whole wait here).
     it('holds from a seek made before the video has started', async () => {
       const g = setupGrowing();
       await g.c.start();
@@ -824,7 +823,7 @@ describe('PlaybackController, live', () => {
     expect(del.body).toBeUndefined();
   });
 
-  it('a live stream that ends records no position', async () => {
+  it('a live stream that ends offers retry and records no position', async () => {
     const f = routedFetch({
       'POST /api/v1/playback': () => json(201, liveTicket),
       'DELETE /api/v1/playback/t1': () => noContent(),
@@ -838,7 +837,8 @@ describe('PlaybackController, live', () => {
     expect(v.currentTime).toBe(0);
     v.fire('ended');
     await vi.advanceTimersByTimeAsync(0);
-    expect(c.state.phase).toBe('ended');
+    expect(c.state.phase).toBe('error');
+    expect(c.state.error).toBe('The live stream ended.');
     expect(f.calls.at(-1)).toMatchObject({ method: 'DELETE', body: undefined });
     // Native HLS stops fetching from the video's src.
     expect(v.src).toBe('');
@@ -2188,6 +2188,17 @@ describe('PlaybackController, the engine play summary', () => {
     expect(body.stalled_s).toBeGreaterThanOrEqual(2.5);
   });
 
+  it('keeps an ended live engine open for a choice and releases its ticket once', async () => {
+    const { c, f, engine } = await engineOn();
+    await play(engine, 10_000);
+    engine.status('ended');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.state.phase).toBe('error');
+    expect(c.state.error).toBe('The live stream ended.');
+    await c.stop();
+    expect(f.calls.filter(call => call.method === 'DELETE')).toHaveLength(1);
+  });
+
   it('says it ended in a fallback', async () => {
     const { f, engine } = await engineOn();
     await play(engine, 10_000);
@@ -2808,8 +2819,9 @@ describe('PlaybackController, a busy channel', () => {
     await c.stop();
   });
 
-  it('asks every few seconds for about a minute, then stops with a plain message', async () => {
-    const f = routedFetch({ 'POST /api/v1/playback': () => busy() });
+  it('keeps the final refusal after a minute of automatic retries and waits for Retry', async () => {
+    const f = routedFetch({ 'POST /api/v1/playback': () =>
+      json(503, { error: { code: 'channel_busy', message: 'both tuners are in use' } }) });
     const posts = () => f.calls.filter((x) => x.method === 'POST' && x.url === '/api/v1/playback');
     const v = new FakeVideo();
     const c = new PlaybackController(v.asVideo(), { item: 'src:live-1', startMs: 0, client: f.client, profile: 'chrome' });
@@ -2818,13 +2830,16 @@ describe('PlaybackController, a busy channel', () => {
     expect(posts()).toHaveLength(2);
     await vi.advanceTimersByTimeAsync(CHANNEL_BUSY_LIMIT_MS);
     expect(c.state.phase).toBe('error');
-    expect(c.state.error).toBe(CHANNEL_BUSY_GAVE_UP);
+    expect(c.state.error).toBe('both tuners are in use');
     expect(c.state.channelBusy).toBe(false);
     expect(c.state.retryable).toBe(true);
     const asked = posts().length;
     expect(asked).toBe(1 + CHANNEL_BUSY_LIMIT_MS / CHANNEL_BUSY_RETRY_MS);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(posts()).toHaveLength(asked);
+    await Promise.all([c.restartChannel(), c.restartChannel()]);
+    expect(posts()).toHaveLength(asked + 1);
+    expect(c.state.channelBusy).toBe(true);
     await c.stop();
   });
 

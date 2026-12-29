@@ -1,5 +1,4 @@
-// The brand's name and the app's two themes (dark only): Mid-Century Modern,
-// the default, and Sunset Matinee. The theme is this device's choice, kept
+// Color Tiles is the default. A palette chosen on this device is kept
 // in localStorage like its quality limit, and applied as <html data-theme>,
 // which picks a block of brand/tokens.css. It is applied before the first
 // paint (main.tsx), so a page never flashes the other theme.
@@ -21,11 +20,12 @@ export function pageTitle(page?: string): string {
 export type Theme = keyof typeof tokens.themes;
 
 export const THEMES: { id: Theme; label: string; wordmark: string; wordmarkSmall: string; scenery: string }[] = [
+  { id: 'colorTiles', label: 'Color Tiles', wordmark: '/brand/wordmark-dark.svg', wordmarkSmall: '/brand/wordmark-dark-small.svg', scenery: '/brand/drive-in-mid-century.svg' },
   { id: 'midCenturyModern', label: 'Mid-Century Modern', wordmark: '/brand/wordmark-dark.svg', wordmarkSmall: '/brand/wordmark-dark-small.svg', scenery: '/brand/drive-in-mid-century.svg' },
   { id: 'sunsetMatinee', label: 'Sunset Matinee', wordmark: '/brand/wordmark-sunset.svg', wordmarkSmall: '/brand/wordmark-sunset-small.svg', scenery: '/brand/drive-in-sunset.svg' },
 ];
 
-export const DEFAULT_THEME: Theme = 'midCenturyModern';
+export const DEFAULT_THEME: Theme = 'colorTiles';
 export const THEME_KEY = 'reeltinee.theme';
 
 const isTheme = (v: unknown): v is Theme => typeof v === 'string' && Object.hasOwn(tokens.themes, v);

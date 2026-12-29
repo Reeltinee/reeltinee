@@ -644,15 +644,13 @@ func (s *Service) nowNext(ctx context.Context, a *access, ref source.Ref, v visi
 			pj.Recording = marks.mark(v, ref.Item, pr, now)
 			return &pj
 		}
+		if pr, ok := idx.onNow(e.EPGID, now); ok {
+			out.Now = build(pr)
+		}
 		for _, pr := range idx.window(e.EPGID, now, now.Add(guideMaxWindow)) {
-			if out.Next != nil {
-				break
-			}
-			switch {
-			case out.Now == nil && !pr.Start.After(now):
-				out.Now = build(pr)
-			case pr.Start.After(now):
+			if pr.Start.After(now) {
 				out.Next = build(pr)
+				break
 			}
 		}
 	}

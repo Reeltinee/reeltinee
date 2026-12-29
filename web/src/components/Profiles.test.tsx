@@ -44,19 +44,27 @@ describe('ProfilePicker', () => {
       const list = await screen.findByRole('list', { name: 'The Rivera household' });
       expect(within(list).getAllByRole('button').map((b) => b.getAttribute('aria-label'))).toEqual(['Sam, PIN', 'Alex', 'Mia Kids']);
       expect(screen.getByRole('heading', { name: "Who's watching?" })).toBeTruthy();
-      expect(screen.getByRole('link', { name: 'Manage profiles' }).getAttribute('href')).toBe('/settings/profiles');
+      expect(screen.getByRole('button', { name: 'Manage profiles' })).toBeTruthy();
       await expectAccessible(document.body);
     },
     AXE_TIMEOUT,
   );
 
-  it('switches to a grown-up without a PIN at once, and remembers the pick', async () => {
+  it('requires the active PIN before Manage profiles opens', async () => {
+    const { onDone } = picker(session(fixtures.meGrownUp()), fixtures.profiles(), { 'POST /api/v1/me/pin/verify': wrongPin });
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage profiles' }));
+    await enterPin('1111');
+    expect(await screen.findByText("That PIN isn't right. Try again.")).toBeTruthy();
+    expect(onDone).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem('reeltinee.profilePicked')).toBeNull();
+  });
+
+  it('switches to a grown-up without a PIN at once', async () => {
     const s = session(fixtures.meGrownUp());
     const { onDone } = picker(s);
     fireEvent.click(await screen.findByRole('button', { name: 'Alex' }));
     await waitFor(() => expect(onDone).toHaveBeenCalled());
     expect(s.switchProfile).toHaveBeenCalledWith(ALEX, undefined);
-    expect(sessionStorage.getItem('reeltinee.profilePicked')).toBe(ALEX);
   });
 
   it('checks the active profile’s own PIN without switching', async () => {
@@ -86,7 +94,7 @@ describe('ProfilePicker', () => {
   it('asks for a grown-up’s PIN to leave a kids profile', async () => {
     const s = session(fixtures.meKids());
     const { onDone } = picker(s, profilesActive(MIA));
-    expect(screen.queryByRole('link', { name: 'Manage profiles' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Manage profiles' })).toBeNull();
     fireEvent.click(await screen.findByRole('button', { name: 'Alex' }));
     expect(screen.getByRole('heading', { name: "Enter a grown-up's PIN" })).toBeTruthy();
     await enterPin('4821');
@@ -178,11 +186,26 @@ describe('the kids lock', () => {
       </SessionContext.Provider>,
     );
     expect(screen.queryByText('settings')).toBeNull();
+    expect(screen.getByText("To continue, enter a grown-up's PIN.")).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: "Enter a grown-up's PIN" }));
     await enterPin('0000');
     expect(await screen.findByText("That PIN isn't right. Try again.")).toBeTruthy();
     await enterPin('4821');
     expect(await screen.findByText('settings')).toBeTruthy();
+  });
+
+  it('names pairing when the gate knows the destination', () => {
+    render(<SessionContext.Provider value={session(fixtures.meKids())}>
+      <KidsGate destination="pair a TV">Pair</KidsGate>
+    </SessionContext.Provider>);
+    expect(screen.getByText("To pair a TV, enter a grown-up's PIN.")).toBeTruthy();
+  });
+
+  it('admits a migrated child only on an explicit exemption', () => {
+    render(<SessionContext.Provider value={session({ ...fixtures.meKids(), kids_pin_exempt: true })}>
+      <KidsGate>Only child</KidsGate>
+    </SessionContext.Provider>);
+    expect(screen.getByText('Only child')).toBeTruthy();
   });
 
   it('lets a grown-up, and everyone without profiles, straight through', () => {

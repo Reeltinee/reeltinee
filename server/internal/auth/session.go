@@ -57,6 +57,8 @@ type newSession struct {
 	// paired TV's (GrantHousehold, GrantKids), "" for none; lineage the
 	// first session a switch replaced, "" for this one.
 	profileID, grant, lineage string
+	// refresh is the first refresh token, "" for a new random one.
+	refresh string
 }
 
 // nullable is s, or NULL for "".
@@ -67,6 +69,30 @@ func nullable(s string) any {
 	return s
 }
 
+// holdHousehold keeps login userID's household as it is until tx ends. An
+// admin's household merge holds the same row for itself while it ends every
+// sign-in there (internal/api endSignIns), so what makes a sign-in out of
+// another (approving a pairing, collecting one, switching profiles) takes
+// this first and reads what it goes by afterwards: it finishes before the
+// merge, which then ends it, or finds what it went by gone. Taken before
+// any other row, it can't deadlock with the merge. SQLite has one writer.
+func (s *Service) holdHousehold(ctx context.Context, tx *sql.Tx, userID string) error {
+	if !s.st.Postgres {
+		return nil
+	}
+	// A household that was merged away while this waited gives no row: the
+	// next look finds the one the login is in now.
+	for range 3 {
+		var hh string
+		err := tx.QueryRowContext(ctx, `SELECT h.id FROM household_logins hl JOIN households h ON h.id = hl.household_id
+			WHERE hl.user_id = ? FOR SHARE OF h`, userID).Scan(&hh)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+	return nil // a login the upgrade hasn't reached
+}
+
 // createSession starts a session in tx and returns its first tokens.
 func (s *Service) createSession(ctx context.Context, tx *sql.Tx, ns newSession) (Tokens, error) {
 	now := s.now()
@@ -74,6 +100,9 @@ func (s *Service) createSession(ctx context.Context, tx *sql.Tx, ns newSession) 
 		SessionID:      id.New(),
 		Refresh:        refreshPrefix + id.Token(32),
 		RefreshExpires: now.Add(RefreshTTL),
+	}
+	if ns.refresh != "" {
+		t.Refresh = ns.refresh
 	}
 	created := now
 	if !ns.createdAt.IsZero() {
@@ -129,7 +158,6 @@ func (s *Service) sessionForRefresh(ctx context.Context, refresh string) (sid, u
 // rotate exchanges a refresh token for new tokens. A rotated token presented
 // again after RefreshGrace ends the session and returns errTokenReused.
 func (s *Service) rotate(ctx context.Context, refresh string) (Tokens, error) {
-	now := s.now()
 	var t Tokens
 	reused := false
 	err := s.st.Tx(ctx, func(tx *sql.Tx) error {
@@ -140,7 +168,19 @@ func (s *Service) rotate(ctx context.Context, refresh string) (Tokens, error) {
 			disabled bool
 			revoked  sql.NullInt64
 		)
-		err := tx.QueryRowContext(ctx, `SELECT r.session_id, r.rotated_at, s.expires_at, u.disabled, u.oidc_revoked_at
+		// The session first, before what is read of it: a profile switch
+		// that is replacing it is waited for, not raced.
+		err := tx.QueryRowContext(ctx, `SELECT session_id FROM refresh_tokens WHERE hash = ?`, hashToken(refresh)).Scan(&sid)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errInvalidToken
+		}
+		if err != nil {
+			return err
+		}
+		if err := s.holdSession(ctx, tx, sid); err != nil {
+			return err
+		}
+		err = tx.QueryRowContext(ctx, `SELECT r.session_id, r.rotated_at, s.expires_at, u.disabled, u.oidc_revoked_at
 			FROM refresh_tokens r JOIN sessions s ON s.id = r.session_id JOIN users u ON u.id = s.user_id
 			WHERE r.hash = ?`, hashToken(refresh)).Scan(&sid, &rotated, &expires, &disabled, &revoked)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -149,6 +189,8 @@ func (s *Service) rotate(ctx context.Context, refresh string) (Tokens, error) {
 		if err != nil {
 			return err
 		}
+		// Only now: waiting for the writer or the session takes time.
+		now := s.now()
 		if expires <= now.Unix() {
 			return errInvalidToken // Run's cleanup deletes it
 		}

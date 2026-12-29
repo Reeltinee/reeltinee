@@ -87,7 +87,7 @@ type clockSeam struct{ old, new int64 }
 // (its initial_behind_chunks), so the run started for a jump first gets
 // a replay of the seconds before the jump, the old clock, then the jump
 // once more: the restart spent the budget for nothing and the second
-// jump, refused, stalled the channel (a member's 52 s on 2026-12-12).
+// jump, refused, stalled the channel.
 // seamReplay is the longest such replay that is skipped, in media and
 // in wall time; a source still on the old clock past either is taken as
 // it is.
@@ -230,8 +230,7 @@ func videoPTS(p []byte) (int64, bool) {
 // keeping them), preceded by the stream's latest PAT and PMT so the
 // demuxer knows its streams at once. Joined anywhere else, the encoder
 // waits out the GOP for its first picture while the audio starts at once:
-// the rung's first segments began with up to a GOP of sound and no picture
-// (sound 1.72 s apart from the picture in v0.23.0's staging rehearsal).
+// the rung's first segments began with up to a GOP of sound and no picture.
 type keyframeScan struct {
 	rem    []byte
 	synced bool

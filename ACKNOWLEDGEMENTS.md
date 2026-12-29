@@ -59,8 +59,7 @@ The web app (`web/`) is built into the server and bundles these libraries:
 |---|---|
 | [Preact](https://preactjs.com/) | MIT |
 | [hls.js](https://github.com/video-dev/hls.js) | Apache-2.0 |
-| [Barlow Condensed](https://github.com/jpt/barlow), by The Barlow Project Authors, through [Fontsource](https://fontsource.org/) | SIL Open Font License 1.1 |
-| [DM Sans](https://github.com/googlefonts/dm-fonts), by The DM Sans Project Authors, through [Fontsource](https://fontsource.org/) | SIL Open Font License 1.1 |
+| [Bricolage Grotesque](https://github.com/ateliertriay/bricolage), by The Bricolage Grotesque Project Authors | SIL Open Font License 1.1 |
 
 The two typefaces are served by the server with the web app; their license
 texts are in `web/public/licenses/` and are linked from Settings, Appearance.
@@ -160,6 +159,19 @@ The screenshots in `docs/screenshots` show the web app with an invented catalog
 poster or broadcast appears in them. The test clips in
 `server/internal/playback/testdata/live-captures` are generated from FFmpeg's
 test patterns and tones by the `make.sh` beside them.
+
+## Skip-time data
+
+Where a title's media server has no intro or credits markers, the server
+asks two community databases and shows what they know:
+
+- Contains data from IntroDB (introdb.app), available under the
+  [ODbL](https://opendatacommons.org/licenses/odbl/1-0/).
+- Contains data from SkipDB (skipdb.tv), available under the
+  [ODbL](https://opendatacommons.org/licenses/odbl/1-0/).
+
+Only the answers for titles played are kept, in memory, for a day; no
+database is built from them or published.
 
 ## Guide data and sources
 

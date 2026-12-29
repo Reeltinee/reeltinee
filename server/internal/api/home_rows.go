@@ -19,14 +19,13 @@ const (
 	homeRowNewEpisodes      = "new_episodes"
 	// homeRowBecause is where Home shows the "Because you watched" rows
 	// (because_you_watched, because_you_watched_2, ...; see recommend.go).
-	// After the new films and episodes by default (it was last, owner
-	// 2026-12-08, until the 2026-12-11 Home rethink).
+	// After the new films and episodes by default.
 	homeRowBecause = "because_you_watched"
 	// homeRowTodaysPick is where the web app's Home shows Today's pick, a
-	// wide card at the bottom by default (owner, 2026-12-08).
+	// wide card at the bottom by default.
 	homeRowTodaysPick = "todays_pick"
 	// The Apple TV and iPhone apps' channel and trending rows, after
-	// Continue watching by default (owner, 2026-12-10): the channels
+	// Continue watching by default: the channels
 	// watched last, the favorite channels as logo tiles, and the sources'
 	// trending films and series (Home's trending shelves). Apps that
 	// don't draw them leave them out.
@@ -37,9 +36,8 @@ const (
 	// Where the Apple TV and iPhone apps show the library's curated lists
 	// (featured_lists: a collection the media server tags as a shelf, such
 	// as an MDBList list, each as its own shelf) and its collections, the
-	// box sets and franchises, as one row of collection cards (owner,
-	// 2026-12-11: "the collections and such I'd rather those are on our
-	// home not our library"). The apps draw them from GET
+	// box sets and franchises, as one row of collection cards: they
+	// belong on Home, not in the library. The apps draw them from GET
 	// /api/v1/library/landing; apps that don't draw them leave them out.
 	homeRowFeaturedLists = "featured_lists"
 	homeRowCollections   = "collections"
@@ -47,11 +45,10 @@ const (
 
 // defaultHomeRowIDs is the canonical set, in Home's default order: what
 // you were in the middle of (Continue watching, then your Favorites, which
-// replace the apps' My Library: owner, 2026-12-11), Ready
+// replace the apps' My Library), Ready
 // for you, the games on now, your channels, what's new, what's picked for
 // you (Because you watched, the curated lists, trending), then the rest to
-// browse (owner, 2026-12-11: "surface content you might want to see when you
-// enter the app"). A person who saved an order keeps theirs.
+// browse: opening the app surfaces what you might want to see. A person who saved an order keeps theirs.
 var defaultHomeRowIDs = []string{
 	homeRowContinueWatching,
 	homeRowFavorites,

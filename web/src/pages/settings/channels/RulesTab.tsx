@@ -366,7 +366,7 @@ export function RuleEditor({
       <div class="space-y-3 mb-4">
         {conds.map((c, i) => (
           <div key={i} class="rounded-lg bg-white/5 p-3">
-            {i > 0 && <div class="text-xs font-semibold uppercase text-gray-400 mb-2">and</div>}
+            {i > 0 && <div class="text-xs font-semibold text-gray-400 mb-2">and</div>}
             <div class="flex gap-2 mb-2">
               <select class={SELECT + ' flex-1 min-w-0'} aria-label={`Condition ${i + 1} field`} value={c.field} onChange={(e) => setCond(i, { field: (e.target as HTMLSelectElement).value as RuleCond['field'], values: [] })}>
                 {FIELDS.map((f) => (
@@ -590,7 +590,7 @@ function Groups({ kind, groups, all, onGroups }: { kind: 'group' | 'list'; group
         void save(g);
       }}
     >
-      <input class={INPUT + ' flex-1 min-w-[10rem]'} aria-label={isList ? 'List name' : 'Group name'} placeholder={isList ? 'Family favorites' : 'Sports'} value={name} onInput={(e) => setName((e.target as HTMLInputElement).value)} required />
+      <input class={INPUT + ' flex-1 min-w-[10rem]'} aria-label={isList ? 'List name' : 'Group name'} placeholder={isList ? 'Family picks' : 'Sports'} value={name} onInput={(e) => setName((e.target as HTMLInputElement).value)} required />
       {!isList && (
         <input class={INPUT + ' w-36'} type="number" min="1" aria-label="Numbered from" placeholder="Numbered from" value={from} onInput={(e) => setFrom((e.target as HTMLInputElement).value)} />
       )}
@@ -613,7 +613,7 @@ function Groups({ kind, groups, all, onGroups }: { kind: 'group' | 'list'; group
   return (
     <section class={SECTION}>
       <div class="flex items-center justify-between gap-3 mb-1">
-        <h2 class={SECTION_TITLE + ' !mb-0'}>{isList ? 'Favorites lists' : 'Your groups'}</h2>
+        <h2 class={SECTION_TITLE + ' !mb-0'}>{isList ? 'Saved lists' : 'Your groups'}</h2>
         {!adding && (
           <button type="button" class={BTN_SMALL} onClick={() => startEdit(null)}>
             {isList ? 'Add a list' : 'Add a group'}
@@ -875,7 +875,7 @@ export function NamesEditor({ sources }: { sources: Source[] }) {
       </div>
       {(names?.sample ?? []).length > 0 && (
         <div class="rounded-lg bg-white/5 p-3">
-          <h3 class="text-xs font-semibold uppercase tracking-wide text-gray-400 mb-2">{dirty ? 'As saved' : 'For example'}</h3>
+          <h3 class="text-xs font-semibold text-gray-400 mb-2">{dirty ? 'As saved' : 'For example'}</h3>
           <ul class="text-sm space-y-0.5">
             {names!.sample.slice(0, 6).map((x, i) => (
               <li key={i}>
@@ -980,7 +980,7 @@ export function SourceGroups({
       <div class="overflow-x-auto">
         <table class="w-full text-sm">
           <thead>
-            <tr class="text-left text-xs uppercase tracking-wide text-gray-400 border-b border-white/8">
+            <tr class="text-left text-xs text-gray-400 border-b border-white/8">
               <th class="py-2 pr-3">Group</th>
               <th class="py-2 pr-3">Source</th>
               <th class="py-2 pr-3">Channels</th>

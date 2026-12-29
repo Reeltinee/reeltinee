@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/reeltinee/reeltinee/internal/lineup"
 	"github.com/reeltinee/reeltinee/internal/recorder"
 	"github.com/reeltinee/reeltinee/internal/source"
+	"github.com/reeltinee/reeltinee/internal/store"
 )
 
 // The DVR: recording from the guide, through a source's recorder.
@@ -199,12 +201,18 @@ type recRow struct {
 	Bytes                                                   int64
 	FinishedAt, ComskipAt, CreatedAt                        time.Time
 	Owner                                                   string
+	// ProfileID is the profile that scheduled it (a series rule's, for
+	// its airings), "" for a row from before profiles.
+	ProfileID string
+	// HouseholdID is the household it belongs to (profiles.go): it stays
+	// the household's when the login that scheduled it is removed.
+	HouseholdID string
 }
 
 const recCols = `r.id, r.source_id, r.upstream_id, r.channel_item, COALESCE(r.user_id, ''), r.shared,
 	COALESCE(r.series_id, ''), r.title, r.subtitle, r.description, r.epg_id, r.programme_start, r.programme_stop,
 	r.start, r.stop, r.state, r.bytes, COALESCE(r.finished_at, 0), COALESCE(r.comskip_at, 0), r.created_at,
-	COALESCE(u.username, '')`
+	COALESCE(u.username, ''), COALESCE(r.profile_id, ''), COALESCE(r.household_id, '')`
 
 const recFrom = ` FROM recordings r LEFT JOIN users u ON u.id = r.user_id`
 
@@ -222,7 +230,7 @@ func scanRec(sc interface{ Scan(...any) error }) (recRow, error) {
 		state                             string
 	)
 	err := sc.Scan(&x.ID, &x.SourceID, &x.UpstreamID, &x.ChannelItem, &x.UserID, &x.Shared, &x.SeriesID, &x.Title,
-		&x.Subtitle, &x.Description, &x.EPGID, &ps, &pe, &st, &sp, &state, &x.Bytes, &fin, &com, &created, &x.Owner)
+		&x.Subtitle, &x.Description, &x.EPGID, &ps, &pe, &st, &sp, &state, &x.Bytes, &fin, &com, &created, &x.Owner, &x.ProfileID, &x.HouseholdID)
 	x.ProgStart, x.ProgStop, x.Start, x.Stop = time.Unix(ps, 0), time.Unix(pe, 0), time.Unix(st, 0), time.Unix(sp, 0)
 	x.State, x.FinishedAt, x.ComskipAt, x.CreatedAt = source.RecordingState(state), unixOrZero(fin), unixOrZero(com), time.Unix(created, 0)
 	return x, err
@@ -251,14 +259,17 @@ func (s *Service) queryRecs(ctx context.Context, where string, args ...any) ([]r
 // seriesKey), never by EPGID.
 type seriesRow struct {
 	ID, SourceID, ChannelItem, EPGID, Title, UserID, Owner string
-	NewOnly, Shared                                        bool
-	KeepLast, Recordings                                   int
-	CreatedAt                                              time.Time
+	// ProfileID is the profile that made the rule, HouseholdID the
+	// household it belongs to.
+	ProfileID, HouseholdID string
+	NewOnly, Shared        bool
+	KeepLast, Recordings   int
+	CreatedAt              time.Time
 }
 
 func (s *Service) querySeries(ctx context.Context, where string, args ...any) ([]seriesRow, error) {
 	rows, err := s.st.R.QueryContext(ctx, `SELECT x.id, x.source_id, x.channel_item, x.epg_id, x.title, COALESCE(x.user_id, ''),
-		COALESCE(u.username, ''), x.new_only, x.shared, x.keep_last, x.created_at,
+		COALESCE(u.username, ''), COALESCE(x.profile_id, ''), COALESCE(x.household_id, ''), x.new_only, x.shared, x.keep_last, x.created_at,
 		(SELECT count(*) FROM recordings r WHERE r.series_id = x.id)
 		FROM recording_series x LEFT JOIN users u ON u.id = x.user_id `+where, args...)
 	if err != nil {
@@ -269,7 +280,7 @@ func (s *Service) querySeries(ctx context.Context, where string, args ...any) ([
 	for rows.Next() {
 		var x seriesRow
 		var created int64
-		if err := rows.Scan(&x.ID, &x.SourceID, &x.ChannelItem, &x.EPGID, &x.Title, &x.UserID, &x.Owner, &x.NewOnly,
+		if err := rows.Scan(&x.ID, &x.SourceID, &x.ChannelItem, &x.EPGID, &x.Title, &x.UserID, &x.Owner, &x.ProfileID, &x.HouseholdID, &x.NewOnly,
 			&x.Shared, &x.KeepLast, &created, &x.Recordings); err != nil {
 			return nil, err
 		}
@@ -295,6 +306,9 @@ func concurrentLimit(set DVRSettings, l *loaded) int {
 	if set.MaxConcurrent > 0 {
 		return set.MaxConcurrent
 	}
+	if l == nil {
+		return 0
+	}
 	if sl, ok := l.src.(source.StreamLimiter); ok && sl.MaxStreams() > 0 {
 		return max(sl.MaxStreams()-1, 1)
 	}
@@ -314,10 +328,6 @@ type dvrView struct {
 	// may see; a recording or rule on any other is not theirs to see.
 	// Nil for anyone else.
 	channelOK func(sourceID, channel string) bool
-	// household, with profiles on, is the logins of the viewer's
-	// household: their recordings and rules are the household's, which
-	// every profile sees and any grown-up deletes (profiles.go).
-	household map[string]bool
 }
 
 func (s *Service) dvrViewFor(ctx context.Context, a *access) (*dvrView, error) {
@@ -336,26 +346,6 @@ func (s *Service) dvrViewFor(ctx context.Context, a *access) (*dvrView, error) {
 				seen[k] = ok
 			}
 			return ok
-		}
-	}
-	if s.profiles {
-		rows, err := s.st.R.QueryContext(ctx, `SELECT hl.user_id FROM household_logins hl
-			JOIN profiles p ON p.household_id = hl.household_id WHERE p.id = ?`, a.profileID)
-		if err != nil {
-			return nil, err
-		}
-		d.household = map[string]bool{}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			d.household[id] = true
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
 		}
 	}
 	if d.active {
@@ -397,24 +387,26 @@ func (d *dvrView) shared(stored bool) bool {
 // sees reports whether the user sees x: its source is one they see (and,
 // for a kids profile, its channel is one of theirs), and they recorded it,
 // or it is shared, or they are an admin.
-func (d *dvrView) sees(sourceID, channel, owner string, stored bool) bool {
+func (d *dvrView) sees(sourceID, channel, owner, household string, stored bool) bool {
 	if _, ok := d.a.sources[sourceID]; !ok {
 		return false
 	}
 	if d.channelOK != nil && !d.channelOK(sourceID, channel) {
 		return false
 	}
-	return d.a.admin || d.ours(owner) || d.shared(stored)
+	return d.a.admin || d.ours(owner, household) || d.shared(stored)
 }
 
-// ours reports whether owner, the login that recorded something, is the
-// viewer or, with profiles on, a login of the viewer's household.
-func (d *dvrView) ours(owner string) bool {
-	return owner != "" && (owner == d.a.userID || d.household[owner])
+// ours reports whether something recorded by login owner for household is
+// the viewer's: they recorded it or, with profiles on, it is their
+// household's, whoever in it recorded it and whether or not that login is
+// still there (profiles.go).
+func (d *dvrView) ours(owner, household string) bool {
+	return owner != "" && owner == d.a.userID || household != "" && household == d.a.householdID
 }
 
-func (d *dvrView) mayDelete(owner string) bool {
-	return d.a.admin || d.ours(owner)
+func (d *dvrView) mayDelete(owner, household string) bool {
+	return d.a.admin || d.ours(owner, household)
 }
 
 // recordable is whether the user may record the channels of v.
@@ -440,34 +432,34 @@ func timePtr(t time.Time) *time.Time {
 
 // recJSON describes x for the user; overlaps are the other recordings at
 // the same time on its source, and keepLast its series' keep_last.
-func (s *Service) recJSON(ctx context.Context, d *dvrView, x recRow, overlaps int, keepLast int) Recording {
+func (s *Service) recJSON(ctx context.Context, d *dvrView, x recRow, overlaps []recRow, keepLast int) Recording {
+	info := s.recordingInfo(ctx, d.a, []recRow{x})
+	limit := concurrentLimit(d.set, d.a.sources[x.SourceID].loaded)
+	return s.describeRecording(d, x, len(overlaps), !x.State.Ended() && limit > 0 && peakOverlap(overlaps, x) >= limit, keepLast, info)
+}
+
+func (s *Service) describeRecording(d *dvrView, x recRow, overlaps int, conflict bool, keepLast int, info recordingInfo) Recording {
 	v := d.a.sources[x.SourceID]
 	chRef := source.Ref{Source: x.SourceID, Item: x.ChannelItem}
 	out := Recording{
 		ID: x.ID, Channel: chRef.String(), Source: brief(v), Title: x.Title, Subtitle: x.Subtitle,
 		Description: x.Description, ProgrammeStart: x.ProgStart.UTC(), ProgrammeStop: x.ProgStop.UTC(),
 		Start: x.Start.UTC(), Stop: x.Stop.UTC(), State: string(x.State), Shared: d.shared(x.Shared),
-		Mine: x.UserID != "" && x.UserID == d.a.userID, CanDelete: d.mayDelete(x.UserID), Bytes: x.Bytes,
+		Mine: x.UserID != "" && x.UserID == d.a.userID, CanDelete: d.mayDelete(x.UserID, x.HouseholdID), Bytes: x.Bytes,
 		FinishedAt: timePtr(x.FinishedAt), ExpiresAt: timePtr(expires(d.set, x, keepLast)), Series: x.SeriesID,
-		Overlaps: overlaps,
+		Overlaps: overlaps, Conflict: conflict,
 	}
 	if x.UserID != "" {
 		out.Owner = &UserBrief{ID: x.UserID, Username: x.Owner}
 	}
-	if !x.State.Ended() && v.loaded != nil {
-		if limit := concurrentLimit(d.set, v.loaded); limit > 0 && overlaps+1 > limit {
-			out.Conflict = true
-		}
-	}
-	if e, err := s.cat.Get(ctx, d.a.catalog, catalog.ItemKey{SourceID: v.id, ViewKey: v.scope.ViewKey, ItemID: x.ChannelItem}); err == nil {
+	if e, ok := info.channels[x.channelKey(d.a)]; ok {
 		out.ChannelName, out.ChannelImage = e.Title, s.img.path(v.id, e.Image)
 	}
 	if watchable(x) {
-		ref := source.Ref{Source: x.SourceID, Item: source.RecordingItem(x.UpstreamID)}
+		ref := x.recordingRef()
 		out.Item = ref.String()
-		if p, err := s.watch.Get(ctx, d.a.profileID, ref); err == nil {
-			out.PositionMs, out.DurationMs, out.Played = p.At.Milliseconds(), p.Duration.Milliseconds(), p.Played
-		}
+		p := info.positions[ref]
+		out.PositionMs, out.DurationMs, out.Played = p.At.Milliseconds(), p.Duration.Milliseconds(), p.Played
 	}
 	return out
 }
@@ -482,6 +474,9 @@ func watchable(x recRow) bool {
 // overlapping are the rows in all, other than x, that are not over and
 // run at the same time as x on its source.
 func overlapping(all []recRow, x recRow) []recRow {
+	if x.State.Ended() {
+		return nil
+	}
 	var out []recRow
 	for _, o := range all {
 		if o.ID == x.ID || o.SourceID != x.SourceID || o.State.Ended() {
@@ -492,6 +487,40 @@ func overlapping(all []recRow, x recRow) []recRow {
 		}
 	}
 	return out
+}
+
+// peakOverlap counts simultaneous recordings, excluding x. Clip to x
+// and process ends before starts so adjacent programs share a slot.
+func peakOverlap(over []recRow, x recRow) int {
+	type event struct {
+		at    time.Time
+		delta int
+	}
+	events := make([]event, 0, 2*len(over))
+	for _, o := range over {
+		start, stop := o.Start, o.Stop
+		if start.Before(x.Start) {
+			start = x.Start
+		}
+		if stop.After(x.Stop) {
+			stop = x.Stop
+		}
+		if start.Before(stop) {
+			events = append(events, event{start, 1}, event{stop, -1})
+		}
+	}
+	slices.SortFunc(events, func(a, b event) int {
+		if c := a.at.Compare(b.at); c != 0 {
+			return c
+		}
+		return a.delta - b.delta
+	})
+	n, peak := 0, 0
+	for _, e := range events {
+		n += e.delta
+		peak = max(peak, n)
+	}
+	return peak
 }
 
 // keepLasts are the series' keep_last, by series ID.
@@ -525,20 +554,57 @@ func (s *Service) visibleRecs(ctx context.Context, d *dvrView, keep func(recRow)
 	if err != nil {
 		return nil, err
 	}
-	var pending, done []Recording
+	info := s.recordingChannels(ctx, d.a, all)
+	// The batch already applies the same catalog restrictions as kidsChannelOK.
+	// Missing channels remain unavailable to restricted viewers.
+	view := *d
+	if d.a.restricted() {
+		view.channelOK = func(id, channel string) bool {
+			_, ok := info.channels[catalog.ItemKey{SourceID: id, ViewKey: d.a.sources[id].scope.ViewKey, ItemID: channel}]
+			return ok
+		}
+	}
+	times := map[string]*recordingTimes{}
+	var pending, done []recRow
 	for _, x := range all {
-		if !d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared) || (keep != nil && !keep(x)) {
+		if !x.State.Ended() && x.Start.Before(x.Stop) {
+			t := times[x.SourceID]
+			if t == nil {
+				t = &recordingTimes{}
+				times[x.SourceID] = t
+			}
+			t.starts = append(t.starts, x.Start)
+			t.stops = append(t.stops, x.Stop)
+		}
+		if !view.sees(x.SourceID, x.ChannelItem, x.UserID, x.HouseholdID, x.Shared) || (keep != nil && !keep(x)) {
 			continue
 		}
-		j := s.recJSON(ctx, d, x, len(overlapping(all, x)), keeps[x.SeriesID])
 		if x.State.Ended() {
-			done = append(done, j)
+			done = append(done, x)
 		} else {
-			pending = append(pending, j)
+			pending = append(pending, x)
+		}
+	}
+	for id, t := range times {
+		if v, ok := d.a.sources[id]; ok {
+			t.prepare(concurrentLimit(d.set, v.loaded))
 		}
 	}
 	slices.Reverse(done)
-	return append(pending, done...), nil
+	list := append(pending, done...)
+	info.loadPositions(ctx, s, d.a, list)
+	var out []Recording
+	for _, x := range list {
+		var overlaps int
+		var conflict bool
+		if !x.State.Ended() && x.Start.Before(x.Stop) {
+			t := times[x.SourceID]
+			overlaps = countDuring(t.starts, t.stops, x) - 1
+			conflict = countDuring(t.busyStarts, t.busyStops, x) > 0
+		}
+		out = append(out, s.describeRecording(d, x, overlaps, conflict, keeps[x.SeriesID], info))
+	}
+	return out, nil
 }
 
 func (s *Service) dvrInfo(w http.ResponseWriter, r *http.Request) {
@@ -603,7 +669,7 @@ func (s *Service) recFor(w http.ResponseWriter, r *http.Request, d *dvrView) (re
 		s.internalError(w, r, err)
 		return recRow{}, false
 	}
-	if len(list) == 0 || !d.sees(list[0].SourceID, list[0].ChannelItem, list[0].UserID, list[0].Shared) {
+	if len(list) == 0 || !d.sees(list[0].SourceID, list[0].ChannelItem, list[0].UserID, list[0].HouseholdID, list[0].Shared) {
 		notFound(w)
 		return recRow{}, false
 	}
@@ -629,7 +695,7 @@ func (s *Service) getRecording(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
-	httpapi.JSON(w, http.StatusOK, s.recJSON(r.Context(), d, x, len(overlapping(all, x)), keeps[x.SeriesID]))
+	httpapi.JSON(w, http.StatusOK, s.recJSON(r.Context(), d, x, overlapping(all, x), keeps[x.SeriesID]))
 }
 
 // recorderError answers a recorder's error.
@@ -750,13 +816,13 @@ func (s *Service) createRecording(w http.ResponseWriter, r *http.Request) {
 		AND r.state IN ('scheduled', 'recording')`, v.id, ref.Item, prog.Start.Unix()); err != nil {
 		s.internalError(w, r, err)
 		return
-	} else if len(same) > 0 && d.sees(same[0].SourceID, same[0].ChannelItem, same[0].UserID, same[0].Shared) {
+	} else if len(same) > 0 && d.sees(same[0].SourceID, same[0].ChannelItem, same[0].UserID, same[0].HouseholdID, same[0].Shared) {
 		all, err := s.queryRecs(r.Context(), `WHERE r.source_id = ?`, v.id)
 		if err != nil {
 			s.internalError(w, r, err)
 			return
 		}
-		j := s.recJSON(r.Context(), d, same[0], len(overlapping(all, same[0])), 0)
+		j := s.recJSON(r.Context(), d, same[0], overlapping(all, same[0]), 0)
 		httpapi.JSON(w, http.StatusOK, ScheduleResult{Recording: &j, Warnings: []DVRWarning{}})
 		return
 	}
@@ -778,43 +844,27 @@ func (s *Service) createRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	over := overlapping(all, want)
-	if limit := concurrentLimit(d.set, v.loaded); limit > 0 && len(over)+1 > limit {
+	if limit := concurrentLimit(d.set, v.loaded); limit > 0 && peakOverlap(over, want) >= limit {
 		httpapi.Error(w, http.StatusConflict, "recording_conflict", fmt.Sprintf(
 			"%d other recordings run at that time on this source (%s); it records at most %d at once",
 			len(over), d.titlesOf(over), limit))
 		return
 	}
 	ctx, cancel := sourceCtx(r)
-	got, err := rec.Schedule(ctx, source.RecordRequest{ChannelID: ref.Item, Start: want.Start, Stop: want.Stop, Programme: *prog})
-	cancel()
-	if err != nil {
+	x := recRow{ID: newRecordingID(), SourceID: v.id, ChannelItem: ref.Item, UserID: d.a.userID,
+		Shared: shared, Title: prog.Title, Subtitle: prog.Subtitle, Description: prog.Description, EPGID: srcEPG,
+		ProgStart: prog.Start, ProgStop: prog.Stop, Start: want.Start, Stop: want.Stop, State: source.RecordingScheduled, CreatedAt: now,
+		Owner: currentUser(r).Username, ProfileID: d.a.profileID}
+	if err := s.scheduleRec(ctx, rec, &x, *prog); err != nil {
+		cancel()
 		s.recorderError(w, r, v.id, err)
 		return
 	}
-	x := recRow{ID: newRecordingID(), SourceID: v.id, UpstreamID: got.ID, ChannelItem: ref.Item, UserID: d.a.userID,
-		Shared: shared, Title: prog.Title, Subtitle: prog.Subtitle, Description: prog.Description, EPGID: srcEPG,
-		ProgStart: prog.Start, ProgStop: prog.Stop, Start: want.Start, Stop: want.Stop, State: got.State, CreatedAt: now,
-		Owner: currentUser(r).Username}
-	// The recorder's times win: it starts a recording of a program on
-	// now at once.
-	if !got.Start.IsZero() && !got.Stop.IsZero() {
-		x.Start, x.Stop = got.Start, got.Stop
-	}
-	if x.State == "" {
-		x.State = source.RecordingScheduled
-	}
-	if err := s.insertRec(r.Context(), x); err != nil {
-		// Don't leave the recorder with one Reeltinee can't see.
-		dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_ = rec.DeleteRecording(dctx, got.ID)
-		cancel()
-		s.internalError(w, r, err)
-		return
-	}
+	cancel()
 	u := currentUser(r)
-	s.log.Info("recording scheduled", "recording", x.ID, "upstream", got.ID, "source", v.id, "user", u.Username,
+	s.log.Info("recording scheduled", "recording", x.ID, "upstream", x.UpstreamID, "source", v.id, "user", u.Username,
 		"title", x.Title, "start", x.Start.UTC(), "stop", x.Stop.UTC(), "shared", shared)
-	j := s.recJSON(r.Context(), d, x, len(over), 0)
+	j := s.recJSON(r.Context(), d, x, over, 0)
 	httpapi.JSON(w, http.StatusCreated, ScheduleResult{Recording: &j, Warnings: d.overlapWarnings(over)})
 }
 
@@ -824,7 +874,7 @@ func (d *dvrView) titlesOf(list []recRow) string {
 	var t []string
 	hidden := 0
 	for _, x := range list {
-		if d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared) {
+		if d.sees(x.SourceID, x.ChannelItem, x.UserID, x.HouseholdID, x.Shared) {
 			t = append(t, x.Title)
 		} else {
 			hidden++
@@ -847,7 +897,7 @@ func (d *dvrView) overlapWarnings(over []recRow) []DVRWarning {
 	}
 	ids := []string{}
 	for _, x := range over {
-		if d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared) {
+		if d.sees(x.SourceID, x.ChannelItem, x.UserID, x.HouseholdID, x.Shared) {
 			ids = append(ids, x.ID)
 		}
 	}
@@ -859,32 +909,57 @@ func (d *dvrView) overlapWarnings(over []recRow) []DVRWarning {
 // checkQuota answers 409 quota_exceeded when the user has used their
 // quota; admins have none.
 func (s *Service) checkQuota(w http.ResponseWriter, r *http.Request, d *dvrView) bool {
-	if d.a.admin || (d.set.QuotaRecordings == 0 && d.set.QuotaGB == 0) {
+	if d.a.admin {
 		return true
 	}
-	var n int
-	var bytes int64
-	if err := s.st.R.QueryRowContext(r.Context(), `SELECT
-		(SELECT count(*) FROM recordings WHERE user_id = ? AND state IN ('scheduled', 'recording')),
-		(SELECT COALESCE(SUM(bytes), 0) FROM recordings WHERE user_id = ?)`, d.a.userID, d.a.userID).Scan(&n, &bytes); err != nil {
+	msg, err := s.overQuota(r.Context(), d.set, d.a.userID)
+	if err != nil {
 		s.internalError(w, r, err)
 		return false
 	}
-	if q := d.set.QuotaRecordings; q > 0 && n >= q {
-		httpapi.Error(w, http.StatusConflict, "quota_exceeded", fmt.Sprintf("you have %d recordings scheduled, your limit", n))
-		return false
-	}
-	if q := d.set.QuotaGB; q > 0 && bytes >= int64(q)*1e9 {
-		httpapi.Error(w, http.StatusConflict, "quota_exceeded", fmt.Sprintf("your recordings take %d GB or more, your limit", q))
+	if msg != "" {
+		httpapi.Error(w, http.StatusConflict, "quota_exceeded", msg)
 		return false
 	}
 	return true
 }
 
+// overQuota says why user userID, not an admin, may schedule no more
+// recordings under set's quotas, "" if they may.
+func (s *Service) overQuota(ctx context.Context, set DVRSettings, userID string) (string, error) {
+	if set.QuotaRecordings == 0 && set.QuotaGB == 0 {
+		return "", nil
+	}
+	var n int
+	var bytes int64
+	if err := s.st.R.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM recordings WHERE user_id = ? AND state IN ('scheduled', 'recording')),
+		(SELECT COALESCE(SUM(bytes), 0) FROM recordings WHERE user_id = ?)`, userID, userID).Scan(&n, &bytes); err != nil {
+		return "", err
+	}
+	if q := set.QuotaRecordings; q > 0 && n >= q {
+		return fmt.Sprintf("you have %d recordings scheduled, your limit", n), nil
+	}
+	if q := set.QuotaGB; q > 0 && bytes >= int64(q)*1e9 {
+		return fmt.Sprintf("your recordings take %d GB or more, your limit", q), nil
+	}
+	return "", nil
+}
+
 func (s *Service) insertRec(ctx context.Context, x recRow) error {
-	var user, series any
+	return insertRecWith(ctx, s.st.W, x)
+}
+
+func insertRecWith(ctx context.Context, db store.Execer, x recRow) error {
+	var user, series, profile, household any
+	if x.HouseholdID != "" {
+		household = x.HouseholdID
+	}
 	if x.UserID != "" {
 		user = x.UserID
+	}
+	if x.ProfileID != "" {
+		profile = x.ProfileID
 	}
 	if x.SeriesID != "" {
 		series = x.SeriesID
@@ -893,12 +968,13 @@ func (s *Service) insertRec(ctx context.Context, x recRow) error {
 	if !x.FinishedAt.IsZero() {
 		fin = x.FinishedAt.Unix()
 	}
-	_, err := s.st.W.ExecContext(ctx, `INSERT INTO recordings (id, source_id, upstream_id, channel_item, user_id, household_id, profile_id, shared,
+	_, err := db.ExecContext(ctx, `INSERT INTO recordings (id, source_id, upstream_id, channel_item, user_id, household_id, profile_id, shared,
 		series_id, title, subtitle, description, epg_id, programme_start, programme_stop, start, stop, state, bytes,
 		finished_at, created_at) VALUES (?, ?, ?, ?, ?,
-		(SELECT household_id FROM household_logins WHERE user_id = ?), (SELECT default_profile_id FROM household_logins WHERE user_id = ?),
+		COALESCE(?, (SELECT household_id FROM household_logins WHERE user_id = ?)),
+		COALESCE(?, (SELECT default_profile_id FROM household_logins WHERE user_id = ?)),
 		?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		x.ID, x.SourceID, x.UpstreamID, x.ChannelItem, user, user, user, x.Shared, series, x.Title, x.Subtitle, x.Description,
+		x.ID, x.SourceID, x.UpstreamID, x.ChannelItem, user, household, user, profile, user, x.Shared, series, x.Title, x.Subtitle, x.Description,
 		x.EPGID, x.ProgStart.Unix(), x.ProgStop.Unix(), x.Start.Unix(), x.Stop.Unix(), string(x.State), x.Bytes, fin,
 		x.CreatedAt.Unix())
 	return err
@@ -943,7 +1019,7 @@ func (s *Service) createSeries(w http.ResponseWriter, r *http.Request, d *dvrVie
 		return
 	}
 	if len(existing) > 0 {
-		if x := existing[0]; !d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared) {
+		if x := existing[0]; !d.sees(x.SourceID, x.ChannelItem, x.UserID, x.HouseholdID, x.Shared) {
 			// Another user's private rule: the recorder keeps one rule
 			// per series, so it records already, but whose it is stays
 			// theirs.
@@ -992,7 +1068,7 @@ func (s *Service) seriesJSON(ctx context.Context, d *dvrView, x seriesRow) Recor
 	v := d.a.sources[x.SourceID]
 	out := RecordingSeries{ID: x.ID, Channel: source.Ref{Source: x.SourceID, Item: x.ChannelItem}.String(), Source: brief(v),
 		Title: x.Title, NewOnly: x.NewOnly, Shared: d.shared(x.Shared), Mine: x.UserID != "" && x.UserID == d.a.userID,
-		CanDelete: d.mayDelete(x.UserID), KeepLast: x.KeepLast, Recordings: x.Recordings, CreatedAt: x.CreatedAt.UTC()}
+		CanDelete: d.mayDelete(x.UserID, x.HouseholdID), KeepLast: x.KeepLast, Recordings: x.Recordings, CreatedAt: x.CreatedAt.UTC()}
 	if x.UserID != "" {
 		out.Owner = &UserBrief{ID: x.UserID, Username: x.Owner}
 	}
@@ -1017,7 +1093,7 @@ func (s *Service) listSeries(w http.ResponseWriter, r *http.Request) {
 	}
 	out := RecordingSeriesList{Series: []RecordingSeries{}}
 	for _, x := range list {
-		if d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared) {
+		if d.sees(x.SourceID, x.ChannelItem, x.UserID, x.HouseholdID, x.Shared) {
 			out.Series = append(out.Series, s.seriesJSON(r.Context(), d, x))
 		}
 	}
@@ -1031,17 +1107,23 @@ func (s *Service) deleteSeries(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	unlock, err := s.lockDVR(r.Context())
+	if err != nil {
+		httpapi.Error(w, http.StatusServiceUnavailable, "busy", "the DVR is busy; try again in a moment")
+		return
+	}
+	defer unlock()
 	list, err := s.querySeries(r.Context(), `WHERE x.id = ?`, r.PathValue("id"))
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
-	if len(list) == 0 || !d.sees(list[0].SourceID, list[0].ChannelItem, list[0].UserID, list[0].Shared) {
+	if len(list) == 0 || !d.sees(list[0].SourceID, list[0].ChannelItem, list[0].UserID, list[0].HouseholdID, list[0].Shared) {
 		notFound(w)
 		return
 	}
 	x := list[0]
-	if !d.mayDelete(x.UserID) {
+	if !d.mayDelete(x.UserID, x.HouseholdID) {
 		httpapi.Error(w, http.StatusForbidden, "forbidden", "only whoever made this series rule, or an admin, can remove it")
 		return
 	}
@@ -1056,7 +1138,7 @@ func (s *Service) deleteSeries(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if _, err := s.st.W.ExecContext(r.Context(), `DELETE FROM recording_series WHERE id = ?`, x.ID); err != nil {
+	if err := s.cancelSeries(r.Context(), x.ID); err != nil {
 		s.internalError(w, r, err)
 		return
 	}
@@ -1073,13 +1155,34 @@ func (s *Service) deleteRecording(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	x, ok := s.recFor(w, r, d)
+	x, ok := s.prepareDeletion(w, r, d)
 	if !ok {
 		return
 	}
-	if !d.mayDelete(x.UserID) {
-		httpapi.Error(w, http.StatusForbidden, "forbidden", "only whoever recorded this, or an admin, can delete it")
+	if err := s.removeRec(r.Context(), x); err != nil {
+		s.recorderError(w, r, x.SourceID, err)
 		return
+	}
+	s.log.Info("recording deleted", "recording", x.ID, "by", currentUser(r).Username, "title", x.Title, "state", x.State)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// Commit the cancellation under the scheduling lock, then let other
+// requests proceed while we stop the recorder and delete its files.
+func (s *Service) prepareDeletion(w http.ResponseWriter, r *http.Request, d *dvrView) (recRow, bool) {
+	unlock, err := s.lockDVR(r.Context())
+	if err != nil {
+		httpapi.Error(w, http.StatusServiceUnavailable, "busy", "the DVR is busy; try again in a moment")
+		return recRow{}, false
+	}
+	defer unlock()
+	x, ok := s.recFor(w, r, d)
+	if !ok {
+		return recRow{}, false
+	}
+	if !d.mayDelete(x.UserID, x.HouseholdID) {
+		httpapi.Error(w, http.StatusForbidden, "forbidden", "only whoever recorded this, or an admin, can delete it")
+		return recRow{}, false
 	}
 	// ?only=scheduled (the agent API's cancel): only an airing that hasn't
 	// started, as the recorder itself says now, never something recorded.
@@ -1090,15 +1193,19 @@ func (s *Service) deleteRecording(w http.ResponseWriter, r *http.Request) {
 			} else {
 				s.recorderError(w, r, x.SourceID, err)
 			}
-			return
+			return recRow{}, false
 		}
 	}
-	if err := s.removeRec(r.Context(), x); err != nil {
-		s.recorderError(w, r, x.SourceID, err)
-		return
+	// Retention also calls removeRec. Only a member's cancellation is
+	// an exception to the rule. Persist it before the recorder forgets the job.
+	if x.SeriesID != "" && recorder.IsNative(x.UpstreamID) && x.ProgStop.After(time.Now()) {
+		if _, err := s.st.W.ExecContext(r.Context(), `INSERT INTO series_skips (series_id,programme_start,programme_stop)
+			VALUES (?, ?, ?) ON CONFLICT (series_id, programme_start) DO NOTHING`, x.SeriesID, x.ProgStart.Unix(), x.ProgStop.Unix()); err != nil {
+			s.internalError(w, r, err)
+			return recRow{}, false
+		}
 	}
-	s.log.Info("recording deleted", "recording", x.ID, "by", currentUser(r).Username, "title", x.Title, "state", x.State)
-	w.WriteHeader(http.StatusNoContent)
+	return x, true
 }
 
 // stopRecording is POST /api/v1/recordings/{id}/stop: it ends a recording
@@ -1113,7 +1220,7 @@ func (s *Service) stopRecording(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !d.mayDelete(x.UserID) {
+	if !d.mayDelete(x.UserID, x.HouseholdID) {
 		httpapi.Error(w, http.StatusForbidden, "forbidden", "only whoever recorded this, or an admin, can stop it")
 		return
 	}
@@ -1163,7 +1270,7 @@ func (s *Service) stopRecording(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
-	httpapi.JSON(w, http.StatusOK, s.recJSON(r.Context(), d, x, 0, keeps[x.SeriesID]))
+	httpapi.JSON(w, http.StatusOK, s.recJSON(r.Context(), d, x, nil, keeps[x.SeriesID]))
 }
 
 // errNoStop: the recording's recorder can't stop one early.
@@ -1253,7 +1360,7 @@ func (s *Service) recordingByItem(ctx context.Context, d *dvrView, ref source.Re
 		return recRow{}, false, err
 	}
 	x := list[0]
-	return x, d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared), nil
+	return x, d.sees(x.SourceID, x.ChannelItem, x.UserID, x.HouseholdID, x.Shared), nil
 }
 
 // recordingStillSeen reports, for the recheck of a playing ticket,
@@ -1273,7 +1380,7 @@ func (s *Service) recordingStillSeen(ctx context.Context, a *access, ref source.
 	if err != nil {
 		return true
 	}
-	return len(list) > 0 && d.sees(list[0].SourceID, list[0].ChannelItem, list[0].UserID, list[0].Shared)
+	return len(list) > 0 && d.sees(list[0].SourceID, list[0].ChannelItem, list[0].UserID, list[0].HouseholdID, list[0].Shared)
 }
 
 // recordingStream opens the recording a play request names. isRec is
@@ -1362,26 +1469,26 @@ func (s *Service) recordingsRow(ctx context.Context, a *access) ([]HomeItem, err
 	if err != nil || !d.active {
 		return []HomeItem{}, err
 	}
-	list, err := s.visibleRecs(ctx, d, func(x recRow) bool { return x.State.Finished() })
+	list, err := s.homeRecordings(ctx, d)
 	if err != nil {
 		return nil, err
 	}
+	info := s.recordingInfo(ctx, a, list)
 	out := []HomeItem{}
-	for _, j := range list {
-		if len(out) == homeRow {
-			break
+	for _, x := range list {
+		ref := x.recordingRef()
+		title := x.Title
+		if title == "" {
+			title = "Recording"
 		}
-		ref, err := source.ParseRef(j.Item)
-		if err != nil {
-			continue
+		added := x.ProgStart.UTC()
+		item := Item{Ref: ref.String(), Kind: "recording", Title: title, Source: brief(a.sources[x.SourceID]), Added: &added}
+		if e, ok := info.channels[x.channelKey(a)]; ok {
+			item.Image = s.img.path(x.SourceID, e.Image)
+			item.Parent = source.Ref{Source: x.SourceID, Item: x.ChannelItem}.String()
 		}
-		it, ok, err := s.recordingItem(ctx, a, ref)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			out = append(out, HomeItem{Item: it.Item, PositionMs: j.PositionMs, DurationMs: j.DurationMs})
-		}
+		p := info.positions[ref]
+		out = append(out, HomeItem{Item: item, PositionMs: p.At.Milliseconds(), DurationMs: p.Duration.Milliseconds()})
 	}
 	return out, nil
 }
@@ -1404,6 +1511,7 @@ type seriesKey struct{ source, channel, title string }
 type guideMarks struct {
 	recs   map[recAiring]ProgrammeRecording
 	series map[seriesKey]string
+	skips  map[seriesAiring]bool
 	view   *dvrView
 }
 
@@ -1435,7 +1543,7 @@ func (s *Service) guideMarksWhere(ctx context.Context, a *access, from, to time.
 		return nil, err
 	}
 	for _, x := range list {
-		if d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared) {
+		if d.sees(x.SourceID, x.ChannelItem, x.UserID, x.HouseholdID, x.Shared) {
 			g.recs[recAiring{x.SourceID, x.ChannelItem, x.ProgStart.Unix()}] = ProgrammeRecording{ID: x.ID, State: string(x.State), Series: x.SeriesID}
 		}
 	}
@@ -1444,8 +1552,14 @@ func (s *Service) guideMarksWhere(ctx context.Context, a *access, from, to time.
 		return nil, err
 	}
 	for _, x := range series {
-		if d.sees(x.SourceID, x.ChannelItem, x.UserID, x.Shared) {
+		if d.sees(x.SourceID, x.ChannelItem, x.UserID, x.HouseholdID, x.Shared) {
 			g.series[seriesKey{x.SourceID, x.ChannelItem, x.Title}] = x.ID
+		}
+	}
+	if len(g.series) > 0 {
+		g.skips, err = s.seriesSkips(ctx, from, to)
+		if err != nil {
+			return nil, err
 		}
 	}
 	return g, nil
@@ -1459,7 +1573,7 @@ func (g *guideMarks) mark(v visible, item string, p source.Programme, now time.T
 	if m, ok := g.recs[recAiring{v.id, item, p.Start.Unix()}]; ok {
 		return &m
 	}
-	if id, ok := g.series[seriesKey{v.id, item, p.Title}]; ok && p.Stop.After(now) {
+	if id, ok := g.series[seriesKey{v.id, item, p.Title}]; ok && p.Stop.After(now) && !g.skips[seriesAiring{id, p.Start.Unix()}] {
 		return &ProgrammeRecording{State: "series", Series: id}
 	}
 	return nil
@@ -1479,4 +1593,91 @@ func (s *Service) sourceEPGID(ctx context.Context, v visible, item, effective st
 		return lineup.SourceEPGID(effective)
 	}
 	return epg
+}
+
+// scheduleRec links a native capture in its own transaction. Only a
+// separate recorder needs compensation if the local insert fails.
+func (s *Service) scheduleRec(ctx context.Context, rec source.Recorder, x *recRow, prog source.Programme) error {
+	req := source.RecordRequest{ChannelID: x.ChannelItem, Start: x.Start, Stop: x.Stop, Programme: prog}
+	if m, ok := rec.(*mixedRecorder); ok {
+		_, err := m.native.ScheduleWith(ctx, req, func(tx *sql.Tx, got source.Recording) error {
+			x.UpstreamID, x.Start, x.Stop, x.State = got.ID, got.Start, got.Stop, got.State
+			return insertRecWith(ctx, tx, *x)
+		})
+		return err
+	}
+	got, err := rec.Schedule(ctx, req)
+	if err != nil {
+		return err
+	}
+	x.UpstreamID, x.State = got.ID, got.State
+	// The recorder's times win: it starts a recording of a program on
+	// now at once.
+	if !got.Start.IsZero() && !got.Stop.IsZero() {
+		x.Start, x.Stop = got.Start, got.Stop
+	}
+	if x.State == "" {
+		x.State = source.RecordingScheduled
+	}
+	if err := s.insertRec(ctx, *x); err != nil {
+		dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = rec.DeleteRecording(dctx, got.ID)
+		return err
+	}
+	return nil
+}
+
+// cancelSeries races with the recorder claiming a job. Delete only jobs
+// still scheduled at the point of removal. They have no files or progress.
+func (s *Service) cancelSeries(ctx context.Context, id string) error {
+	return s.st.Tx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `DELETE FROM native_recordings WHERE state='scheduled' AND id IN
+			(SELECT upstream_id FROM recordings WHERE series_id = ?) RETURNING id`, id)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var canceled []string
+		for rows.Next() {
+			var up string
+			if err := rows.Scan(&up); err != nil {
+				return err
+			}
+			canceled = append(canceled, up)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, up := range canceled {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM recordings WHERE series_id = ? AND upstream_id = ?`, id, up); err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM recording_series WHERE id = ?`, id)
+		return err
+	})
+}
+
+type seriesAiring struct {
+	series string
+	start  int64
+}
+
+func (s *Service) seriesSkips(ctx context.Context, from, to time.Time) (map[seriesAiring]bool, error) {
+	rows, err := s.st.R.QueryContext(ctx, `SELECT series_id, programme_start FROM series_skips
+		WHERE programme_stop > ? AND programme_start < ?`, from.Unix(), to.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[seriesAiring]bool{}
+	for rows.Next() {
+		var k seriesAiring
+		if err := rows.Scan(&k.series, &k.start); err != nil {
+			return nil, err
+		}
+		out[k] = true
+	}
+	return out, rows.Err()
 }

@@ -116,8 +116,8 @@ type copyTable struct {
 }
 
 // copyTables lists the tables Copy moves, each after the tables it
-// references: everything but the migrations table, the search index, which
-// the destination rebuilds from catalog_items, and what running servers
+// references: everything but the migrations table, the search indexes, which
+// the destination rebuilds from catalog_items and dialogue_cues, and what running servers
 // coordinate through (cluster_plays, rate_limits, cluster_lease), which no stopped server
 // needs.
 func (s *Store) copyTables(ctx context.Context) ([]copyTable, error) {
@@ -134,7 +134,7 @@ func (s *Store) copyTables(ctx context.Context) ([]copyTable, error) {
 	}
 	var tables []copyTable
 	for _, n := range names {
-		if n == "schema_migrations" || n == "cluster_plays" || n == "rate_limits" || n == "cluster_lease" || strings.HasPrefix(n, "catalog_fts") {
+		if n == "schema_migrations" || n == "cluster_plays" || n == "rate_limits" || n == "cluster_lease" || strings.HasPrefix(n, "catalog_fts") || strings.HasPrefix(n, "dialogue_fts") {
 			continue
 		}
 		t := copyTable{name: n}

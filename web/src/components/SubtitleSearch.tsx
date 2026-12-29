@@ -111,13 +111,13 @@ export function SubtitleSearch({ itemRef, language: first, client = api, onClose
 
   const worked = downloaded.length > 0;
   return (
-    <div class="absolute inset-0 z-20 flex items-center justify-center p-3 bg-black/60" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()}>
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/60 touch-none" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()}>
       <div
         ref={box}
         role="dialog"
         aria-modal="true"
         aria-labelledby="subtitle-search-title"
-        class="popover w-full max-w-lg max-h-[85%] overflow-y-auto p-4 flex flex-col gap-3 text-sm"
+        class="popover overscroll-contain w-full max-w-lg max-h-[85%] overflow-y-auto p-4 flex flex-col gap-3 text-sm"
         onKeyDown={onKey}
       >
         <div class="flex items-center gap-2">

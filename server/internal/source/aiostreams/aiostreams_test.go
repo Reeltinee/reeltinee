@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/reeltinee/reeltinee/internal/source"
@@ -37,9 +38,6 @@ type fakeAddon struct {
 	cdn string
 	// hold, if set, holds each answer until it is closed.
 	hold chan struct{}
-	// searchDelay delays each catalog search's answer, as a cold TMDB
-	// search catalog does.
-	searchDelay time.Duration
 }
 
 func (f *fakeAddon) count(p string) int {
@@ -56,13 +54,10 @@ func (f *fakeAddon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	f.hits[p]++
-	status, hold, delay := f.fail[p], f.hold, f.searchDelay
+	status, hold := f.fail[p], f.hold
 	f.mu.Unlock()
 	if hold != nil {
 		<-hold
-	}
-	if delay > 0 && strings.Contains(p, "/search=") {
-		time.Sleep(delay)
 	}
 	if status != 0 {
 		http.Error(w, "nope "+secretPath, status)
@@ -678,37 +673,47 @@ func TestSharedRequest(t *testing.T) {
 	f.mu.Unlock()
 }
 
+// slowCatalog serves the addon in process so synctest controls both the
+// response delay and the client's deadlines. Only catalog requests stall.
+type slowCatalog struct{ *fakeAddon }
+
+func (s slowCatalog) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.Contains(r.URL.Path, "/catalog/") {
+		select {
+		case <-time.After(requestTimeout + time.Second):
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+	}
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	return w.Result(), nil
+}
+
 // A cold catalog search that takes longer than requestTimeout (AIOStreams'
 // TMDB search paging through TMDB) is waited for, up to searchTimeout,
 // rather than answered partial without that catalog's films and series.
 func TestColdCatalogSearchWaited(t *testing.T) {
-	oldReq, oldSearch := requestTimeout, searchTimeout
-	requestTimeout, searchTimeout = 50*time.Millisecond, 5*time.Second
-	t.Cleanup(func() { requestTimeout, searchTimeout = oldReq, oldSearch })
-	s, f, _ := newAddon(t)
-	mustManifest(t, s)
-	f.mu.Lock()
-	f.searchDelay = 300 * time.Millisecond
-	f.mu.Unlock()
-	items, err := s.Search(context.Background(), source.Viewer{}, "heat wave", 10)
-	if err != nil {
-		t.Fatalf("slow search: %v", err)
-	}
-	want := []string{"movie:tt0113277", "series:tmdb:555", "movie:tt9999991", "movie:tt9999992"}
-	if got := ids(items); !slices.Equal(got, want) {
-		t.Fatalf("slow search %v, want %v", got, want)
-	}
-	// Other requests keep requestTimeout: a slow one fails.
-	f.mu.Lock()
-	f.searchDelay = 0
-	f.hold = make(chan struct{})
-	hold := f.hold
-	f.mu.Unlock()
-	_, err = s.c.catalog(context.Background(), catalogDTO{Type: "movie", ID: "abc1234.tmdb.popular"}, "")
-	close(hold)
-	if !errors.Is(err, source.ErrUnavailable) {
-		t.Fatalf("slow plain catalog: %v", err)
-	}
+	t.Setenv(testEnv, "https://addon.test"+secretPath+"/manifest.json")
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeAddon{t: t, hits: map[string]int{}}
+		s := &Source{c: newClient(testEnv, &http.Client{Transport: slowCatalog{f}})}
+		mustManifest(t, s)
+		items, err := s.Search(context.Background(), source.Viewer{}, "heat wave", 10)
+		if err != nil {
+			t.Fatalf("slow search: %v", err)
+		}
+		want := []string{"movie:tt0113277", "series:tmdb:555", "movie:tt9999991", "movie:tt9999992"}
+		if got := ids(items); !slices.Equal(got, want) {
+			t.Fatalf("slow search %v, want %v", got, want)
+		}
+		// Other requests keep requestTimeout: a slow one fails.
+		start := time.Now()
+		_, err = s.c.catalog(context.Background(), catalogDTO{Type: "movie", ID: "abc1234.tmdb.popular"}, "")
+		if !errors.Is(err, source.ErrUnavailable) || time.Since(start) != requestTimeout {
+			t.Fatalf("slow plain catalog after %v: %v", time.Since(start), err)
+		}
+	})
 }
 
 // A catalog search's answer may run past maxBody, up to maxSearchBody: it

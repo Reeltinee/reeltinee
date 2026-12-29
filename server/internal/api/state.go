@@ -25,8 +25,7 @@ import (
 const (
 	// homeRow bounds each home row.
 	homeRow = 20
-	// continueRowCap is how many items Continue watching shows (owner,
-	// 2026-11-29: "12 is good").
+	// continueRowCap is how many items Continue watching shows.
 	continueRowCap = 12
 	// progressRefs bounds the copies in progress fed to the catalog's
 	// dedup (catalog.Access.Progress).
@@ -121,10 +120,12 @@ func (s *Service) stateError(w http.ResponseWriter, r *http.Request, v visible, 
 	s.internalError(w, r, err)
 }
 
-// tracksFavorites is v's FavoriteTracker if favorites live at the source.
+// tracksFavorites is v's FavoriteTracker if favorites live at the source:
+// never for a profile other than its login's default, whose favorites stay
+// its own rather than the login's account's (localState).
 func tracksFavorites(v visible) (source.FavoriteTracker, bool) {
 	ft, ok := v.src.(source.FavoriteTracker)
-	return ft, ok && v.src.Identity() == source.PerUser && source.Has(v.src, source.Favorites)
+	return ft, ok && !v.localState && v.src.Identity() == source.PerUser && source.Has(v.src, source.Favorites)
 }
 
 // progressRefs are the copies the user is partway through, as Reeltinee's

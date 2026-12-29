@@ -39,24 +39,64 @@ afterEach(() => {
 });
 
 describe('Search', () => {
+  it('waits 250 ms after the last physical or on-screen key and keeps a single history entry', () => {
+    vi.useFakeTimers();
+    try {
+      const length = history.length;
+      render(<Search query={new URLSearchParams()} />);
+      fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'ON' } });
+      act(() => { vi.advanceTimersByTime(200); });
+      fireEvent.click(screen.getByRole('button', { name: 'E' }));
+      act(() => { vi.advanceTimersByTime(249); });
+      expect(location.search).toBe('');
+      act(() => { vi.advanceTimersByTime(1); });
+      expect(location.search).toBe('?q=ONE');
+      expect(history.length).toBe(length);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('removes the failed query and its retry when cleared', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json(503, { error: { message: 'Busy' } })));
+    const page = render(<Search query={new URLSearchParams('q=failed')} />);
+    await screen.findByRole('alert');
+    page.rerender(<Search query={new URLSearchParams()} />);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('keeps the newer results when an earlier request finishes late', async () => {
+    let finish!: (r: Response) => void;
+    const first = new Promise<Response>((resolve) => { finish = resolve; });
+    const movie = (title: string) => json(200, { items: [{ kind: 'movie', title, ref: title, source }] });
+    vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(first).mockResolvedValueOnce(movie('Later')));
+    const page = render(<Search query={new URLSearchParams('q=before')} />);
+    await act(async () => { await Promise.resolve(); });
+    page.rerender(<Search query={new URLSearchParams('q=after')} />);
+    await screen.findByRole('link', { name: /Later/ });
+    await act(async () => { finish(movie('Earlier')); await first; });
+    expect(screen.getByRole('link', { name: /Later/ })).toBeTruthy();
+    expect(screen.queryByRole('link', { name: /Earlier/ })).toBeNull();
+  });
+
   it('says it is still searching while a source is slow, then shows what the source found', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
-      const film: Item = { ref: 'aio:bladerunner', kind: 'movie', title: 'Blade Runner', year: 1982, source };
+      const film: Item = { ref: 'aio:nightferry', kind: 'movie', title: 'Night Ferry', year: 2019, source };
       let call = 0;
       const fetch = vi.fn(async (_input: RequestInfo | URL) => {
         call++;
         return call === 1 ? json(200, { items: [], incomplete: true }) : json(200, { items: [film] });
       });
       vi.stubGlobal('fetch', fetch);
-      render(<Search query={new URLSearchParams('q=blade runner')} />);
+      render(<Search query={new URLSearchParams('q=night ferry')} />);
       // Not "No results" while a source is still searching.
       await screen.findByText(SEARCHING_TEXT);
       expect(screen.queryByText(/No results/)).toBeNull();
       await act(async () => {
         await vi.advanceTimersByTimeAsync(3500);
       });
-      await screen.findByRole('link', { name: /Blade Runner/ });
+      await screen.findByRole('link', { name: /Night Ferry/ });
       expect(fetch).toHaveBeenCalledTimes(2);
       expect(screen.queryByText(SEARCHING_TEXT)).toBeNull();
     } finally {
@@ -127,7 +167,7 @@ describe('Search', () => {
     const card = await screen.findByRole('link', { name: /^101 Channel One, The Great Bake Off, on now, play live/ });
     expect(String(fetch.mock.calls[0]![0])).toContain('/api/v1/search?q=bake');
     expect(screen.getByRole('heading', { name: /Live TV \(2\)/ })).toBeTruthy();
-    expect(card.textContent).toContain('The Great Bake Off');
+    expect(Array.from(card.querySelectorAll('.card-title'), el => el.textContent)).toEqual(['101 Channel One', 'The Great Bake Off']);
     const bar = card.querySelector('[role="progressbar"]')!;
     expect(bar.getAttribute('aria-valuenow')).toBe('25');
     // A channel with nothing on now has no program or bar.
@@ -137,7 +177,7 @@ describe('Search', () => {
 
     fireEvent.click(card);
     expect(window.location.pathname + window.location.search).toBe('/play/src%3Ac101?start=0&from=guide');
-    expect(channelOrder()).toEqual(['src:c101', 'src:c7']);
+    expect(channelOrder()).toEqual(['src:c7', 'src:c101']);
   });
 
   it('leaves out a program that has ended', async () => {
@@ -185,7 +225,7 @@ describe('Search', () => {
       render(<Search query={new URLSearchParams('q=film')} />);
       await screen.findByText('Film 29');
       expect(screen.getByRole('heading', { name: 'Movies (30+)' })).toBeTruthy();
-      expect(screen.getByRole('heading', { name: 'Series (20+)' })).toBeTruthy();
+      expect(screen.getByRole('heading', { name: 'Shows (20+)' })).toBeTruthy();
 
       fireEvent.click(screen.getByRole('button', { name: 'Show more Movies' }));
       await screen.findByText('Film 69');
@@ -197,7 +237,7 @@ describe('Search', () => {
       expect(screen.queryByRole('button', { name: 'Show more Movies' })).toBeNull();
       // Series keep their first results and their own button.
       expect(screen.getByText('Show 19')).toBeTruthy();
-      expect(screen.getByRole('button', { name: 'Show more Series' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Show more Shows' })).toBeTruthy();
       expect(fetch).toHaveBeenCalledTimes(2);
     });
 
@@ -209,8 +249,8 @@ describe('Search', () => {
       await screen.findByText('Film 14');
       expect(screen.getByRole('heading', { name: 'Movies (15)' })).toBeTruthy();
       expect(screen.queryByRole('button', { name: 'Show more Movies' })).toBeNull();
-      expect(screen.getByRole('heading', { name: 'Series (35+)' })).toBeTruthy();
-      expect(screen.getByRole('button', { name: 'Show more Series' })).toBeTruthy();
+      expect(screen.getByRole('heading', { name: 'Shows (35+)' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Show more Shows' })).toBeTruthy();
     });
 
     it('keeps the "+" after Show more when the server says that kind has more still', async () => {
@@ -225,9 +265,9 @@ describe('Search', () => {
       );
       render(<Search query={new URLSearchParams('q=show')} />);
       await screen.findByText('Show 48');
-      fireEvent.click(screen.getByRole('button', { name: 'Show more Series' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Show more Shows' }));
       await screen.findByText('Show 99');
-      expect(screen.getByRole('heading', { name: 'Series (100+)' })).toBeTruthy();
+      expect(screen.getByRole('heading', { name: 'Shows (100+)' })).toBeTruthy();
       expect(screen.getByRole('heading', { name: 'Movies (1)' })).toBeTruthy();
     });
   });

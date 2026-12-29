@@ -30,7 +30,7 @@ describe('markOf', () => {
     c = applyChange(c, { kind: 'series', channel: 'ch', title: 'Evening News', id: null });
     expect(markOf(c, 'ch', p({ recording: { state: 'series', series: 's1' } }))).toBeUndefined();
     expect(markOf(c, 'ch', p({ recording: { id: 'r1', state: 'scheduled', series: 's1' } }))).toBeUndefined();
-    expect(markOf(c, 'ch', p({ recording: { id: 'r0', state: 'completed', series: 's1' } }))).toEqual({ id: 'r0', state: 'completed', series: 's1' });
+    expect(markOf(c, 'ch', p({ recording: { id: 'r0', state: 'completed', series: 's1' } }))).toEqual({ id: 'r0', state: 'completed' });
   });
 });
 
@@ -39,6 +39,7 @@ describe('words', () => {
   it('says how long until retention deletes a recording', () => {
     expect(expiresLabel(null, now)).toBe('');
     expect(expiresLabel('2026-11-17T12:30:00Z', now)).toBe('Deletes soon');
+    expect(expiresLabel('2026-11-17T13:01:00Z', now)).toBe('Deletes in 1 hour');
     expect(expiresLabel('2026-11-17T17:00:00Z', now)).toBe('Deletes in 5 hours');
     expect(expiresLabel('2026-12-01T12:00:00Z', now)).toBe('Deletes in 14 days');
   });

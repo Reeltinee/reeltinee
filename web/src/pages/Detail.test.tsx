@@ -1,10 +1,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { clearCache } from '../lib/hooks';
 import { api } from '../api/client';
 import { MovieDetail, SeriesDetail } from './Detail';
 
 afterEach(() => {
   act(() => cleanup());
+  clearCache();
   vi.restoreAllMocks();
 });
 
@@ -39,6 +41,7 @@ describe('MovieDetail', () => {
     expect(screen.queryByText('Rating')).toBeNull(); // the source's star gives way
     expect(document.querySelector('iframe')).toBeNull(); // nothing loads until asked
 
+    fireEvent.click(await screen.findByText('More'));
     fireEvent.click(screen.getByRole('button', { name: 'Trailer' }));
     const dialog = screen.getByRole('dialog', { name: 'Heat trailer' });
     const frame = dialog.querySelector('iframe')!;
@@ -62,6 +65,7 @@ describe('MovieDetail', () => {
     });
     render(<MovieDetail ref_="src:h2" />);
 
+    fireEvent.click(await screen.findByText('More'));
     const link = await screen.findByRole('link', { name: 'Trailer' });
     expect(link.getAttribute('href')).toBe('/play/src%3At1?start=0&trailer=1');
   });
@@ -70,7 +74,7 @@ describe('MovieDetail', () => {
     answer({ '/items/src%3Ah3': { ref: 'src:h3', kind: 'movie', title: 'A Film', source, rating: 7.1 } });
     render(<MovieDetail ref_="src:h3" />);
 
-    await screen.findByRole('button', { name: /Favorite/ });
+    await screen.findByRole('button', { name: /Save/ });
     expect(screen.queryByRole('button', { name: 'Trailer' })).toBeNull();
     expect(screen.queryByRole('list', { name: 'Ratings' })).toBeNull();
     expect(screen.getByText('Rating')).toBeTruthy();
@@ -80,21 +84,87 @@ describe('MovieDetail', () => {
     answer({ '/items/src%3Am1': { ref: 'src:m1', kind: 'movie', title: 'A Film', source, favorite: true } });
     render(<MovieDetail ref_="src:m1" />);
 
-    const fav = await screen.findByRole('button', { name: /Favorite/ });
+    const fav = await screen.findByRole('button', { name: /Save/ });
     expect(fav.getAttribute('aria-pressed')).toBe('true');
-    expect(screen.getByRole('button', { name: /Mark played/ }).getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(await screen.findByText('More'));
+    expect(screen.getByRole('button', { name: /Mark watched/ }).getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('flips Favorite and Mark watched at once, before the server answers', async () => {
+    answer({ '/items/src%3Am7': { ref: 'src:m7', kind: 'movie', title: 'A Film', source } });
+    const saves: Array<() => void> = [];
+    const put = vi.spyOn(api, 'put').mockImplementation(() => new Promise<never>((resolve) => saves.push(() => resolve(undefined as never))));
+    render(<MovieDetail ref_="src:m7" />);
+
+    const fav = await screen.findByRole('button', { name: /Save/ });
+    fireEvent.click(fav);
+    expect(fav.getAttribute('aria-pressed')).toBe('true');
+    expect((fav as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(await screen.findByText('More'));
+    const played = screen.getByRole('button', { name: /Mark watched/ });
+    fireEvent.click(played);
+    expect(played.getAttribute('aria-pressed')).toBe('true');
+    expect(played.textContent).toContain('Mark unwatched');
+    expect(put.mock.calls.map(([p]) => p)).toEqual(['/items/src%3Am7/favorite', '/items/src%3Am7/played']);
+    act(() => saves.forEach((s) => s()));
+    await waitFor(() => expect(fav.getAttribute('aria-pressed')).toBe('true'));
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('sends one Favorite save at a time, the newest wanted state after the one out', async () => {
+    answer({ '/items/src%3Am8': { ref: 'src:m8', kind: 'movie', title: 'A Film', source } });
+    const saves: Array<() => void> = [];
+    const pending = () => new Promise<never>((resolve) => saves.push(() => resolve(undefined as never)));
+    const put = vi.spyOn(api, 'put').mockImplementation(pending);
+    const del = vi.spyOn(api, 'delete').mockImplementation(pending);
+    render(<MovieDetail ref_="src:m8" />);
+
+    const fav = await screen.findByRole('button', { name: /Save/ });
+    fireEvent.click(fav); // on: sent
+    fireEvent.click(fav); // off: waits
+    fireEvent.click(fav); // on: replaces the wait
+    fireEvent.click(fav); // off: replaces it again
+    expect(fav.getAttribute('aria-pressed')).toBe('false');
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(del).not.toHaveBeenCalled();
+    await act(async () => saves.shift()!());
+    // The newest wanted state (off) goes out once the first save is in.
+    await waitFor(() => expect(del).toHaveBeenCalledTimes(1));
+    expect(put).toHaveBeenCalledTimes(1);
+    await act(async () => saves.shift()!());
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(del).toHaveBeenCalledTimes(1);
+    expect(fav.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it("puts Mark watched back to the server's state and says why when a save fails", async () => {
+    answer({ '/items/src%3Am6': { ref: 'src:m6', kind: 'movie', title: 'A Film', source, played: true } });
+    let fail: (e: Error) => void = () => {};
+    vi.spyOn(api, 'delete').mockImplementation(() => new Promise<never>((_, reject) => (fail = reject)));
+    render(<MovieDetail ref_="src:m6" />);
+
+    fireEvent.click(await screen.findByText('More'));
+    const played = await screen.findByRole('button', { name: /Mark unwatched/ });
+    fireEvent.click(played);
+    expect(played.getAttribute('aria-pressed')).toBe('false');
+    expect(played.textContent).toContain('Mark watched');
+    await act(async () => fail(new Error('Server unreachable')));
+    expect((await screen.findByRole('alert')).textContent).toContain('Server unreachable');
+    expect(played.getAttribute('aria-pressed')).toBe('true');
+    expect(played.textContent).toContain('Mark unwatched');
   });
 
   it('follows a newer answer than the remembered one on a revisit', async () => {
     answer({ '/items/src%3Am9': { ref: 'src:m9', kind: 'movie', title: 'A Film', source, favorite: false, played: false } });
     const first = render(<MovieDetail ref_="src:m9" />);
-    await screen.findByRole('button', { name: /Favorite/ });
+    await screen.findByRole('button', { name: /Save/ });
     first.unmount();
     // Favorited and watched elsewhere (another device, or this page before the remembered answer).
     answer({ '/items/src%3Am9': { ref: 'src:m9', kind: 'movie', title: 'A Film', source, favorite: true, played: true } });
     render(<MovieDetail ref_="src:m9" />);
-    await waitFor(() => expect(screen.getByRole('button', { name: /Favorite/ }).getAttribute('aria-pressed')).toBe('true'));
-    expect(screen.getByRole('button', { name: /played/i }).getAttribute('aria-pressed')).toBe('true');
+    await waitFor(() => expect(screen.getByRole('button', { name: /Save/ }).getAttribute('aria-pressed')).toBe('true'));
+    fireEvent.click(await screen.findByText('More'));
+    expect(screen.getByRole('button', { name: /Mark unwatched/ }).getAttribute('aria-pressed')).toBe('true');
   });
 
   it('resumes at the resume point, says how much is left, and plays from the start', async () => {
@@ -143,10 +213,11 @@ describe('MovieDetail', () => {
 
       expect(await screen.findByText('Coming Dec 12')).toBeTruthy();
       expect(screen.queryByRole('link', { name: /Play/ })).toBeNull();
-      expect(screen.queryByRole('button', { name: /Mark played/ })).toBeNull();
+      fireEvent.click(await screen.findByText('More'));
+      expect(screen.queryByRole('button', { name: /Mark watched/ })).toBeNull();
       expect(screen.getByRole('button', { name: 'Trailer' })).toBeTruthy();
       // One Favorite, the primary action.
-      const favs = screen.getAllByRole('button', { name: /Favorite/ });
+      const favs = screen.getAllByRole('button', { name: /Save/ });
       expect(favs).toHaveLength(1);
       const fav = favs[0]!;
       expect(fav.className).toContain('bg-action');
@@ -157,7 +228,7 @@ describe('MovieDetail', () => {
       expect(put).toHaveBeenCalledTimes(1);
       expect(put.mock.calls[0]![0]).toContain('/favorite');
       expect(put.mock.calls[0]![0]).toContain(encodeURIComponent('aio:movie:s1'));
-      expect(screen.getByText('In your favorites, for when it comes out.')).toBeTruthy();
+      expect(screen.getByText('Saved for when it comes out.')).toBeTruthy();
 
       fireEvent.click(fav);
       await waitFor(() => expect(fav.getAttribute('aria-pressed')).toBe('false'));
@@ -173,7 +244,7 @@ describe('MovieDetail', () => {
     render(<MovieDetail ref_="aio:movie:s3" />);
 
     expect(await screen.findByText(`Coming ${new Date().getFullYear() + 2}`)).toBeTruthy();
-    const fav = screen.getByRole('button', { name: /Favorite/ });
+    const fav = screen.getByRole('button', { name: /Save/ });
     fireEvent.click(fav);
     expect((await screen.findByRole('alert')).textContent).toContain('Server unreachable');
     expect(fav.getAttribute('aria-pressed')).toBe('false');
@@ -243,9 +314,9 @@ describe('SeriesDetail', () => {
       render(<SeriesDetail ref_="aio:series:s2" />);
 
       expect(await screen.findByText('Coming Jan 3, 2027')).toBeTruthy();
-      await screen.findByText('1. Pilot');
+      await screen.findByText('S1 E1 · Pilot');
       expect(screen.queryByRole('link', { name: /^Play/ })).toBeNull();
-      const fav = screen.getByRole('button', { name: /Favorite/ });
+      const fav = screen.getByRole('button', { name: /Save/ });
       expect(fav.getAttribute('aria-pressed')).toBe('true');
     } finally {
       vi.useRealTimers();
@@ -266,7 +337,7 @@ describe('SeriesDetail', () => {
     '/series/src%3As1/seasons/src%3Ase2/episodes': {
       items: [
         { ref: 'src:e24', kind: 'episode', title: 'Four', number: 4, source },
-        { ref: 'src:e25', kind: 'episode', title: 'Five', number: 5, source },
+        { ref: 'src:e25', kind: 'episode', title: 'Five', number: 5, released: '2024-02-29', source },
       ],
     },
     '/home': {
@@ -282,16 +353,26 @@ describe('SeriesDetail', () => {
     },
   };
 
+  it('gets remaining time and length for another begun episode when focused', async () => {
+    answer({ ...routes, '/items/src%3Ae24': { ref: 'src:e24', runtime_seconds: 3600, resume_seconds: 1199, released: '2021-01-02' } });
+    render(<SeriesDetail ref_="src:s1" />);
+    const card = (await screen.findByText('S2 E4 · Four')).closest('a')!;
+    act(() => card.focus());
+    await within(card).findByText('Jan 2, 2021 · 1h');
+    expect(within(card).getByText('41m left')).toBeTruthy();
+  });
+
   it('opens on the season being watched and resumes its episode', async () => {
     answer(routes);
     render(<SeriesDetail ref_="src:s1" />);
 
-    const resume = await screen.findByRole('link', { name: 'Resume E5 from 8m' });
+    const resume = await screen.findByRole('link', { name: 'Resume from 8m · S2 E5' });
     expect(resume.getAttribute('href')).toBe('/play/src%3Ae25?start=480000');
-    await screen.findByText('5. Five');
+    await screen.findByText('S2 E5 · Five');
     expect(screen.getByRole('button', { name: 'Season 2' }).getAttribute('aria-pressed')).toBe('true');
     expect(screen.getAllByText('14m left')).toHaveLength(2);
-    expect(screen.getByText('4. Four').closest('a')!.getAttribute('href')).toBe('/play/src%3Ae24');
+    expect(screen.getByText('Feb 29, 2024 · 22m')).toBeTruthy();
+    expect(screen.getByText('S2 E4 · Four').closest('a')!.getAttribute('href')).toBe('/play/src%3Ae24');
   });
 
   it("offers the next episode Home does when nothing is partway, on that episode's season", async () => {
@@ -315,7 +396,7 @@ describe('SeriesDetail', () => {
 
     const next = await screen.findByRole('link', { name: 'Next episode: S2 E4' });
     expect(next.getAttribute('href')).toBe('/play/src%3Ae24');
-    await screen.findByText('4. Four');
+    await screen.findByText('S2 E4 · Four');
     expect(screen.getByRole('button', { name: 'Season 2' }).getAttribute('aria-pressed')).toBe('true');
     expect(screen.queryByRole('link', { name: /^Play .*episode/ })).toBeNull();
   });
@@ -333,7 +414,7 @@ describe('SeriesDetail', () => {
     });
     render(<SeriesDetail ref_="src:s1" />);
 
-    await screen.findByRole('link', { name: 'Resume E5 from 8m' });
+    await screen.findByRole('link', { name: 'Resume from 8m · S2 E5' });
     expect(screen.queryByRole('link', { name: /^Next episode/ })).toBeNull();
   });
 
@@ -345,13 +426,28 @@ describe('SeriesDetail', () => {
     expect(play.getAttribute('href')).toBe('/play/src%3Ae11?start=0');
   });
 
+  it('never relabels episodes or offers the wrong Play link after a failed season change', async () => {
+    const second = '/series/src%3As1/seasons/src%3Ase2/episodes';
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === second) throw new Error('Season unavailable');
+      if (path === '/home') return { rows: [] };
+      return (routes as Record<string, unknown>)[path] ?? { items: [] };
+    });
+    render(<SeriesDetail ref_="src:s1" />);
+    await screen.findByText('S1 E1 · Pilot');
+    fireEvent.click(screen.getByRole('button', { name: 'Season 2' }));
+    await screen.findByRole('alert');
+    expect(screen.queryByText(/Pilot/)).toBeNull();
+    expect(screen.queryByRole('link', { name: /^Play .*episode/ })).toBeNull();
+  });
+
   it('switches seasons with the chips', async () => {
     answer(routes);
     render(<SeriesDetail ref_="src:s1" />);
 
     fireEvent.click(await screen.findByRole('button', { name: 'Season 1' }));
-    await screen.findByText('1. Pilot');
-    expect(screen.queryByText('4. Four')).toBeNull();
+    await screen.findByText('S1 E1 · Pilot');
+    expect(screen.queryByText('S2 E4 · Four')).toBeNull();
     await waitFor(() => expect(screen.getByRole('button', { name: 'Season 1' }).getAttribute('aria-pressed')).toBe('true'));
   });
 });

@@ -1,37 +1,24 @@
-// Home, "what should I watch now?", where the app opens (owner; rows from 2026-12-01; Ready for you second from
-// 2026-12-08: what became ready for you, the owner's pick of a badge and a row): one Continue Watching row of
-// 16:9 cards (what you were watching, the next episode of each series, then
-// your channels live now), then Unfinished series (with Start a series
-// after), Your channels, Favorites, Top rated you haven't seen, New films
-// and New episodes, then Because you watched (a row for each film or series
-// the server picked, last by default: shown since the owner's 2026-12-08 pick,
-// replacing the 2026-11-29 layout that left it off). On a computer
-// the card focused or under the pointer shows its backdrop and title above
-// the row; a phone has the row alone. The full lineup is under Live TV,
-// recordings too, and Coming soon is under Movies and Shows. Favorites shows its first
-// few with a See all tile to the Favorites page (owner, 2026-12-11); the library's featured
-// lists and Collections are Home rows too. Today's pick, the one
-// title the server chooses a day, is a wide card, at the bottom by default
-// (owner, 2026-12-08). Each person orders and
-// hides these rows in Settings (lib/homeRows.ts; the account's home_rows).
-//
-// What's on comes from GET /channels/{ref}/now, a request per channel (a
-// dozen or so at most), asked again as programs end. Which cards and
-// channels are lib/home.ts's.
-
+import { canHover } from '../lib/focus';
+import { CardTitle } from '../components/CardTitle';
+import { places, tileRows, type Place } from '../lib/tiles';
 import { pageTitle } from '../brand/theme';
+import { useDVR } from '../components/Record';
 import { Fragment, type ComponentChildren } from 'preact';
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { api, type Client } from '../api/client';
 import { getNowNexts, NOW_NEXT_BATCH } from '../api/guide';
+import { hasRecordings, hasResume, useDockPlaces, usePreview } from '../lib/dock';
 import type { Detail, Home, HomeItem, Item, Landing, NowNext } from '../api/types';
-import { cardHref, GUTTER, percent, POSTER_W, PosterShelf, resumeLine, Shelf, SkeletonShelf } from '../components/Shelf';
-import { CloseIcon } from '../components/Icons';
-import { PhoneHeader } from '../components/Shell';
-import { Artwork, BTN_PRIMARY, ErrorBox, LINK, NAV, playHref, Poster, PosterCard, Progress, tint, titleHref } from '../components/ui';
-import { guidePlayHref, setLastChannel } from '../lib/guide';
-import { timeOfDay } from '../lib/format';
-import { clientMemo, useClock, useGet } from '../lib/hooks';
+import { GUTTER, percent, PosterShelf, resumeLine, Shelf, SkeletonShelf } from '../components/Shelf';
+import { ReadyCard } from '../components/Ready';
+import { SearchIcon } from '../components/Icons';
+
+import { Artwork, BTN_PRIMARY, ErrorBox, LINK, NAV, playHref, Poster, Progress, tint, titleHref, useEpisodeSeason, WIDE_SIZES } from '../components/ui';
+import { useWide } from '../lib/useWide';
+import { imageSizes } from '../lib/images';
+import { guidePlayHref, setNumberedLineup, setLastChannel } from '../lib/guide';
+import { episodeNumbers, timeOfDay } from '../lib/format';
+import { clientMemo, useClock, useCursorList, useGet } from '../lib/hooks';
 import {
   continueCards,
   favoriteChannels,
@@ -55,16 +42,17 @@ import {
 } from '../lib/home';
 import { homeRowOrder, type HomeRowId } from '../lib/homeRows';
 import { markIntroReady } from '../lib/intro';
-import { dismissReady, markReadySeen } from '../lib/ready';
+import { prepareOnIntent } from '../lib/prepare';
+import { dismissReady, markReadySeen, useReadyCount } from '../lib/ready';
 import { usePrefs, usePrefsStatus } from '../lib/prefs';
 import { useSession } from '../lib/session';
-import { personKey } from '../lib/profiles';
+import { canAdmin, personKey } from '../lib/profiles';
 import { FirstRun, wantsFirstRun } from '../components/FirstRun';
-import { Link } from '../lib/router';
+import { Link, navigate } from '../lib/router';
+import { liveStart, playKey, selectKey, useTVLayout } from '../lib/liveTV';
 import { SportsNowShelf } from './Sports';
 import { arrowNav } from '../lib/spatial';
 import { CollectionCard, featuredLists, gridHref } from './Library';
-import { FAVORITES } from './Favorites';
 
 /** How often the progress bars move. */
 const TICK_MS = 30_000;
@@ -79,9 +67,9 @@ interface NowNexts {
 const seen = (client: Client) => clientMemo<NowNext | null>(client, 'home.nowNext');
 
 /** What's on each of refs, asked again as programs end. */
-function useNowNexts(refs: string[], client: Client): NowNexts {
+export function useNowNexts(refs: string[], client: Client): NowNexts {
   const key = refs.join('\n');
-  const cached = (): NowNexts => {
+  const cached = () => {
     const m = seen(client);
     const nn = new Map<string, NowNext>();
     const settled = new Set<string>();
@@ -93,50 +81,63 @@ function useNowNexts(refs: string[], client: Client): NowNexts {
     return { nn, settled };
   };
   const [got, setGot] = useState<NowNexts>(cached);
+  // A cursor page extends the list. Keep previous requests (including
+  // in-flight ones) and their program-boundary timers until the list changes.
+  const batches = useRef(new Map<string[], () => void>());
+  useEffect(() => () => {
+    for (const stop of batches.current.values()) stop();
+    batches.current.clear();
+  }, [client]);
   useEffect(() => {
-    setGot(cached());
-    if (!refs.length) return;
-    const ac = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const load = () => {
-      const m = seen(client);
-      if (m.size >= 200) m.clear();
-      // One request for the lot (NOW_NEXT_BATCH at a time), each batch shown as it answers.
-      const batches: string[][] = [];
-      for (let i = 0; i < refs.length; i += NOW_NEXT_BATCH) batches.push(refs.slice(i, i + NOW_NEXT_BATCH));
-      const asks = batches.map((batch) =>
-        getNowNexts(batch, client, ac.signal)
-          // A failed batch counts as each channel failed, as one request each did.
-          .catch(() => new Map<string, NowNext>())
-          .then((got) => {
-            const ds = batch.map((r) => got.get(r) ?? null);
-            if (ac.signal.aborted) return ds;
-            batch.forEach((r, i) => m.set(r, ds[i] ?? null));
-            setGot((g) => {
-              const nn = new Map(g.nn);
-              const settled = new Set(g.settled);
-              batch.forEach((r, i) => {
-                const d = ds[i];
-                if (d) nn.set(r, d);
-                else nn.delete(r);
-                settled.add(r);
-              });
-              return { nn, settled };
-            });
-            return ds;
-          }),
-      );
-      void Promise.all(asks).then((all) => {
+    const added = new Set(refs);
+    for (const [batch, stop] of batches.current) {
+      if (batch.every((r) => added.has(r))) {
+        for (const r of batch) added.delete(r);
+      } else {
+        stop();
+        batches.current.delete(batch);
+      }
+    }
+    setGot((prev) => {
+      const next = cached();
+      for (const r of refs) {
+        if (added.has(r) || !prev.settled.has(r)) continue;
+        const d = prev.nn.get(r);
+        if (d) next.nn.set(r, d);
+        next.settled.add(r);
+      }
+      return next;
+    });
+    const pending = [...added];
+    for (let i = 0; i < pending.length; i += NOW_NEXT_BATCH) {
+      const batch = pending.slice(i, i + NOW_NEXT_BATCH);
+      const ac = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const load = async () => {
+        const result = await getNowNexts(batch, client, ac.signal).catch(() => new Map<string, NowNext>());
         if (ac.signal.aborted) return;
-        const nn = all.flat().filter((d): d is NowNext => !!d);
-        timer = setTimeout(load, nn.length ? refreshIn(nn, Date.now()) : 60_000);
+        const m = seen(client);
+        if (m.size >= 200) m.clear();
+        for (const r of batch) m.set(r, result.get(r) ?? null);
+        setGot((g) => {
+          const nn = new Map(g.nn);
+          const settled = new Set(g.settled);
+          for (const r of batch) {
+            const d = result.get(r);
+            if (d) nn.set(r, d);
+            else nn.delete(r);
+            settled.add(r);
+          }
+          return { nn, settled };
+        });
+        timer = setTimeout(load, result.size ? refreshIn(result.values(), Date.now()) : 60_000);
+      };
+      batches.current.set(batch, () => {
+        ac.abort();
+        clearTimeout(timer);
       });
-    };
-    load();
-    return () => {
-      ac.abort();
-      if (timer) clearTimeout(timer);
-    };
+      void load();
+    }
     // key stands for refs.
   }, [key, client]);
   return got;
@@ -151,9 +152,10 @@ export function answered(refs: string[], settled: ReadonlySet<string>): string[]
 /** A channel's name as the guide writes it: its number, then its name. */
 const channelName = (c: Item) => (c.number ? c.number + ' ' : '') + c.title;
 
-/** An up-next episode's second line: "S2 · The Title", or the title when the season isn't known. */
+// The first line already uses the episode title if the series title is
+// missing or identical. Only add a distinct title after the numbers.
 export function upNextLine(it: HomeItem): string {
-  return it.season !== undefined && it.season !== null ? `S${it.season} · ${it.title}` : it.title;
+  return [episodeNumbers(it.season, it.number), it.series_title && it.series_title !== it.title ? it.title : ''].filter(Boolean).join(' · ');
 }
 
 /**
@@ -213,7 +215,7 @@ function LiveArt({ card }: { card: LiveCard }) {
       {art ? (
         <>
           <img src={art} alt="" class="absolute inset-0 w-full h-full object-cover" loading="lazy" decoding="async" data-testid="live-art" onError={() => setFailed(art)} />
-          <Poster src={card.channel.image} alt="" class="absolute top-2 right-2 w-8 h-8 sm:w-10 sm:h-10 object-contain drop-shadow-lg" />
+          <Poster src={card.channel.image} alt="" class="absolute top-2 right-2 w-8 h-8 sm:w-10 sm:h-10 object-contain" />
         </>
       ) : (
         <Poster src={card.channel.image} alt="" class="absolute inset-0 m-auto w-1/2 h-1/2 object-contain" />
@@ -227,35 +229,46 @@ function LiveArt({ card }: { card: LiveCard }) {
  * LIVE and the channel), a bar (how far you got, or how far through what's
  * on), then its title and line. Focus or the pointer on it tells the row.
  */
-function RowCard({ card, now, onActive }: { card: ContinueCard; now: number; onActive: () => void }) {
+function RowCard({ card, now, onActive, lineup, client, shelf }: { shelf: HomeRowId; client?: Client; lineup?: LiveCard[]; card: ContinueCard; now: number; onActive: () => void }) {
   // The pointer resting on a card doesn't take the stage from a card the keyboard is on.
   const onHover = () => {
-    if (!keyboardOnCard()) onActive();
+    if (canHover() && !keyboardOnCard()) onActive();
   };
-  const a = about(card);
   const live = card.kind === 'live';
+  // Continue watching often supplies only the parent season reference.
+  const resume = card.kind === 'resume' && card.item.kind === 'episode' ? card.item : undefined;
+  const row = useRef<HTMLLIElement>(null);
+  const season = useEpisodeSeason(resume, row, client);
+  const a = about(resume ? { kind: 'resume', item: { ...resume, season } } : card);
+  // A film or episode's play is warmed while the card is pointed at or focused (lib/prepare).
+  const warm = useMemo(() => prepareOnIntent(live ? undefined : card.item.ref), [live, live ? '' : card.item.ref]);
   return (
-    <li class="w-56 sm:w-[300px] flex-shrink-0">
+    <li ref={row} class="w-56 sm:w-[300px] flex-shrink-0">
       <Link
         {...NAV}
         href={a.href}
-        onClick={live ? () => setLastChannel(card.channel.ref) : undefined}
-        onFocus={onActive}
-        onMouseEnter={onHover}
+        data-return-key={shelf + '/' + a.key}
+        onClick={live ? () => {
+          if (lineup) setNumberedLineup(lineup.map((c) => c.channel));
+          setLastChannel(card.channel.ref);
+        } : undefined}
+        onFocus={() => {
+          onActive();
+          warm.onFocus();
+        }}
+        onMouseEnter={() => {
+          onHover();
+          warm.onMouseEnter();
+        }}
+        onMouseLeave={warm.onMouseLeave}
         class="card group block rounded-xl"
       >
         <span class="relative block aspect-video rounded-xl overflow-hidden bg-white/5">
-          {live ? <LiveArt card={card} /> : <Artwork src={card.item.image} title={a.title} named={false} class="object-cover object-[50%_25%]" />}
-          <span class="absolute inset-0 bg-gradient-to-b from-black/35 via-transparent to-black/45" />
-          <span
-            class={
-              'absolute top-2 left-2 max-w-[calc(100%-3.5rem)] truncate px-[7px] py-[3px] rounded-md text-[10px] sm:text-[11px] font-extrabold uppercase tracking-[.08em] ' +
-              (live ? 'bg-live text-live-text' : card.kind === 'next' ? 'bg-highlight text-ink' : 'bg-black/60 text-gray-100')
-            }
-            data-testid="card-label"
-          >
+          {live ? <LiveArt card={card} /> : <Artwork src={card.item.image} title={a.title} named={false} class="object-cover object-[50%_25%]" sizes={WIDE_SIZES} />}
+          <span class="absolute inset-0" />
+          {!live && <span class="absolute top-2 left-2 px-2 py-1 rounded-md text-sm font-semibold bg-ink text-white" data-testid="card-label">
             {a.label}
-          </span>{' '}
+          </span>}
           {/* The line under the card says as much, so the bar stays out of the card's name. */}
           <span aria-hidden="true">
             {live ? (
@@ -264,9 +277,10 @@ function RowCard({ card, now, onActive }: { card: ContinueCard; now: number; onA
               card.kind === 'resume' && <Progress pct={percent(card.item)} />
             )}
           </span>
-        </span>{' '}
-        <span class="block mt-1.5 text-[13px] sm:text-sm font-semibold text-gray-100 truncate">{a.title}</span>{' '}
-        <span class="block text-[11px] sm:text-xs text-gray-400 truncate">{a.line}</span>
+        </span>
+        {live && <CardTitle>{a.label}</CardTitle>}{' '}
+        {(!live || card.now) && <CardTitle>{a.title}</CardTitle>}{' '}
+        <span class="block text-[11px] sm:text-xs text-gray-400 line-clamp-2">{a.line}</span>
       </Link>
     </li>
   );
@@ -290,21 +304,23 @@ const backdrops = (client: Client) => clientMemo<string | null>(client, 'home.ba
  * A title's 16:9 backdrop (never a poster): its own, else its parents'
  * (an episode's season, then the series), from GET /items/{ref}.
  */
-function useBackdrop(ref: string | undefined, client: Client): string | undefined {
+function useBackdrop(ref: string | undefined, client: Client, delay = 0): string | undefined {
   const cached = () => (ref ? backdrops(client).get(ref) : undefined);
   const [got, setGot] = useState<string | null | undefined>(cached);
   useEffect(() => {
     setGot(cached());
     if (!ref || cached() !== undefined) return;
     let gone = false;
-    void findBackdrop(ref, client).then((found) => {
+    const load = () => void findBackdrop(ref, client).then((found) => {
       if (!gone) setGot(found);
     });
+    const timer = delay ? setTimeout(load, delay) : undefined;
+    if (!delay) load();
     return () => {
+      clearTimeout(timer);
       gone = true;
     };
-    // ref stands for the item.
-  }, [ref, client]);
+  }, [ref, client, delay]);
   return got ?? undefined;
 }
 
@@ -409,21 +425,19 @@ export function useLiveBackdrop(card: LiveCard | undefined): string | undefined 
  */
 function RowBackdrop({ card, now, client }: { card: ContinueCard; now: number; client: Client }) {
   const a = about(card);
-  const fetched = useBackdrop(card.kind === 'live' ? undefined : card.kind === 'next' ? card.item.series || card.item.ref : card.item.ref, client);
+  const fetched = useBackdrop(card.kind === 'live' ? undefined : card.kind === 'next' ? card.item.series || card.item.ref : card.item.ref, client, 120);
   const liveArt = useLiveBackdrop(card.kind === 'live' ? card : undefined);
   const art = card.kind === 'live' ? liveArt : fetched;
-  const tintOf = card.kind === 'live' ? card.channel.title : a.title;
   return (
     <div
       aria-hidden="true"
       data-testid="row-backdrop"
-      class="hidden sm:flex relative flex-col justify-end h-[clamp(320px,46svh,480px)] pt-[calc(5rem+env(safe-area-inset-top))] pb-6 px-12 overflow-hidden"
-      style={{ backgroundColor: tint(tintOf, 18) }}
+      class="preview resume-preview hidden sm:flex flex-col"
     >
-      {art && <img key={art} src={art} alt="" class="absolute inset-0 w-full h-full object-cover object-[50%_30%]" decoding="async" data-testid="row-backdrop-art" />}
-      <div class="detail-shade absolute inset-0" />
+      {art && <img key={art} {...imageSizes(art, '26vw')} src={art} alt="" class="aspect-video object-cover" decoding="async" data-testid="row-backdrop-art" />}
+
       <div class="relative max-w-[640px] flex flex-col gap-2">
-        <p class={'eyebrow text-xs ' + (card.kind === 'live' ? 'text-accent' : '')}>{a.label}</p>
+        <p class="eyebrow text-sm">{a.label}</p>
         <p class="text-6xl font-bold leading-none text-white truncate [font-family:var(--font-display)]">{a.title}</p>
         <p class="text-[15px] text-gray-200 truncate">{a.line}</p>
         {card.kind === 'live' ? (
@@ -436,18 +450,19 @@ function RowBackdrop({ card, now, client }: { card: ContinueCard; now: number; c
   );
 }
 
-/** Unfinished series: the series, its next episode under it; opens the series. */
+/** Unfinished shows: the series, its next episode under it; opens the series. */
 function SeriesCard({ item }: { item: HomeItem }) {
   const series = item.series_title || item.title;
-  const line = `Next: ${upNextLine(item)}`;
+  const next = upNextLine(item);
+  const line = next ? 'Next: ' + next : '';
   return (
     <li class="w-56 sm:w-[300px] flex-shrink-0">
       <Link {...NAV} href={'/series/' + item.series} class="card group block rounded-xl">
         <span class="relative block aspect-video rounded-xl overflow-hidden bg-white/5">
-          <Artwork src={item.image} title={series} named={false} class="object-cover object-[50%_25%]" />
+          <Artwork src={item.image} title={series} named={false} class="object-cover object-[50%_25%]" sizes={WIDE_SIZES} />
         </span>
-        <span class="block mt-1.5 text-[13px] sm:text-sm font-semibold text-gray-100 truncate">{series}</span>{' '}
-        <span class="block text-[11px] sm:text-xs text-gray-400 truncate">{line}</span>
+        <CardTitle>{series}</CardTitle>{' '}
+        <span class="block text-[11px] sm:text-xs text-gray-400 line-clamp-2">{line}</span>
       </Link>
     </li>
   );
@@ -459,9 +474,9 @@ function StartCard({ item }: { item: HomeItem }) {
     <li class="w-56 sm:w-[300px] flex-shrink-0">
       <Link {...NAV} href={'/series/' + item.ref} class="card group block rounded-xl">
         <span class="relative block aspect-video rounded-xl overflow-hidden bg-white/5">
-          <Artwork src={item.image} title={item.title} named={false} class="object-cover object-[50%_25%]" />
+          <Artwork src={item.image} title={item.title} named={false} class="object-cover object-[50%_25%]" sizes={WIDE_SIZES} />
         </span>
-        <span class="block mt-1.5 text-[13px] sm:text-sm font-semibold text-gray-100 truncate">{item.title}</span>{' '}
+        <CardTitle>{item.title}</CardTitle>{' '}
         <span class="block text-[11px] sm:text-xs text-gray-400 truncate">{startLine(item)}</span>
       </Link>
     </li>
@@ -469,34 +484,8 @@ function StartCard({ item }: { item: HomeItem }) {
 }
 
 /**
- * A Ready for you card: the poster, why it's here (the server's body: "In the
- * library now", "Your recording finished", "New episode: S2 E5"), and a button
- * that takes it off the row.
- */
-function ReadyCard({ item, onDismiss }: { item: HomeItem; onDismiss: () => void }) {
-  const why = item.ready?.body ?? '';
-  const name = item.kind === 'episode' && item.series_title ? item.series_title : item.title;
-  return (
-    <li class={'relative group ' + POSTER_W}>
-      <PosterCard item={item} href={cardHref(item)} />
-      <button
-        type="button"
-        onClick={onDismiss}
-        aria-label={`Dismiss ${name}`}
-        title="Dismiss"
-        class="absolute top-1.5 right-1.5 flex items-center justify-center w-8 h-8 rounded-full bg-black/70 text-gray-100 sm:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/90"
-      >
-        <CloseIcon class="w-4 h-4" />
-      </button>
-      <span class="block mt-1.5 text-[13px] sm:text-sm font-semibold text-gray-100 truncate">{name}</span>
-      {why && <span class="block text-[11px] sm:text-xs text-accent truncate">{why}</span>}
-    </li>
-  );
-}
-
-/**
- * Today's pick: the server's one title for the day on a wide card (owner,
- * 2026-12-08): its backdrop, title, year, a line of its story and Play.
+ * Today's pick: the server's one title for the day on a wide card:
+ * its backdrop, title, year, a line of its story and Play.
  * The card says nothing about changing daily; the title opens its page.
  */
 function TodaysPickCard({ item, client }: { item: HomeItem; client: Client }) {
@@ -506,10 +495,10 @@ function TodaysPickCard({ item, client }: { item: HomeItem; client: Client }) {
   return (
     <section aria-label="Today's pick" data-testid="todays-pick" class={GUTTER}>
       <div class="relative overflow-hidden rounded-2xl min-h-[220px] sm:min-h-[300px] flex items-end" style={{ backgroundColor: tint(item.title, 18) }}>
-        <Artwork src={backdrop} title={item.title} named={false} class="object-cover object-[50%_30%]" />
-        <div class="absolute inset-0 bg-gradient-to-r from-black/80 via-black/40 to-black/5" />
-        <div class="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent" />
-        <div class="relative w-full max-w-[640px] flex flex-col gap-2 p-5 sm:p-8">
+        <Artwork src={backdrop} title={item.title} named={false} class="object-cover object-[50%_30%]" sizes="auto, 100vw" />
+
+
+        <div class="relative bg-ink w-full max-w-[640px] flex flex-col gap-2 p-5 sm:p-8">
           <p class="text-3xl sm:text-5xl font-bold leading-tight text-white truncate [font-family:var(--font-display)]">
             <Link {...NAV} href={titleHref(item)} class="hover:underline">
               {item.title}
@@ -533,22 +522,23 @@ function TodaysPickCard({ item, client }: { item: HomeItem; client: Client }) {
  * so, and who can fix it. The server gives the admin a line in its log at
  * their sign-in.
  */
-export function LibraryNotice({ admin }: { admin: boolean }) {
+export function LibraryNotice({ admin, live }: { admin: boolean; live: boolean }) {
   return (
     <div class={GUTTER}>
       <div role="status" class="rounded-lg border border-white/10 bg-white/5 px-4 py-3 text-sm">
         <p class="font-semibold mb-1">Your library isn't connected yet</p>
         <p class="text-gray-300">
+          {live && 'Live TV works now. '}
           {admin ? (
             <>
-              Live TV works now. To see films and series, link your media server account in{' '}
+              To see movies and shows, link your media server account in{' '}
               <Link href="/settings/sources" class={LINK}>
                 Settings → Sources
               </Link>
               .
             </>
           ) : (
-            <>Live TV works now. Films and series show up once your server's admin links your account to it.</>
+            <>Movies and shows show up once your server's admin links your account to it.</>
           )}
         </p>
       </div>
@@ -556,56 +546,34 @@ export function LibraryNotice({ admin }: { admin: boolean }) {
   );
 }
 
-/** How many favorites Home's row shows before its See all tile. */
-export const FAVORITES_ON_HOME = 8;
+export type Destination = 'continue' | 'suggestions' | 'channels' | 'sports';
+const destination = (id: HomeRowId): Destination => {
+  if (id === 'continue_watching') return 'continue';
+  if (id === 'your_channels' || id === 'recent_channels' || id === 'favorite_channels') return 'channels';
+  if (id === 'sports_now') return 'sports';
+  return 'suggestions';
+};
 
-/**
- * Favorites on Home: the first few films and series, then a See all tile
- * that opens every one (the Favorites page), as the heading's link does.
- */
-function FavoritesShelf({ items }: { items: HomeItem[] }) {
-  if (!items.length) return null;
-  return (
-    <Shelf id="favorites" title="Favorites" more={FAVORITES}>
-      {items.slice(0, FAVORITES_ON_HOME).map((it) => (
-        <li key={it.ref} class={'relative ' + POSTER_W}>
-          <PosterCard item={it} href={cardHref(it)} />
-        </li>
-      ))}
-      <li class={POSTER_W}>
-        <Link
-          {...NAV}
-          href={FAVORITES}
-          class="card flex flex-col items-center justify-center gap-1 aspect-[2/3] rounded-lg bg-white/8 hover:bg-white/12 text-gray-100"
-          aria-label="See all favorites"
-        >
-          <span class="text-[15px] sm:text-base font-semibold">See all</span>
-          <span aria-hidden="true" class="text-2xl text-gray-400">
-            ›
-          </span>
-        </Link>
-      </li>
-    </Shelf>
-  );
+// A request disabled by late-arriving row preferences has no content or
+// failure to show, even if the initial request already returned.
+function useSuggestionsLanding(order: HomeRowId[], client: Client) {
+  const enabled = order.includes('featured_lists') || order.includes('collections');
+  const request = useGet<Landing>(enabled ? '/library/landing' : null, undefined, client);
+  return enabled ? request : null;
 }
 
-export function HomePage({ client = api }: { client?: Client }) {
-  useEffect(() => {
-    document.title = pageTitle('Home');
-  }, []);
-
+/** The same ordered shelves can appear in several places in the app. */
+export function HomeRows({ include, client = api }: { include: Destination[]; client?: Client }) {
   const prefs = usePrefs();
-  const prefsReady = usePrefsStatus().ready;
-  const { me } = useSession();
   // The person's order, less the rows they hid. A hidden row asks for
   // nothing: no channel's schedule is fetched for it.
-  const order = homeRowOrder(prefs.home_rows);
+  const order = homeRowOrder(prefs.home_rows).filter((id) => include.includes(destination(id)));
   const on = (id: HomeRowId) => order.includes(id);
-  const showLive = on('continue_watching');
+  const showLive = on('recent_channels');
   const showYours = on('your_channels');
   const home = useGet<Home>('/home', undefined, client);
   const [now] = useClock(TICK_MS);
-  const user = personKey(me) || undefined;
+  const user = personKey(useSession().me) || undefined;
   const [recent] = useState(() => recentChannels(user));
   const homeKnown = !home.loading;
   const liveRefs = useMemo(
@@ -616,15 +584,16 @@ export function HomePage({ client = api }: { client?: Client }) {
     () => (homeKnown && showYours ? yourChannelRefs(home.data, prefs.hidden_channels) : []),
     [homeKnown, home.data, prefs.hidden_channels, showYours],
   );
-  const asked = useMemo(() => [...new Set([...liveRefs, ...yourRefs])], [liveRefs, yourRefs]);
+  const savedRefs = on('favorite_channels') ? favoriteChannels(home.data).map((c) => c.ref).filter((r) => !prefs.hidden_channels.includes(r)) : [];
+  const asked = [...new Set([...liveRefs, ...yourRefs, ...savedRefs])];
   const { nn, settled } = useNowNexts(asked, client);
   useEffect(() => {
     if (homeKnown) markIntroReady();
   }, [homeKnown]);
-  // Opening Home is seeing what's ready: the Home tab's badge clears.
+  const showReady = on('ready_for_you') && homeKnown && !home.error && !!readyItems(home.data).length;
   useEffect(() => {
-    if (homeKnown && !home.error) markReadySeen(client);
-  }, [homeKnown, home.error, client]);
+    if (showReady) markReadySeen(client);
+  }, [showReady, client]);
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
   const ready = on('ready_for_you') ? readyItems(home.data).filter((it) => !dismissed.has(it.ready!.id)) : [];
   const dismiss = (id: string) => {
@@ -634,28 +603,43 @@ export function HomePage({ client = api }: { client?: Client }) {
 
   // Live cards come in as their channels answer, each once the ones before
   // it in the row have: a card never jumps in ahead of one already shown.
-  const cards = showLive ? continueCards(home.data, answered(liveRefs, settled), nn, now) : [];
-  // A channel live in Continue Watching stays under Your channels too (owner).
+  const cards = on('continue_watching') ? continueCards(home.data, [], nn, now) : [];
+  const recentItems = home.data?.rows.find((r) => r.id === 'recent_channels')?.items ?? [];
+  const recentLive = answered(liveRefs, settled).flatMap((ref): LiveCard[] => {
+    const card = liveCards([ref], nn, now, 1, true)[0];
+    const channel = recentItems.find((c) => c.ref === ref);
+    return card ? [card] : channel ? [{ kind: 'live', channel }] : [];
+  });
+  const savedLive = liveCards(answered(savedRefs, settled), nn, now, savedRefs.length, true);
   // A channel whose guide has nothing on now is there too, by its name: it plays.
   const yours = liveCards(answered(yourRefs, settled), nn, now, yourRefs.length, true);
   const yoursLoading = yourRefs.length > 0 && !yours.length && yourRefs.some((r) => !settled.has(r));
   const series = on('unfinished_series') ? unfinishedSeries(home.data) : [];
   const starts = on('unfinished_series') ? startSeries(home.data) : [];
-  const favs = on('favorites') ? favoriteTitles(home.data) : [];
   const top = on('top_rated') ? topRatedUnseen(home.data) : [];
   const fresh = on('new_films') || on('new_episodes') ? newTitles(home.data) : { films: [], series: [] };
   const pick = on('todays_pick') ? todaysPick(home.data) : undefined;
   const because = on('because_you_watched') ? becauseRows(home.data) : [];
   // Featured lists and Collections come from the library's landing (all kinds), asked only when either shows.
-  const landing = useGet<Landing>(on('featured_lists') || on('collections') ? '/library/landing' : null, undefined, client);
-  const featured = on('featured_lists') ? featuredLists(landing.data) : [];
-  const collections = on('collections') ? (landing.data?.collections ?? []) : [];
+  const landing = useSuggestionsLanding(order, client);
+  const featured = on('featured_lists') ? featuredLists(landing?.data) : [];
+  const collections = on('collections') ? (landing?.data?.collections ?? []) : [];
   const [active, setActive] = useState(0);
+  useEffect(() => {
+    const place = include[0];
+    if (place === 'continue' || place === 'suggestions') document.title = pageTitle(places[place][0]);
+  }, []);
+  const trending = (kind: string) => (home.data?.rows ?? [])
+    .filter((r) => (r.id.startsWith('shelf_') || r.id.startsWith('trending_')) && r.items[0]?.kind === kind);
+  const posters = (kind: string) => trending(kind).map((r) =>
+    <PosterShelf client={client} key={r.id} id={r.id} title={r.title} items={r.items} badges />);
   const rowViews: Record<HomeRowId, ComponentChildren> = {
+    trending_movies: posters('movie'),
+    trending_shows: posters('series'),
     ready_for_you: ready.length > 0 && (
       <Shelf id="ready_for_you" title="Ready for you">
         {ready.map((it) => (
-          <ReadyCard key={it.ready!.id} item={it} onDismiss={() => dismiss(it.ready!.id)} />
+          <ReadyCard client={client} key={it.ready!.id} item={it} onDismiss={() => dismiss(it.ready!.id)} />
         ))}
       </Shelf>
     ),
@@ -665,13 +649,13 @@ export function HomePage({ client = api }: { client?: Client }) {
       cards.length > 0 && (
         <Shelf id="continue_watching" title="Continue watching">
           {cards.map((c, i) => (
-            <RowCard key={about(c).key} card={c} now={now} onActive={() => setActive(i)} />
+            <RowCard shelf="continue_watching" client={client} key={about(c).key} card={c} now={now} onActive={() => setActive(i)} />
           ))}
         </Shelf>
       )
     ),
     unfinished_series: series.length + starts.length > 0 && (
-      <Shelf id="unfinished_series" title="Unfinished series">
+      <Shelf id="unfinished_series" title="Unfinished shows">
         {series.map((it) => (
           <SeriesCard key={it.series} item={it} />
         ))}
@@ -680,20 +664,29 @@ export function HomePage({ client = api }: { client?: Client }) {
         ))}
       </Shelf>
     ),
+    favorite_channels: savedLive.length > 0 && (
+      <Shelf id="favorite_channels" title="Saved channels" more="/favorites?tab=channels">
+        {savedLive.map((c) => <RowCard shelf="favorite_channels" lineup={savedLive} key={c.channel.ref} card={c} now={now} onActive={() => {}} />)}
+      </Shelf>
+    ),
+    recent_channels: recentLive.length > 0 && (
+        <Shelf id="recent_channels" title="Recent channels">
+          {recentLive.map((c, i) => <RowCard shelf="recent_channels" lineup={recentLive} key={c.channel.ref} card={c} now={now} onActive={() => setActive(cards.length + i)} />)}
+        </Shelf>
+      ),
     your_channels: yoursLoading ? (
       <SkeletonShelf id="your_channels" title="Your channels" wide />
     ) : (
       yours.length > 0 && (
         <Shelf id="your_channels" title="Your channels" more="/channels" moreLabel="Guide">
           {yours.map((c) => (
-            <RowCard key={c.channel.ref} card={c} now={now} onActive={() => {}} />
+            <RowCard shelf="your_channels" lineup={yours} key={c.channel.ref} card={c} now={now} onActive={() => {}} />
           ))}
         </Shelf>
       )
     ),
     sports_now: <SportsNowShelf client={client} />,
-    favorites: <FavoritesShelf items={favs} />,
-    featured_lists: featured.map((r) => <PosterShelf key={r.id} id={r.id.replace(/_/g, '-')} title={r.title} items={r.items} />),
+    featured_lists: featured.map((r) => <PosterShelf client={client} key={r.id} id={r.id.replace(/_/g, '-')} title={r.title} items={r.items} />),
     collections: collections.length > 0 && (
       <Shelf id="collections" title="Collections">
         {collections.map((c) => (
@@ -701,32 +694,21 @@ export function HomePage({ client = api }: { client?: Client }) {
         ))}
       </Shelf>
     ),
-    top_rated: <PosterShelf id="top_rated" title="Top rated you haven't seen" items={top} more={gridHref('movie', { sort: 'rating', unwatched: true })} />,
-    new_films: <PosterShelf id="new_films" title="New films" items={fresh.films} more={gridHref('movie', { sort: 'added' })} />,
-    new_episodes: <PosterShelf id="new_episodes" title="New episodes" items={fresh.series} more={gridHref('series', { sort: 'added' })} />,
-    because_you_watched: because.map((r) => <PosterShelf key={r.id} id={r.id} title={r.title} items={r.items} badges />),
+    top_rated: <PosterShelf client={client} id="top_rated" title="Top rated you haven't seen" items={top} more={gridHref('movie', { sort: 'rating', unwatched: true })} />,
+    new_films: <PosterShelf client={client} id="new_films" title="New movies" items={fresh.films} more={gridHref('movie', { sort: 'added' })} />,
+    new_episodes: <PosterShelf client={client} id="new_episodes" title="New episodes" items={fresh.series} more={gridHref('series', { sort: 'added' })} />,
+    because_you_watched: because.map((r) => <PosterShelf client={client} key={r.id} id={r.id} title={r.title} items={r.items} badges />),
     todays_pick: pick ? <TodaysPickCard key={pick.ref} item={pick} client={client} /> : null,
   };
-  // Once offered, the first run stays until it closes itself: saving
-  // first_run_done changes the preferences under it (and back, on a failure).
-  const [firstRunState, setFirstRunState] = useState<'no' | 'open' | 'closed'>('no');
-  const offerFirstRun = homeKnown && !home.error && wantsFirstRun(prefs, prefsReady, me, favoriteChannels(home.data).length);
-  useEffect(() => {
-    if (offerFirstRun) setFirstRunState((s) => (s === 'no' ? 'open' : s));
-  }, [offerFirstRun]);
-  const firstRun = firstRunState === 'open';
-  const shown = cards[Math.min(active, cards.length - 1)];
-  const allHidden = order.length === 0;
+  const shown = useWide() && include.includes('continue') ? [...cards, ...recentLive][active] : undefined;
+  const allHidden = order.length === 0 && include.includes('suggestions');
   const empty =
-    !allHidden && homeKnown && !home.error && !yoursLoading && !ready.length && !cards.length && !series.length && !starts.length && !yours.length && !favs.length && !top.length && !fresh.films.length && !fresh.series.length && !because.length && !featured.length && !collections.length && !pick;
+    !include.every((p) => p === 'channels' || p === 'sports') && !(on('trending_movies') && trending('movie').length) && !(on('trending_shows') && trending('series').length) && !allHidden && homeKnown && !home.error && !landing?.loading && !landing?.error && !yoursLoading && !ready.length && !cards.length && !recentLive.length && !savedLive.length && !series.length && !starts.length && !yours.length && !top.length && !fresh.films.length && !fresh.series.length && !because.length && !featured.length && !collections.length && !pick;
 
   return (
-    <div class="min-w-0 pb-8" onKeyDown={arrowNav}>
-      <h1 class="sr-only">Home</h1>
-      <div class="px-4 pt-[calc(0.875rem+env(safe-area-inset-top))] pb-2 sm:hidden">
-        <PhoneHeader />
-      </div>
-      {shown ? <RowBackdrop card={shown} now={now} client={client} /> : <div class="hidden sm:block h-[calc(5rem+env(safe-area-inset-top))]" />}
+    <div class="rows min-w-0 pb-8" onKeyDown={arrowNav}
+      aria-busy={include.includes('channels') && (!homeKnown || asked.some(ref => !settled.has(ref)))}>
+      {shown ? <RowBackdrop key={about(shown).key} card={shown} now={now} client={client} /> : <div class="hidden sm:block" />}
 
       <div class="flex flex-col gap-5 sm:gap-9 pt-4 sm:pt-2">
         {home.error && (
@@ -734,17 +716,8 @@ export function HomePage({ client = api }: { client?: Client }) {
             <ErrorBox retry={home.reload}>{home.error}</ErrorBox>
           </div>
         )}
-        {me?.library === 'not_connected' && <LibraryNotice admin={me.is_admin} />}
-        {firstRun && (
-          <FirstRun
-            prefs={prefs}
-            client={client}
-            onDone={() => {
-              setFirstRunState('closed');
-              home.reload();
-            }}
-          />
-        )}
+        {landing?.loading && <p class={GUTTER} role="status">Loading suggestions…</p>}
+        {landing?.error && <div class={GUTTER}><ErrorBox retry={landing.reload}>{landing.error}</ErrorBox></div>}
         {order.map((id) => (
           <Fragment key={id}>{rowViews[id]}</Fragment>
         ))}
@@ -753,7 +726,7 @@ export function HomePage({ client = api }: { client?: Client }) {
             <p class="text-xl mb-2">Every Home row is hidden</p>
             <p>
               Show them again in{' '}
-              <Link href="/settings/live" class={LINK}>
+              <Link href="/settings/home" class={LINK}>
                 Settings
               </Link>
               .
@@ -779,4 +752,234 @@ export function HomePage({ client = api }: { client?: Client }) {
       </div>
     </div>
   );
+}
+
+type TilePicture = Pick<Item, 'ref' | 'title' | 'image'>;
+
+function Fan({ items }: { items: TilePicture[] }) {
+  return <span class="fan" aria-hidden="true">{items.map((it, i) => {
+    const offset = i - (items.length - 1) / 2;
+    return <span key={it.ref} style={{ transform: `translateX(${offset * 65}%) rotate(${offset * 16 / Math.max(1, items.length - 1)}deg)`, top: Math.abs(offset) * 3 + '%' }}>
+      <Artwork src={it.image} title={it.title} named={false} />
+    </span>;
+  })}</span>;
+}
+
+function ResumePicture({ item, client }: { item: HomeItem; client: Client }) {
+  const wide = useBackdrop(item.ref, client);
+  return <span class="relative block aspect-video overflow-hidden">
+    <Artwork src={wide || item.image} title={item.title} sizes={WIDE_SIZES} named={false} />
+    <CardTitle>{item.title}</CardTitle>
+    <Progress pct={percent(item)} class="absolute bottom-[10%] inset-x-[6%]" />
+  </span>;
+}
+
+export function HomePage({ client = api }: { client?: Client }) {
+  useEffect(() => { document.title = pageTitle('Home'); }, []);
+  const prefs = usePrefs();
+  const prefsReady = usePrefsStatus().ready;
+  const { me } = useSession();
+  const home = useGet<Home>('/home', undefined, client);
+  const channels = useCursorList('/channels', { sort: 'number' }, 50, client);
+  const movies = usePreview('movie', client), shows = usePreview('series', client);
+  const [now] = useClock(TICK_MS);
+  const wide = useWide();
+  const dvr = useDVR(client);
+  const tv = useTVLayout();
+  const [opening] = useState(liveStart);
+  const [menu, setMenu] = useState(false);
+  useEffect(() => {
+    if (!menu) return;
+    const outside = (e: Event) => {
+      if (!(e.target as Element).closest('.live-places')) setMenu(false);
+    };
+    document.addEventListener('pointerdown', outside);
+    return () => document.removeEventListener('pointerdown', outside);
+  }, [menu]);
+  const selecting = useRef(false);
+  const openShortcuts = () => {
+    setMenu(true);
+    requestAnimationFrame(() => document.querySelector<HTMLElement>('#app .live-places a')?.focus({ preventScroll: true }));
+  };
+  const hold = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(hold.current), []);
+  const order = homeRowOrder(prefs.home_rows);
+  const [recent] = useState(() => recentChannels(personKey(me) || undefined));
+  // The channel is the action. Program data only decorates it. The server's
+  // personal recents include other devices, older servers have browser history.
+  const visible = (c: Item) => !prefs.hidden_channels.includes(c.ref);
+  const visibleChannels = channels.items.filter(visible);
+  const personal = home.data?.rows.find((r) => r.id === 'recent_channels');
+  const latest = personal?.items.find(visible);
+  const local = home.data && !personal ? recent.find((ref) => !prefs.hidden_channels.includes(ref)) : undefined;
+  const fallback = favoriteChannels(home.data).find(visible) ?? visibleChannels[0];
+  const chosen = latest ?? visibleChannels.find((c) => c.ref === local) ?? fallback;
+  const asked = new Set([chosen?.ref, !latest ? local : undefined]);
+  const { nn } = useNowNexts([...asked].filter((ref): ref is string => !!ref), client);
+  const channel = latest ?? (local ? nn.get(local)?.channel : undefined) ?? chosen;
+  const play = channel?.ref;
+  const live: LiveCard | undefined = channel && (liveCards([channel.ref], nn, now, 1, true)[0] ?? { kind: 'live', channel });
+  const guideHref = tv && play ? '/channels?category=&channel=' + encodeURIComponent(play) : '/channels';
+  const liveHref = tv && opening === 'channels' ? '/live'
+    : !play || (tv && opening === 'guide') ? guideHref : guidePlayHref(play);
+  function prepareLive() {
+    if (!live || !play) return;
+    setNumberedLineup(visibleChannels.some(c => c.ref === play) ? visibleChannels : [live.channel, ...visibleChannels], !channels.done);
+    setLastChannel(play);
+  }
+  const resume = continueCards(home.data, [], nn, now).flatMap((c) => c.kind === 'live' ? [] : [c.item]);
+  const saved = favoriteTitles(home.data).slice(0, 3);
+  const ready = order.includes('ready_for_you') ? readyItems(home.data) : [];
+  const landing = useSuggestionsLanding(order, client);
+  const fresh = newTitles(home.data);
+  const trending = (kind: string) => (home.data?.rows ?? [])
+    .filter((r) => (r.id.startsWith('shelf_') || r.id.startsWith('trending_')) && r.items[0]?.kind === kind)
+    .flatMap((r) => r.items);
+  const pick = todaysPick(home.data);
+  const suggestions: Partial<Record<HomeRowId, TilePicture[]>> = {
+    ready_for_you: ready,
+    unfinished_series: [...unfinishedSeries(home.data), ...startSeries(home.data)],
+    new_films: fresh.films,
+    new_episodes: fresh.series,
+    top_rated: topRatedUnseen(home.data),
+    because_you_watched: becauseRows(home.data).flatMap((r) => r.items),
+    trending_movies: trending('movie'),
+    trending_shows: trending('series'),
+    todays_pick: pick ? [pick] : [],
+    featured_lists: featuredLists(landing?.data).flatMap((r) => r.items),
+    collections: (landing?.data?.collections ?? []).map((c) => ({
+      ref: c.ref, title: c.name, image: c.image ?? c.images[0],
+    })),
+  };
+  const suggested: TilePicture[] = [];
+  for (const id of order) {
+    for (const item of suggestions[id] ?? []) {
+      if (suggested.length === 3) break;
+      if (!suggested.some((other) => other.ref === item.ref)) suggested.push(item);
+    }
+  }
+  const suggestionError = home.error || landing?.error;
+  const rows = tileRows({
+    live: !!play || channels.loading || !!channels.error || !channels.done,
+    movies: me?.library !== 'not_connected' && movies.available,
+    shows: me?.library !== 'not_connected' && shows.available,
+    recordings: hasRecordings(home),
+    resume: hasResume(order, home),
+    suggestions: order.some((id) => destination(id) === 'suggestions') && (home.loading || landing?.loading || !!suggestionError || !!suggested.length),
+  });
+  useDockPlaces(rows);
+  const noticePlace = rows.flat().includes('suggestions') ? 'suggestions' : 'saved';
+  const badge = useReadyCount(client, noticePlace === 'suggestions' ? ready : ready.filter(it => it.kind === 'recording'));
+  useEffect(() => { if (!home.loading) markIntroReady(); }, [home.loading]);
+
+  const [firstRun, setFirstRun] = useState<'no' | 'open' | 'closed'>('no');
+  const offer = !home.loading && !home.error && wantsFirstRun(prefs, prefsReady, me, favoriteChannels(home.data).length);
+  useEffect(() => { if (offer && firstRun === 'no') setFirstRun('open'); }, [offer, firstRun]);
+
+  function tile(key: Place) {
+    const [name, href] = places[key];
+    const preview = key === 'movies' ? movies : key === 'shows' ? shows : null;
+    const items = preview?.items ?? (key === 'continue' ? resume.slice(0, 2) : key === 'suggestions' ? suggested : key === 'saved' ? saved : []);
+    const info = key === 'live' && live ? [channelName(live.channel), live.now?.title] : items.map((i) => i.title);
+    const caption = key === 'search' ? 'Movies, shows and channels' : preview?.count
+      ? preview.count + ' ' + (preview.count === 1 ? (key === 'movies' ? 'movie' : 'show') : name.toLowerCase()) : '';
+    const count = key === noticePlace ? badge : 0;
+    const failure = preview?.error || (key === 'live' ? !play && channels.error : key === 'suggestions' ? suggestionError : ['continue', 'saved'].includes(key) ? home.error : '');
+    const stopHold = () => clearTimeout(hold.current);
+    return <div key={key} class={'tile place-' + key} onFocusOut={(e) => {
+      if (menu && !e.currentTarget.contains(e.relatedTarget as Node)) setMenu(false);
+    }}>
+      <Link class={key === 'continue' || key === 'live' ? 'tile-link card' : 'tile-link'} data-tile={key} {...NAV}
+      onContextMenu={(e) => { if (key === 'live') { e.preventDefault(); stopHold(); openShortcuts(); } }}
+      onKeyDown={(e) => {
+        if (key !== 'live') return;
+        if (tv && play && playKey(e)) {
+          e.preventDefault();
+          if (!e.repeat) {
+            prepareLive();
+            navigate(guidePlayHref(play), { link: e.currentTarget });
+          }
+          return;
+        }
+        if (!selectKey(e)) return;
+        e.preventDefault();
+        if (e.repeat) return;
+        selecting.current = true;
+        hold.current = setTimeout(() => { selecting.current = false; openShortcuts(); }, 500);
+      }}
+      onKeyUp={(e) => {
+        if (key !== 'live' || !selectKey(e) || !selecting.current) return;
+        selecting.current = false;
+        stopHold();
+        e.currentTarget.click();
+      }}
+      onBlur={() => { selecting.current = false; stopHold(); }}
+      onPointerDown={() => { if (key === 'live') hold.current = setTimeout(() => setMenu(true), 500); }}
+      onPointerUp={stopHold} onPointerCancel={stopHold} onPointerLeave={stopHold}
+      href={key === 'live' ? liveHref : href}
+      onClick={(e) => {
+        if (key === 'live' && menu) { e.preventDefault(); return; }
+        if (failure) {
+          e.preventDefault();
+          if (preview) preview.retry();
+          else if (key === 'live') channels.retry();
+          else {
+            home.reload();
+            if (key === 'suggestions') landing?.reload();
+          }
+        } else if (key === 'live' && play && liveHref === guidePlayHref(play)) prepareLive();
+      }}
+      aria-label={[name, failure && "Couldn't load", count ? count + ' new for you' : '', ...info, caption].filter(Boolean).join(', ')}>
+      {key === 'live' && live && !failure && <>
+        <LiveArt card={live} />
+        <span class="live-caption">
+          <Poster src={live.channel.image} alt="" class="object-contain" />
+          <span class="min-w-0"><CardTitle>{channelName(live.channel)}</CardTitle>
+            <strong class="display block"><CardTitle>{live.now?.title ?? 'Watch live'}</CardTitle></strong>
+            {live.now && <Airtime pct={progressOf(live.now, now)} class="h-1 mt-1" />}
+          </span>
+        </span>
+      </>}
+      <span class="tile-name display">{name}</span>
+      {failure && <span class="tile-failure">Couldn't load</span>}
+      {caption && <span class="tile-count">{caption}</span>}
+      {!!count && <span class="ready-dot">{count > 9 ? '9+' : count}</span>}
+      {key === 'continue' ? <span class="resume-images">{resume.slice(0, wide ? 2 : 1).map((it) => <ResumePicture key={it.ref} item={it} client={client} />)}</span>
+        : key === 'search' ? <SearchIcon class="lens" />
+        : <Fan items={items} />}
+      </Link>
+      {key === 'live' && <nav class={'live-places' + (menu ? ' open' : '')} aria-label="Live TV pages" onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setMenu(false);
+          e.currentTarget.parentElement?.querySelector<HTMLElement>('[data-tile]')?.focus();
+        }
+      }}>
+        {tv && play && live && <Link class="card" href={guidePlayHref(play)} onClick={prepareLive}>
+          <CardTitle>Play {channelName(live.channel)}</CardTitle>
+        </Link>}
+        <Link href="/live">Channels</Link><Link href={guideHref}>Guide</Link><Link href="/sports">Sports</Link>
+        {dvr?.enabled && <Link href="/recordings">Recordings</Link>}
+      </nav>}
+    </div>;
+  }
+
+  const setup = rows.length === 1 && rows[0]!.length === 1;
+  return <>
+    <h1 class="sr-only">Home</h1>
+    {!visibleChannels.length && !channels.done && !channels.error && <div ref={channels.sentinel} />}
+    {!order.length && <Link class="home-notice" href="/settings/home">Every Home row is hidden. Choose rows in Settings</Link>}
+    {me?.library === 'not_connected' && <LibraryNotice admin={canAdmin(me)} live={!!play} />}
+    {firstRun === 'open' && <FirstRun prefs={prefs} client={client} onDone={() => { setFirstRun('closed'); home.reload(); }} />}
+    {setup && !canAdmin(me) && <p class="home-notice">Nothing to watch yet. Ask an admin to add IPTV or a library in Settings.</p>}
+    <div class="tiles">{rows.map((row) => <div class="tile-row" key={row.includes('search') ? 'bottom' : 'top'}>
+      {setup && canAdmin(me) && <div class="tile place-movies">
+        <Link class="tile-link" data-tile="setup" href="/settings/sources#add-source" {...NAV}>
+          <span class="tile-name display">Add IPTV</span>
+          <span class="tile-count">Connect your TV provider in Settings</span>
+        </Link>
+      </div>}
+      {row.map(tile)}
+    </div>)}</div>
+  </>;
 }

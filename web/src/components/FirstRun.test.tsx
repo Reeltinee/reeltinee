@@ -59,6 +59,24 @@ describe('first run', () => {
     expect(wantsFirstRun({ first_run_done: false }, true, null, 0)).toBe(false);
   });
 
+  it('searches beyond the guide cursor and keeps picks from both lists', async () => {
+    await givePrefs();
+    const f = routedFetch({
+      'GET /api/v1/home': () => json(200, { rows: [] }),
+      'GET /api/v1/guide': () => json(200, { channels: [{ channel: channel('first', 'News') }], next: '500' }),
+      'GET /api/v1/search': () => json(200, { items: [channel('later', 'Sports')] }),
+    });
+    renderHome(f);
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'News' }));
+    const input = screen.getByRole('searchbox', { name: 'Find a channel' });
+    fireEvent.input(input, { target: { value: 'Sports' } });
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Sports' }));
+    expect(f.calls.find(c => c.url.includes('/search?'))?.url).toContain('q=Sports&kinds=channel');
+    fireEvent.input(input, { target: { value: '' } });
+    screen.getByText('2 channels picked');
+    expect((screen.getByRole('checkbox', { name: 'News' }) as HTMLInputElement).checked).toBe(true);
+  });
+
   it('starts at the heading, and Back on a later step goes back a step, not out', async () => {
     await givePrefs();
     const f = routes();

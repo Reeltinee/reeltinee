@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -418,14 +419,36 @@ func (c *Client) DeletePrefix(ctx context.Context, prefix string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	n := 0
-	for _, o := range l.Objects {
-		if err := c.Delete(ctx, o.Key); err != nil {
-			return n, err
-		}
-		n++
+	// Bound parallel requests per prefix, stopping admission on the
+	// first error. A retry lists only the remaining objects.
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var next, n int
+	var first error
+	for range min(4, len(l.Objects)) {
+		wg.Go(func() {
+			for {
+				mu.Lock()
+				if first != nil || next == len(l.Objects) {
+					mu.Unlock()
+					return
+				}
+				key := l.Objects[next].Key
+				next++
+				mu.Unlock()
+				err := c.Delete(ctx, key)
+				mu.Lock()
+				if err == nil {
+					n++
+				} else if first == nil {
+					first = err
+				}
+				mu.Unlock()
+			}
+		})
 	}
-	return n, nil
+	wg.Wait()
+	return n, first
 }
 
 // Transport is an http.RoundTripper that signs every GET and HEAD to the

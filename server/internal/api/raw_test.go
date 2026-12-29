@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/reeltinee/reeltinee/internal/playback/playbacktest"
 	"github.com/reeltinee/reeltinee/internal/source"
 )
 
@@ -137,11 +138,15 @@ const heAACProbe = `{"streams": [
    "disposition": {"default": 1}}
 ], "format": {"format_name": "mpegts"}}`
 
-// A channel the engine can't play from its raw ingest (HE-AAC audio) gets
+// ltpProbe is heAACProbe with AAC LTP, a profile the engine doesn't play
+// and the ingest doesn't convert.
+var ltpProbe = strings.Replace(heAACProbe, `"profile": "HE-AAC"`, `"profile": "LTP"`, 1)
+
+// A channel the engine can't play from its raw ingest (AAC LTP audio) gets
 // a ticket without raw, so the page plays it in the browser's player at
 // once, and its session's encoder starts.
 func TestRawPlaybackDeclined(t *testing.T) {
-	f := newFixtureFFmpeg(t, 0, heAACProbe, "FAKE_MODE=forever")
+	f := newFixtureFFmpeg(t, 0, ltpProbe, "FAKE_MODE=forever")
 	_, admin := f.user("root", true)
 	_, ann := f.user("ann", false)
 	ref := source.Ref{Source: f.playSource(admin, "fakeplay", "tv"), Item: "live-1"}
@@ -150,9 +155,9 @@ func TestRawPlaybackDeclined(t *testing.T) {
 	expect(t, w, http.StatusCreated, "")
 	a := decode[Ticket](t, w)
 	if a.RawURL != "" || a.ProbeURL != "" {
-		t.Fatalf("HE-AAC channel's ticket with raw: %+v", a)
+		t.Fatalf("AAC LTP channel's ticket with raw: %+v", a)
 	}
-	if !strings.Contains(f.logs.String(), `why="the new player doesn't play AAC HE-AAC audio"`) {
+	if !strings.Contains(f.logs.String(), `why="the new player doesn't play AAC LTP audio"`) {
 		t.Errorf("no live-not-raw line:\n%s", f.logs.String())
 	}
 	if _, err := os.Stat(filepath.Join(f.ffmpegDir, "raw_args")); err == nil {
@@ -162,10 +167,19 @@ func TestRawPlaybackDeclined(t *testing.T) {
 	expect(t, f.get(a.URL, ann, nil), http.StatusOK, "")
 }
 
-// A page that says its browser decodes HE-AAC (raw_audio "he-aac", the
-// engine's host decoded such a frame) gets the HE-AAC channel's raw ingest;
-// another viewer's page, which doesn't say so, joins the same session
-// without it and plays its HLS.
+// ingestConvertsAudio says whether the live ingest FFmpeg ran with args
+// encodes its audio to AAC-LC, copying the video.
+func ingestConvertsAudio(args []string) bool {
+	return playbacktest.ArgAfter(args, "-c") == "copy" && playbacktest.ArgAfter(args, "-c:a") == "aac" &&
+		playbacktest.ArgAfter(args, "-profile:a") == "aac_low"
+}
+
+// An HE-AAC channel's ingest converts its sound to AAC-LC, copying the
+// picture, so every player gets AAC-LC: a page that doesn't say its
+// browser decodes HE-AAC gets the raw ingest too, and another viewer's
+// page joins the same session with it. The Apple apps' engine
+// re-encoded HE-AAC on the device and lost the picture's timing at a
+// provider's gap.
 func TestRawPlaybackHEAAC(t *testing.T) {
 	f := newFixtureFFmpeg(t, 0, heAACProbe, "FAKE_MODE=forever")
 	_, admin := f.user("root", true)
@@ -173,23 +187,30 @@ func TestRawPlaybackHEAAC(t *testing.T) {
 	_, bob := f.user("bob", false)
 	ref := source.Ref{Source: f.playSource(admin, "fakeplay", "tv"), Item: "live-1"}
 
-	w := f.do("POST", "/api/v1/playback", ann, map[string]any{"item": ref.String(), "profile": remuxProfile, "raw": true,
-		"raw_audio": []string{"he-aac"}})
+	w := f.do("POST", "/api/v1/playback", ann, map[string]any{"item": ref.String(), "profile": remuxProfile, "raw": true})
 	expect(t, w, http.StatusCreated, "")
 	a := decode[Ticket](t, w)
 	if !strings.Contains(a.RawURL, "/raw.m3u8?exp=") || a.ProbeURL == "" {
-		t.Fatalf("HE-AAC channel's ticket without raw where the page decodes it: %+v", a)
+		t.Fatalf("HE-AAC channel's ticket without raw: %+v", a)
 	}
 	if strings.Contains(f.logs.String(), "playback: live not raw") {
 		t.Errorf("live-not-raw line:\n%s", f.logs.String())
 	}
+	if a.Method != "remux" || len(a.Tracks.Audio) != 1 || a.Tracks.Audio[0].Codec != "aac" {
+		t.Errorf("ticket for the converted channel: %+v", a)
+	}
 	expect(t, f.get(a.RawURL, "", nil), http.StatusOK, "")
+	ingest := fakeArgsIn(t, f.ffmpegDir, "ingest_args")
+	if len(ingest) != 1 || !ingestConvertsAudio(ingest[0]) {
+		t.Errorf("ingest doesn't convert HE-AAC to AAC-LC: %q", ingest)
+	}
 
-	w = f.do("POST", "/api/v1/playback", bob, map[string]any{"item": ref.String(), "profile": remuxProfile, "raw": true})
+	w = f.do("POST", "/api/v1/playback", bob, map[string]any{"item": ref.String(), "profile": remuxProfile, "raw": true,
+		"raw_audio": []string{"he-aac"}})
 	expect(t, w, http.StatusCreated, "")
 	b := decode[Ticket](t, w)
-	if b.RawURL != "" || b.ProbeURL != "" {
-		t.Fatalf("raw for a page that doesn't decode HE-AAC: %+v", b)
+	if !strings.Contains(b.RawURL, "/raw.m3u8?exp=") {
+		t.Fatalf("bob's ticket without raw: %+v", b)
 	}
 	if f.session(a.ID) != f.session(b.ID) {
 		t.Fatal("bob didn't join ann's session")
@@ -197,17 +218,15 @@ func TestRawPlaybackHEAAC(t *testing.T) {
 	expect(t, f.get(b.URL, bob, nil), http.StatusOK, "")
 }
 
-// The Apple apps send no raw_audio, but their engine decodes HE-AAC from
-// the raw ingest: a tvOS or iOS ticket for an HE-AAC channel carries raw,
-// where the converted ticket's fMP4 HLS failed at once on the tvOS app
-// 1.0.1. A web page that doesn't say so still gets none.
+// The Apple apps get an HE-AAC channel's raw ingest with its sound
+// converted to AAC-LC, which their engine copies; a web page too.
 func TestRawPlaybackHEAACApple(t *testing.T) {
 	f := newFixtureFFmpeg(t, 0, heAACProbe, "FAKE_MODE=forever")
 	_, admin := f.user("root", true)
 	_, ann := f.user("ann", false)
 	ref := source.Ref{Source: f.playSource(admin, "fakeplay", "tv"), Item: "live-1"}
 
-	for _, client := range []string{"tvos", "ios"} {
+	for _, client := range []string{"tvos", "ios", "web"} {
 		w := f.do("POST", "/api/v1/playback", ann, map[string]any{"item": ref.String(), "profile": remuxProfile, "raw": true,
 			"client": client, "app_version": "1.0.1"})
 		expect(t, w, http.StatusCreated, "")
@@ -219,14 +238,12 @@ func TestRawPlaybackHEAACApple(t *testing.T) {
 		expect(t, f.do("DELETE", "/api/v1/playback/"+a.ID, ann, nil), http.StatusNoContent, "")
 	}
 	if strings.Contains(f.logs.String(), "playback: live not raw") {
-		t.Errorf("live-not-raw line for an Apple app:\n%s", f.logs.String())
+		t.Errorf("live-not-raw line:\n%s", f.logs.String())
 	}
-
-	w := f.do("POST", "/api/v1/playback", ann, map[string]any{"item": ref.String(), "profile": remuxProfile, "raw": true,
-		"client": "web"})
-	expect(t, w, http.StatusCreated, "")
-	if b := decode[Ticket](t, w); b.RawURL != "" {
-		t.Fatalf("raw for a web page that doesn't decode HE-AAC: %+v", b)
+	for _, args := range fakeArgsIn(t, f.ffmpegDir, "ingest_args") {
+		if !ingestConvertsAudio(args) {
+			t.Errorf("ingest doesn't convert HE-AAC to AAC-LC: %q", args)
+		}
 	}
 }
 

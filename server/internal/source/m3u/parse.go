@@ -54,9 +54,8 @@ func categoryID(name string) string {
 	return slug
 }
 
-// parseM3U parses M3U playlist content, returning the channels (in playlist
-// order) and any url-tvg/x-tvg-url guide URL from the #EXTM3U line.
-func parseM3U(body []byte) ([]channel, string) {
+// parsePlaylist rejects over-limit playlists instead of indexing a partial lineup.
+func parsePlaylist(body []byte, limit int) ([]channel, string, bool) {
 	text := strings.TrimPrefix(string(body), "\ufeff")
 	var (
 		chs     []channel
@@ -64,7 +63,7 @@ func parseM3U(body []byte) ([]channel, string) {
 		pending *channel
 		kodi    map[string]string
 	)
-	for _, raw := range strings.Split(text, "\n") {
+	for raw := range strings.SplitSeq(text, "\n") {
 		line := strings.TrimSpace(raw)
 		switch {
 		case line == "":
@@ -79,19 +78,25 @@ func parseM3U(body []byte) ([]channel, string) {
 		case strings.HasPrefix(line, "#EXTINF:"):
 			ch := parseExtinf(line)
 			pending = &ch
-			kodi = make(map[string]string)
+			kodi = nil
 		case strings.HasPrefix(line, "#EXTVLCOPT:"):
 			if pending != nil {
 				parseExtvlcopt(line, pending)
 			}
 		case strings.HasPrefix(line, "#KODIPROP:"):
 			if pending != nil {
+				if kodi == nil {
+					kodi = make(map[string]string)
+				}
 				parseKodiprop(line, kodi)
 			}
 		case strings.HasPrefix(line, "#"):
 			// Other directives and comments.
 		default:
 			if pending != nil {
+				if len(chs) >= limit {
+					return nil, "", false
+				}
 				pending.url = line
 				pending.kodi = kodi
 				chs = append(chs, *pending)
@@ -101,7 +106,7 @@ func parseM3U(body []byte) ([]channel, string) {
 		}
 	}
 	assignIDs(chs)
-	return chs, epgURL
+	return chs, epgURL, true
 }
 
 // parseExtinf parses one #EXTINF line.

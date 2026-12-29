@@ -82,7 +82,7 @@ export function AccountSection({ client = api }: { client?: Client }) {
             </>
           )}
         </dl>
-        <button type="button" class={BTN_SECONDARY} onClick={() => (kids ? setAskPin(true) : void signOut())}>
+        <button type="button" class={BTN_SECONDARY} onClick={() => (kids && !me.kids_pin_exempt ? setAskPin(true) : void signOut())}>
           Sign out
         </button>
         {askPin && (

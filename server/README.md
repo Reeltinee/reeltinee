@@ -162,14 +162,14 @@ logging it as deprecated, and adopts a data directory's `klieg.db` as
 | `REELTINEE_ADMIN_PASSWORD` | | that admin's password (8+ characters); never logged |
 | `REELTINEE_AGENTS` | on if a `REELTINEE_AGENT_TOKEN_<NAME>` is set, else `false` | whether assistants may use Reeltinee over MCP (see [Agents](#agents)); an admin's choice under Settings, Agents wins over it until reset |
 | `REELTINEE_AGENT_TOKEN_<NAME>` | | an agent token (`kag_` and 43 base64url characters) for the assistant `<NAME>` (see [Agents](#agents)); never logged, only its SHA-256 is kept. Needs the next |
-| `REELTINEE_AGENT_USER_<NAME>` | | the username of the user that agent acts as (or an email exactly one user holds); a user who hasn't signed in yet is bound once they have (checked every 10 minutes) |
+| `REELTINEE_AGENT_USER_<NAME>` | | the username of the user that agent acts as (or an email exactly one user holds: for a user linked to the OIDC provider, the email the provider verified; for a local account, the one an admin set); a user who hasn't signed in yet is bound once they have (checked every 10 minutes) |
 | `REELTINEE_AGENT_RECORD_<NAME>` | `true` | `false`: that agent may not schedule or cancel recordings |
 | `REELTINEE_DELEGATE_TOKEN_<NAME>` | | a delegate token (`kdg_` and 43 base64url characters) for the front end `<NAME>` (see [Delegates](#delegates)); never logged, only its SHA-256 is held. Follows `REELTINEE_AGENTS` |
 | `REELTINEE_DELEGATE_HOSTS` | | the only `Host` headers at which delegates are answered (as `REELTINEE_PASSWORD_LOGIN_HOSTS`; see [Delegates](#delegates)); empty answers none |
 | `REELTINEE_WEB_DIR` | | serve the web app from this directory (a `web/dist` build) instead of the embedded one, read afresh on each request; for development |
 | `REELTINEE_TRUSTED_PROXIES` | | reverse proxies (addresses or CIDRs, comma-separated) whose `X-Forwarded-For` gives the client address for rate limiting |
 | `REELTINEE_PASSWORD_LOGIN` | `true` | `false` turns password sign-in off at every host, whatever `REELTINEE_PASSWORD_LOGIN_HOSTS` says: `POST /api/v1/auth/login` and password changes answer 403 `password_login_disabled`, and only OIDC and pairing remain. Needs an OIDC provider. Use it rather than `REELTINEE_PASSWORD_LOGIN_HOSTS` when the proxy in front passes `Host` through. `reeltinee reset-admin` still works from the server's shell |
-| `REELTINEE_PROFILES` | `false` | `true` switches nested profiles on (households, profiles, the kids lock; [docs/profiles.md](docs/profiles.md)): `GET /api/v1/server` lists the `profiles` capability and the `/api/v1/profiles` endpoints answer. Leave it off until every login's household is set up |
+| `REELTINEE_PROFILES` | `false` | `true` switches nested profiles on (households, profiles, the kids lock; [docs/profiles.md](docs/profiles.md)): `GET /api/v1/server` lists the `profiles` capability and the `/api/v1/profiles` endpoints answer. Back up and test recovery before activation. After households or limits change, starting with profiles off can lose protections. The server refuses unsafe rollback or a failed policy check |
 | `REELTINEE_PASSWORD_LOGIN_HOSTS` | | if set, the only hosts (comma-separated `host` or `host:port`; a bare host matches any port) where password sign-in is offered: on any other `Host` header `POST /api/v1/auth/login` is a 403 `password_login_disabled` and `GET /api/v1/server` leaves `password` out of `sign_in`, so the web app shows only the other ways in. Only the `Host` the connection sent counts, never `X-Forwarded-Host`. The entry `private` admits any loopback, private (RFC 1918, IPv6 ULA) or CGNAT address literal as the host, from a client whose own address (after `REELTINEE_TRUSTED_PROXIES`) is private too, e.g. in-cluster callers dialling a pod IP. The `Host` header is the client's to write: a named host here is a real limit only if the reverse proxy in front sets `Host` itself or routes only its public name to Reeltinee. E.g. the in-cluster service address, so admins and test accounts sign in from inside while the public host offers only OIDC |
 | `REELTINEE_FFMPEG` | `ffmpeg` | FFmpeg, a path or a name looked up on `PATH`. If it or ffprobe isn't found the server still starts, logs a warning, and `POST /api/v1/playback` answers 503 `playback_unavailable` |
 | `REELTINEE_FFPROBE` | `ffprobe` | ffprobe, likewise |
@@ -177,7 +177,9 @@ logging it as deprecated, and adopts a data directory's `klieg.db` as
 | `REELTINEE_IMAGE_CACHE_DIR` | `$REELTINEE_DATA_DIR/images` | where the posters, backdrops and logos fetched from sources are kept, for 7 days each, so they are fetched once and not for every viewer; safe to delete, and scratch space is fine |
 | `REELTINEE_IMAGE_CACHE_MB` | `512` | the most that directory holds, in MiB; past it the images used longest ago go. `0` is no limit |
 | `REELTINEE_RECOMMENDATIONS` | `true` | "More like this" (`GET /api/v1/items/{ref}/similar`) and Home's "Because you watched" rows; `false` turns both off (the list is empty, and Home has no such rows) |
+| `REELTINEE_COMMUNITY_SKIP_TIMES` | `true` | where a film's or episode's source has no intro, recap, credits or preview marker, the server asks the community skip-time databases [IntroDB](https://introdb.app) and [SkipDB](https://skipdb.tv) by its IMDb ID, numbers and runtime (`api.introdb.app` and `api.skipdb.tv`, which the server must be able to reach), keeps their answers in memory for a day, and adds the markers it trusts to the ticket with a `credit`. Players never ask those services. Their data is under the ODbL: the web app's About and the players credit it. Such markers show a button and are never auto-skipped. `false` turns it off
 | `REELTINEE_RECOMMENDATION_ROWS` | `1` | how many "Because you watched" rows Home shows, `0` to `5` |
+| `REELTINEE_DIALOGUE_SEARCH` | `true` | dialog search: the leading server reads one text subtitle of each film and episode in the Jellyfin libraries, in the background, so Search finds a remembered line and plays from it (see Dialog search). It asks the media server about one title every 3 seconds, so a library's first pass takes hours. `false` stops the indexing, `GET /api/v1/search/dialogue` answers 404 `dialogue_search_off`, and `GET /api/v1/server` leaves out the `dialogue_search` capability; lines already indexed stay in the database |
 | `REELTINEE_LOG_KEEP_DAYS` | `14` | how long a log a member's app sent (Settings, About, Send Log) is kept, `1` to `90` days |
 | `REELTINEE_HWACCEL` | `none` | video encoder: `none` (libx264/libx265), `nvenc`, `vaapi` or `qsv` |
 | `REELTINEE_VAAPI_DEVICE` | `/dev/dri/renderD128` | the render node for `vaapi` |
@@ -186,7 +188,10 @@ logging it as deprecated, and adopts a data directory's `klieg.db` as
 | `REELTINEE_MAX_HEIGHT` | `1080` with `REELTINEE_HWACCEL=none`, else `0` | the tallest picture a conversion writes (it scales down, never up); `0` is no limit. On the CPU, libx264 can't convert 2160p in real time and needs several GiB to try. HDR tone mapping on the CPU (and libplacebo through system memory) also works at no more than 1080p |
 | `REELTINEE_MAX_HEIGHT_APPLIES_TO` | `conversions` | what `REELTINEE_MAX_HEIGHT` limits. `conversions`: only the picture a conversion writes, so a device that plays a taller picture as it is (4K HEVC HDR10 on a 4K TV, say) is given the original, copied or direct, and only a video converted for some other reason (codec, tone mapping, a burned-in subtitle, the player's retry) is scaled down. The device's own limit, and the play's `max_height`, still refuse a copy. `all`: every play, so a picture taller than the limit is converted even for a device that plays it; this was the only behavior before this setting |
 | `REELTINEE_PREFER_STREAMED` | `false` | prefer a streamed copy to avoid a conversion: a library film or episode whose owned copy would need its video converted for the device plays a streamed copy instead when one plays without a video conversion and is at least as good (see Streamed copies). `false` (the default): the owned copy always wins. Low data mode's streamed choice follows it too. The Server page shows it only once an AIOStreams source exists, or while it is on |
-| `REELTINEE_AUTO_SKIP_INTROS` | `false` | skip intros automatically, for everyone who hasn't chosen otherwise in their own settings (the `auto_skip_intros` preference): players skip an episode's intro when playback reaches it and offer Undo, instead of a Skip intro button (see the ticket's `auto_skip`). Intros come from the source's segments, so on Jellyfin they need the Intro Skipper plugin |
+| `REELTINEE_AUTO_SKIP_INTROS` | `false` | skip intros automatically, for everyone who hasn't chosen otherwise in their own settings (the `auto_skip_intros` preference): players skip an episode's intro when playback reaches it and offer Undo, instead of a Skip intro button (see the ticket's `auto_skip`). Intros come from the source's segments, so on Jellyfin they need the Intro Skipper plugin; intros from the community databases (`REELTINEE_COMMUNITY_SKIP_TIMES`) show the button only |
+| `REELTINEE_STREAMED_TRICKPLAY` | `true` | make seek-bar preview thumbnails of a streamed copy that has none (no owned version as long to borrow them from): each sheet of 25 is made when a player first asks for it, one keyframe of the stream read for each thumbnail (about 1 MiB, never the stream from its start), two at a time in the whole server, and kept on disk. `false`: such a copy shows no previews, as before |
+| `REELTINEE_TRICKPLAY_CACHE_DIR` | `$REELTINEE_DATA_DIR/trickplay` | where those sheets are kept, named by the streamed copy, so the next play of it, by anyone, reuses them |
+| `REELTINEE_TRICKPLAY_CACHE_MB` | `1024` | the most that directory holds, in MiB; past it the sheets used longest ago go. `0` is no limit |
 | `REELTINEE_PASSTHROUGH` | `on` | pass channels through: a channel whose provider sends HLS the device plays as it is is relayed with no FFmpeg (see Passed through). `off` (or `false`): every channel is read by FFmpeg, as before passthrough. Turn it off if passed-through channels stall where converted ones don't |
 | `REELTINEE_LIVE_WARM` | `limited` | probe the channels beside the one playing, ahead of a channel change, when the player names them (`next_channels`), so a change to one starts without a probe. `limited`: only on a source that knows its stream limit (an HDHomeRun's tuners), with two free, so one stays free for a viewer. `on`: on every source, which takes one of the provider's connections for a second or two per channel (a proxy such as Dispatcharr may hold it longer). `off`: never. One warm runs at a time on the server |
 | `CUDA_CACHE_PATH` | `$REELTINEE_DATA_DIR/cuda-cache` with `nvenc` | the NVIDIA driver's cache of compiled CUDA kernels, passed on to FFmpeg. Without a writable one, every conversion that scales on the GPU waits 7 to 10 s for the driver to compile them again. It holds a few MiB and needs no backup |
@@ -194,6 +199,9 @@ logging it as deprecated, and adopts a data directory's `klieg.db` as
 | `REELTINEE_SUBTITLE_LANGUAGES` | all | the only subtitle languages offered, as ISO 639 codes separated by commas (`en,es,fr`). Each text track is converted alongside the picture, and a film with dozens of them starts slowly. A track that names no language is always offered |
 | `REELTINEE_MAX_SESSIONS` | `16` | plays at once, direct, remux and transcode, a live session shared by several viewers once, plays still starting included; one more is a 503 `busy`, unless it is a user's whose own direct play has gone silent (no read in flight, and no file request or progress report for 30 seconds: an app killed mid-play), which ends to make room. `0` is no limit |
 | `REELTINEE_MDBLIST_API_KEY` | | an [MDBList](https://mdblist.com) API key (a free account's is enough): films' and series' IMDb, Rotten Tomatoes and TMDb scores are fetched in the background and kept (see Ratings). Without it, items have only the scores their sources give. Never logged |
+| `REELTINEE_ANTHROPIC_API_KEY` | | an [Anthropic](https://www.anthropic.com) API key: turns on "Describe it", where members find a title by describing it (see Describe it). The server then reaches `api.anthropic.com` over HTTPS. Never logged, never in an error. Off without it |
+| `REELTINEE_ANTHROPIC_API_KEY_FILE` | | a file holding that key instead (read once at start), so it can come from a secret mount; set one or the other |
+| `REELTINEE_ASSISTANT_MONTHLY_CAP_USD` | `15` | the most "Describe it" may spend on the Anthropic API in a UTC calendar month, in US dollars (`5`, `7.50`). More than 0 and at most 15: a higher value stops the server at start, and raising the most is a change to the code. Once a month's spending reaches it, the assistant rests until the next month |
 | `REELTINEE_SEERR_URL` | | only in a build with the `seerr` tag: the base URL of a proxy in front of Seerr that makes each request as the member (see Keep in the library); off unless `REELTINEE_SEERR_TOKEN_FILE` is set too |
 | `REELTINEE_SEERR_TOKEN_FILE` | | a file holding Reeltinee's credential for that proxy, sent as `X-Api-Key`; read on each call, so it can be rotated in place. Never logged |
 | `REELTINEE_APNS_KEY_FILE` | | an APNs signing key (`.p8`) from the Apple Developer account, for "Ready for you" push to iPhones and iPads (see Ready for you); read once at start, never logged. Push is off unless `REELTINEE_APNS_KEY_ID` and `REELTINEE_APNS_TEAM_ID` are set too |
@@ -439,7 +447,7 @@ A TV, or anything else awkward to type on, pairs instead:
    "interval": 5}` until approved, then once `{"status": "approved", ...}`
    with the tokens and `user` as for a login. After that, or once the code
    has expired, it is a 410 (`pairing_used`, `pairing_expired`).
-4. The code lasts only while the device shows it (owner):
+4. The code lasts only while the device shows it:
    leaving its sign-in screen, the device calls `POST
    /api/v1/auth/pair/cancel` with `{"device_secret"}` (204), and coming back
    starts again.
@@ -751,7 +759,12 @@ none, the ports the source's URL settings use on that host), and a redirect
 never leaves an allow-listed host; private (RFC 1918, ULA, CGNAT) addresses
 are refused but where the source's own URL settings point, as above. Each user
 has at most 6 image fetches at once; a request that gets no slot within 15
-seconds is a 503 `busy` with `Retry-After`.
+seconds is a 503 `busy` with `Retry-After`. A client may add `?w=` to ask for
+an image at most that many pixels wide: it is rounded up to one of a few
+steps (160 to 1280), so the cache holds a few sizes of an image rather than
+one per screen, and passed to a source that scales its own images (Jellyfin's
+and Emby's `maxWidth`, Plex's photo transcoder); other sources, and wider
+requests, get the image as the source named it.
 
 ## Library
 
@@ -1050,14 +1063,49 @@ guard), cache and `ETag`, and neither Jellyfin's address nor its key leave the
 server. A streamed copy has no sheets of its own, so it shows those of
 the owned version whose length is within 2 seconds of the copy's (the
 version's own length, else the item's runtime), the closest one, if its
-sheets are listed under that version's ID. A copy further off gets none.
+sheets are listed under that version's ID.
 The same length doesn't prove the same edit, so a copy with a longer intro
-and shorter credits can still show previews a little early or late. It
+and shorter credits can still show previews a little early or late. A copy
+further off, or with no owned sheets to borrow, gets sheets the server makes
+itself (`REELTINEE_STREAMED_TRICKPLAY`, on by default) in the same shape:
+320 pixels wide, 5 by 5 to a sheet, one every 10 seconds or, for a copy
+longer than 40 minutes, every length/240 rounded up to a whole second (at
+most 240). A sheet is made when it is first asked for: for each
+thumbnail, one FFmpeg seeks the stream before opening it and copies out the
+keyframe at or before the thumbnail's time, and a second decodes that one
+frame, through the relay, two thumbnails at a time in the whole server and
+each for at most 20 seconds. The relay reads the stream in 256 KiB pieces,
+shares the header and index among a sheet's thumbnails, and waits (up to 1 s
+a piece) while a conversion of the same copy is reading it. Each thumbnail
+reads about one keyframe (measured at about 1 MiB a thumbnail for a 10 Mbps
+1080p film), never the stream from its start; a stream whose server ignores range requests gets no
+sheets (502 `trickplay_unavailable`), as does one whose thumbnails all fail.
+A thumbnail that fails is left black, and its sheet isn't kept, so it is
+made again at the next ask. A finished sheet is kept on disk, named by the
+streamed copy's version ID, for any later play of it. It
 is 410 `ticket_gone` for another user's ticket or one the server no longer has
 (409 `ticket_ended` for one it ended on purpose; see below), and 404 for a ticket without `trickplay` (any other
-source, a streamed copy with no owned version as long, a title Jellyfin
+source, a streamed copy with the setting off, a title Jellyfin
 made none for) and an index past the last sheet. The web player shows the picture for the time
 under the pointer, or a key's, above its seek bar.
+
+`on_screen` is true when the source may know who is on screen in the
+title playing: a Jellyfin source, for a film or episode that isn't a trailer
+or a recording. `GET /api/v1/playback/{id}/on-screen`,
+for the ticket's own user (on another of their profiles it answers empty),
+then answers `{"preview", "people": [{"name",
+"role", "kind", "image"}], "scenes": [{"start_ms", "end_ms", "people"}]}` in
+item time, a scene's `people` being places in the list, from Jellyfin's
+[X-Ray plugin](https://github.com/jobinlawrance/jellyfin-xray), which has to
+be installed and to have analyzed the title; without either, both lists are
+empty. A streamed copy gets the scenes of the owned version within 2 seconds of
+its length, as for `trickplay`, and none when no owned version is that close.
+Without scenes, `cast` has up to 12 of the title's actors, read from Jellyfin as the
+viewer; they may or may not be on screen, so a player has to say it is the cast. The plugin takes Reeltinee's API key for an admin, so Reeltinee checks the
+viewer first: Jellyfin must let them play the item now, and the plugin is
+asked only for a version it lists for them. Names come from face recognition and can be
+wrong or missing. The web player shows the people of the scene under the
+title, while its controls show, or the cast, headed "Cast".
 
 `tracks` lists `audio` (`{index, language, label, codec, channels,
 default, selected}`) and `subtitles` (`{index, language, label, forced,
@@ -1488,11 +1536,14 @@ allow-listed: see [Sources and access](#sources-and-access)), and forwards Range
 2xx HLS playlist is rewritten so its variant, segment and key URLs go
 through the relay too, each signed for the token (a 206 that isn't the
 whole playlist is a 502, and a URI that isn't http(s) becomes one that is
-always 404); the source's headers go only to its own origin, and a
-redirect to another origin (scheme, host or port) carries only the
-User-Agent and Range. FFmpeg and ffprobe run with `-protocol_whitelist
-crypto,http,tcp`, and the playback manager and prober accept that one
-loopback address and nothing else.
+always 404). Only a 2xx answer's body is passed on: of an error FFmpeg gets
+the status alone, and any other answer is a 502. The source's headers go only
+to its own origin, and a redirect to another origin (scheme, host or port)
+carries only the User-Agent and Range. FFmpeg and ffprobe run with
+`-protocol_whitelist crypto,http,tcp` and with the relay as their HTTP proxy
+for every host, so a request for any other address comes to the relay too,
+which refuses it and logs `relay: refused a request for another host`; the
+playback manager and prober accept that one loopback address and nothing else.
 
 ### Live channels
 
@@ -1510,8 +1561,12 @@ and still deinterlaced on the GPU. The session
 writes a sliding playlist of the last 3 minutes, so the player seeks only
 within that window: `POST /seek` is a 409 `not_seekable`.
 
-A channel's tracks are chosen as a film's are (above), each new choice a
-new ticket at the live edge, except for closed captions. `audio` picks the
+A channel's tracks are chosen by index, with `audio` and `subtitle` as a
+film's are (above), each new choice a new ticket at the live edge, except
+for closed captions; the viewer's languages (`audio_language`, the lists, a
+profile's languages or `Accept-Language`) don't pick a channel's tracks, so
+a channel plays its default audio unless `audio` names another, and its
+viewers share one session. `audio` picks the
 audio track the ingest copies. Of its subtitles, a channel offers its
 picture-based tracks (DVB, as European broadcast carries) as `burn-in`,
 which makes the play a transcode (it counts against the transcode limit
@@ -1684,9 +1739,34 @@ ticket's own like its other media URLs, to the ticket:
   that segment, is cached per session and segment, takes 10 s and 1 MB at
   most, and runs at most four at once across sessions.
 
+A live channel's HE-AAC (v1 and v2), AAC signaled as Main, AC-3, E-AC-3 and
+MPEG audio are converted to AAC-LC by its ingest, the video still copied
+(`playback.LiveIngestMedia`), for every player: its raw ingest, its HLS and its
+ticket all carry AAC-LC, and the channel is never passed through. AAC-LC is
+copied. The Apple apps' engine re-encoded HE-AAC on the device and lost the
+picture's timing after a gap in the provider's stream; AAC-LC it copies, as
+every browser decodes it.
+
+The ingest also watches the audio headers it writes (`playback.audioWatch`).
+An upstream such as Dispatcharr can move a running channel to another
+provider whose feed carries another audio codec on the same stream (AC-3 one
+side, AAC the other); FFmpeg's stream copy keeps the first codec's type over
+the new codec's frames. When the same new format starts three audio packets
+in a row, the session restarts its ingest (`source audio changed` in the log,
+one of the live restart budget's restarts), drops the channel's cached probe,
+and keeps writing the format the session began with: AAC-LC at the same
+channels, converting a new source that it can't copy as it is. A change of
+channels within AC-3 (a 5.1 program going to 2.0 for the commercials) is no
+restart: the ingest's encoder follows it. A converting ingest writes AAC-LC
+whatever its source sends, so it sees such a change another way: FFmpeg's
+decoder can't read the new codec and the sound stops while the picture runs
+on. When the picture is 5 seconds past the newest audio (8 seconds with no
+audio at all), the session restarts the same way (`source audio stopped`)
+and probes the source afresh. A restart the budget refuses is tried again
+at the next sign.
+
 A channel the engine can't play from MPEG-TS (`playback.NewPlayerUnplayable`,
-the table under films below: HE-AAC, say, from a page that doesn't send
-`"raw_audio": ["he-aac"]`) gets
+the table under films below: AAC LTP, say) gets
 neither URL: its ticket is the usual one and the page plays it in the browser's
 player at once, without first trying the engine. A session started for such a
 ticket starts with its encoder, and the server logs `playback: live not raw`
@@ -1780,7 +1860,8 @@ What the player can play, decided from the probe
 | WebM | VP8, VP9, AV1 | Opus, Vorbis |
 | MPEG-TS | H.264, HEVC, MPEG-1, MPEG-2, VC-1 | AAC, MP3, AC-3, E-AC-3, DTS |
 
-AAC is AAC-LC, or a profile ffprobe doesn't name. HE-AAC (v1 and v2) plays
+AAC is AAC-LC, or a profile ffprobe doesn't name (a live channel's HE-AAC
+and Main reach the engine as AAC-LC, above). In files, HE-AAC (v1 and v2) plays
 too where the raw request says its browser decodes it, `"raw_audio":
 ["he-aac"]`, and with it AAC Main from MPEG-TS (live channels' HE-AAC often
 has ADTS headers that say Main), not from MKV or MP4, whose decoder
@@ -2062,6 +2143,100 @@ that named it, never raw. AIOStreams, which keeps no index, isn't asked.
 The same artwork is on `GET /api/v1/channels/{ref}/now`, a search's `now`
 and a catch-up ticket's `programme`.
 
+### Dialog search
+
+`GET /api/v1/search/dialogue?q=&limit=` (`{"hits": [...]}`, `limit` 20 by
+default and at most) finds lines spoken in the films and episodes the caller
+may see. `q` is the line as remembered, 3 to 200 characters, 2 of them
+letters (a 400 otherwise); a line matches when it holds every word of `q`
+(runs of letters and digits, so "that's" is "that" and "s"), whole, without
+regard to case or accents, and lines holding them as one phrase, in order,
+come first (`"phrase": true`), each group best first by the full text
+index's rank. A hit is `{item, start_ms, end_ms, line, before, after,
+phrase}`: `item` the film or episode as other lists give it (an episode
+with `series`, `series_title`, `season` and `number`), `line` the line
+without markup and `before` and `after` those either side of it. The same
+line of the same title in two sources is listed once. Who finds what is
+decided as for `GET /api/v1/search`: only the caller's sources and views,
+and a kids profile's age limit by the film's rating or, for an episode, its
+series'. Searches share a per-user limit like search's (429
+`rate_limited`).
+
+The lines come from an index the leading server builds with
+`REELTINEE_DIALOGUE_SEARCH` on (the default). It walks the films and series
+of every library source whose server converts subtitles (Jellyfin; Emby's
+subtitle routes differ and Plex has none), newest first, listing each
+series' episodes, and reads one text subtitle of each film and episode as
+WebVTT: English, else the title's original language, else the one the
+server marks default, else the first; never a forced track, and never a
+picture subtitle (PGS, VobSub, DVB), which holds no words. An external file
+beats an embedded track of the same language, as Jellyfin reads it without
+opening the video; for an embedded one Jellyfin extracts the track from the
+file once (and keeps it). Markup, sound descriptions (`[door slams]`),
+music notes and speaker dashes are taken out and quotes made straight. A
+title whose media the server streams from elsewhere (a `.strm` file, a
+plugin's item such as Gelato's, an `Http` media source) is never asked
+about, as Jellyfin would read the whole stream to find a subtitle in it.
+
+Every request is made as a viewer: a shared source's own account, and for a
+per-user source the first mapped account whose view holds the title. The
+indexer asks about one title every 3 seconds (two or three requests: the
+item, then its subtitle) and lists one series' episodes every 2 seconds
+while it walks a source, so a first pass over a library of 10,000 episodes
+takes about 9 hours. After a pass it rests 6 hours, then walks the catalog
+again, reading only titles that are new or changed (added again, retitled,
+renumbered, streamed or no longer), and retrying a failed read after a
+day; titles gone from the catalog are forgotten. It logs its progress at
+Info every 100 titles read. `GET /api/v1/admin/server`'s `dialogue_search`
+says whether it is on and counts `titles` (with lines), `lines` and `seen`
+(every title looked at, those without a usable subtitle included). A
+film has 1,000 to 2,000 lines; with their full text index they take about
+0.1 MB per 1,000 lines on SQLite and 0.3 MB on Postgres, so a library of
+500 films and 10,000 episodes (about 5 million lines) adds about 0.5 GB to
+SQLite's file, 1.5 GB on Postgres. A search answers in a few to 25
+milliseconds on 225,000 lines.
+
+### Describe it
+
+With `REELTINEE_ANTHROPIC_API_KEY` (or `_FILE`), Search gets a "Describe it"
+mode: a member types what they remember ("the episode where they go to the
+beach", "that space film with the robot", a line from it) and
+`POST /api/v1/assistant` answers with a short reply and actions their app
+offers: play a film or episode, from the moment a line is spoken when one was
+found, or open a title's page. `GET /api/v1/server` lists the `assistant`
+capability while it is on. The server never starts playback itself.
+
+The server runs a small tool loop on Anthropic's Messages API with Claude
+Haiku 5.5 at low effort: the model searches the library by title, lists a
+series' episodes with their overviews, reads a title's details and, with
+dialog search on, searches lines, then replies. Its tools read the library
+through the same routes as the member's own app, as that member, so their
+groups and their profile's limits decide what it can find: a kids profile
+never finds, or is offered, a title it couldn't browse. Only items its tools
+returned can be actions. The system prompt and tools are prompt-cached.
+
+Spending has a hard monthly cap (`REELTINEE_ASSISTANT_MONTHLY_CAP_USD`, 15 by
+default and at most). Each response's token usage (input, output, cache reads
+and writes) is priced at Haiku's rates, constants in the code, and added to
+the month's total in the database (`assistant_spend`, one row per UTC month,
+shared by the servers on a database). Before each model call, the call's
+worst case (its prompt at two bytes a token, billed as cache writes, plus its
+full output allowance) is set aside in the same row by one conditional
+update, so members asking at once can't pass the cap together; once a month's
+spending and what is set aside would pass it, the member's answer is "The
+assistant is resting until next month." and no model is asked. A call cut off
+by the network counts its worst case. Calls are never retried, so none is
+billed twice. `GET /api/v1/admin/server`'s `assistant` shows the month's
+spending, the cap and the calls, as the web admin's Server page does.
+
+Each member (login) may ask 20 times an hour and 100 times a day, counted in
+the server's memory (a restart starts the counts afresh; the cap still
+holds). A request makes at most 6 model calls of at most 1,024 output tokens
+each, takes text of at most 500 characters and ends after 30 seconds. A
+follow-up sends the earlier answer's `conversation` id: the server keeps a
+conversation in memory for 10 minutes after its last use, up to 5 turns and
+256 conversations, and only for the member and profile who began it.
+
 ### Sports
 
 The Sports page (`GET /api/v1/sports`) lists the games on a person's own
@@ -2195,8 +2370,10 @@ retention_days, quota_recordings, scheduled, stop}`.
   there within moments). `GET /api/v1/dvr` says `stop: true`; clients
   without it offer only Delete.
 - `GET /api/v1/recording-series` lists the series rules.
-  `DELETE /api/v1/recording-series/{id}` removes a rule, and Dispatcharr
-  drops its upcoming airings; finished ones stay.
+  `DELETE /api/v1/recording-series/{id}` removes a rule and cancels
+  its upcoming airings. Finished ones stay. With Reeltinee's recorder,
+  canceling an individual airing skips it on future syncs without removing
+  the rule.
 - In the guide, `GuideChannel` and `NowNext` gain `recordable`. A program
   gains `recording: {id, state, series}`, with state `series` for an airing
   a rule will record that Dispatcharr hasn't scheduled yet.
@@ -2242,7 +2419,7 @@ An expired recording is deleted in Dispatcharr first, and forgotten in Reeltinee
 only once that worked (or Dispatcharr no longer has it). A Dispatcharr that is
 down is retried at the next sync, so no file is left that nobody can see.
 
-**Where Dispatcharr falls short of the owner's settings, and what Reeltinee does instead:**
+**Where Dispatcharr falls short of these settings, and what Reeltinee does instead:**
 - *Commercial skip as skippable segments* isn't possible. With Comskip in
   "mark" mode, Dispatcharr writes the commercial times only to an EDL file
   next to the recording, never through its API. So `commercial_skip` =
@@ -2304,6 +2481,9 @@ record, with or without a `dvr_api_key`:
   days after `retention_days` is a good backstop: Reeltinee deletes first.
 - **Retention, quotas and conflicts** are the DVR's settings, as above;
   Reeltinee deletes a recording's objects when it expires or is deleted.
+  A source that still has recordings Reeltinee made, or one in progress, can't
+  be removed: delete them first, or turn the source off to keep them. Removing
+  it cancels its scheduled recordings.
 - **Series rules** are Reeltinee's own: each sync schedules a rule's airings
   in the next 24 hours from the guide (the rule's channel, at the guide ID it
   has now, and the exact title), with the DVR's padding. A renumber in
@@ -2360,6 +2540,8 @@ titles that may be saved (`downloadable`).
   it revoked: `downloads_off`, `not_allowed`, `gone` (deleted) or
   `unavailable` (the member no longer sees the title); the app deletes those.
   A position watched offline is saved unless the title was played since.
+  Send `watched_at` for each play. Retry the positions whose IDs appear
+  in `pending` on the next sync. License renewal is independent.
   Signing out deletes every copy on the device.
 - Admins set the switch, the best quality and `keep_days` under Settings,
   Downloads (`GET`/`PUT /api/v1/admin/settings/downloads`), and turn a member
@@ -2518,7 +2700,7 @@ on that server; every request is made as that user.
 **Accounts linked through SSO (Jellyfin).** With `"sso_provider"` and
 `"sso_issuer"` in the settings (both or neither), an OIDC sign-in by someone
 with no account on the source is given the Jellyfin user that the SSO plugin
-(homelab jellyfin-plugin-sso) links to their subject. The plugin's provider
+(jellyfin-plugin-sso) links to their subject. The plugin's provider
 is named by `sso_provider`; `sso_issuer` must be the issuer Reeltinee signs
 them in with, or nothing is asked. Reeltinee asks the plugin's admin lookup,
 `POST /sso/OID/AdminLookup/{provider}` with `{"sub": ...}`, so the API key must

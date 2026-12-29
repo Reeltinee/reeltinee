@@ -7,6 +7,8 @@ INSERT INTO profiles (id, household_id, name, kind, avatar, color, pin_hash, pin
 INSERT INTO profiles (id, household_id, name, kind, avatar, color, pin_hash, pin_updated_at, kids_limits, created_at) VALUES ('pk1', 'u1', 'Kid ☃', 'kids', 'fox', 'orange', NULL, NULL, '{"max_age":10,"allow_unrated":false,"live_categories":["Kids"]}', 1700000300);
 INSERT INTO household_logins (user_id, household_id, default_profile_id, joined_at) VALUES ('u1', 'u1', 'u1', 1700000000);
 INSERT INTO household_logins (user_id, household_id, default_profile_id, joined_at) VALUES ('u2', 'u2', 'u2', 1700000200);
+INSERT INTO household_invitations (id, household_id, issued_by, token_hash, expires_at) VALUES ('i1', 'u1', 'u1', ?, 1700000400);
+INSERT INTO household_invitations (id, household_id, issued_by, token_hash, expires_at) VALUES ('i2', 'u2', 'u1', ?, 1700000500);
 INSERT INTO groups (id, name, oidc_group, policy, created_at) VALUES ('g1', 'family', NULL, '{"max_rating":"PG","streams":2}', 1700000000);
 INSERT INTO groups (id, name, oidc_group, policy, created_at) VALUES ('g2', 'friends', 'oidc-friends', '[]', 1700000100);
 INSERT INTO group_members (group_id, user_id) VALUES ('g1', 'u1');
@@ -23,6 +25,8 @@ INSERT INTO identities (issuer, subject, user_id, created_at, last_login_at, ref
 INSERT INTO identities (issuer, subject, user_id, created_at, last_login_at, refresh_token, checked_at, email) VALUES ('https://id.example', 'sub-2', 'u2', 1700000200, 1700000300, 'sealed-refresh-token', 1700000300, '');
 INSERT INTO sessions (id, user_id, method, device_name, device_kind, created_at, last_seen_at, expires_at, last_auth_at, active_profile_id) VALUES ('s1', 'u1', 'password', 'Living room TV', 'tv', 1700000000, 1700000100, 1700010000, 1700000050, 'pk1');
 INSERT INTO sessions (id, user_id, method, device_name, device_kind, created_at, last_seen_at, expires_at, last_auth_at, active_profile_id) VALUES ('s2', 'u2', 'oidc', '', 'phone', 1700000200, 1700000300, 1700010200, 1700000200, NULL);
+INSERT INTO profile_switches (token_hash, parent_id, profile_id, via_cookie, pin_state, expires_at) VALUES (?, 's1', 'pk1', 0, ?, 1700000400);
+INSERT INTO profile_switches (token_hash, successor_id, profile_id, via_cookie, parent_cookie, pin_state, expires_at, committed_at) VALUES (?, 's2', 'u2', 1, ?, ?, 1700000500, 1700000450);
 INSERT INTO refresh_tokens (hash, session_id, issued_at, rotated_at) VALUES (?, 's1', 1700000000, NULL);
 INSERT INTO refresh_tokens (hash, session_id, issued_at, rotated_at) VALUES (?, 's2', 1700000200, 1700000300);
 INSERT INTO access_tokens (hash, session_id, expires_at) VALUES (?, 's1', 1700001000);
@@ -116,3 +120,16 @@ INSERT INTO item_moves (source_id, scheme, moved, moved_at) VALUES ('src1', 'oth
 INSERT INTO diagnostic_logs (id, code, user_id, platform, device, app_version, user_agent, note, body, bytes, created_at, expires_at) VALUES ('dl1', 'K7Q4MZ', 'u1', 'web', 'Chrome (web)', '1.17.1', 'Mozilla/5.0', 'Buffering on — Ünïcode ☃', 'line one
 line two', 17, 1700000000, 1701209600);
 INSERT INTO diagnostic_logs (id, code, user_id, platform, device, app_version, user_agent, note, body, bytes, created_at, expires_at) VALUES ('dl2', 'ABCD2345', 'u2', 'tvos', 'Apple TV 4K', '1.4 (120)', '', '', 'x', 1, 1700000100, 1701209700);
+INSERT INTO dialogue_items (id, source_id, item_id, kind, catalog_item, title, series_title, season, episode, image, added, stamp, version_id, language, subtitle_index, status, cues, indexed_at, retry_at) VALUES (1, 'src1', 'mov1', 'movie', 'mov1', 'Película', '', 0, 0, '', 1700000000, 's1', 'v1', 'eng', 3, 'indexed', 2, 1700000100, NULL);
+INSERT INTO dialogue_items (id, source_id, item_id, kind, catalog_item, title, series_title, season, episode, image, added, stamp, version_id, language, subtitle_index, status, cues, indexed_at, retry_at) VALUES (2, 'src1', 'ep1', 'episode', 'ser1', 'Pilot', 'Show', 1, 2, 'http://source.example/i.jpg', 1700000200, 's2', '', '', NULL, 'failed', 0, 1700000300, 1700086700);
+INSERT INTO dialogue_cues (id, item, start_ms, end_ms, text) VALUES (1, 1, 1000, 2500, 'That''s what she said.');
+INSERT INTO dialogue_cues (id, item, start_ms, end_ms, text) VALUES (2, 1, 3000, 4200, 'Ünïcode line
+on two rows');
+INSERT INTO assistant_spend (month, spent_nano, held_nano, calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, updated_at) VALUES ('2026-12', 1234567, 0, 3, 4000, 300, 9000, 1200, 1700000400);
+INSERT INTO assistant_spend (month, spent_nano, held_nano, calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, updated_at) VALUES ('2026-11', 9876543, 0, 21, 30000, 2500, 70000, 1200, 1699000000);
+INSERT INTO household_merges (id, household_id, merged_at, merged_by, record) VALUES ('hm1', 'u1', 1700000500, 'u1', '{"kept":"u1","joined":[{"id":"u9","name":"Ünïcode ☃"}]}');
+INSERT INTO household_merges (id, household_id, merged_at, merged_by, record) VALUES ('hm2', 'u2', 1700000600, 'gone', '{}');
+INSERT INTO series_skips (series_id, programme_start, programme_stop) VALUES ('rs1', 1700000000, 1700003600);
+INSERT INTO series_skips (series_id, programme_start, programme_stop) VALUES ('rs2', 1700007200, 1700010800);
+INSERT INTO recording_cleanup (id) VALUES ('nr8');
+INSERT INTO recording_cleanup (id) VALUES ('nr9');

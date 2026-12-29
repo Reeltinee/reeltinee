@@ -145,7 +145,8 @@ func TestPlaybackSettings(t *testing.T) {
 		t.Errorf("image cache %q, %d MiB", c.ImageCacheDir, c.ImageCacheMB)
 	}
 	want := Playback{TranscodeDir: "/srv/reeltinee/transcode", CUDACacheDir: "/srv/reeltinee/cuda-cache", FFmpeg: "ffmpeg", FFprobe: "ffprobe", HWAccel: "none",
-		Libplacebo: "auto", MaxSessions: 16, MaxSessionsPerUser: 3, MaxTranscodes: 4, MaxHeight: 1080, MaxHeightAppliesTo: "conversions", Passthrough: true, LiveWarm: "limited"}
+		Libplacebo: "auto", MaxSessions: 16, MaxSessionsPerUser: 3, MaxTranscodes: 4, MaxHeight: 1080, MaxHeightAppliesTo: "conversions", Passthrough: true, LiveWarm: "limited",
+		StreamedTrickplay: true, TrickplayCacheDir: "/srv/reeltinee/trickplay", TrickplayCacheMB: 1024}
 	if !reflect.DeepEqual(c.Playback, want) {
 		t.Errorf("defaults %+v", c.Playback)
 	}
@@ -154,13 +155,15 @@ func TestPlaybackSettings(t *testing.T) {
 		"REELTINEE_HWACCEL": "NVENC", "REELTINEE_MAX_SESSIONS": "10", "REELTINEE_MAX_SESSIONS_PER_USER": "2", "REELTINEE_MAX_TRANSCODES": "5",
 		"REELTINEE_LIBPLACEBO": "Host", "REELTINEE_SUBTITLE_LANGUAGES": "EN, es,fr", "REELTINEE_MAX_HEIGHT_APPLIES_TO": "All", "REELTINEE_PREFER_STREAMED": "false",
 		"REELTINEE_PASSTHROUGH": "off", "REELTINEE_LIVE_WINDOW": "30m", "REELTINEE_AUTO_SKIP_INTROS": "true", "REELTINEE_LIVE_WARM": "On",
+		"REELTINEE_STREAMED_TRICKPLAY": "off", "REELTINEE_TRICKPLAY_CACHE_DIR": "/cache/sheets", "REELTINEE_TRICKPLAY_CACHE_MB": "64",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	want = Playback{TranscodeDir: "/scratch", CUDACacheDir: "/data/cuda-cache", FFmpeg: "/opt/ff/ffmpeg", FFprobe: "/opt/ff/ffprobe", HWAccel: "nvenc",
 		Libplacebo: "host", MaxSessions: 10, MaxSessionsPerUser: 2, MaxTranscodes: 5, MaxHeightAppliesTo: "all",
-		SubtitleLanguages: []string{"en", "es", "fr"}, LiveWindow: 30 * time.Minute, AutoSkipIntros: true, LiveWarm: "on"}
+		SubtitleLanguages: []string{"en", "es", "fr"}, LiveWindow: 30 * time.Minute, AutoSkipIntros: true, LiveWarm: "on",
+		TrickplayCacheDir: "/cache/sheets", TrickplayCacheMB: 64}
 	if !reflect.DeepEqual(c.Playback, want) {
 		t.Errorf("set %+v", c.Playback)
 	}
@@ -276,5 +279,22 @@ func TestRecommendationSettings(t *testing.T) {
 	}
 	if c.Recommendations || c.RecommendationRows != 3 {
 		t.Errorf("set %v %d", c.Recommendations, c.RecommendationRows)
+	}
+}
+
+func TestDialogueSearchSetting(t *testing.T) {
+	c, err := Load(env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.DialogueSearch {
+		t.Error("dialogue search is off by default")
+	}
+	c, err = Load(env(map[string]string{"REELTINEE_DIALOGUE_SEARCH": "false"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.DialogueSearch {
+		t.Error("REELTINEE_DIALOGUE_SEARCH=false left it on")
 	}
 }

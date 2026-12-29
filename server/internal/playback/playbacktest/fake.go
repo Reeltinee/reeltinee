@@ -53,9 +53,16 @@ import (
 // FAKE_PTS_JUMP_SECONDS (100 unless set) at its n'th packet, and later ones
 // begin on the clock it jumped to, after FAKE_PTS_REPLAY packets on the
 // old clock if that is set (Dispatcharr's replay of what came before a
-// switch to another provider, which brings the jump again); with FAKE_INGEST_SILENT=n, the
+// switch to another provider, which brings the jump again). The replay is
+// written at once, as Dispatcharr sends what it has buffered, and 30 packets
+// past its jump the ingest writes FAKE_DIR/replayed. With
+// FAKE_PTS_JUMP_AGAIN=1 the later ones jump too, at the same packet. With FAKE_INGEST_SILENT=n, the
 // first ingest of the test sends nothing after its n'th packet, its
-// connection held open, as an upstream that stalls. In fail mode it fails as fail
+// connection held open, as an upstream that stalls. With FAKE_INGEST_AUDIO=1,
+// it also writes an AC-3 audio packet with each packet; with
+// FAKE_INGEST_VIDEO_STOP=n, the first ingest of the test stops sending video
+// after its n'th packet while the audio keeps coming, as a channel whose
+// mapped video PID stopped after an upstream reconnect. In fail mode it fails as fail
 // does. An encoder reading the ingest's pipes (pipe:0, pipe:3) drains
 // them and, on its first bytes from each, appends "video" or "audio",
 // a tab and its working directory (the session's) to FAKE_DIR/pipes. A run given -start_number numbers its segments from it.
@@ -73,7 +80,11 @@ import (
 //
 // A raw segmenter (-hls_segment_type mpegts) appends its arguments to
 // FAKE_DIR/raw_args instead of args, drains stdin and writes MPEG-TS
-// segments with no init segment.
+// segments with no init segment. With FAKE_OUTPUT_STUCK=n, the first
+// segmenter or encoder of the test writes n segments, then none while it
+// goes on reading its input (FFmpeg stuck after a source switched under
+// it). With FAKE_HOLD=1, a segmenter or encoder writes a segment only once
+// FAKE_DIR/go exists, and fails if its input ends before that.
 //
 // With FAKE_FETCH set, fake ffprobe and a live channel's ingest first
 // request their http(s) input, as the real tools open it, and while it
@@ -168,12 +179,18 @@ func fakeFFmpeg() {
 		vulkanUnavailable(vulkanArg(args))
 	}
 	raw := ArgAfter(args, "-hls_segment_type") == "mpegts"
+	inputEnded := make(chan struct{})
 	for _, p := range []struct {
 		arg, name string
 		fd        uintptr
 	}{{"pipe:0", "video", 0}, {"pipe:3", "audio", 3}} {
 		if slices.Contains(args, p.arg) {
-			go drain(os.NewFile(p.fd, p.arg), p.name)
+			go func() {
+				drain(os.NewFile(p.fd, p.arg), p.name)
+				if p.fd == 0 {
+					close(inputEnded)
+				}
+			}()
 		}
 	}
 	if raw {
@@ -262,7 +279,20 @@ func fakeFFmpeg() {
 	}
 	first, _ := strconv.Atoi(ArgAfter(args, "-start_number"))
 	count += first
+	stuckAt, _ := strconv.Atoi(os.Getenv("FAKE_OUTPUT_STUCK"))
+	if stuckAt > 0 {
+		marker := filepath.Join(os.Getenv("FAKE_DIR"), "stuck")
+		if _, err := os.Stat(marker); err == nil {
+			stuckAt = 0
+		} else {
+			os.WriteFile(marker, nil, 0o600)
+		}
+	}
 	for i := first; ; i++ {
+		if stuckAt > 0 && i-first == stuckAt {
+			<-term
+			os.Exit(0)
+		}
 		if i == count {
 			switch mode {
 			case "ok":
@@ -289,6 +319,19 @@ func fakeFFmpeg() {
 			write(true)
 			os.Exit(0)
 		case <-time.After(delay):
+		}
+		for os.Getenv("FAKE_HOLD") != "" {
+			if _, err := os.Stat(filepath.Join(os.Getenv("FAKE_DIR"), "go")); err == nil {
+				break
+			}
+			select {
+			case <-term:
+				os.Exit(0)
+			case <-inputEnded:
+				fmt.Fprintln(os.Stderr, "Error opening input: Invalid data found when processing input")
+				os.Exit(183)
+			case <-time.After(5 * time.Millisecond):
+			}
 		}
 		name := fmt.Sprintf(pattern, i)
 		os.WriteFile(name+".tmp", make([]byte, 2000), 0o600)
@@ -384,15 +427,24 @@ func fakeIngest(args []string) {
 		jumpBy = int64(n)
 	}
 	jumpedTo := filepath.Join(os.Getenv("FAKE_DIR"), "jumped_pts")
+	replayed := 0 // the packets of the replay, in an ingest that has one
 	if jumpAt > 0 {
 		marker := filepath.Join(os.Getenv("FAKE_DIR"), "jumped")
 		if _, err := os.Stat(marker); err == nil {
-			jumpAt = 0
+			// The clock jumped to another provider's (FAKE_STREAMS_MOVED).
+			if os.Getenv("FAKE_STREAMS_MOVED") != "" && numberedMap(args) {
+				fmt.Fprintln(os.Stderr, "Stream map '' matches no streams.\nTo ignore this, add a trailing '?' to the map.")
+				os.Exit(234)
+			}
+			if os.Getenv("FAKE_PTS_JUMP_AGAIN") == "" {
+				jumpAt = 0
+			}
 			if b, err := os.ReadFile(jumpedTo); err == nil {
 				pts, _ = strconv.ParseInt(string(b), 10, 64)
 				if replay, _ := strconv.Atoi(os.Getenv("FAKE_PTS_REPLAY")); replay > 0 {
 					pts -= jumpBy*90000 + int64(replay)*3000
 					jumpAt = replay + 1
+					replayed = replay
 				}
 			}
 		} else {
@@ -404,10 +456,26 @@ func fakeIngest(args []string) {
 		marker := filepath.Join(os.Getenv("FAKE_DIR"), "silenced")
 		if _, err := os.Stat(marker); err == nil {
 			silentAt = 0
+			// FAKE_STREAMS_MOVED: the source the reconnect reaches (another
+			// provider) has other stream numbers, so a numbered -map fails.
+			if os.Getenv("FAKE_STREAMS_MOVED") != "" && numberedMap(args) {
+				fmt.Fprintln(os.Stderr, "Stream map '' matches no streams.\nTo ignore this, add a trailing '?' to the map.")
+				os.Exit(234)
+			}
 		} else {
 			os.WriteFile(marker, nil, 0o600)
 		}
 	}
+	videoStopAt, _ := strconv.Atoi(os.Getenv("FAKE_INGEST_VIDEO_STOP"))
+	if videoStopAt > 0 {
+		marker := filepath.Join(os.Getenv("FAKE_DIR"), "video_stopped")
+		if _, err := os.Stat(marker); err == nil {
+			videoStopAt = 0
+		} else {
+			os.WriteFile(marker, nil, 0o600)
+		}
+	}
+	withAudio := os.Getenv("FAKE_INGEST_AUDIO") != ""
 	for i := 1; ; i++ {
 		if i == silentAt {
 			<-term
@@ -421,14 +489,29 @@ func fakeIngest(args []string) {
 		}
 		// Every 15th packet is a keyframe led by the PAT and PMT, as
 		// FFmpeg's MPEG-TS muxer writes them (a rung joins there).
-		out := VideoPacket(pts)
-		if i%15 == 1 {
-			out = append(append(PATPacket(), PMTPacket()...), KeyframePacket(pts)...)
+		video := videoStopAt == 0 || i <= videoStopAt
+		var out []byte
+		if video {
+			out = VideoPacket(pts)
+			if i%15 == 1 {
+				out = append(append(PATPacket(), PMTPacket()...), KeyframePacket(pts)...)
+			}
 		}
-		if _, err := os.Stdout.Write(out); err != nil {
-			os.Exit(0)
+		if withAudio {
+			out = append(out, audioPacket(pts)...)
+		}
+		if len(out) > 0 {
+			if _, err := os.Stdout.Write(out); err != nil {
+				os.Exit(0)
+			}
 		}
 		pts += 3000
+		if i <= replayed {
+			continue // the replay is buffered: it comes at once
+		}
+		if replayed > 0 && i == replayed+30 {
+			os.WriteFile(filepath.Join(os.Getenv("FAKE_DIR"), "replayed"), nil, 0o600)
+		}
 		select {
 		case <-term:
 			os.Exit(0)
@@ -487,6 +570,26 @@ func VideoPacket(pts int64) []byte {
 	for i := 4 + 14; i < len(p); i++ {
 		p[i] = 0xff
 	}
+	return p
+}
+
+// audioPacket is an MPEG-TS packet starting an AC-3 audio PES with PTS pts
+// (90 kHz).
+func audioPacket(pts int64) []byte {
+	p := make([]byte, 188)
+	p[0], p[1], p[2], p[3] = 0x47, 0x41, 0x01, 0x10 // PID 0x101, payload start, payload only
+	pes := p[4:]
+	for i := range pes {
+		pes[i] = 0xff
+	}
+	copy(pes, []byte{0, 0, 1, 0xc0, 0, 0, 0x80, 0x80, 5})
+	pes[9] = byte(0x21 | (pts>>30&7)<<1)
+	pes[10] = byte(pts >> 22)
+	pes[11] = byte(pts>>15&0x7f)<<1 | 1
+	pes[12] = byte(pts >> 7)
+	pes[13] = byte(pts&0x7f)<<1 | 1
+	// AC-3 stereo 48 kHz.
+	copy(pes[14:], []byte{0x0b, 0x77, 0, 0, 0, 0x40, 0x40})
 	return p
 }
 
@@ -600,4 +703,21 @@ func fetchInput(args []string) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// numberedMap reports whether args map an input stream by its number (0:3)
+// rather than by its type (0:v:0).
+func numberedMap(args []string) bool {
+	for i, a := range args {
+		if a != "-map" || i+1 >= len(args) {
+			continue
+		}
+		spec := strings.TrimSuffix(args[i+1], "?")
+		if rest, ok := strings.CutPrefix(spec, "0:"); ok {
+			if _, err := strconv.Atoi(rest); err == nil {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -250,7 +251,9 @@ func TestLiveRestartsOnSourceSilence(t *testing.T) {
 		t.Fatalf("raw playlist: %d %s", w.Code, w.Body)
 	}
 	deadline := time.Now().Add(10 * time.Second)
-	for len(ingestRuns(t, tm.fake)) < 2 || len(fakeLines(t, tm.fake, "raw_args")) < 2 {
+	// The new run may start before the restart is logged: wait for both.
+	for len(ingestRuns(t, tm.fake)) < 2 || len(fakeLines(t, tm.fake, "raw_args")) < 2 ||
+		!strings.Contains(tm.logs.String(), `reason="source went silent"`) {
 		if time.Now().After(deadline) {
 			t.Fatalf("no restart after the source went silent; logs:\n%s", tm.logs.String())
 		}
@@ -273,6 +276,168 @@ func TestLiveRestartsOnSourceSilence(t *testing.T) {
 	time.Sleep(1500 * time.Millisecond)
 	if n := len(ingestRuns(t, tm.fake)); n != 2 {
 		t.Errorf("%d ingests, want 2", n)
+	}
+}
+
+// A run that stops writing segments while its source still sends (FFmpeg
+// stuck after Dispatcharr switched the source under it) restarts the
+// pipeline once no new segment came for Config.LiveOutputStall, though
+// the silence watch never fires; the raw playlist numbers on across it.
+func TestLiveRestartsWhenTheOutputStalls(t *testing.T) {
+	checkGoroutines(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm := newManager(t, "forever", func(c *Config) {
+		c.FFprobe = exe
+		c.LiveSilence = 5 * time.Second
+		c.LiveOutputStall = 600 * time.Millisecond
+	}, "FAKE_OUTPUT_STUCK=5")
+	s, err := tm.StartLive(context.Background(), liveRequest(t, "ann", liveMedia(), chrome), LiveOptions{Key: "k", RawOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	w := rawGet(t, func(w http.ResponseWriter, r *http.Request) { tm.ServeRaw(w, r, s.ID(), RawPlaylist, nil) })
+	if w.Code != http.StatusOK {
+		t.Fatalf("raw playlist: %d %s", w.Code, w.Body)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	// The new run may start before the restart is logged: wait for both.
+	for len(ingestRuns(t, tm.fake)) < 2 || len(fakeLines(t, tm.fake, "raw_args")) < 2 ||
+		!strings.Contains(tm.logs.String(), `reason="output stalled"`) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no restart while the output stood still; logs:\n%s", tm.logs.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	logs := tm.logs.String()
+	if !strings.Contains(logs, "live output stalled while the source sends, reconnecting") ||
+		!strings.Contains(logs, "reason=\"output stalled\"") {
+		t.Errorf("logs:\n%s", logs)
+	}
+	if strings.Contains(logs, "live source silent") {
+		t.Errorf("the silence watch fired on a flowing source; logs:\n%s", logs)
+	}
+	if _, ok := tm.Get(s.ID()); !ok {
+		t.Fatal("the session ended")
+	}
+	raws := fakeLines(t, tm.fake, "raw_args")
+	if n, _ := strconv.Atoi(argAfter(strings.Split(raws[1], "\x1f"), "-start_number")); n <= 0 {
+		t.Errorf("restarted segmenter: %q", raws[1])
+	}
+	// The new run writes on: one restart for one stall.
+	time.Sleep(1500 * time.Millisecond)
+	if n := len(ingestRuns(t, tm.fake)); n != 2 {
+		t.Errorf("%d ingests, want 2", n)
+	}
+}
+
+// The same for a transcode: an encoder that stops writing while its
+// input flows is restarted (it can happen after a provider switch, and
+// a player would otherwise stand frozen).
+func TestLiveRestartsWhenTheEncoderStalls(t *testing.T) {
+	checkGoroutines(t)
+	tm := newManager(t, "forever", func(c *Config) {
+		c.LiveSilence = 5 * time.Second
+		c.LiveOutputStall = 600 * time.Millisecond
+	}, "FAKE_OUTPUT_STUCK=5")
+	s, err := tm.StartLive(context.Background(), liveRequest(t, "ann", liveMedia(), chrome), LiveOptions{Key: "k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	deadline := time.Now().Add(4 * time.Second)
+	for len(ingestRuns(t, tm.fake)) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("no restart while the encoder stood still; logs:\n%s", tm.logs.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := s.waitReady(context.Background(), s.current(), 5*time.Second); err != nil || s.current().n != 2 {
+		t.Fatalf("restarted run: %v", err)
+	}
+	if logs := tm.logs.String(); !strings.Contains(logs, "reason=\"output stalled\"") || strings.Contains(logs, "live source silent") {
+		t.Errorf("logs:\n%s", logs)
+	}
+}
+
+// An output pause shorter than Config.LiveOutputStall is ridden out:
+// bursty feeds pause the segments for seconds.
+func TestLiveRidesAShortOutputPause(t *testing.T) {
+	checkGoroutines(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm := newManager(t, "forever", func(c *Config) {
+		c.FFprobe = exe
+		c.LiveSilence = 5 * time.Second
+		c.LiveOutputStall = 5 * time.Second
+	}, "FAKE_OUTPUT_STUCK=5")
+	s, err := tm.StartLive(context.Background(), liveRequest(t, "ann", liveMedia(), chrome), LiveOptions{Key: "k", RawOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	if w := rawGet(t, func(w http.ResponseWriter, r *http.Request) { tm.ServeRaw(w, r, s.ID(), RawPlaylist, nil) }); w.Code != http.StatusOK {
+		t.Fatalf("raw playlist: %d %s", w.Code, w.Body)
+	}
+	time.Sleep(2500 * time.Millisecond)
+	if n := len(ingestRuns(t, tm.fake)); n != 1 {
+		t.Errorf("%d ingests during a short output pause, want 1; logs:\n%s", n, tm.logs.String())
+	}
+}
+
+// A source that comes back from a silence with other stream numbers (the
+// provider behind the channel switched) is started again on its first
+// video and audio, instead of ending the channel, and its cached probe is
+// dropped for the next start.
+func TestLiveRestartFindsTheStreamsMoved(t *testing.T) {
+	checkGoroutines(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var forgot atomic.Int32
+	tm := newManager(t, "forever", func(c *Config) {
+		c.FFprobe = exe
+		c.LiveSilence = 500 * time.Millisecond
+		c.OnLiveAudioChanged = func(string) { forgot.Add(1) }
+	}, "FAKE_INGEST_SILENT=60", "FAKE_STREAMS_MOVED=1")
+	s, err := tm.StartLive(context.Background(), liveRequest(t, "ann", liveMedia(), chrome), LiveOptions{Key: "k", RawOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	deadline := time.Now().Add(15 * time.Second)
+	for len(ingestRuns(t, tm.fake)) < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("no third ingest; logs:\n%s", tm.logs.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if _, ok := tm.Get(s.ID()); !ok {
+		t.Fatalf("the session ended; logs:\n%s", tm.logs.String())
+	}
+	runs := ingestRuns(t, tm.fake)
+	if len(runs) != 3 {
+		t.Errorf("%d ingests, want 3", len(runs))
+	}
+	first, third := runs[0], runs[len(runs)-1]
+	if !hasSeq(first, "-map", "0:0") {
+		t.Errorf("first ingest maps: %q", first)
+	}
+	if !hasSeq(third, "-map", "0:v:0", "-map", "0:a:0?") {
+		t.Errorf("third ingest maps: %q", third)
+	}
+	if forgot.Load() != 1 {
+		t.Errorf("cached probe dropped %d times, want 1", forgot.Load())
+	}
+	if logs := tm.logs.String(); !strings.Contains(logs, "reason=\"the source's streams changed\"") {
+		t.Errorf("logs:\n%s", logs)
 	}
 }
 

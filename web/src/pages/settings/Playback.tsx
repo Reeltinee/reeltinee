@@ -148,7 +148,7 @@ export function PlaybackSection() {
 
   return (
     <div id="playback">
-      <PrefsIntro>How films, shows and channels play for you, on every device you sign in on.</PrefsIntro>
+      <PrefsIntro>How movies, shows and channels play for you, on every device you sign in on.</PrefsIntro>
 
       <section class={SECTION} aria-labelledby="sound-title">
         <h2 id="sound-title" class={SECTION_TITLE}>
@@ -360,7 +360,7 @@ export function PlaybackSection() {
             id="new-player-label"
             inline
             label="Use the browser's built-in player"
-            hint="Try this if a video won't play or stutters. Some formats may be converted on the server. Reeltinee's own engine, the default, plays more channels and films as they are."
+            hint="Try this if a video won't play or stutters. Some formats may be converted on the server. Reeltinee's own engine, the default, plays more channels and movies as they are."
           >
             {/* The account's new_player is Reeltinee's engine: this switch is its opposite. */}
             <Toggle labelledBy="new-player-label" checked={!p.new_player} onChange={(on) => save({ new_player: !on })} />

@@ -474,6 +474,50 @@ func TestEmailBindsOnlyWhenOneUserHasIt(t *testing.T) {
 	}
 }
 
+// A user linked to the provider holds an email for binding only once the
+// provider verified it (identities.email): users.email copies the claim,
+// verified or not, so a member can't take an agent by claiming its email.
+// A local account still binds by the email an admin gave it.
+func TestEmailBindsLinkedUserOnlyByVerifiedEmail(t *testing.T) {
+	e := newEnv(t, EnvToken{Name: "Robin", Token: anaToken, User: "Robin@Example.org", Record: true})
+	ana := e.user("ana", false)
+	e.exec(`UPDATE users SET email = 'robin@example.org' WHERE id = ?`, ana)
+	later := time.Now().Add(time.Hour).Unix()
+	e.exec(`INSERT INTO identities (issuer, subject, user_id, created_at, last_login_at, checked_at, email)
+		VALUES ('https://id.test', 'sub-ana', ?, 0, 0, ?, NULL)`, ana, later)
+	ping := func() int {
+		e.agents.Provision(context.Background())
+		return e.do("POST", "/api/v1/agent/mcp", anaToken, `{"jsonrpc":"2.0","id":1,"method":"ping"}`).Code
+	}
+	if code := ping(); code != 401 {
+		t.Errorf("bound by an unverified claim: %d", code)
+	}
+	// The verified email alone binds, whatever the profile says; Unicode
+	// folds as sign-in stores it (Go's ToLower, not SQLite's ASCII lower()).
+	e.exec(`UPDATE users SET email = 'other@example.org' WHERE id = ?`, ana)
+	e.exec(`UPDATE identities SET email = 'robin@example.org' WHERE user_id = ?`, ana)
+	if code := ping(); code != 200 {
+		t.Errorf("verified email didn't bind: %d", code)
+	}
+	var bound string
+	if err := e.st.R.QueryRow(`SELECT user_id FROM agent_tokens WHERE name = 'Robin'`).Scan(&bound); err != nil || bound != ana {
+		t.Errorf("bound to %q (%v), want ana", bound, err)
+	}
+	e.agents.env[0].User = "ÉVA@example.org"
+	e.exec(`UPDATE identities SET email = 'éva@example.org' WHERE user_id = ?`, ana)
+	if code := ping(); code != 200 {
+		t.Errorf("Unicode verified email didn't bind: %d", code)
+	}
+	e.agents.env[0].User = "Robin@Example.org"
+	e.exec(`UPDATE identities SET email = 'robin@example.org' WHERE user_id = ?`, ana)
+	// A local account claiming the same email makes it ambiguous.
+	ann := e.user("ann", false)
+	e.exec(`UPDATE users SET email = 'robin@example.org' WHERE id = ?`, ann)
+	if code := ping(); code != 401 {
+		t.Errorf("ambiguous email bound: %d", code)
+	}
+}
+
 func TestFromEnv(t *testing.T) {
 	got, err := FromEnv([]string{"REELTINEE_AGENT_TOKEN_ROBIN=" + anaToken, "REELTINEE_AGENT_USER_ROBIN=ana", "REELTINEE_AGENT_TOKEN_WREN_X=" + bobToken,
 		"REELTINEE_AGENT_USER_WREN_X=bob", "REELTINEE_AGENT_RECORD_WREN_X=false", "HOME=/root"})
@@ -531,5 +575,18 @@ func TestAdminsMakeAndRevokeTokens(t *testing.T) {
 	}
 	if w := e.do("DELETE", "/api/v1/admin/agents/nope", root, nil); w.Code != 404 {
 		t.Errorf("unknown: %d", w.Code)
+	}
+}
+
+func TestIdentityEmailBinding(t *testing.T) {
+	e := newEnv(t, EnvToken{Name: "Robin", Token: anaToken, User: "ana@example.org"})
+	a := e.user("ana", false)
+	e.exec("INSERT INTO identities(issuer,subject,user_id,created_at,last_login_at,checked_at) VALUES('provider','ana',?,1,1,1)", a)
+	for _, code := range []int{401, 200} {
+		e.agents.Provision(t.Context())
+		if w := e.do("POST", "/api/v1/agent/mcp", anaToken, `{"jsonrpc":"2.0","id":1,"method":"ping"}`); w.Code != code {
+			t.Errorf("got %d want %d", w.Code, code)
+		}
+		e.exec("UPDATE identities SET email='ana@example.org' WHERE user_id=?", a)
 	}
 }

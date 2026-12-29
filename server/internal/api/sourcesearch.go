@@ -31,8 +31,8 @@ import (
 // So does a film or series of the same kind whose title and year match one
 // the caller can see in the index, compared as the dedup groups' title
 // fallback compares them (catalog.HasTitle): a streaming catalog may know a
-// film by another TMDB record than the library's copy (AIOStreams listed The
-// Odyssey (2026) under two TMDB IDs, neither the library's). A year is
+// film by another TMDB record than the library's copy (AIOStreams can
+// list one film under two TMDB IDs, neither the library's). A year is
 // required on both sides; a title alone never matches. The sources' results
 // are also collapsed among themselves, and against the index's results:
 // of those sharing a kind, title and year, or a kind and a provider ID,
@@ -53,7 +53,7 @@ import (
 // sourceSearchTimeout bounds how long a search waits for each source.
 //
 // A source that answers later isn't wasted (a cold
-// AIOStreams catalog search can take longer, and "Blade Runner" showed "No
+// AIOStreams catalog search can take longer, and the search showed "No
 // results"). Its search goes on in the background for up to
 // lateSearchTimeout, and what it finds is kept for lateSearchKeep. The
 // response says it is incomplete, so the app asks again, and the same

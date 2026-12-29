@@ -119,6 +119,9 @@ func (r *Redactor) structural(raw string) string {
 		out += redacted + "@"
 	}
 	out += u.Host
+	if strings.HasPrefix(u.Path, "/relay/") {
+		return out + "/relay/" + redacted
+	}
 	segs := strings.Split(u.EscapedPath(), "/")
 	for i, seg := range segs {
 		if seg == "" {

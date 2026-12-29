@@ -3,8 +3,10 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/reeltinee/reeltinee/internal/id"
 	"github.com/reeltinee/reeltinee/internal/playback/playbacktest"
 	"github.com/reeltinee/reeltinee/internal/source"
 	_ "github.com/reeltinee/reeltinee/internal/source/jellyfin"
@@ -39,17 +42,20 @@ type fakeJF struct {
 	t   *testing.T
 	far string // the remote host's URL
 
-	mu          sync.Mutex
-	reqs        []*http.Request
-	searches    int
-	searchDelay time.Duration
-	body        []byte
+	mu       sync.Mutex
+	reqs     []*http.Request
+	searches int
+	// searchHold, if set, holds each search's answer until it is closed.
+	searchHold chan struct{}
+	heatState  map[string]any
+	body       []byte
 }
 
 func (f *fakeJF) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.reqs = append(f.reqs, r.Clone(r.Context()))
-	delay := f.searchDelay
+	hold := f.searchHold
+	state := f.heatState
 	f.mu.Unlock()
 	if !strings.Contains(r.Header.Get("Authorization"), `Token="`+jfKey+`"`) {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -78,11 +84,11 @@ func (f *fakeJF) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.searches++
 		f.mu.Unlock()
-		if delay > 0 {
+		if hold != nil {
 			select {
 			case <-r.Context().Done():
 				return
-			case <-time.After(delay):
+			case <-hold:
 			}
 		}
 		writeJSON(map[string]any{"Items": []map[string]any{
@@ -94,9 +100,13 @@ func (f *fakeJF) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case p == "/Items/"+jfGelato:
 		writeJSON(map[string]any{"Id": jfGelato, "Name": "Heat 2", "Type": "Movie", "Overview": "Gelato's.",
 			"RunTimeTicks": int64(130 * 60 * 10_000_000)})
+	case state != nil && p == "/Items" && q.Get("sortBy") == "DatePlayed":
+		writeJSON(map[string]any{"Items": []any{}})
+	case state != nil && p == "/UserItems/"+jfHeat+"/UserData":
+		w.WriteHeader(http.StatusNoContent)
 	case p == "/Items/"+jfHeat:
 		writeJSON(map[string]any{"Id": jfHeat, "Name": "Heat", "Type": "Movie", "ProductionYear": 1995,
-			"RunTimeTicks": int64(100 * 10_000_000)})
+			"UserData": state, "RunTimeTicks": int64(100 * 10_000_000)})
 	case p == "/Items/"+jfEpisode:
 		writeJSON(map[string]any{"Id": jfEpisode, "Name": "Heat Wave", "Type": "Episode", "SeriesName": "Heat Show",
 			"ParentIndexNumber": 1, "IndexNumber": 2, "RunTimeTicks": int64(100 * 10_000_000)})
@@ -337,8 +347,11 @@ func TestJellyfinSearch(t *testing.T) {
 	old := sourceSearchTimeout
 	sourceSearchTimeout = 100 * time.Millisecond
 	t.Cleanup(func() { sourceSearchTimeout = old })
+	hold := make(chan struct{})
+	answer := sync.OnceFunc(func() { close(hold) })
+	defer answer()
 	x.jf.mu.Lock()
-	x.jf.searchDelay = 600 * time.Millisecond
+	x.jf.searchHold = hold
 	x.jf.mu.Unlock()
 	// The searches above are kept for a while: forget them, so this one asks.
 	x.svc.late = lateSearches{}
@@ -356,15 +369,37 @@ func TestJellyfinSearch(t *testing.T) {
 		t.Errorf("slow search %v, incomplete %v", got, res.Incomplete)
 	}
 	// The source's search went on: asked again once it has answered, the
-	// same search has its results at once, and is complete.
-	time.Sleep(800 * time.Millisecond)
-	start = time.Now()
+	// same search has its results without asking the source, and is complete.
+	answer()
+	waitLateSearches(t, x.svc)
+	asked := func() int { x.jf.mu.Lock(); defer x.jf.mu.Unlock(); return x.jf.searches }
+	before = asked()
 	res = slow()
-	if took := time.Since(start); took > 300*time.Millisecond {
-		t.Errorf("the kept search took %s", took)
+	if n := asked() - before; n != 0 {
+		t.Errorf("the kept search asked the source %d more times", n)
 	}
 	if got := titles(res.Items); !slices.Contains(got, "Heat 2") || res.Incomplete {
 		t.Errorf("search again %v, incomplete %v", got, res.Incomplete)
+	}
+}
+
+// waitLateSearches waits until the sources' searches s started have ended,
+// those that outlast their request included.
+func waitLateSearches(t *testing.T, s *Service) {
+	t.Helper()
+	s.late.mu.Lock()
+	searches := slices.Collect(maps.Values(s.late.m))
+	s.late.mu.Unlock()
+	if len(searches) == 0 {
+		t.Fatal("no search under way or kept")
+	}
+	limit := time.After(30 * time.Second)
+	for _, e := range searches {
+		select {
+		case <-e.done:
+		case <-limit:
+			t.Fatal("a source's search never ended")
+		}
 	}
 }
 
@@ -419,7 +454,7 @@ func TestQuietEndLogged(t *testing.T) {
 	expect(t, f.do("DELETE", "/api/v1/playback/"+tk.ID, ann, nil), http.StatusNoContent, "")
 	w := warns(m2)
 	if len(w) != 1 || !strings.Contains(w[0], "method=remux") || !strings.Contains(w[0], "segments=0") ||
-		!strings.Contains(w[0], "Connection reset") || !strings.Contains(w[0], "/relay/***/0/") {
+		!strings.Contains(w[0], "Connection reset") || !strings.Contains(w[0], "/relay/***: ") {
 		t.Errorf("remux: %q", w)
 	}
 	if l := ended(tk.ID); !has(l, "segments=0") {
@@ -452,5 +487,39 @@ func TestQuietEndLogged(t *testing.T) {
 	}
 	if l := ended(tk.ID); !has(l, "segments=1") || !strings.Contains(l, " after=") {
 		t.Errorf("ended: %q", l)
+	}
+}
+
+// TestProfileFavoritesStayLocal: on a per-user source, only the login's
+// default profile's favorites live in the login's account there; another
+// profile's stay in Reeltinee, so they aren't shared with the default.
+func TestProfileFavoritesStayLocal(t *testing.T) {
+	x := newJFFixture(t, newFixture(t, 0))
+	ctx := context.Background()
+	var hh string
+	if err := x.svc.st.R.QueryRow(`SELECT household_id FROM household_logins WHERE user_id = ?`, x.annID).Scan(&hh); err != nil {
+		t.Fatal(err)
+	}
+	alex := id.New()
+	if _, err := x.svc.st.W.Exec(`INSERT INTO profiles (id, household_id, name, created_at) VALUES (?, ?, 'Alex', ?)`,
+		alex, hh, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	x.svc.profiles = true
+	for _, tc := range []struct {
+		profile  string
+		upstream bool
+	}{{x.annID, true}, {alex, false}} {
+		a, err := x.svc.accessForProfile(ctx, x.annID, tc.profile, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, ok := a.sources[x.src]
+		if !ok {
+			t.Fatal("no Jellyfin source")
+		}
+		if _, up := tracksFavorites(v); up != tc.upstream {
+			t.Errorf("profile %s: favorites at the source %v, want %v", tc.profile, up, tc.upstream)
+		}
 	}
 }

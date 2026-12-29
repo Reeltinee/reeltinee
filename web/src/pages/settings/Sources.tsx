@@ -69,7 +69,7 @@ export function SourcesSection({ users }: { users: KnownUser[] }) {
     <div id="sources" class={SECTION}>
       <h2 class={SECTION_TITLE}>Sources</h2>
       <p class="text-sm text-gray-400 mb-3">
-        Where channels, films and series come from. Sources are checked in this order when the same film is in several.
+        Where channels, movies and shows come from. Sources are checked in this order when the same movie is in several.
       </p>
       <AdminError err={list.failure} />
       <AdminError err={err} />
@@ -78,9 +78,9 @@ export function SourcesSection({ users }: { users: KnownUser[] }) {
           Loading sources...
         </p>
       )}
-      <ul class="space-y-2">
+      <ul class="@container space-y-2">
         {sources.map((s, i) => (
-          <li key={s.id} class="flex gap-2 items-start">
+          <li key={s.id} class="flex flex-col @min-[14rem]:flex-row gap-2 items-start">
             <SourceRow
               source={s}
               users={users}
@@ -88,7 +88,7 @@ export function SourcesSection({ users }: { users: KnownUser[] }) {
               onChange={replace}
               onDelete={() => setSources((prev) => prev.filter((x) => x.id !== s.id))}
             />
-            <div class="flex flex-col gap-2 pt-1">
+            <div class="flex @min-[14rem]:flex-col gap-2 pt-1">
               <button
                 type="button"
                 class={BTN_SMALL + ' w-9 !px-0'}
@@ -223,8 +223,8 @@ function SourceRow({
   const status = s.enabled && s.status && !s.status.loaded ? s.status.error : '';
 
   return (
-    <details class={ROW + ' flex-1 min-w-0'} open={open}>
-      <summary class={ROW_SUMMARY}>
+    <details class={ROW + ' w-full min-w-0'} open={open}>
+      <summary class={ROW_SUMMARY + ' flex-wrap'}>
         <div class="min-w-0">
           <span class="font-medium">{s.name}</span>
           <Badge class="ml-2">{s.kind}</Badge>
@@ -234,7 +234,7 @@ function SourceRow({
             <div class="text-xs text-red-300">{status}</div>
           ) : last ? (
             <div class={'text-xs ' + (last.ok ? 'text-gray-400' : 'text-red-300')}>
-              {last.ok ? `${last.items} items, indexed ${when(last.finished)}` : `Last index failed ${when(last.finished)}: ${last.error ?? ''}`}
+              {last.ok ? `${last.items} item${last.items === 1 ? '' : 's'}, indexed ${when(last.finished)}` : `Last index failed ${when(last.finished)}: ${last.error ?? ''}`}
             </div>
           ) : s.enabled ? (
             <div class="text-xs text-gray-400">Not indexed yet</div>
@@ -295,7 +295,7 @@ function SourceRow({
             class={BTN_DANGER}
             disabled={busy}
             onClick={() => {
-              if (!confirm(`Delete the source ${s.name}? Its channels, films and series leave the library.`)) return;
+              if (!confirm(`Delete the source ${s.name}? Its channels, movies and shows leave the library. Its scheduled recordings are canceled.`)) return;
               void act(async () => {
                 await api.delete(`/admin/sources/${s.id}`);
                 onDelete();
@@ -360,17 +360,23 @@ function Runs({ runs, err }: { runs: Run[] | null; err: unknown }) {
 function AddSource({ kinds, onAdded }: { kinds: string[]; onAdded: (s: Source) => void }) {
   const [kind, setKind] = useState('');
   const [key, setKey] = useState(0);
+  const add = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (location.hash !== '#add-source' || !add.current) return;
+    add.current.open = true;
+    add.current.querySelector('select')?.focus();
+  }, []);
   const k = kind || (kinds.includes('m3u') ? 'm3u' : (kinds[0] ?? ''));
   return (
-    <details class={ROW}>
-      <summary class={ROW_SUMMARY}>
+    <details id="add-source" ref={add} class={ROW}>
+      <summary class={ROW_SUMMARY + ' flex-wrap'}>
         <div>
           <span class="font-medium">Add source</span>
         </div>
         <span class="text-gray-500 text-xs group-open:hidden flex-shrink-0">Expand</span>
       </summary>
       <div class={ROW_BODY + ' space-y-3'}>
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] gap-3">
           <Field label="Type" htmlFor="add-source-kind">
             <select id="add-source-kind" value={k} onChange={(e) => setKind((e.target as HTMLSelectElement).value)} class={SELECT + ' w-full'}>
               {kinds.map((x) => (
@@ -541,7 +547,7 @@ function SourceForm({
                 required={f.required}
                 placeholder={f.placeholder}
                 onInput={(e) => set(f.key, (e.target as HTMLInputElement).value)}
-                class={INPUT + (f.type === 'url' ? ' text-sm' : '')}
+                class={INPUT}
               />
             </Field>
           );
@@ -553,7 +559,7 @@ function SourceForm({
             rows={6}
             value={form.values.__json}
             onInput={(e) => set('__json', (e.target as HTMLTextAreaElement).value)}
-            class={INPUT + ' font-mono text-sm'}
+            class={INPUT + ' font-mono'}
           />
         </Field>
       )}
@@ -572,7 +578,7 @@ function SourceForm({
             setForm({ ...form, allowHosts: (e.target as HTMLInputElement).value });
             setSaved(false);
           }}
-          class={INPUT + ' text-sm'}
+          class={INPUT}
         />
       </Field>
       {!source && (

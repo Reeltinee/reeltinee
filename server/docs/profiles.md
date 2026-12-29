@@ -9,7 +9,7 @@ unless this page says otherwise.
 The order of work: this contract first; then the tables and the one-time
 upgrade, the server's endpoints, the web app, the Apple apps and the
 Android apps, all at once against it; and last, switching the capability on
-with the household merge and invitations ("Later", below).
+with the household merge and invitations ("Household administration", below).
 
 The Go shapes are in `server/internal/auth/profiles_contract.go`. The
 example answers and requests in
@@ -30,8 +30,8 @@ an older server leaves it out, which means none):
 `capabilities` has `"profiles"`.** Without it, a client keeps today's model
 (one person per session, "Who's watching?" by holding several people's
 sessions; client-api.md) and doesn't call any endpoint below; a server
-answers them 404 `profiles_off`. The capability stays off on production
-until the last step ("Later"). Clients ship with both paths, and pick at launch and
+answers them 404 `profiles_off`. A server advertises
+the capability only when its profiles flag is on. Clients ship with both paths, and pick at launch and
 whenever they adopt a server. A client treats a capability name it doesn't
 know as absent.
 
@@ -42,8 +42,8 @@ know as absent.
   passwords, Pocket ID subjects and sessions stay as they are.
 - A **household** has one or more logins and one or more **profiles**.
   Every existing login becomes its own household with one profile at the
-  upgrade; an admin then merges a family into one household ("Later").
-  A second login joins a household by invitation ("Later").
+  upgrade; an admin then merges a family into one household ("Household administration").
+  A second login joins a household by invitation ("Household administration").
 - A **profile** is a person watching: a name, an avatar, a kind
   (`grown_up` or `kids`), a PIN (grown-ups only) and, on a kids profile, its
   kids limits. Kids profiles have no login.
@@ -59,19 +59,20 @@ What belongs where:
 | Scope | What |
 |---|---|
 | Profile | Watch history and progress, Continue watching, favorites, recent channels (`live_views`), preferences (Home rows, guide categories, subtitles, sports teams), recommendations, the PIN, kids limits, downloads, notifications and follows, Keep requests, dismissed guide suggestions |
-| Login | Password, Pocket ID identity, sessions, server admin, group membership, mapped accounts on per-person library sources, agent tokens, the DVR scheduling permission, download permission, problem reports (with the profile noted) |
-| Household | Profiles, recordings and series rules (each noting the profile that made it), recording quotas, the optional narrowing of the server's sources, paired TVs' grants |
+| Login | Password, Pocket ID identity, sessions, server admin, group membership, mapped accounts on per-person library sources, agent tokens, recording quotas, the DVR scheduling permission, download permission, problem reports (with the profile noted) |
+| Household | Profiles, recordings and series rules (each noting the profile that made it), the optional narrowing of the server's sources, paired TVs' grants |
 | Server | Sources (one set the server owner curates; every household sees all of it unless narrowed for that household), groups, settings |
 
-A household's sources: by default every household sees the whole
-server-curated set; the server owner can narrow it for a household (this
-replaces group source limits; admin endpoints come with the server's work).
-Kids limits move from group policy to each kids profile. While the
-capability is off, group policy is what the server enforces, as today (the
-upgrade copies each login's effective limits into its profile); switching
-the capability on copies them again, so a group edit made in between still
-counts, and from then on the profile's limits are enforced and group kids
-limits are retired.
+While profiles are off, the server enforces group and default policy.
+On each startup before activation and once more at activation, it copies
+each login's effective source limits to its household and kids limits to
+its default profile. An unrestricted household sees all server sources.
+An empty source list gives access to none.
+
+After activation, edits to group source and kids limits leave existing
+households and profiles unchanged. Policy still sets the initial limits
+for a new standalone login. An invited grown-up joins an existing
+household and shares its source limits. Group admin rights still apply.
 
 **Login-scoped rights always follow the session's login**, whichever
 profile is active: mapped accounts on per-person library sources, source
@@ -93,8 +94,12 @@ client that doesn't know about profiles keeps working as one profile.
 
 A new session starts on:
 
-- a password, Pocket ID or browser sign-in: the login's default profile;
-- a pairing with a `household` grant: the approving login's default profile;
+- a password, Pocket ID or browser sign-in uses the login's default profile.
+  With profiles on, Pocket ID must confirm fresh authentication through
+  `auth_time`. Otherwise the browser keeps its previous kids profile in
+  that household or the sign-in is refused.
+- a pairing with a `household` grant: the profile its approver was using when
+  they approved it, and no other ("Pairing" below);
 - a pairing with a `kids` grant: the kids profile the approver picked
   (`profile_id`), or the household's oldest kids profile.
 
@@ -143,14 +148,16 @@ A household has at most 12 profiles. PINs are 4 digits, as today.
 
 ## Endpoints
 
-All need a signed-in session (`Authorization: Bearer`, or the web app's
+All but the switch's second step need a signed-in session (`Authorization: Bearer`, or the web app's
 cookies with the CSRF header) and answer 404 `profiles_off` while the
 capability is off.
 
 | Method | Path | Who | Use |
 |---|---|---|---|
 | GET | /api/v1/profiles | anyone | The household's profiles this device may switch to |
-| POST | /api/v1/profiles/switch | anyone | Switch the session to a profile: new tokens |
+| POST | /api/v1/profiles/switch | anyone | Switch the session to a profile: new tokens, or with `prepare` a switch to confirm |
+| POST | /api/v1/profiles/switch/confirm | its switch token | Make a prepared switch: new tokens |
+| POST | /api/v1/profiles/switch/cancel | its switch token | Make sure a prepared switch can't happen |
 | POST | /api/v1/profiles | grown-up | Add a profile |
 | PATCH | /api/v1/profiles/{id} | grown-up | Rename, change avatar or color, change kids limits |
 | DELETE | /api/v1/profiles/{id} | grown-up | Remove a profile and its personal data |
@@ -196,8 +203,8 @@ paired device only. Fixtures: `profiles.json`, `profiles-kids-grant.json`.
 
 Missing, it answers 403 `pin_required` (case 1) or 403
 `grown_up_pin_required` (case 2); wrong, 403 `wrong_pin`. Wrong guesses are
-counted per session (so one device's guessing never locks out the
-household's other devices): 5, then one every 5 minutes (429 `rate_limited`
+counted per session lineage and, on unpaired kids profiles, by login as
+well. Each allows five tries, then one every five minutes (429 `rate_limited`
 with `Retry-After`). A profile outside the household is 404
 `profile_not_found`; one outside the TV's grant 403 `profile_not_allowed`.
 Switching to the active profile is allowed (and still checks the PIN).
@@ -210,6 +217,73 @@ access and refresh tokens answer 401, and its playback tickets end
 (`409 ticket_ended`). So before switching a client stops playback, and
 after it drops every per-profile cache (Home, Continue watching, favorites,
 preferences, notifications) and reloads. The web app tells its other tabs.
+
+### Switching in two steps
+
+A switch in one step ends the old session as it answers, so a client that
+never gets the answer is signed out. Every client switches in two steps
+instead:
+
+1. **Prepare:** `POST /profiles/switch` with `"prepare": true`
+   (`switch-prepare-request.json`). The profile, grant and PIN are checked
+   as above. The answer (`switch-prepared.json`) has a `switch_token`, how
+   long it can be confirmed (`expires_in`, 120 seconds) and the `profile`.
+   Nothing has changed: no tokens, no cookies, the same session. A newer
+   prepare replaces an older one.
+2. **Confirm:** `POST /profiles/switch/confirm` with `{"switch_token": ...}`
+   (`switch-token-request.json`). It makes the switch and answers like a
+   switch in one step.
+
+**A confirm can be sent again.** For 30 seconds from the switch, however
+often it is asked, and until the new session's tokens have been refreshed,
+it answers with the same session: the same refresh token and a new access
+token. Refresh tokens rotate and end a session on reuse as ever, and no
+refresh token ever leads to another profile.
+
+**In a browser** the switch stays in cookies, on a repeat too: it needs the
+CSRF header and the refresh cookie of the session that prepared it or, on a
+repeat, the one the lost answer brought. The switch token alone is not
+enough. A refresh that arrives late with the cookie the switch replaced
+answers 401 `session_switched` and leaves the new cookies alone.
+
+**Confirm checks again** that the session and its login are alive, that the
+profile is still in the household and the grant, and that the PINs that
+allowed the switch haven't changed. It answers:
+
+| | |
+|---|---|
+| 404 `switch_not_found` | Canceled, replaced, or its session has ended. It can't happen anymore. |
+| 410 `switch_expired` | Not confirmed in time. It can't happen anymore. |
+| 409 `switch_changed` | A PIN or the household changed. It can't happen anymore; choose the profile again. |
+| 409 `switch_committed` | It has happened, and its answer can't be given again. |
+| 403 `switch_not_yours` | Another browser's switch. |
+
+**Cancel:** `POST /profiles/switch/cancel` with the switch token answers 200
+with what became of that attempt, and touches no other
+(`switch-cancel-response.json`): `canceled`, `committed` (it has happened),
+or `unknown` (no such switch waits, so it can't happen).
+
+**What a client does**
+
+- It covers the screen from the choice until it knows the outcome, and
+  repeats the confirm for about 20 seconds.
+- It keeps a record of the switch on the device before it confirms, and
+  doesn't confirm if that can't be written.
+- It never takes a 401, the old session still working, or an error that isn't
+  in the table above to mean that the switch failed: a delayed confirm may
+  still arrive. Before it shows the old profile again it cancels, and stays
+  covered until it has the answer.
+- `committed` with no answer to be had: it uses the session it can still
+  check with `/me` (a browser whose new cookies arrived), or signs in again.
+- Whoever comes back to an unfinished switch, after leaving "Try again" or
+  "Stay", or restarting the app, goes through the launch rule's PIN again,
+  for the old profile as for the new one. For a switch that left a kids
+  profile that is a grown-up's PIN, though the target has none.
+- The web app lets refreshes in every tab finish before it confirms (it gives
+  the switch up if one doesn't), and starts none until it is done. Tabs ask
+  each other with BroadcastChannel; in a browser without it, or for a tab that
+  is asleep, only the record of the switch stops new refreshes, and one
+  already on its way isn't waited for.
 
 ### Adding, changing and removing profiles
 
@@ -232,7 +306,9 @@ household's recordings stay. Refused: the session's active profile (409
 `profile_active`), the household's last grown-up (409 `last_grown_up`),
 and the last grown-up with a PIN while a kids profile exists (409
 `last_grown_up_pin`).
-Removing a login's default profile moves that login's default to the oldest
+A kids profile that a login starts on cannot be deleted
+(409 `kids_login_default`). This keeps a child's sign-in from opening a
+grown-up profile. An admin must remove the child's login first. Removing a login's default grown-up profile moves that login's default to the oldest
 grown-up left. Sessions on a removed profile end (401).
 
 Validation failures are 422 `invalid_profile` with a `message` naming the
@@ -278,7 +354,7 @@ On a kids profile:
   (`/me/devices`), approving a pairing, admin pages, scheduling,
   stopping or deleting recordings, Keep requests and problem reports.
   `permissions` in `/me` says so in advance; clients hide Record, Keep and
-  problem reports (owner: "Same screens + limits").
+  problem reports; the screens are otherwise the same.
 - Kids limits apply on every listing, search, detail, row, ticket, guide,
   recording and download, as today's kids policy does, and now follow the
   profile, even on an admin's login.
@@ -316,7 +392,13 @@ whether this session may use the admin pages now (false on a kids profile).
 (`pair-approve-request.json`):
 
 - `"grant": "household"` (the default): the TV may switch to any profile of
-  the household, and starts on the approver's default profile.
+  the household, and starts on the grown-up profile the approver was using
+  when they approved it, even one with a PIN: they are already in it, so
+  nothing opens that they couldn't open. If that profile is gone when the TV
+  collects its sign-in, the poll answers 410 `pairing_expired` and the TV
+  shows a new code; it never falls back to another profile. A client says so
+  before the approval when that profile has a PIN. Asking for the PIN later
+  is the client's launch rule, as on any device.
 - `"grant": "kids"`: the TV sees and switches only between the household's
   kids profiles, and starts on `profile_id` (a kids profile) or the oldest.
   A household with no kids profile answers 409 `no_kids_profile`.
@@ -399,31 +481,138 @@ kids profile).
   series rules get the household and the profile that made them and keep the
   login that scheduled them. Ids of logins, recordings and media references
   don't change.
-- At its first start, the upgraded server copies each login's effective kids
-  limits (its groups' or the default policy's, the strictest) onto its
-  profile, which becomes a kids profile; an admin's stays unlimited.
+- A login with effective kids limits starts with a kids profile. An admin
+  starts with an unrestricted grown-up profile. When an admin switches to
+  a kids profile, its kids limits and the household's source limits apply.
 - A new login (sign-up, the provider's first sign-in, an admin, the
   first-run admin) gets its own household and profile the same way.
   Removing a household's last login removes the household, its profiles and
   their data, as removing a user did before.
-- No dual-write: both replicas restart into the new version once (owner:
-  "Short restart OK"). The upgrade runs once, under the migration lock, and
-  an older server refuses the upgraded database.
-- **Back up first**: the SQLite file (stopped, or `VACUUM INTO`), or a
-  Postgres snapshot. Rollback is restoring that backup with the previous
-  image; writes after the upgrade are lost.
+- Migration 27 runs once under the migration lock. Servers that predate
+  that migration refuse the upgraded database. Later additive migrations
+  preserve compatibility with the preceding release.
+- **Back up first** using a stopped SQLite database, `VACUUM INTO` or a
+  consistent Postgres snapshot. Test a restore with the previous image
+  before migrating. Reversing migration 27 or undoing a household merge
+  requires restoring the backup. That loses later writes for everyone.
 - A login that is a kids person today (a kids group policy) becomes a
   household whose one profile is a kids profile, with no grown-up. Until an
   admin merges it into a family's household, the rules that need a
   grown-up's PIN don't apply to it (there is none to give): it signs out and
   sees Settings as today, and the server's other kids refusals still hold.
 - Day one changes nothing for anyone: each session runs as its login's one
-  profile and the capability stays off until the last step.
+  profile, and the capability is advertised only once the profiles flag is on.
 
-## Later
+After activation, switching the flag off is unsafe if the household
+structure or limits no longer match the legacy model. The server refuses
+to start in that case or if checking the limits fails. Restore the tested
+backup for a rollback that would discard those protections.
 
-Switching the capability on in production, an admin's household merge
-(preview, then commit; affected sessions and grants end), invitations for a
-second login, re-pairing TVs that hold several people's sessions into one
-household session, and removing the old per-person keys and group kids
-limits.
+## Household administration
+
+Both `/me` and `/profiles` can return `kids_pin_exempt: true` for a migrated
+kids profile whose **whole household** has no grown-up. Only this explicit
+exception waives the client PIN gates on Settings and logout. A kids-only TV
+grant can hide grown-ups and is never evidence of an exception. All kids
+limits and refusals still apply.
+
+### Merge preview and commit
+
+A recently signed-in server admin can list households and preview the
+change before activation. The list and preview are read-only. With profiles
+off, preview projects limits and sources from policy as at first activation.
+A kids profile follows household source limits even on an admin login.
+A grown-up on an admin login sees all sources. The `sources_change` warning
+lists affected kids in `profile_ids`. The other profile operations stay off. All paths here start with `/api/v1`.
+
+`POST /admin/households/merge/preview` takes `household_id` (kept),
+`merge_ids` (one or more whole joining households), optional `name` and
+optional `sources` (default `"intersection"`, or explicitly `"all"` or an
+array of source IDs). An unrestricted list is null. Repeated or missing IDs
+are 400, an unknown household is 404. A successful preview returns 200 with
+the following fields.
+
+- `digest` (opaque), `can_merge`, `profiles_on`, and `household` with
+  `id`, `name` and resulting `sources`.
+- `logins[]` with `id`, `username`, `display_name`, `admin`, `disabled`,
+  `from_household_id`, `default_profile_id`, `sources_gained` and
+  `sources_lost` (each an array of id/name objects), `downloads` (count)
+  and `devices[]` with `name`, `kind`, `paired` and `last_seen_at`.
+- `profiles[]` with `id`, `name`, `kind`, `avatar`, `color`, `pin_set`,
+  `kids_limits`, `from_household_id`, `login_ids` (defaults), local
+  `history` and `favorites` counts and `upstream_history`. A profile on a
+  TV approved by another login won't see or update its own login's
+  Jellyfin history there. Its state there stays in Reeltinee.
+- `recordings` with counts `total`, `newly_visible`, `private` (previously
+  only the owner could see them), `in_progress` and `series`. Its `items`
+  and `rules` identify the recordings and series by `id`, `title` and
+  `from_household_id`, with `private`, `newly_visible` and `in_progress` on items.
+- `ends` counts `sessions`, `paired`, `pairings`, `push_devices` and
+  `invitations` (unused, unexpired links), and flags `own_session`.
+  Every session in the kept and joining households at commit ends,
+  including phones and paired TVs. Sign in or pair again.
+  Apple devices may erase offline copies when signed out.
+- `blockers[]` and `warnings[]` with `code`, `message`, `profile_ids` and
+  `login_ids`. Resolve blockers first (no grown-up, kids without a grown-up
+  PIN, more than 12 profiles or an empty source intersection).
+
+`POST /admin/households/merge` requires profiles on and the same request
+plus `digest`. Recheck the plan inside the transaction. Changed membership,
+defaults, profile limits or PIN presence, sources or recording visibility
+require a new preview (409 `preview_changed`). Device activity and history
+counts are snapshots. A blocked plan returns 409 `merge_blocked`, a busy
+DVR 503 `busy`. Success returns 200 with `household` (admin list entry),
+`sessions_ended` and `signed_out` (this admin must sign in again).
+Login credentials, defaults, profile IDs and personal data stay separate.
+Recording quotas continue to count per login.
+
+### Invitations
+
+A recent admin can invite a new grown-up when profiles and password
+sign-in are available. A seven-day single-use invitation creates one
+non-admin login with a new grown-up default profile. Existing logins,
+including Pocket ID accounts, join through preview and merge instead.
+Only a digest is stored. Keep the invitation in the URL fragment, never
+in a query string. Recheck capacity and validity at redemption.
+The issuer can sign out after sharing a link. When someone uses it, the
+issuer must still be an enabled admin, directly or through a group.
+If the issuer is disabled, revoked by the identity provider or no longer
+an admin, return the same 404 as for an invalid link.
+
+`POST /admin/households/{household}/invitations` returns 201 with `id`,
+`expires_at` and the one-time `token`. The web app opens `/join#<token>`
+and immediately removes the fragment from browser history. The admin
+can list outstanding invitations with GET on the same path (`items`,
+without tokens) and revoke one with DELETE on that path plus `/{id}`.
+`POST /auth/invitations/accept` takes `token`, `username` and `password`
+in the JSON body. Success is 204. Sign in normally afterward. A username
+collision (409) leaves the invitation unused. An unknown, expired,
+revoked or consumed credential gets 404. Both issuing and accepting need
+a host that offers passwords. A household merge ends outstanding links.
+
+## Rollout checklist
+
+1. Check that all clients support profiles. Keep `REELTINEE_PROFILES` off.
+   Before updating the database, stop writes and back up SQLite or take a
+   consistent Postgres snapshot. Restore it in isolation with the previous
+   image and verify logins, household counts, recording ownership and the
+   schema version. Protect the copy like production.
+2. Migrations 31 and 32 add merge provenance and invitation storage. Keep
+   the old columns through the recovery window. Reversing migration 27 or
+   undoing a merge requires restoring a backup. Later writes on **every**
+   household will be lost.
+3. As a recently signed-in admin, open Settings → Households. Choose the
+   household to keep, the joining households and their source access.
+   Preview without committing. Review each login, profile, PIN, recording,
+   series rule and source change with the owner. Resolve blockers. Check
+   which TVs must pair again. Apple TV can discard other legacy sign-ins
+   at activation, even on a TV outside the planned merge.
+4. Only with approval, stop both replicas for a short maintenance window,
+   take a final verified backup and start both with the same profiles flag
+   enabled. The server advertises the capability server-wide. A household
+   with a single profile skips the picker. Preview again before confirming
+   any household. If the effects differ, stop for a fresh review.
+5. Confirm the approved merge once. Sign in again, pair TVs with the
+   intended grant, check kids limits, private recordings and separate
+   histories, and verify old sessions no longer work. If a response was
+   lost, inspect household membership before retrying.

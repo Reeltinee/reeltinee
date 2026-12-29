@@ -28,6 +28,7 @@ import (
 	"github.com/reeltinee/reeltinee/internal/id"
 	"github.com/reeltinee/reeltinee/internal/playback"
 	"github.com/reeltinee/reeltinee/internal/recorder"
+	"github.com/reeltinee/reeltinee/internal/skiptimes"
 	"github.com/reeltinee/reeltinee/internal/source"
 )
 
@@ -98,6 +99,15 @@ type Playback struct {
 	// video conversion rather than converting the owned copy
 	// (REELTINEE_PREFER_STREAMED; see prefer.go).
 	PreferStreamed bool
+	// StreamedTrickplay makes seek-bar previews of a streamed copy that
+	// has none (REELTINEE_STREAMED_TRICKPLAY; see streamed_trickplay.go),
+	// kept in TrickplayCacheDir (none kept if empty) up to
+	// TrickplayCacheBytes, 0 for no cap. TrickplayFFmpeg makes them; the
+	// Manager's FFmpeg if empty.
+	StreamedTrickplay   bool
+	TrickplayCacheDir   string
+	TrickplayCacheBytes int64
+	TrickplayFFmpeg     string
 	// AutoSkipIntros is the default, for viewers who haven't chosen in
 	// their preferences, of whether players skip intros by themselves
 	// (REELTINEE_AUTO_SKIP_INTROS; Ticket.AutoSkip).
@@ -324,6 +334,15 @@ type ticket struct {
 	// source for it); nil when the source has none.
 	trickplay        *source.Trickplay
 	trickplayVersion string
+	// thumbs: the server makes trickplay's sheets itself, from the
+	// streamed copy playing (streamed_trickplay.go).
+	thumbs *streamThumbs
+	// onScreen: the source can be asked who is on screen in the version
+	// playing, onScreenVersion, or with castOnly just who is in the title:
+	// a streamed copy no owned version is as long as (onscreen.go).
+	onScreen        bool
+	onScreenVersion string
+	castOnly        bool
 
 	// native is a native recording played straight from its storage
 	// (dvr_native.go): no session, and its playlist is served here.
@@ -382,7 +401,7 @@ type ticket struct {
 	paused     bool
 	reported   bool          // a position has been reported
 	dirty      bool          // ...and not yet written
-	written    time.Time     // last write
+	written    time.Time     // last write attempt
 	wrote      bool          // a position has been written
 	writtenAt  time.Duration // the position last written
 	ended      bool
@@ -573,6 +592,9 @@ func rawOverLimit(v *playback.VideoStream, lim *RawLimit) string {
 type PlayRequest struct {
 	Item    string `json:"item"`
 	StartMs int64  `json:"start_ms"`
+	// prepare: the request is POST /playback/prepare's, which stops
+	// before anything starts (prepare.go).
+	prepare bool
 	// StartDurationMs is the length of the copy StartMs was measured in:
 	// the duration_ms of the ticket the player carries its position from
 	// (another version, a streamed copy, a fallback). When the copy this
@@ -763,6 +785,10 @@ type Ticket struct {
 	// Trickplay describes the preview thumbnails a seek bar can show, when
 	// the source made them for the version playing (Jellyfin 10.9+).
 	Trickplay *Trickplay `json:"trickplay,omitempty"`
+	// OnScreen: GET /playback/{id}/on-screen may say who is on screen when
+	// in the version playing (a Jellyfin that has the X-Ray plugin). Absent
+	// when it never can.
+	OnScreen bool `json:"on_screen,omitempty"`
 	// RawURL and ProbeURL, on a channel's ticket asked for with raw: a
 	// live HLS playlist of the channel's MPEG-TS as the source sends it
 	// (1-second segments, the last two minutes), and ffprobe's JSON about
@@ -779,6 +805,12 @@ type Segment struct {
 	Type    string `json:"type"`
 	StartMs int64  `json:"start_ms"`
 	EndMs   int64  `json:"end_ms"`
+	// Credit names the community database the marker came from
+	// ("IntroDB", "SkipDB") when the source had none; CreditText is the
+	// attribution its license asks for, for the player to show with the
+	// button. Both are absent for the source's own markers.
+	Credit     string `json:"credit,omitempty"`
+	CreditText string `json:"credit_text,omitempty"`
 }
 
 // MediaVersion is one of an item's versions (a media server's media
@@ -942,6 +974,10 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 	}
 	// One of Reeltinee's own recordings plays straight from its storage
 	// where the device plays it as it is (dvr_native.go).
+	if isRec && req.prepare {
+		httpapi.JSON(w, http.StatusOK, PrepareAnswer{})
+		return
+	}
 	if upID, _ := source.RecordingID(ref.Item); isRec && recorder.IsNative(upID) {
 		if req.Version != "" {
 			badRequest(w, "this item has no versions to choose from")
@@ -1014,7 +1050,7 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 	segments := func(time.Duration) []Segment { return nil }
 	trickplay := func(string, bool) *source.Trickplay { return nil }
 	if !isRec {
-		segments = s.segmentsOf(r, v, ref, viewer)
+		segments = s.segmentsOf(r, a, v, ref, viewer, detail)
 		trickplay = s.trickplayOf(r, v, ref, viewer)
 	}
 	var stream source.Stream
@@ -1025,6 +1061,12 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 		var err error
 		stream, err = player.Open(ctx, viewer, ref.Item)
 		cancel()
+		if req.prepare && (err != nil || stream.Live) {
+			// A channel starts as it airs (livewarm.go keeps its own
+			// warm-up), and a failure is the play's to report.
+			httpapi.JSON(w, http.StatusOK, PrepareAnswer{})
+			return
+		}
 		if err != nil {
 			if !errors.Is(err, source.ErrNotFound) && !errors.Is(err, source.ErrNoAccount) && r.Context().Err() == nil &&
 				len(s.liveBackups(r.Context(), a, ref)) > 0 {
@@ -1045,12 +1087,14 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 		return
 	}
 
-	if !s.plays.startProbe(a.userID) {
+	// A prepare has its own count (prepare.go): it must never hold up the
+	// play it warms.
+	if !req.prepare && !s.plays.startProbe(a.userID) {
 		w.Header().Set("Retry-After", "5")
 		httpapi.Error(w, http.StatusTooManyRequests, "busy", "another of your videos is starting; try again in a moment")
 		return
 	}
-	probing := true
+	probing := !req.prepare
 	defer func() {
 		if probing {
 			s.plays.endProbe(a.userID)
@@ -1095,13 +1139,15 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 			// owned copy and the other streamed ones to choose from.
 			s.log.Warn("playback: the streamed copy an earlier ticket played failed, choosing again", "source", sv.src.id,
 				"item", ref.String(), "version", sv.id, "error", fail.code)
-			s.plays.endProbe(a.userID)
-			probing = false
+			if probing {
+				s.plays.endProbe(a.userID)
+				probing = false
+			}
 			s.playReq(w, r, withoutStreamed(req, sv.id), lim)
 			return
 		}
 	case vc == nil:
-		pr, fail = s.probeStream(r, v, ref, stream)
+		pr, fail = s.probeStreamKeyed(r, v, ref, stream, mediaKey(v.id, ref, ""))
 	default:
 		pr, fail = s.probeVersions(r, v, ref, viewer, vc, runtimeOf(detail, vc))
 	}
@@ -1170,6 +1216,10 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 			}
 		}
 	}
+	if req.prepare {
+		httpapi.JSON(w, http.StatusOK, PrepareAnswer{Prepared: true, Method: string(plan.decision.Method)})
+		return
+	}
 	stream, relayed, token, media := pr.stream, pr.relayed, pr.token, plan.media
 	s.plays.endProbe(a.userID)
 	probing = false
@@ -1191,6 +1241,9 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 			}
 		}
 	}
+	// The user's conversions their gone players left running would take
+	// the processor this play needs (prepare.go).
+	s.endAbandoned(r.Context(), a.userID)
 	res, err := s.reserveYielding(r.Context(), a.userID, true, lim)
 	if err != nil {
 		s.startError(w, r, err)
@@ -1242,7 +1295,9 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 	}
 	// The owned version playing has its own sheets. A streamed copy has
 	// none, so it borrows those of an owned version as long as it
-	// (streamedTrickplayVersion), when there is one.
+	// (streamedTrickplayVersion), when there is one. Who is on screen
+	// follows the same rule.
+	t.onScreen = !isRec && !req.Trailer && offersOnScreen(v)
 	if sv == nil {
 		switch {
 		case vc != nil:
@@ -1251,16 +1306,27 @@ func (s *Service) playReq(w http.ResponseWriter, r *http.Request, req PlayReques
 			t.trickplayVersion = one[0].ID
 		}
 		t.trickplay = trickplay(t.trickplayVersion, false)
+		// Asked about the file opened, so one that replaces it during the
+		// play never lends it its times.
+		if t.onScreenVersion = stream.VersionID; t.onScreenVersion == "" && vc != nil {
+			t.onScreenVersion = vc.chosen
+		}
 	} else {
 		owned := one
 		if vc != nil {
 			owned = vc.all
 		}
-		if id := streamedTrickplayVersion(owned, itemRuntime(detail, owned), media.Duration); id != "" {
+		id := streamedTrickplayVersion(owned, itemRuntime(detail, owned), media.Duration)
+		// Without a match the scenes' times are another cut's.
+		t.onScreenVersion, t.castOnly = id, id == ""
+		if id != "" {
 			if t.trickplay = trickplay(id, true); t.trickplay != nil {
 				t.trickplayVersion = id
 				s.log.Info("playback: streamed copy shows the owned version's previews", "item", ref.String(), "version", id)
 			}
+		}
+		if t.trickplay == nil {
+			t.trickplay, t.thumbs = s.streamedThumbsFor(sv, streamSrc, stream, media)
 		}
 	}
 	t.runtime = runtime
@@ -1720,6 +1786,12 @@ type probed struct {
 // probeStream checks a remote stream, adds the stream to the relay and
 // probes it through the relay. On success the caller owns revoke.
 func (s *Service) probeStream(r *http.Request, v visible, ref source.Ref, stream source.Stream) (probed, *playFail) {
+	return s.probeStreamKeyed(r, v, ref, stream, "")
+}
+
+// probeStreamKeyed is probeStream with the probe remembered under key
+// (mediaKey; none if "") for the plays that follow (prepare.go).
+func (s *Service) probeStreamKeyed(r *http.Request, v visible, ref source.Ref, stream source.Stream, key string) (probed, *playFail) {
 	if stream.Remote {
 		if f := s.openRemote(r, v, ref, stream); f != nil {
 			return probed{}, f
@@ -1734,7 +1806,7 @@ func (s *Service) probeStream(r *http.Request, v visible, ref source.Ref, stream
 		s.log.Warn("playback: stream URL refused", "source", v.id, "err", redactText(err.Error()))
 		return probed{}, &playFail{http.StatusBadGateway, "source_unavailable", "the source gave no usable stream"}
 	}
-	media, err := s.pb.Prober.Probe(r.Context(), relayed, token)
+	media, err := s.probes.probe(r.Context(), s.pb.Prober, key, relayed, token)
 	if err != nil {
 		revoke()
 		if r.Context().Err() != nil {
@@ -2029,7 +2101,7 @@ func (s *Service) probeCandidates(r *http.Request, v visible, ref source.Ref, vi
 			fail = &playFail{http.StatusUnsupportedMediaType, "unplayable", "this source can't play items"}
 			continue
 		}
-		pr, f := s.probeStream(r, v, ref, stream)
+		pr, f := s.probeStreamKeyed(r, v, ref, stream, mediaKey(v.id, ref, id))
 		if f != nil {
 			if f.status == 0 {
 				return probed{}, f, nil
@@ -2069,22 +2141,33 @@ var segmentsWait = 5 * time.Second
 // given (0 if unknown). A source without segments, one that fails or one
 // slower than segmentsWait gives none: they are a nicety, never a reason
 // a play fails.
-func (s *Service) segmentsOf(r *http.Request, v visible, ref source.Ref, viewer source.Viewer) func(time.Duration) []Segment {
-	sg, ok := v.src.(source.Segmenter)
-	if !ok {
-		return func(time.Duration) []Segment { return nil }
-	}
+func (s *Service) segmentsOf(r *http.Request, a *access, v visible, ref source.Ref, viewer source.Viewer, detail func() source.Detail) func(time.Duration) []Segment {
 	ctx, cancel := context.WithTimeout(r.Context(), segmentsWait)
 	done := make(chan []source.Segment, 1)
-	go func() {
+	if sg, ok := v.src.(source.Segmenter); ok {
+		go func() {
+			list, err := sg.Segments(ctx, viewer, ref.Item)
+			if err != nil && r.Context().Err() == nil {
+				s.log.Info("playback: no segments", "source", v.id, "item", ref.String(), "err", redactText(err.Error()))
+			}
+			done <- list
+		}()
+	} else {
+		done <- nil
+	}
+	// The community databases, asked at once in case the source has no
+	// markers (skiptimes.go).
+	community := make(chan []skiptimes.Segment, 1)
+	if s.skipTimes == nil {
+		community <- nil
+	} else {
+		go func() { community <- s.communitySegments(ctx, a, v, ref, viewer, detail) }()
+	}
+	return func(duration time.Duration) []Segment {
 		defer cancel()
-		list, err := sg.Segments(ctx, viewer, ref.Item)
-		if err != nil && r.Context().Err() == nil {
-			s.log.Info("playback: no segments", "source", v.id, "item", ref.String(), "err", redactText(err.Error()))
-		}
-		done <- list
-	}()
-	return func(duration time.Duration) []Segment { return segmentsJSON(<-done, duration) }
+		own := segmentsJSON(<-done, duration)
+		return withCommunity(own, <-community, duration)
+	}
 }
 
 // segmentsJSON keeps the segments a player can use, in order: those of a
@@ -2203,7 +2286,7 @@ func (s *Service) ticketJSON(t *ticket, m playback.MediaInfo, d playback.Decisio
 	out := Ticket{
 		ID: t.id, Method: string(t.method), DurationMs: t.duration.Milliseconds(), Reasons: t.reasons, Live: t.live,
 		Programme: t.programme, Versions: t.versions, Streamed: t.streamed, StreamedPreferred: t.preferred, Segments: t.segments,
-		AutoSkip: t.autoSkip, Trickplay: trickplayJSON(t.trickplay),
+		AutoSkip: t.autoSkip, Trickplay: trickplayJSON(t.trickplay), OnScreen: t.onScreen,
 		Tracks: Tracks{Audio: []AudioTrack{}, Subtitles: []SubtitleTrack{}},
 	}
 	if !t.live {
@@ -2649,12 +2732,16 @@ func (s *Service) flushProgress(ctx context.Context, t *ticket) {
 		t.mu.Unlock()
 		return
 	}
-	pos := savedPosition(t.position, t.duration, t.runtime)
-	// A place that hasn't moved since the last write (a paused player's
-	// reports) leaves when the item was last played as it is; a play's first write and each that
-	// moved mark it played now.
-	pos.Idle = t.wrote && absDuration(t.position-t.writtenAt) < idleMove
-	t.dirty, t.written, t.wrote, t.writtenAt = false, time.Now(), true, t.position
+	at := t.position
+	t.dirty = false
+	// A paused player may have been overtaken by another device.
+	if t.wrote && at == t.writtenAt {
+		t.mu.Unlock()
+		return
+	}
+	pos := savedPosition(at, t.duration, t.runtime)
+	pos.Idle = t.wrote && absDuration(at-t.writtenAt) < idleMove
+	t.written = time.Now()
 	t.mu.Unlock()
 	// A request ending doesn't stop the write; a deadline (shutdown's) does.
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -2664,7 +2751,16 @@ func (s *Service) flushProgress(ctx context.Context, t *ticket) {
 		wctx, cancelDL = context.WithDeadline(wctx, dl)
 		defer cancelDL()
 	}
-	if err := s.writePosition(wctx, t.src, t.userID, t.profileID, t.ref, pos); err != nil {
+	err := s.writePosition(wctx, t.src, t.userID, t.profileID, t.ref, pos)
+	t.mu.Lock()
+	// A newer report may have arrived during the write. Leave it pending.
+	if err == nil {
+		t.wrote, t.writtenAt = true, at
+	} else {
+		t.dirty = true
+	}
+	t.mu.Unlock()
+	if err != nil {
 		s.log.Warn("playback: recording progress failed", "ticket", t.id, "source", t.src.id, "err", redactText(err.Error()))
 	}
 }

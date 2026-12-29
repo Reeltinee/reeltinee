@@ -97,11 +97,15 @@ type Recorder struct {
 	mu   sync.Mutex
 	runs map[string]*recording
 	// deleting are recordings being deleted, which nothing may start.
-	deleting map[string]bool
-	wake     chan struct{}
+	deleting    map[string]bool
+	wake        chan struct{}
+	cleanupWake chan struct{}
 	// retry is how long a broken stream waits before it is opened again
 	// (a variable for tests).
 	retry time.Duration
+	// launched, if set, runs in launch once the recording is listed as
+	// running and before it is marked started (for tests).
+	launched func(id string)
 	// stopGrace is how long past its stop FFmpeg may run before it is
 	// killed; it stops by itself at the stop time.
 	stopGrace time.Duration
@@ -123,7 +127,7 @@ func New(o Options) (*Recorder, error) {
 	}
 	r := &Recorder{st: o.Store, storage: o.Storage, prefix: o.Prefix, ffmpeg: o.FFmpeg, open: o.Open, log: o.Log,
 		segLen: time.Duration(o.SegmentSeconds) * time.Second, now: time.Now, runs: map[string]*recording{}, deleting: map[string]bool{},
-		wake: make(chan struct{}, 1), retry: 5 * time.Second, stopGrace: 30 * time.Second, changed: o.Changed, term: o.Term, settled: o.Settled}
+		wake: make(chan struct{}, 1), cleanupWake: make(chan struct{}, 1), retry: 5 * time.Second, stopGrace: 30 * time.Second, changed: o.Changed, term: o.Term, settled: o.Settled}
 	recv, err := newReceiver(r.log)
 	if err != nil {
 		return nil, err
@@ -257,6 +261,12 @@ func (x row) recording() source.Recording {
 // Schedule implements source.Recorder. An airing already on records at
 // once, from now.
 func (s *Source) Schedule(ctx context.Context, req source.RecordRequest) (source.Recording, error) {
+	return s.ScheduleWith(ctx, req, nil)
+}
+
+// ScheduleWith commits the job and its caller's DVR entry together. Only
+// wake the recorder after both are visible, even for an airing on now.
+func (s *Source) ScheduleWith(ctx context.Context, req source.RecordRequest, link func(*sql.Tx, source.Recording) error) (source.Recording, error) {
 	now := s.r.now()
 	if !req.Stop.After(now) {
 		return source.Recording{}, fmt.Errorf("%w: it has ended", source.ErrRecordRefused)
@@ -276,10 +286,16 @@ func (s *Source) Schedule(ctx context.Context, req source.RecordRequest) (source
 	if !x.ProgStart.IsZero() {
 		ps = x.ProgStart.Unix()
 	}
-	_, err := s.r.st.W.ExecContext(ctx, `INSERT INTO native_recordings (id, source_id, channel_item, start, stop, state,
+	err := s.r.st.Tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO native_recordings (id, source_id, channel_item, start, stop, state,
 		title, subtitle, description, epg_id, programme_start, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		x.ID, x.SourceID, x.ChannelItem, x.Start.Unix(), x.Stop.Unix(), string(x.State), x.Title, x.Subtitle, x.Desc,
-		x.EPG, ps, now.Unix())
+			x.ID, x.SourceID, x.ChannelItem, x.Start.Unix(), x.Stop.Unix(), string(x.State), x.Title, x.Subtitle, x.Desc,
+			x.EPG, ps, now.Unix())
+		if err != nil || link == nil {
+			return err
+		}
+		return link(tx, x.recording())
+	})
 	if err != nil {
 		return source.Recording{}, err
 	}

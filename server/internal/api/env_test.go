@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/reeltinee/reeltinee/internal/agentapi"
+	"github.com/reeltinee/reeltinee/internal/assistant"
 	"github.com/reeltinee/reeltinee/internal/auth"
 	"github.com/reeltinee/reeltinee/internal/catalog"
 	"github.com/reeltinee/reeltinee/internal/config"
@@ -241,6 +242,8 @@ type env struct {
 	api  *httpapi.Server
 	logs *syncBuffer
 	dns  *testResolver
+	// authn is the auth service, for handlers a test wraps itself.
+	authn *auth.Service
 }
 
 // testResolver answers for the names set on it and asks the system for
@@ -330,10 +333,13 @@ func newEnvWith(t *testing.T, opt func(*Options)) *env {
 	authn.OnRestricted(svc.Restricted)
 	authn.OnLibrary(svc.LibraryState)
 	authn.OnNewMember(svc.NewMember)
+	authn.OnNewLogin(svc.LimitNewLogin)
 	svc.Register(a, authn)
 	// The agent API too: its routes are in the spec, and agent tests drive it.
 	agentapi.New(agentapi.Options{Store: st, Log: log, Auth: authn, Library: a, Enabled: true}).Register(a, authn)
-	return &env{t: t, st: st, cat: cat, svc: svc, api: a, logs: logs, dns: dns}
+	// The assistant, off (no API key): its route is in the spec.
+	assistant.New(assistant.Options{Store: st, Log: log, Library: a, CapUSD: 15}).Register(a, authn)
+	return &env{t: t, st: st, cat: cat, svc: svc, api: a, logs: logs, dns: dns, authn: authn}
 }
 
 // user creates a user with a fresh session and returns its ID and an

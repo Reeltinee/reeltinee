@@ -64,21 +64,14 @@ function keep(refs: string[], hidden: string[], max: number): string[] {
   return [...new Set(refs.filter((r) => r && !out.has(r)))].slice(0, max);
 }
 
-/**
- * The channels Continue Watching's live cards may come from: the ones the
- * person was watching, this browser's recent channels then the server's
- * recent_channels; with none, the server's on_now row (favorites, then
- * their usual channels). Less those hidden from the guide. Twice
- * LIVE_IN_ROW are asked about, as some will have nothing on.
- */
+// An empty personal row is authoritative. Only older servers omit it.
 export function rowLiveRefs(home: Home | undefined, recent: string[], hidden: string[]): string[] {
-  const row = (id: string) => (channelRow(home, id) ?? []).map((c) => c.ref);
-  const watched = keep([...recent, ...row('recent_channels')], hidden, LIVE_IN_ROW * 2);
-  return watched.length ? watched : keep(row('on_now'), hidden, LIVE_IN_ROW * 2);
+  const personal = home?.rows.find((row) => row.id === 'recent_channels');
+  return keep(personal?.items.map((c) => c.ref) ?? recent, hidden, LIVE_IN_ROW * 2);
 }
 
 /**
- * Your channels (owner): the favorite channels, then the
+ * Your channels: the favorite channels, then the
  * ones the person watches most (the server's recent_channels), then the
  * most watched (on_now's order), so the row stays filled; less the hidden
  * ones. A channel live in Continue Watching stays here too.

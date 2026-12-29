@@ -25,6 +25,12 @@
 // for an item, their preferences (lib/prefs.ts) do: the audio and subtitle
 // languages, and the tallest picture to ask for; the menu's Reeltinee
 // Preferred goes back to them.
+// More keys for a keyboard: J and L skip back and forward 10 s, 0 to 9
+// jump to 0% to 90% of the item, and Space held down plays at double
+// speed until it is let go (a tap still plays and pauses; live and the
+// Reeltinee engine keep their speed). The time under the scrubber shows
+// the time left or, clicked, the total length, kept in the browser. The
+// letter and number keys stand down while the viewer types in a field.
 // A past program on a channel (catch-up, from the guide) plays like a
 // film: a seek bar over the program, which the header names.
 // In an intro, recap or preview the source knows of (ticket.segments), a
@@ -38,6 +44,9 @@
 // turned off playing the next episode automatically gets the card with no
 // countdown: it waits, at the end too, for Play or Cancel.
 // A play that keeps stopping to load (the controller's state.stalling)
+// Where the server knows who is on screen (ticket.on_screen), the actors in
+// the picture are a row under the title that comes and goes with the
+// controls and takes no focus (components/OnScreen.tsx).
 // A streamed copy of an owned film or episode (ticket.streamed: the
 // viewer picked it in the menu, where streamed copies come last, or the
 // player fell back on it when the owned file wouldn't play) shows a
@@ -65,8 +74,14 @@
 // button.
 
 import { pageTitle } from '../brand/theme';
-import { createPortal } from 'preact';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { createPortal, type ComponentProps } from 'preact';
+import { ChannelTrouble } from '../components/ChannelTrouble';
+import { MiniGuide } from '../components/MiniGuide';
+import { backKey, playKey, selectKey, useTVLayout } from '../lib/liveTV';
+import { LiveLabel, LiveList } from '../components/LiveList';
+import { SmallPlayer } from '../components/PlayerFrame';
+import { reduced, spring } from '../lib/motion';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { api, type Client } from '../api/client';
 import { listRecordings } from '../api/dvr';
 import { getNowNext } from '../api/guide';
@@ -77,6 +92,8 @@ import {
   CastIcon,
   BackIcon,
   ChevronIcon,
+  ControlsIcon,
+  ShrinkIcon,
   FullscreenIcon,
   PauseIcon,
   PipIcon,
@@ -86,6 +103,7 @@ import {
   VolumeIcon,
 } from '../components/Icons';
 import { ChoiceDialog } from '../components/ChoiceDialog';
+import { KEEP_CLEAR, OnScreen } from '../components/OnScreen';
 import { SeekPreview } from '../components/SeekPreview';
 import { TrackMenu } from '../components/TrackMenu';
 import { RecordControls, useDVR } from '../components/Record';
@@ -93,8 +111,8 @@ import { Badge, BTN_PRIMARY, BTN_SECONDARY, ICON_BTN, ICON_BTN_PRIMARY } from '.
 import { Cast, castSupported, castTarget, type CastStatus } from '../lib/cast';
 import { applyChange, type MarkChange, markOf, NO_CHANGES } from '../lib/dvr';
 import { clock, runtime } from '../lib/format';
-import { canStartOver, livePlayHref, startOverPlayHref, timeRange } from '../lib/guide';
-import { useGet } from '../lib/hooks';
+import { channelKey, channelLabel, canStartOver, guidePlayHref, setLastChannel, stepChannel, livePlayHref, startOverPlayHref, timeRange } from '../lib/guide';
+import { forgetGets, useGet } from '../lib/hooks';
 import { rememberChannel } from '../lib/home';
 import { useSession } from '../lib/session';
 import { personKey } from '../lib/profiles';
@@ -125,6 +143,12 @@ import { useWatchIdle, WatchIdle } from '../lib/watchIdle';
 import { loadEngine, newPlayerAvailable, newPlayerSound, newPlayerWanted, prepareNewPlayer, primeNewPlayer, setNewPlayerWanted, webgpuPossible, type Engine } from '../lib/webgpu';
 import { Allowed } from '../components/Profiles';
 
+// A modal must never be inside the inert, clipped miniature player.
+function PlayerChoice(props: ComponentProps<typeof ChoiceDialog>) {
+  const choice = <ChoiceDialog {...props} />;
+  return useContext(SmallPlayer).small ? createPortal(choice, document.body) : choice;
+}
+
 const WATCH_FROM_START_MIN_AGE_MS = 2 * 60_000;
 const WATCH_FROM_START_CHOICE_MS = 10_000;
 const DVR_LOOKUP_MS = 2000;
@@ -147,24 +171,34 @@ let autoNext: { ref: string; timer: WatchIdle } | undefined;
  */
 export function PlayerPage({
   ref_,
+  newSelection,
   start,
   catchup,
   trailer,
   live = false,
   onClose,
   onChannelStep,
+  onLive,
   client = api,
 }: {
   ref_: string;
+  newSelection?: boolean;
   start: number | null;
   catchup?: CatchupRequest;
   trailer?: boolean;
-  /** Straight to the channel, live (back from Start over): no "Watch from the start?". */
+  /** Straight to the channel, live (back from Start over): no "Start over?". */
   live?: boolean;
   onClose: () => void;
   onChannelStep?: PlayerProps['onChannelStep'];
+  onLive?: () => void;
   client?: Client;
 }) {
+  const { small, replace } = usePlayNavigation();
+  const { hidden_channels: hidden } = usePrefs();
+  const blocked = hidden.includes(ref_);
+  useLayoutEffect(() => {
+    if (blocked) onClose();
+  }, [blocked]);
   // The resume point must be the server's, not a remembered one. A
   // catch-up program has none, and its channel has no details (404).
   const d = useGet<Detail>(catchup || trailer ? null : '/items/' + encodeURIComponent(ref_), undefined, client, { fresh: true });
@@ -173,12 +207,25 @@ export function PlayerPage({
     autoNext = undefined;
     return carried ?? new WatchIdle();
   });
-  const checkDVR = !catchup && !trailer && !live && (!!onChannelStep || d.data?.kind === 'channel' || (!d.loading && !d.data));
+  const checkDVR = !blocked && !catchup && !trailer && !live && (!!onChannelStep || d.data?.kind === 'channel' || (!d.loading && !d.data));
   const checkingTitle = !catchup && !trailer && !onChannelStep && d.loading;
   const [tune, setTune] = useState<Recording | 'checking' | 'live'>('checking');
   const [fromStart, setFromStart] = useState<Recording>();
+  // A direct address has no Guide hint. Enable the remote during the
+  // recording lookup, or on a live ticket if details weren't available.
+  useLayoutEffect(() => {
+    if (!blocked && !catchup && !trailer && !fromStart && d.data?.kind === 'channel') onLive?.();
+  }, [blocked, catchup, trailer, fromStart, d.data, onLive]);
+  // Expanding clears mini before navigating. A separate selection can
+  // share this channel URL but must not inherit the recording choice.
+  useLayoutEffect(() => {
+    if (newSelection && fromStart) {
+      setFromStart(undefined);
+      setTune('checking');
+    }
+  }, [newSelection]);
   useEffect(() => {
-    if (!checkDVR) return;
+    if (!checkDVR || tune !== 'checking') return;
     const ac = new AbortController();
     const timeout = setTimeout(() => {
       ac.abort();
@@ -194,7 +241,7 @@ export function PlayerPage({
       clearTimeout(timeout);
       ac.abort();
     };
-  }, [checkDVR, ref_, client]);
+  }, [checkDVR, ref_, client, tune]);
   useEffect(() => {
     if (typeof tune !== 'object') return;
     const timeout = setTimeout(() => setTune('live'), WATCH_FROM_START_CHOICE_MS);
@@ -208,17 +255,33 @@ export function PlayerPage({
   const series = useGet<Detail>(seriesRef ? '/items/' + encodeURIComponent(seriesRef) : null, undefined, client);
   const details = trailer ? undefined : detailLine(d.data, { season: season.data?.number, series: series.data?.title });
   useEffect(() => {
-    document.title = pageTitle(title || undefined);
-  }, [title]);
+    if (!small) document.title = pageTitle(title || undefined);
+  }, [title, small]);
   // Without a start, wait for the details' resume point (none if they fail).
   const startMs = start ?? (catchup || trailer ? 0 : d.loading ? null : (d.data?.resume_seconds ?? 0) * 1000);
+  // A press during the recording lookup belongs to the guide once the
+  // picture opens. Only dedicated channel keys can skip a pending tune.
+  const initialBrowse = useRef<-1 | 1 | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (!onChannelStep || small || tune !== 'checking' || !checkDVR) return;
+    const pending = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        initialBrowse.current = e.key === 'ArrowUp' ? -1 : 1;
+      } else if (backKey(e) || channelKey(e)) initialBrowse.current = undefined;
+    };
+    window.addEventListener('keydown', pending);
+    return () => window.removeEventListener('keydown', pending);
+  }, [onChannelStep, small, tune, checkDVR]);
+  if (blocked) return null;
   if (typeof tune === 'object') {
     return (
       <div class="fixed inset-0 fill-screen bg-black">
-        <ChoiceDialog
-          title="Watch from the start?"
+        <PlayerChoice
+          title="Start over?"
           primary="Watch live"
-          secondary="Watch from the start"
+          secondary="Start over"
           onPrimary={() => setTune('live')}
           onSecondary={() => {
             setFromStart(tune);
@@ -226,13 +289,13 @@ export function PlayerPage({
           }}
         >
           <p class="text-sm text-gray-300">{tune.title}</p>
-        </ChoiceDialog>
+        </PlayerChoice>
       </div>
     );
   }
   if (checkingTitle || startMs === null || (checkDVR && tune === 'checking')) {
     return (
-      <div class="fixed inset-0 fill-screen bg-black flex items-center justify-center" role="status">
+      <div data-tuning="" class="fixed inset-0 fill-screen bg-black flex items-center justify-center" role="status">
         <p class="text-lg text-gray-400">Loading...</p>
       </div>
     );
@@ -250,46 +313,71 @@ export function PlayerPage({
       trailer={trailer}
       onClose={onClose}
       onChannelStep={fromStart ? undefined : onChannelStep}
+      initialBrowse={fromStart ? undefined : initialBrowse.current}
+      onLive={fromStart || catchup || trailer ? undefined : onLive}
       onRecordingInProgress={fromStart ? () => setFromStart(undefined) : undefined}
       watchIdle={watchIdle}
+      channel={!fromStart && !catchup && !trailer && (live || d.data?.kind === 'channel')}
       episode={d.data?.kind === 'episode'}
       subtitleSearch={!!d.data?.subtitle_search && !catchup && !trailer && !fromStart}
       onNext={(next, automatic) => {
         if (automatic) autoNext = { ref: next, timer: watchIdle };
-        openEpisode(next);
+        replace('/play/' + encodeURIComponent(next));
       }}
     />
   );
 }
 
-/**
- * Opens the next episode in the player, in place of this one in history
- * (Back still returns to where Play was pressed), from its resume point.
- */
-/** Whether this player opened from the guide (channel up and down), to carry across Start over and back. */
-function fromGuide(): boolean {
-  return new URLSearchParams(window.location.search).get('from') === 'guide';
+// A controller can outlive a size change. Resolve its destination at
+// callback time so auto-next and the live edge never replace a browsing page.
+function usePlayNavigation() {
+  const context = useContext(SmallPlayer);
+  const current = useRef(context);
+  current.current = context;
+  return {
+    ...context,
+    fromGuide: () => current.current.fromGuide ?? new URLSearchParams(window.location.search).get('from') === 'guide',
+    replace: (href: string) => {
+      const change = current.current.replacePlay;
+      if (change) change(href);
+      else navigate(href, { replace: true });
+    },
+  };
 }
 
-function openEpisode(ref: string) {
-  navigate('/play/' + encodeURIComponent(ref), { replace: true });
-}
-
-const KEY_BACK = new Set(['Escape', 'Backspace', 'BrowserBack', 'GoBack', 'XF86Back']);
-// webOS and Tizen remotes' Back key, which some send with no key name.
-const KEYCODE_BACK = new Set([461, 10009]);
-/** Channel up (the next channel in the guide, as a TV's CH+) and down. */
-const KEY_CH_UP = new Set(['ChannelUp', 'PageUp']);
-const KEY_CH_DOWN = new Set(['ChannelDown', 'PageDown']);
-// Tizen's and webOS's channel keys, which some send with no key name.
-const KEYCODE_CH_UP = new Set([427, 33]);
-const KEYCODE_CH_DOWN = new Set([428, 34]);
 const HIDE_AFTER_MS = 3000;
 /** The skips, the same on every device: back 10 s, forward 30 s. */
 export const SKIP_BACK_MS = 10_000;
 export const SKIP_FORWARD_MS = 30_000;
 /** Within this of the live window's end, live counts as at the edge (a live stream plays a few segments short of it). */
 const LIVE_EDGE_S = 25;
+
+/** J and L: back and forward 10 s, the arrows' skips kept as they are. */
+export const JL_SKIP_MS = 10_000;
+/** Space held this long plays at HOLD_RATE until it is let go; a shorter press plays or pauses. */
+export const SPACE_HOLD_MS = 300;
+export const HOLD_RATE = 2;
+/** Where the viewer's choice of total length or time left under the scrubber is kept. */
+const TIME_LABEL_KEY = 'reeltinee.timeLabel';
+
+/** Whether the time under the scrubber shows the time left (the default) rather than the total length. */
+function savedTimeLeft(): boolean {
+  try {
+    return localStorage.getItem(TIME_LABEL_KEY) !== 'total';
+  } catch {
+    return true;
+  }
+}
+
+/** Whether a key went to a field the viewer types in, where the player's letter and number keys stand down. */
+function typing(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el || !el.tagName) return false;
+  if (el.isContentEditable || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return true;
+  if (el.tagName !== 'INPUT') return false;
+  const type = (el as HTMLInputElement).type;
+  return !['range', 'checkbox', 'radio', 'button', 'submit', 'reset'].includes(type);
+}
 
 /** Skips by deltaMs: in a live channel's window, else in the item. */
 function skipBy(c: PlaybackController, deltaMs: number) {
@@ -377,7 +465,16 @@ function hasFullscreen(box: HTMLElement | null, video: HTMLVideoElement | null):
   return !!(el?.requestFullscreen || el?.webkitRequestFullscreen || (v?.webkitSupportsFullscreen && v.webkitEnterFullscreen));
 }
 
+// Keep the media element mounted across rotation, browser full screen
+// and the in-app small player. Only the surrounding layout changes.
+function uprightWindow() {
+  return innerHeight > innerWidth && !document.fullscreenElement &&
+    !(document as Document & { webkitFullscreenElement?: Element }).webkitFullscreenElement;
+}
+
 export interface PlayerProps {
+  /** A known live channel can show the lineup before the ticket arrives. */
+  channel?: boolean;
   item: string;
   title?: string;
   /** The line under the title: a film's year, genre and length, an episode's series, S·E and title (detailLine). */
@@ -402,7 +499,9 @@ export interface PlayerProps {
     sample?: NewPlayerOptions['sample'];
     sound?: NewPlayerOptions['sound'];
   };
-  /** Live, opened from the guide: switch to the guide's next (1) or previous (-1) channel. */
+  onLive?: () => void;
+  initialBrowse?: -1 | 1;
+  /** Live: switch to the guide's next (1) or previous (-1) channel. */
   onChannelStep?: (dir: 1 | -1) => void;
   /** The item is an episode: offer the next one near the end. */
   episode?: boolean;
@@ -486,7 +585,7 @@ const NEW_PLAYER = {
   sound: newPlayerSound,
 };
 
-export function Player({ item, title, details, poster, startMs, catchup, trailer, onClose, client, loadHls, newPlayer = NEW_PLAYER, onChannelStep, episode, onNext, watchIdle, onRecordingInProgress, subtitleSearch }: PlayerProps) {
+export function Player({ item, channel, title, details, poster, startMs, catchup, trailer, onClose, client, loadHls, newPlayer = NEW_PLAYER, onChannelStep, initialBrowse, onLive, episode, onNext, watchIdle, onRecordingInProgress, subtitleSearch }: PlayerProps) {
   const box = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
   /** Where the new player draws, over the video. */
@@ -527,12 +626,31 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   const [newAvailable, setNewAvailable] = useState(false);
   const ctl = useRef<PlaybackController | null>(null);
   const startingOver = useRef(false);
+  const [handoff, setHandoff] = useState<{ href: string; expired: boolean } | null>(null);
   /** Start over from live: the live ticket ends first (a source with one connection has none left for the archive otherwise). */
-  const startOver = async (p: Programme | null | undefined) => {
-    if (!p || startingOver.current) return;
-    startingOver.current = true;
-    await ctl.current?.stop();
-    navigate(startOverPlayHref(item, p, fromGuide()), { replace: true });
+  const leaving = useRef(false);
+  const playFromGuide = async (href: string, archive: boolean) => {
+    if (startingOver.current) return;
+    if (archive) {
+      startingOver.current = true;
+      const controller = ctl.current;
+      setHandoff(null);
+      const slow = setTimeout(() => {
+        if (!leaving.current && box.current) setHandoff({ href, expired: false });
+      }, 1500);
+      const ready = await controller?.stopForArchive();
+      clearTimeout(slow);
+      if (leaving.current || !box.current || ctl.current !== controller) return;
+      if (ready === false) {
+        startingOver.current = false;
+        setHandoff({ href, expired: true });
+        return;
+      }
+    }
+    replace(href);
+  };
+  const startOver = (p: Programme | null | undefined) => {
+    if (p) void playFromGuide(startOverPlayHref(item, p, fromGuide()), true);
   };
   const firstChoice = useMemo(() => loadTrackChoice(item), []);
   const choice = useRef<TrackChoice>(firstChoice ?? { subtitle: null });
@@ -557,6 +675,11 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   // The window's player keys stand down while the search dialog is open, wherever the focus is.
   const searchOpenRef = useRef(false);
   searchOpenRef.current = searchOpen;
+  /** Space held down while playing: undecided until let go or held SPACE_HOLD_MS, then fast (boosted) until let go. */
+  const space = useRef<{ timer: ReturnType<typeof setTimeout>; boosted: boolean; rate: number } | null>(null);
+  const [fast, setFast] = useState(false);
+  /** Time left or the total length under the scrubber, kept in this browser. */
+  const [timeLeft, setTimeLeft] = useState(savedTimeLeft);
   /** Subtitle timing in seconds: per playback, and the last one for this item is remembered for the session (lib/subtitleOffset.ts). */
   const [subOffset, setSubOffset] = useState(() => recalledOffset(item));
   const [menuToggle, setMenuToggle] = useState(0);
@@ -565,6 +688,9 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   if (st.ticket) lastTicket.current = st.ticket;
   /** The ticket the page shows: while reconnecting, the one lost, so a channel stays a channel. */
   const shownTicket = st.ticket ?? (st.reconnecting ? lastTicket.current : null);
+  useLayoutEffect(() => {
+    if (shownTicket?.live) onLive?.();
+  }, [shownTicket?.live, onLive]);
   const [, setTick] = useState(0);
   const [paused, setPaused] = useState(true);
   const [volume, setVolume] = useState(1);
@@ -574,6 +700,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   /** What the Cast framework reports: devices, a session, its receiver. */
   const [casting, setCasting] = useState<CastStatus>({ ready: false, available: false, connected: false, deviceName: '' });
   const [castNotice, setCastNotice] = useState('');
+  const [castFailed, setCastFailed] = useState(false);
   const castRef = useRef<Cast | null>(null);
   /** The ticket being cast: its offset turns the receiver's time back into the item's. */
   const castTicket = useRef<Ticket | null>(null);
@@ -629,12 +756,89 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   const nextRef = useRef<((automatic?: boolean) => void) | null>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
-  const stepRef = useRef(onChannelStep);
-  stepRef.current = onChannelStep;
-  const live = !!shownTicket?.live;
+  const live = shownTicket ? !!shownTicket.live : !!(channel || onChannelStep);
+  const { small, minimize, replace, fromGuide } = usePlayNavigation();
+  const [portrait, setPortrait] = useState(uprightWindow);
+  const [expanded, setExpanded] = useState(false);
+  const upright = portrait && !expanded && !small;
+  const canShrink = minimize && (upright || innerWidth < 768 || (innerHeight <= 600 && innerWidth <= 1024));
+  const [guide, setGuide] = useState(false);
+  const [listOpen, setListOpen] = useState(false);
+  const [tools, setTools] = useState(false);
+  const [browse, setBrowse] = useState(initialBrowse);
+  const closeGuide = useCallback(() => setBrowse(undefined), []);
+  const tv = useTVLayout();
+  const failedChannel = live && st.phase === 'error' && !st.reconnecting && !st.channelBusy;
+  const browsing = live && !small && (upright ? !tools && !failedChannel : listOpen);
+  useLayoutEffect(() => {
+    if (!failedChannel) return;
+    setListOpen(false);
+    setTools(false);
+    setGuide(false);
+    setSearchOpen(false);
+  }, [failedChannel]);
+  const pictureBox = useRef<HTMLDivElement>(null);
+  const step = onChannelStep ?? (live && upright ? (dir: 1 | -1) => {
+    const channel = stepChannel(item, dir);
+    if (channel) {
+      setLastChannel(channel);
+      replace(guidePlayHref(channel));
+    }
+  } : undefined);
+  const stepRef = useRef(step);
+  stepRef.current = step;
+  useLayoutEffect(() => {
+    const resize = () => setPortrait(uprightWindow());
+    window.addEventListener('resize', resize);
+    document.addEventListener('fullscreenchange', resize);
+    document.addEventListener('webkitfullscreenchange', resize);
+    return () => {
+      window.removeEventListener('resize', resize);
+      document.removeEventListener('fullscreenchange', resize);
+      document.removeEventListener('webkitfullscreenchange', resize);
+    };
+  }, []);
+  const [label, setLabel] = useState(false);
+  useLayoutEffect(() => {
+    setLabel(false);
+    setListOpen(false);
+    setGuide(false);
+    setTools(false);
+    if (small || !portrait) setExpanded(false);
+  }, [portrait, small]);
+  const touchPicture = useRef(false);
+  const touch = useRef<{ x: number; y: number } | null>(null);
+  const picture = useRef<ReturnType<typeof spring> | null>(null);
+  useEffect(() => {
+    if (!live || uprightWindow()) return;
+    setLabel(true);
+    const timer = setTimeout(() => setLabel(false), 4000);
+    return () => clearTimeout(timer);
+  }, [item, live]);
+  useLayoutEffect(() => {
+    const el = pictureBox.current;
+    if (!el || !live || small || upright) return;
+    const motion = spring(0, .5, (value) => {
+      el.style.setProperty('--browse', value ? String(value) : '');
+    });
+    picture.current = motion;
+    return () => {
+      motion.to(0, undefined, true);
+      picture.current = null;
+    };
+  }, [live, small, upright]);
+  useEffect(() => { picture.current?.to(browsing ? 1 : 0); }, [browsing, upright, small]);
+  const hideChannels = useCallback(() => {
+    setListOpen(false);
+    box.current?.focus({ preventScroll: true });
+  }, []);
+
   const [idleTimer] = useState(() => watchIdle ?? new WatchIdle());
   const [watchLeft, keepWatching] = useWatchIdle(idleTimer, !!st.ticket && !trailer, live, pipOpen?.controls?.ownerDocument.defaultView ?? undefined);
   const watchPrompt = watchLeft !== null;
+  useLayoutEffect(() => {
+    if (small || !live || browsing || watchPrompt || handoff || searchOpen) closeGuide();
+  }, [small, live, browsing, watchPrompt, handoff, searchOpen, closeGuide]);
   const programme = (st.ticket ?? lastTicket.current)?.programme;
   const nowNext = useNowNext(item, live, client);
   const dvr = useDVR(client, live);
@@ -642,9 +846,11 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   const onMark = useCallback((c: MarkChange) => setRecMarks((m) => applyChange(m, c)), []);
   // A channel playing live is one Home's hero and "On now" come back to.
   const user = personKey(useSession().me) || undefined;
-  useEffect(() => {
-    if (live && !catchup) rememberChannel(item, user);
-  }, [live, catchup, item, user]);
+  useLayoutEffect(() => {
+    if (!shownTicket?.live || catchup) return;
+    rememberChannel(item, user);
+    forgetGets(client ?? api, '/home');
+  }, [shownTicket?.live, shownTicket?.id, catchup, item, user, client]);
   // Once a ticket plays, see whether the new player could run here. The
   // player itself (over a megabyte) is downloaded only when it is wanted.
   const hasTicket = !!st.ticket;
@@ -684,6 +890,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     let mounted = true;
     const c = new PlaybackController(v, {
       item,
+      channel: live,
       startMs,
       catchup,
       trailer,
@@ -693,7 +900,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
       onRecordingInProgress,
       // A started-over program that reached what has aired: the channel, live
       // (unless the player closed while the ticket was ending).
-      onLiveEdge: catchup?.start_over ? () => mounted && navigate(livePlayHref(item, fromGuide()), { replace: true }) : undefined,
+      onLiveEdge: catchup?.start_over ? () => mounted && replace(livePlayHref(item, fromGuide())) : undefined,
       frame: () => frame.current,
       subtitleOffset: recalledOffset(item),
       audio: choice.current.audio,
@@ -740,6 +947,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     };
     v.addEventListener('timeupdate', tick);
     v.addEventListener('play', play);
+    v.addEventListener('playing', play);
     v.addEventListener('pause', pause);
     v.addEventListener('volumechange', vol);
     // Leaving the page ends the ticket too (keepalive gets it out).
@@ -751,6 +959,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
       window.removeEventListener('pagehide', gone);
       v.removeEventListener('timeupdate', tick);
       v.removeEventListener('play', play);
+      v.removeEventListener('playing', play);
       v.removeEventListener('pause', pause);
       v.removeEventListener('volumechange', vol);
       void c.stop(true);
@@ -764,12 +973,21 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   // it back where the receiver stopped.
   useEffect(() => {
     if (!castSupported()) return;
+    let wasPlaying = false;
     const c = new Cast({
       onChange: setCasting,
       onSessionStart: () => {
-        video.current?.pause();
+        wasPlaying = video.current?.paused === false;
+        ctl.current?.setCasting(true);
+      },
+      onLoadError: () => {
+        castTicket.current = null;
+        ctl.current?.setCasting(false);
+        if (wasPlaying && video.current?.paused) ctl.current?.togglePlay();
+        setCastFailed(true);
       },
       onSessionEnd: (seconds) => {
+        ctl.current?.setCasting(false);
         const t = castTicket.current;
         castTicket.current = null;
         if (!t) return;
@@ -888,11 +1106,19 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     saveTrackChoice(item, choice.current);
   }, [st.ticket]);
 
-  const close = useCallback(() => {
+  const stopWatching = useCallback(() => {
+    leaving.current = true;
     void ctl.current?.stop(true);
     if (document.fullscreenElement) void document.exitFullscreen?.().catch(() => {});
-    closeRef.current();
   }, []);
+  const close = useCallback(() => {
+    stopWatching();
+    closeRef.current();
+  }, [stopWatching]);
+  const leaveLive = () => {
+    stopWatching();
+    navigate('/', { replace: true });
+  };
 
   useEffect(() => {
     if (watchLeft === 0) close();
@@ -994,6 +1220,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     } catch {
       posterURL = undefined;
     }
+    setCastFailed(false);
     castTicket.current = t;
     void castRef.current
       ?.cast({
@@ -1072,18 +1299,22 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   const fullscreen = useCallback(() => {
     const el = box.current as FullscreenElement | null;
     const v = video.current as FullscreenVideo | null;
-    if (document.fullscreenElement) {
+    setLabel(false);
+    setListOpen(false);
+    showControls();
+    if (expanded) setExpanded(false);
+    else if (document.fullscreenElement) {
       void document.exitFullscreen?.().catch(() => {});
     } else if (el?.requestFullscreen) {
-      void el.requestFullscreen().catch(() => {});
+      void el.requestFullscreen().catch(() => setExpanded(true));
     } else if (el?.webkitRequestFullscreen) {
       el.webkitRequestFullscreen();
     } else if (v?.webkitSupportsFullscreen && v.webkitEnterFullscreen) {
       // iPhone Safari has no element full screen; the video's own full screen
       // shows iOS's controls and hides Reeltinee's overlay.
       v.webkitEnterFullscreen();
-    }
-  }, []);
+    } else setExpanded(true);
+  }, [expanded, showControls]);
 
   /** Shows and keeps the video's volume; volumechange calls it too. */
   const syncVolume = useCallback(() => {
@@ -1111,12 +1342,71 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     syncVolume();
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      if (small || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
       if (searchOpenRef.current) return;
+      const back = backKey(e);
+      if (back && expanded && !browsing) { e.preventDefault(); setExpanded(false); return; }
+      if (back && upright && tools && !menuOpen) { e.preventDefault(); setTools(false); return; }
+      // The list owns navigation arrows, never dedicated remote commands.
+      const direction = channelKey(e);
+      if (browsing && !direction && !e.key.startsWith('Media')) {
+        if (e.key === ' ' && e.target instanceof Element && e.target.closest('button,a')) return;
+        if (upright && e.target === box.current && (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === 'ArrowUp')) {
+          e.preventDefault();
+          const selector = e.key === 'ArrowUp' ? '.picture-actions button' : '.channel-line[aria-current]';
+          (box.current?.querySelector<HTMLElement>(selector) ?? box.current?.querySelector('nav button'))?.focus();
+        } else if (back) {
+          e.preventDefault();
+          if (upright && guide) {
+            setGuide(false);
+            box.current?.querySelector<HTMLButtonElement>('.watch-tabs button')?.focus();
+          } else if (upright) close();
+          else hideChannels();
+        } else if (e.key === ' ') {
+          e.preventDefault();
+          if (!e.repeat) ctl.current?.togglePlay();
+        }
+        return;
+      }
+      if (typing(e.target)) return;
+      // A cached list can render before the playback effect creates the
+      // controller. Channel keys belong to the lineup even in that frame.
+      const step = stepRef.current;
+      if (direction) {
+        if (!step) return;
+        e.preventDefault();
+        step(direction);
+        return;
+      }
       const c = ctl.current;
       if (!c) return;
+      if (failedChannel && !browsing && !watchPrompt) {
+        const actions = box.current?.querySelectorAll<HTMLButtonElement>('.trouble-actions button');
+        if (playKey(e) || (browse && e.key === ' ')) {
+          closeGuide();
+          e.preventDefault();
+          if (!e.repeat) void c.restartChannel();
+          return;
+        }
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          actions?.[e.key === 'ArrowLeft' ? 0 : 1]?.focus();
+          return;
+        }
+        if (selectKey(e)) {
+          e.preventDefault();
+          const active = document.activeElement;
+          if (!e.repeat) {
+            if (active instanceof HTMLButtonElement && active.closest('.channel-trouble')) active.click();
+            else actions?.[0]?.click();
+          }
+          return;
+        }
+        if (back) { e.preventDefault(); close(); return; }
+        if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+      }
       const onButton = (e.target as HTMLElement | null)?.tagName === 'BUTTON';
       // The stall notice's buttons take the arrow keys and Back among
       // themselves, so a remote can reach each of them.
@@ -1130,7 +1420,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
           btns[(i + d + btns.length) % btns.length]?.focus();
           return;
         }
-        if (KEY_BACK.has(e.key) || KEYCODE_BACK.has(e.keyCode)) {
+        if (backKey(e)) {
           e.preventDefault();
           c.dismissStalls();
           box.current?.focus({ preventScroll: true });
@@ -1139,18 +1429,29 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
       }
       // The volume slider moves itself with the arrow keys.
       if (e.key.startsWith('Arrow') && (e.target as HTMLElement | null)?.dataset?.volume !== undefined) return;
-      const step = stepRef.current;
-      if (KEY_CH_UP.has(e.key) || KEY_CH_DOWN.has(e.key) || KEYCODE_CH_UP.has(e.keyCode) || KEYCODE_CH_DOWN.has(e.keyCode)) {
-        if (!step) return;
+      if (e.key === 'ArrowDown' && !live && e.target === box.current) {
+        showControls();
+        bar.current?.querySelector('button')?.focus();
         e.preventDefault();
-        step(KEY_CH_UP.has(e.key) || KEYCODE_CH_UP.has(e.keyCode) ? 1 : -1);
         return;
       }
-      switch (e.key) {
+      switch (live && selectKey(e) ? 'Enter' : e.key) {
         case ' ':
-          // A focused control acts on its own.
-          if (onButton) return;
-          c.togglePlay();
+          // Space still pauses while the guide has focus.
+          if (onButton && !browse) return;
+          // The keyboard's repeats while Space is held change nothing.
+          if (e.repeat || space.current) break;
+          if (c.canSetRate() && !c.video.paused) {
+            // Playing: whether it is a tap (play or pause) or a hold (fast
+            // while held) is known only once it is let go or held long enough.
+            const hold = { timer: 0 as unknown as ReturnType<typeof setTimeout>, boosted: false, rate: c.rate };
+            hold.timer = setTimeout(() => {
+              if (space.current !== hold || !ctl.current?.setRate(HOLD_RATE)) return;
+              hold.boosted = true;
+              setFast(true);
+            }, SPACE_HOLD_MS);
+            space.current = hold;
+          } else c.togglePlay();
           break;
         case 'Enter':
           if (onButton) return;
@@ -1162,6 +1463,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
           // With the stall notice up, OK goes into it (it takes no focus
           // by itself, so watching isn't interrupted).
           else if (c.state.stalling && notice.current) notice.current.querySelector('button')?.focus();
+          else if (live) { setTools(false); setListOpen(!upright); setLabel(false); return; }
           else c.togglePlay();
           break;
         case 'MediaPlayPause':
@@ -1182,10 +1484,14 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
           skipBy(c, SKIP_FORWARD_MS);
           break;
         case 'ArrowUp':
-          changeVolume(0.1);
-          break;
         case 'ArrowDown':
-          changeVolume(-0.1);
+          if (live) {
+            e.preventDefault();
+            setLabel(false);
+            setBrowse(e.key === 'ArrowUp' ? -1 : 1);
+            return;
+          }
+          changeVolume(e.key === 'ArrowUp' ? 0.1 : -0.1);
           break;
         case 'm':
         case 'M':
@@ -1200,13 +1506,27 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
         case 'P':
           pip();
           break;
+        case 'j':
+        case 'J':
+          skipBy(c, -JL_SKIP_MS);
+          break;
+        case 'l':
+        case 'L':
+          skipBy(c, JL_SKIP_MS);
+          break;
         case 'c':
         case 'C':
         case 'Subtitle':
           setMenuToggle((n) => n + 1);
           break;
         default:
-          if (KEY_BACK.has(e.key) || KEYCODE_BACK.has(e.keyCode)) {
+          // 0 to 9 jump to 0% to 90% of the item; live has no length to jump in.
+          if (/^[0-9]$/.test(e.key)) {
+            if (c.live || c.durationMs <= 0) return;
+            void c.seekTo((c.durationMs * Number(e.key)) / 10);
+            break;
+          }
+          if (backKey(e)) {
             // Back dismisses the next-episode card first.
             if (upNextRef.current) dismissNext();
             else if (c.state.stalling) c.dismissStalls();
@@ -1220,12 +1540,51 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [close, fullscreen, pip, changeVolume, toggleMute, showControls, skip, undo, dismissNext]);
+  }, [live, small, browsing, browse, closeGuide, failedChannel, watchPrompt, upright, guide, expanded, tools, menuOpen, hideChannels, close, fullscreen, pip, changeVolume, toggleMute, showControls, skip, undo, dismissNext]);
 
+  // Space let go: a tap plays or pauses, the end of a hold goes back to
+  // the speed before it. Leaving the window ends a hold too, as its keyup
+  // never comes.
   useEffect(() => {
-    box.current?.focus({ preventScroll: true });
-    showControls();
-  }, []);
+    const release = (toggle: boolean) => {
+      const hold = space.current;
+      if (!hold) return;
+      space.current = null;
+      clearTimeout(hold.timer);
+      const c = ctl.current;
+      if (hold.boosted) {
+        if (c) c.video.playbackRate = hold.rate;
+        setFast(false);
+      } else if (toggle) c?.togglePlay();
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key !== ' ' || !space.current) return;
+      e.preventDefault();
+      release(true);
+      showControls();
+    };
+    const onBlur = () => release(false);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      release(false);
+    };
+  }, [showControls]);
+
+  useLayoutEffect(() => {
+    if (small || (failedChannel && browsing)) return;
+    if (browse) {
+      setShown(false);
+      return;
+    }
+    const retry = failedChannel ? box.current?.querySelector<HTMLElement>('[data-retry]') : null;
+    (retry ?? box.current)?.focus({ preventScroll: true });
+  }, [small, upright, browse, failedChannel, failedChannel && browsing]);
+  useLayoutEffect(() => {
+    if (!small) showControls();
+  }, [small, upright, showControls]);
 
   const c = ctl.current;
   const dur = shownTicket?.duration_ms ?? 0;
@@ -1239,7 +1598,19 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
   // behind the spinner, but the play button, the controls and Up next
   // treat it as playing.
   const viewPaused = paused && !st.held;
-  const visible = shown || viewPaused || !ready || menuOpen || searchOpen;
+  const visible = !browsing && !small && (upright || shown || viewPaused || !ready || menuOpen || searchOpen);
+  const selectPicture = () => {
+    if (live) {
+      setLabel(false);
+      if (upright) setTools(!tools);
+      else if (browsing) hideChannels();
+      else if (touchPicture.current) showControls();
+      else setListOpen(true);
+      return;
+    }
+    c?.togglePlay();
+    showControls();
+  };
   const at = c?.positionMs() ?? startMs;
   const skipping = ready ? skippable(st.ticket, at) : null;
   skipRef.current = skipping;
@@ -1286,9 +1657,11 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     if (!watchPrompt && upNextShown && autoplay && upNextLeft <= 0) nextRef.current?.(true);
   }, [upNextShown, upNextLeft, autoplay, watchPrompt]);
   // Above the controls bar while it shows, near the bottom otherwise.
-  const overlayPlace = visible
+  const overlayPlace = visible && !upright
     ? { class: barHeight ? '' : 'bottom-36 sm:bottom-28', style: barHeight ? { bottom: barHeight + 'px' } : undefined }
     : { class: 'bottom-[max(1rem,env(safe-area-inset-bottom))]', style: undefined };
+  /** Something to say near the top, which the row of who is on screen makes room for. */
+  const topNotice = !!st.notice || !!castNotice || (webgpu && st.tapForSound);
   const tk = lastTicket.current;
   const tracks = tk ? tk.tracks : null;
   const versions = tk && !tk.live ? tk.versions ?? [] : [];
@@ -1317,17 +1690,36 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
     saveTrackChoice(item, choice.current);
   };
 
-  return (
+  const miniStatus = st.phase === 'error' ? (failedChannel || st.retryable ? 'Playback failed. Expand to retry.' : 'Playback failed. Expand for details.')
+    : st.reconnecting ? 'Reconnecting…'
+    : webgpu && st.tapForSound ? 'Expand for sound'
+    : st.phase === 'parked' ? 'Paused. Expand to play.'
+    : st.phase === 'starting' ? 'Starting…' : '';
+
+  return (<>
     <div
       ref={box}
       tabIndex={-1}
-      class="fixed inset-0 fill-screen z-40 bg-black text-white"
+      class={'watch-player fixed inset-0 fill-screen z-40 bg-black text-white' + (upright ? ' upright' : '') + (browsing ? ' browsing' : '') + (label && live && !upright && !viewPaused ? ' labeling' : '')}
+      inert={small}
+      data-trouble={failedChannel ? '' : undefined}
+      data-browse={browse ? '' : undefined}
       onMouseMove={showControls}
       role="region"
       aria-label={title ? `Player: ${title}` : 'Player'}
     >
+      {live && !failedChannel && nowNext && label && !viewPaused && !browsing && !small && !upright && <LiveLabel info={nowNext} />}
+      {handoff && (
+        <PlayerChoice
+          title={handoff.expired ? "Live TV took too long to close." : "Switching programs…"}
+          primary="Close"
+          onPrimary={close}
+          secondary={handoff.expired ? 'Try again' : 'Leave live TV'}
+          onSecondary={handoff.expired ? () => void playFromGuide(handoff.href, true) : leaveLive}
+        />
+      )}
       {watchPrompt && (
-        <ChoiceDialog
+        <PlayerChoice
           title="Are you still watching?"
           primary="Keep watching"
           secondary="Stop"
@@ -1335,115 +1727,207 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
           onSecondary={close}
         >
           <p class="text-sm text-gray-300">Stopping in {watchLeft} seconds.</p>
-        </ChoiceDialog>
+        </PlayerChoice>
       )}
-      <video
-        ref={video}
-        {...subAttrs}
-        class={'w-full h-full object-contain bg-black' + (webgpu ? ' invisible' : '')}
-        playsInline
-        preload="auto"
-        onClick={() => {
-          c?.togglePlay();
-          showControls();
+      <div ref={pictureBox} class="watch-picture"
+        onPointerDown={(e) => { touchPicture.current = e.pointerType === 'touch'; }}
+        onTouchStart={(e) => {
+          touch.current = null;
+          if (failedChannel || e.touches.length !== 1 || (e.target as Element).closest('button, input, [role=dialog], details')) return;
+          const t = e.touches[0]!;
+          touch.current = { x: t.clientX, y: t.clientY };
         }}
-      />
-      {/* The new player's picture; kept laid out (invisible, not hidden) so it can size itself as it starts.
-          It is its own stacking context (isolate): whatever the engine stacks inside it stays under the
-          title bar, notices and controls drawn after it. */}
-      <div
-        ref={surface}
-        data-testid="new-player"
-        class={'absolute inset-0 isolate bg-black' + (webgpu ? '' : ' invisible')}
-        onClick={() => {
-          c?.togglePlay();
-          showControls();
+        onTouchMove={(e) => {
+          const start = touch.current;
+          if (!start || small || (browsing && !upright) || reduced()) return;
+          const dx = e.touches[0]!.clientX - start.x;
+          const dy = e.touches[0]!.clientY - start.y;
+          if (live && step && Math.abs(dx) > Math.abs(dy)) e.currentTarget.style.translate = dx + 'px 0';
+          else if (dy > 0 && canShrink) e.currentTarget.style.translate = '0 ' + dy + 'px';
         }}
-      />
-      {pipControls && (
-        <div class="absolute inset-0 flex items-center justify-center px-6 pointer-events-none">
-          <p class={TOAST + ' text-sm text-center'}>Playing in picture in picture</p>
-        </div>
-      )}
-      {/* In the document route's window: a cue, and play and pause. */}
-      {pipControls &&
-        createPortal(
-          <div class="group fixed inset-0 text-white" onClick={() => c?.togglePlay()}>
-            {webgpu && st.subtitlePicture && (
-              <PictureSubtitle cue={st.subtitlePicture} class="absolute inset-0 w-full h-full pointer-events-none" />
-            )}
-            {webgpu && st.subtitleText && (
-              <p
-                {...subAttrs}
-                class="subtitle subtitle-small-window absolute inset-x-2 bottom-12 mx-auto w-fit px-2 py-0.5 rounded leading-snug text-center whitespace-pre-line pointer-events-none"
+        onTouchCancel={(e) => { touch.current = null; e.currentTarget.style.translate = ''; }}
+        onTouchEnd={(e) => {
+          e.currentTarget.style.translate = '';
+          const start = touch.current;
+          touch.current = null;
+          if (!start || (browsing && !upright) || small) return;
+          const dx = e.changedTouches[0]!.clientX - start.x, dy = e.changedTouches[0]!.clientY - start.y;
+          if (live && step && Math.abs(dx) > Math.max(60, Math.abs(dy))) {
+            if (e.cancelable) e.preventDefault();
+            step(dx < 0 ? 1 : -1);
+          } else if (dy > 90 && canShrink && Math.abs(dx) < dy) {
+            if (e.cancelable) e.preventDefault();
+            minimize();
+          }
+        }}
+      >
+        <video
+          ref={video}
+          onResize={(e) => {
+            const v = e.currentTarget;
+            if (v.videoHeight) v.style.setProperty('--aspect', String(v.videoWidth / v.videoHeight));
+          }}
+          {...subAttrs}
+          class={'w-full h-full object-contain bg-black' + (webgpu ? ' invisible' : '')}
+          playsInline
+          preload="auto"
+          onClick={selectPicture}
+        />
+        {/* The new player's picture; kept laid out (invisible, not hidden) so it can size itself as it starts.
+            It is its own stacking context (isolate): whatever the engine stacks inside it stays under the
+            title bar, notices and controls drawn after it. */}
+        <div
+          ref={surface}
+          data-testid="new-player"
+          class={'absolute inset-0 isolate bg-black' + (webgpu ? '' : ' invisible')}
+          onClick={selectPicture}
+        />
+        {pipControls && (
+          <div class="absolute inset-0 flex items-center justify-center px-6 pointer-events-none">
+            <p class={TOAST + ' text-sm text-center'}>Playing in picture in picture</p>
+          </div>
+        )}
+        {/* In the document route's window: a cue, and play and pause. */}
+        {pipControls &&
+          createPortal(
+            <div class="group fixed inset-0 text-white" onClick={() => c?.togglePlay()}>
+              {webgpu && st.subtitlePicture && (
+                <PictureSubtitle cue={st.subtitlePicture} class="absolute inset-0 w-full h-full pointer-events-none" />
+              )}
+              {webgpu && st.subtitleText && (
+                <p
+                  {...subAttrs}
+                  class="subtitle subtitle-small-window absolute inset-x-2 bottom-12 mx-auto w-fit px-2 py-0.5 rounded leading-snug text-center whitespace-pre-line pointer-events-none"
+                >
+                  {st.subtitleText}
+                </p>
+              )}
+              <button
+                type="button"
+                class={ICON_BTN_PRIMARY + ' absolute left-2 bottom-2 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  c?.togglePlay();
+                }}
+                aria-label={viewPaused ? 'Play' : 'Pause'}
               >
-                {st.subtitleText}
-              </p>
-            )}
-            <button
-              type="button"
-              class={ICON_BTN_PRIMARY + ' absolute left-2 bottom-2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity'}
-              onClick={(e) => {
-                e.stopPropagation();
-                c?.togglePlay();
-              }}
-              aria-label={viewPaused ? 'Play' : 'Pause'}
+                {viewPaused ? <PlayIcon class="w-5 h-5" /> : <PauseIcon class="w-5 h-5" />}
+              </button>
+            </div>,
+            pipControls,
+          )}
+
+        {webgpu && st.subtitlePicture && !pipControls && (
+          <PictureSubtitle cue={st.subtitlePicture} class="absolute inset-0 w-full h-full pointer-events-none" />
+        )}
+        {webgpu && st.subtitleText && !pipControls && (
+          <div
+            class={'absolute inset-x-0 flex justify-center px-6 pointer-events-none ' + (overlayPlace.class || '')}
+            style={overlayPlace.style}
+          >
+            <p
+              data-testid="new-player-subtitle"
+              {...KEEP_CLEAR}
+              {...subAttrs}
+              class="subtitle mb-4 px-3 py-1 rounded-lg leading-snug text-center whitespace-pre-line"
             >
-              {viewPaused ? <PlayIcon class="w-5 h-5" /> : <PauseIcon class="w-5 h-5" />}
-            </button>
-          </div>,
-          pipControls,
+              {st.subtitleText}
+            </p>
+          </div>
         )}
 
-      {webgpu && st.subtitlePicture && !pipControls && (
-        <PictureSubtitle cue={st.subtitlePicture} class="absolute inset-0 w-full h-full pointer-events-none" />
-      )}
-      {webgpu && st.subtitleText && !pipControls && (
-        <div
-          class={'absolute inset-x-0 flex justify-center px-6 pointer-events-none ' + (overlayPlace.class || '')}
-          style={overlayPlace.style}
-        >
-          <p
-            data-testid="new-player-subtitle"
-            {...subAttrs}
-            class="subtitle mb-4 px-3 py-1 rounded-lg leading-snug text-center whitespace-pre-line"
-          >
-            {st.subtitleText}
-          </p>
-        </div>
-      )}
+        {fast && (
+          <div class="absolute inset-x-0 top-6 flex justify-center pointer-events-none">
+            <p data-testid="hold-speed" class={TOAST + ' text-sm'}>
+              {HOLD_RATE}× speed
+            </p>
+          </div>
+        )}
+        {topNotice && (
+          <div class="absolute inset-x-0 top-20 flex flex-col items-center gap-2 px-4 pointer-events-none">
+            {(st.notice || castNotice) && (
+              <div role="status" class={TOAST + ' text-sm text-center whitespace-pre-line break-words max-w-xl'}>
+                <p>{st.notice || castNotice}</p>
+                {st.notice && st.noticeDetail && (
+                  // The technical reason, for a screenshot or a bug report: a member reads the sentence above.
+                  <details data-testid="notice-details" class="pointer-events-auto mt-1 text-xs text-gray-400 text-left">
+                    <summary class="cursor-pointer text-center">Details</summary>
+                    <p class="mt-1 font-mono">{st.noticeDetail}</p>
+                  </details>
+                )}
+              </div>
+            )}
+            {webgpu && st.tapForSound && (
+              <button
+                type="button"
+                data-testid="tap-for-sound"
+                class={TOAST + ' pointer-events-auto text-sm flex items-center gap-2'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  c?.startSound();
+                  showControls();
+                }}
+              >
+                <VolumeIcon class="w-4 h-4" level="muted" /> Tap for sound
+              </button>
+            )}
+          </div>
+        )}
 
-      {(st.notice || castNotice || (webgpu && st.tapForSound)) && (
-        <div class="absolute inset-x-0 top-20 flex flex-col items-center gap-2 px-4 pointer-events-none">
-          {(st.notice || castNotice) && (
-            <div role="status" class={TOAST + ' text-sm text-center whitespace-pre-line break-words max-w-xl'}>
-              <p>{st.notice || castNotice}</p>
-              {st.notice && st.noticeDetail && (
-                // The technical reason, for a screenshot or a bug report: a member reads the sentence above.
-                <details data-testid="notice-details" class="pointer-events-auto mt-1 text-xs text-gray-400 text-left">
-                  <summary class="cursor-pointer text-center">Details</summary>
-                  <p class="mt-1 font-mono">{st.noticeDetail}</p>
-                </details>
-              )}
-            </div>
-          )}
-          {webgpu && st.tapForSound && (
-            <button
-              type="button"
-              data-testid="tap-for-sound"
-              class={TOAST + ' pointer-events-auto text-sm flex items-center gap-2'}
-              onClick={(e) => {
-                e.stopPropagation();
-                c?.startSound();
-                showControls();
-              }}
-            >
-              <VolumeIcon class="w-4 h-4" level="muted" /> Tap for sound
-            </button>
-          )}
-        </div>
-      )}
+        {castFailed && (
+          <div role="alert" class="absolute inset-x-4 top-1/3 z-20 flex flex-wrap items-center justify-center gap-2 bg-black/90 rounded-xl p-2">
+            <p>The TV couldn’t load this video.</p>
+            <button class={TEXT_BTN} onClick={castMedia}>Try again</button>
+            <button class={TEXT_BTN} onClick={() => setCastFailed(false)}>Dismiss</button>
+          </div>
+        )}
+        {casting.connected && (
+          <div class="absolute inset-0 flex items-center justify-center pointer-events-none" role="status">
+            <p class={TOAST + ' text-base'}>
+              Playing on {casting.deviceName || 'Cast device'}
+            </p>
+          </div>
+        )}
 
+        {/* The last frame while the play reconnects by itself after the server lost it. */}
+        <canvas
+          ref={frame}
+          data-testid="reconnect-frame"
+          class={'absolute inset-0 w-full h-full object-contain bg-black pointer-events-none' + (st.reconnecting ? '' : ' hidden')}
+        />
+        {(st.reconnecting || st.phase === 'starting' || st.phase === 'seeking') && (
+          <div class="absolute inset-0 flex items-center justify-center pointer-events-none" role="status">
+            <p class={TOAST + ' text-base flex items-center gap-2'}>
+              <span
+                data-testid="loading-spinner"
+                aria-hidden="true"
+                class="inline-block w-4 h-4 rounded-full border-2 border-gray-400 border-t-transparent animate-spin motion-reduce:animate-none"
+              />
+              {st.reconnecting ? 'Reconnecting...' : st.channelBusy ? CHANNEL_BUSY : st.phase === 'starting' ? 'Starting...' : 'Seeking...'}
+            </p>
+          </div>
+        )}
+
+        {st.phase === 'parked' && (
+          <div class="absolute inset-0 flex items-center justify-center pointer-events-none" role="status">
+            <p class={TOAST + ' text-base'}>Paused. Press play to continue.</p>
+          </div>
+        )}
+
+        {failedChannel && <ChannelTrouble
+          channel={nowNext?.channel.title || title || channelLabel(item) || ''}
+          message={st.error}
+          retry={() => void ctl.current?.restartChannel()}
+          close={close}
+          inactive={browsing || !!browse}
+          channels={tv ? () => setListOpen(true) : undefined}
+        />}
+        {upright && !failedChannel && <div class="picture-actions">
+          {minimize && <button aria-label="Small player" onClick={minimize}><ShrinkIcon /></button>}
+          {live && <button aria-label="Controls" aria-pressed={tools} onClick={() => setTools(!tools)}><ControlsIcon /></button>}
+          <button aria-label="Full screen" onClick={fullscreen}><FullscreenIcon /></button>
+        </div>}
+      </div>
       {searchOpen && (
         <SubtitleSearch
           itemRef={item}
@@ -1461,41 +1945,8 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
         />
       )}
 
-      {casting.connected && (
-        <div class="absolute inset-0 flex items-center justify-center pointer-events-none" role="status">
-          <p class={TOAST + ' text-base'}>
-            Playing on {casting.deviceName || 'Cast device'}
-          </p>
-        </div>
-      )}
-
-      {/* The last frame while the play reconnects by itself after the server lost it. */}
-      <canvas
-        ref={frame}
-        data-testid="reconnect-frame"
-        class={'absolute inset-0 w-full h-full object-contain bg-black pointer-events-none' + (st.reconnecting ? '' : ' hidden')}
-      />
-      {(st.reconnecting || st.phase === 'starting' || st.phase === 'seeking') && (
-        <div class="absolute inset-0 flex items-center justify-center pointer-events-none" role="status">
-          <p class={TOAST + ' text-base flex items-center gap-2'}>
-            <span
-              data-testid="loading-spinner"
-              aria-hidden="true"
-              class="inline-block w-4 h-4 rounded-full border-2 border-gray-400 border-t-transparent animate-spin motion-reduce:animate-none"
-            />
-            {st.reconnecting ? 'Reconnecting...' : st.channelBusy ? CHANNEL_BUSY : st.phase === 'starting' ? 'Starting...' : 'Seeking...'}
-          </p>
-        </div>
-      )}
-
-      {st.phase === 'parked' && (
-        <div class="absolute inset-0 flex items-center justify-center pointer-events-none" role="status">
-          <p class={TOAST + ' text-base'}>Paused. Press play to continue.</p>
-        </div>
-      )}
-
-      {st.phase === 'error' && (
-        <div class="absolute inset-0 flex items-center justify-center p-4">
+      {st.phase === 'error' && !failedChannel && (
+        <div class="absolute inset-0 z-20 flex items-center justify-center p-4">
           <div role="alert" class="max-w-md p-4 bg-red-950/90 border border-red-500/40 rounded-xl text-red-100 flex flex-col gap-3">
             <p>{st.error}</p>
             <div class="flex gap-2">
@@ -1514,23 +1965,24 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
 
       <div
         class={
-          'absolute inset-x-0 top-0 z-10 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))] ' + SAFE_X + ' flex items-start gap-3 bg-gradient-to-b from-black/80 to-transparent transition-opacity focus-within:opacity-100 ' +
+          'absolute inset-x-0 top-0 z-10 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))] ' + SAFE_X + ' flex items-start gap-3 player-top bg-ink transition-opacity focus-within:opacity-100 ' +
           (visible ? 'opacity-100' : 'opacity-0')
         }
       >
-        <button type="button" class={CTRL + ' flex-shrink-0'} onClick={close} aria-label="Close player" title="Back (Esc)">
+        {!failedChannel && <button type="button" class={CTRL + ' flex-shrink-0'} onClick={close} aria-label="Close player" title="Back (Esc)">
           <BackIcon class={ICON} />
-        </button>
+        </button>}
+        {!upright && minimize && <button type="button" class={CTRL + ' shrink-player'} onClick={minimize} aria-label="Small player"><ShrinkIcon /></button>}
         <div class="min-w-0 flex-1 pt-0.5">
           <h1 class="text-lg sm:text-[22px] font-semibold leading-tight truncate" data-testid="player-title">{heading}</h1>
           {(detailLine || programme || tk?.streamed || st.lowData) && (
             <p class="text-[13px] sm:text-sm text-gray-200 truncate" data-testid="detail-line">
-              {programme && <Badge class="mr-2 text-[10px] font-bold tracking-widest">CATCH-UP</Badge>}
+              {programme && <Badge class="mr-2 text-[10px] font-bold">Catch-up</Badge>}
               {detailLine}
               {tk?.streamed && (
                 <span
                   data-testid="streamed-badge"
-                  class="inline-block ml-2 px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-200 text-[11px] font-semibold uppercase tracking-wide align-middle"
+                  class="inline-block ml-2 px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-200 text-[11px] font-semibold align-middle"
                   title="A streamed copy, not your library's file"
                 >
                   Streamed
@@ -1539,13 +1991,25 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
               {st.lowData && (
                 <span
                   data-testid="low-data-badge"
-                  class="inline-block ml-2 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200 text-[11px] font-semibold uppercase tracking-wide align-middle"
+                  class="inline-block ml-2 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200 text-[11px] font-semibold align-middle"
                   title="Save data: up to 720p and about 4 Mbps"
                 >
                   Save data
                 </span>
               )}
             </p>
+          )}
+          {!live && (
+            <OnScreen
+              ticket={st.ticket}
+              ms={at}
+              // Gone with the controls, not only unseen: it would take the clicks meant for the picture.
+              show={ready && visible && !topNotice && !casting.connected}
+              video={webgpu ? null : video.current}
+              picture={st.subtitlePicture}
+              client={client}
+              class="mt-2"
+            />
           )}
           {live && nowNext?.now && (
             <Allowed what="record">
@@ -1568,8 +2032,9 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
 
       <div
         ref={bar}
+        {...KEEP_CLEAR}
         class={
-          'absolute inset-x-0 bottom-0 z-10 pt-3 ' + SAFE_X + ' pb-[max(0.75rem,env(safe-area-inset-bottom))] flex flex-col gap-1.5 bg-gradient-to-t from-black/85 to-transparent transition-opacity focus-within:opacity-100 ' +
+          'absolute inset-x-0 bottom-0 z-10 pt-3 ' + SAFE_X + ' pb-[max(0.75rem,env(safe-area-inset-bottom))] flex flex-col gap-1.5 player-controls bg-ink transition-opacity focus-within:opacity-100 ' +
           (visible ? 'opacity-100' : 'opacity-0')
         }
       >
@@ -1596,15 +2061,19 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
               <span aria-hidden="true">{win ? '−' + clock((win.end - win.start) * 1000) : ''}</span>
               <span class="flex items-center gap-2">
                 {!atEdge && <span data-testid="live-behind" aria-hidden="true">−{clock(behindMs)}</span>}
-                <span
+                {upright && !atEdge ? (
+                  <button type="button" class={TEXT_BTN + ' min-h-11'} data-testid="live-pill" onClick={() => c?.seekLive(Infinity)}>
+                    Jump to live
+                  </button>
+                ) : <span
                   data-testid="live-pill"
                   class={
-                    'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-extrabold tracking-[.08em] ' +
+                    'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-extrabold ' +
                     (atEdge ? 'bg-live text-live-text' : 'bg-white/20 text-white')
                   }
                 >
-                  <span aria-hidden="true">●</span> LIVE
-                </span>
+                  <span aria-hidden="true">●</span> Live
+                </span>}
               </span>
             </div>
           </div>
@@ -1653,17 +2122,34 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
                 c?.seekTo(Number((e.target as HTMLInputElement).value) * 1000);
               }}
             />
-            <div class="flex items-center justify-between text-xs tabular-nums text-gray-200" aria-hidden="true">
-              <span data-testid="elapsed">{clock(pos)}</span>
-              <span data-testid="remaining">−{clock(Math.max(0, dur - pos))}</span>
+            <div class="flex items-center justify-between text-xs tabular-nums text-gray-200">
+              <span data-testid="elapsed" aria-hidden="true">{clock(pos)}</span>
+              <button
+                type="button"
+                data-testid="remaining"
+                class="tabular-nums rounded px-1 -mx-1 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-white"
+                title={timeLeft ? 'Time left: click for the total length' : 'Total length: click for the time left'}
+                onClick={() => {
+                  const next = !timeLeft;
+                  setTimeLeft(next);
+                  try {
+                    localStorage.setItem(TIME_LABEL_KEY, next ? 'left' : 'total');
+                  } catch {
+                    // Private browsing: it lasts for this page only.
+                  }
+                }}
+              >
+                {timeLeft ? `−${clock(Math.max(0, dur - pos))}` : clock(dur)}
+                <span class="sr-only">{timeLeft ? ' left. Show the total length' : ' in all. Show the time left'}</span>
+              </button>
             </div>
           </div>
         )}
-        <div class="flex flex-wrap items-center gap-1 sm:gap-2">
+        <div class="transport flex flex-wrap items-center gap-1 sm:gap-2">
           <button
             type="button"
             class={ICON_BTN_PRIMARY}
-            disabled={!ready && st.phase !== 'parked'}
+            disabled={casting.connected || (!ready && st.phase !== 'parked')}
             onClick={() => c?.togglePlay()}
             aria-label={viewPaused ? 'Play' : 'Pause'}
             title={viewPaused ? 'Play (Space)' : 'Pause (Space)'}
@@ -1690,17 +2176,17 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
           >
             <SkipForwardIcon class="w-6 h-6" seconds={SKIP_FORWARD_MS / 1000} />
           </button>
-          {live && onChannelStep && (
+          {live && step && (
             <>
-              <button type="button" class={CTRL} onClick={() => onChannelStep(-1)} aria-label="Previous channel" title="Previous channel (Page Down)">
+              <button type="button" class={CTRL} onClick={() => step(-1)} aria-label="Previous channel" title="Previous channel (Page Down)">
                 <ChevronIcon class={ICON} />
               </button>
-              <button type="button" class={CTRL} onClick={() => onChannelStep(1)} aria-label="Next channel" title="Next channel (Page Up)">
+              <button type="button" class={CTRL} onClick={() => step(1)} aria-label="Next channel" title="Next channel (Page Up)">
                 <ChevronIcon class={ICON} up />
               </button>
             </>
           )}
-          {live && win && !atEdge && (
+          {!upright && live && win && !atEdge && (
             <button type="button" class={TEXT_BTN + ' !h-9 px-3 text-xs'} onClick={() => c?.seekLive(Infinity)} title="Jump to live">
               Jump to live
             </button>
@@ -1709,11 +2195,12 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
             <button
               type="button"
               class={TEXT_BTN + ' !h-9 px-3 text-xs'}
+              aria-label="Start over"
               data-testid="start-over"
               onClick={() => void startOver(nowNext.now)}
               title="Play this program from its start"
             >
-              ↺ Start over
+              <span aria-hidden="true">↺</span><span>Start over</span>
             </button>
           )}
           {shownTicket?.start_over && (
@@ -1721,6 +2208,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
               Jump to live
             </button>
           )}
+          <span class="transport-break hidden" aria-hidden="true" />
           <button
             type="button"
             class={CTRL}
@@ -1759,7 +2247,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
               {clock(pos)} / {clock(dur)}
             </span>
           )}
-          <span class="ml-auto flex items-center gap-1 sm:gap-2">
+          <span class="output-controls ml-auto flex items-center gap-1 sm:gap-2">
             <TrackMenu
               audio={tracks?.audio ?? []}
               subtitles={tracks?.subtitles ?? []}
@@ -1887,7 +2375,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
                 <PipIcon class={ICON} />
               </button>
             )}
-            {fullscreenPossible && (
+            {!upright && (fullscreenPossible || expanded) && (
               <button type="button" class={CTRL} onClick={fullscreen} aria-label="Full screen" title="Full screen (f)">
                 <FullscreenIcon class={ICON} />
               </button>
@@ -1900,6 +2388,25 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
           </p>
         )}
       </div>
+
+      {browse && !small && <MiniGuide item={item} client={client ?? api} direction={browse} close={closeGuide}
+        watch={ref => {
+          closeGuide();
+          if (ref === item) {
+            if (failedChannel) void ctl.current?.restartChannel();
+            return;
+          }
+          setLastChannel(ref);
+          replace(guidePlayHref(ref));
+        }} />}
+
+      {(browsing || (upright && tools && live && st.phase !== 'error')) && <LiveList onPlay={playFromGuide} compact={upright && tools} client={client ?? api} item={item} title={title ?? ''} info={nowNext} upright={upright} guide={guide} setGuide={setGuide}
+        recordings={!!dvr?.enabled} close={hideChannels} leave={leaveLive} controls={() => {
+          hideChannels();
+          setLabel(false);
+          showControls();
+          requestAnimationFrame(() => bar.current?.querySelector('button')?.focus());
+        }} />}
 
       <div
         class={
@@ -1960,7 +2467,7 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
             aria-label="Next episode"
             class={CARD}
           >
-            <p class="text-xs uppercase tracking-wide text-gray-400" aria-live="polite">
+            <p class="text-xs text-gray-400" aria-live="polite">
               Next episode{viewPaused || !autoplay ? '' : ` in ${upNextLeft} s`}
             </p>
             <p class="font-semibold leading-snug line-clamp-2">{episodeLabel(upNext, next?.season)}</p>
@@ -2013,7 +2520,14 @@ export function Player({ item, title, details, poster, startMs, catchup, trailer
             {SKIP_LABEL[skipping.type]}
           </button>
         )}
+        {skipping && !undoSkip && skipping.credit && (
+          // A marker from a community database carries the credit its license asks for.
+          <span class="pointer-events-none basis-full text-right text-[11px] text-white/70 drop-shadow" data-testid="skip-credit" title={skipping.credit_text}>
+            Skip times from {skipping.credit}
+          </span>
+        )}
       </div>
     </div>
-  );
+    {small && miniStatus && <div class="mini-status" role="status">{miniStatus}</div>}
+  </>);
 }

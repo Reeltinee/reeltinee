@@ -35,7 +35,7 @@ test('every delivery mode is played', () => {
 });
 
 async function play(page: Page, info: TestInfo, e: FixtureEntry, ticket: Record<string, unknown>, opts: PlayOptions, startMs: number) {
-  await page.goto('/');
+  await page.goto('/e2e/playback/');
   await page.evaluate(([t, o]) => window.armFixture(t, o), [ticket, opts] as const);
   await page.click('#go');
   const read = () => page.evaluate(() => window.fx);

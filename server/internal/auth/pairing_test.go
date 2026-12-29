@@ -188,12 +188,12 @@ func TestPairingInheritsApproverSignIn(t *testing.T) {
 		t.Errorf("TV signed in at %v, want the approver's %v", at, signedIn)
 	}
 	// Admin calls are refused outright now: a paired TV is never an admin
-	// (TestPairedTVIsNeverAdmin, owner).
+	// (TestPairedTVIsNeverAdmin).
 	expect(t, e.do(req{method: "POST", path: "/api/v1/test/admin", bearer: tv.AccessToken}), 403, "forbidden")
 }
 
-// Owner rule 1: "The code lasts while it is on
-// screen, if you navigate away it is expired and a new one is needed."
+// The code lasts only while it is on screen: leaving the screen expires it,
+// and a new one is needed.
 func TestPairingCodeEndsWhenTheTVLeavesTheScreen(t *testing.T) {
 	e := newEnv(t)
 	e.user("ana", "pw-pw-pw", false)
@@ -215,7 +215,7 @@ func TestPairingCodeEndsWhenTheTVLeavesTheScreen(t *testing.T) {
 	}
 }
 
-// Owner rule 4: a paired TV is never an admin, even when an admin
+// A paired TV is never an admin, even when an admin
 // approves it; it still watches (GET /me works) but admin calls are refused.
 func TestPairedTVIsNeverAdmin(t *testing.T) {
 	e := newEnv(t)
@@ -236,9 +236,8 @@ func TestPairedTVIsNeverAdmin(t *testing.T) {
 	}
 }
 
-// Owner rule 5: "expired codes display exactly that, they're
-// expired you need a refresh and the steps to do it"; a wrong code stays
-// "not found".
+// An expired code says that it expired, and the steps to get a new one; a
+// wrong code stays "not found".
 func TestExpiredCodeSaysItExpiredWithSteps(t *testing.T) {
 	e := newEnv(t)
 	e.user("ana", "pw-pw-pw", false)

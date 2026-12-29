@@ -316,3 +316,26 @@ export function PencilIcon({ class: cls }: { class?: string }) {
     </Line>
   );
 }
+
+export function SavedIcon({ class: cls }: { class?: string }) {
+  return <Line class={cls}><path d="M5 4a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v17l-7-5-7 5Z" /></Line>;
+}
+
+export function ControlsIcon() {
+  return <Line>
+    <path d="M3 7h4m4 0h10M3 17h10m4 0h4" />
+    <circle cx="9" cy="7" r="2.5" /><circle cx="15" cy="17" r="2.5" />
+  </Line>;
+}
+
+export function GuideIcon() {
+  return <Line><path d="M3 5h18M3 12h18M3 19h18M9 5v7m6 0v7" /></Line>;
+}
+
+export function StopIcon() {
+  return <Line><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" /></Line>;
+}
+
+export function ShrinkIcon() {
+  return <Line><path d="M4 4h16v8M4 4v16h6M8 8l5 5m0-5v5H8" /><rect x="14" y="15" width="7" height="5" rx="1" /></Line>;
+}

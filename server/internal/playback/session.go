@@ -63,11 +63,25 @@ type Config struct {
 	// channel frozen for as long as it likes. The restart takes from the
 	// same budget as a timestamp jump.
 	LiveSilence time.Duration
+	// LiveOutputStall is how long a live run may write no new segment,
+	// once it has written one, while its source still sends, before the
+	// pipeline reconnects; LiveSilence if zero. FFmpeg can stop writing
+	// after a source switched under it (Dispatcharr failing over: other
+	// timestamps, other streams) and never say so, the picture frozen
+	// until the viewer leaves. Bursty feeds pause for up to about 10 s,
+	// so it isn't shorter than that. The restart takes from the same
+	// budget as a silence.
+	LiveOutputStall time.Duration
 	// Policy is what source.CheckURL enforces before FFmpeg reads a URL.
 	Policy source.URLPolicy
 	// Env is added to FFmpeg's environment (e.g. LIBVA_DRIVER_NAME).
 	Env []string
 	Log *slog.Logger
+	// OnLiveAudioChanged, if set, is called when a live channel's source
+	// audio format changes mid-stream and the pipeline restarts for it,
+	// with the session's ItemKey (StartRequest.ItemKey). The API uses it
+	// to drop the channel's cached probe, so a later start probes again.
+	OnLiveAudioChanged func(itemKey string)
 }
 
 // Errors from Start, Seek and Stop. Their messages never carry a URL.
@@ -192,6 +206,33 @@ func (s *Session) placeboFailedIn(r *run) {
 // no size.
 var missingParameters = regexp.MustCompile(`non-existing [PS]PS|dimensions not set`)
 
+// streamsGone is FFmpeg refusing a -map whose stream the source no longer has.
+var streamsGone = regexp.MustCompile(`matches no streams`)
+
+// streamsChangedIn checks live run r's failure: if r restarted a channel
+// (r.n > 1) with the probed stream numbers and FFmpeg found them gone,
+// the provider behind the channel changed its streams. r is marked to be
+// started again on the first video and audio (Job.LooseMaps), and the
+// channel's cached probe is dropped so its next start probes afresh.
+// Called after r failed, before r.done is closed.
+func (s *Session) streamsChangedIn(r *run) {
+	if s.live == nil || s.parent != nil || r.n < 2 || r.looseMaps || !streamsGone.MatchString(r.stderr.String()) {
+		return
+	}
+	r.streamsChanged = true
+	s.mu.Lock()
+	s.looseMaps = true
+	s.mu.Unlock()
+	s.m.mu.Lock()
+	hook := s.m.c.OnLiveAudioChanged
+	s.m.mu.Unlock()
+	if hook != nil {
+		hook(s.itemKey)
+	}
+	s.m.log.Warn("playback: the channel's streams changed; starting again on its first video and audio",
+		"session", s.id, "run", r.n, "item", s.itemKey)
+}
+
 // needsLongProbe reports whether the channel with item key item needed
 // the long probe before.
 func (m *Manager) needsLongProbe(item string) bool {
@@ -229,6 +270,7 @@ func NewManager(c Config) (*Manager, error) {
 	setDefault(&c.StopGrace, 5*time.Second)
 	setDefault(&c.LiveWindow, DefaultLiveWindow)
 	setDefault(&c.LiveSilence, 15*time.Second)
+	setDefault(&c.LiveOutputStall, c.LiveSilence)
 	if c.Log == nil {
 		c.Log = slog.New(slog.DiscardHandler)
 	}
@@ -359,6 +401,15 @@ type Session struct {
 	// seam is the jump a live restart in progress is for, for the new
 	// run's ingest (restartLiveAt).
 	seam *clockSeam
+	// ingestMedia, if set, is the media the live ingest's arguments are
+	// built from after the source's audio changed format (restartLiveFor):
+	// the mapped track as the new source sends it, converted to keep the
+	// format the session began with. Media, tickets and the encoder keep
+	// s.media, which describes what the ingest writes.
+	ingestMedia *MediaInfo
+	// looseMaps: a restart found the channel's streams changed, and its
+	// ingest maps the first video and audio from then on (Job.LooseMaps).
+	looseMaps bool
 	// raw is set once a viewer asked for the live session's raw ingest
 	// (EnableRaw): each run writes it from then on.
 	raw bool
@@ -385,14 +436,22 @@ type run struct {
 	cancel context.CancelFunc
 	done   chan struct{} // closed once FFmpeg has exited and been reaped
 	err    error         // FFmpeg's exit; read after done
-	stderr *ring
-	ing    *liveIngest // a live run's ingest
+	// settled is made, under Session.mu, before a live run is stopped for
+	// another in its place, and closed once that one is in place or was
+	// given up.
+	settled chan struct{}
+	stderr  *ring
+	ing     *liveIngest // a live run's ingest
 	// placebo: the run tone maps with libplacebo.
 	placebo bool
 	// longProbe: the run's video input probes for up to joinedProbe.
 	// probeFailed: a live run without it exited before its first segment
 	// for want of the video's parameters; set before done is closed.
 	longProbe, probeFailed bool
+	// looseMaps: the run's ingest mapped the first video and audio
+	// (Job.LooseMaps). streamsChanged: a restart run with the probed
+	// stream numbers found them gone (streamsChangedIn).
+	looseMaps, streamsChanged bool
 	// rawOnly: a live run with no encoder, only the ingest and its raw
 	// segmenter; it lasts as long as the ingest.
 	rawOnly bool
@@ -618,6 +677,15 @@ func (m *Manager) SetMaxTranscodes(n int) {
 	m.mu.Unlock()
 }
 
+// SetOnLiveAudioChanged sets Config.OnLiveAudioChanged after the Manager
+// is made, for the API to install its probe cache hook once the service
+// that owns it exists.
+func (m *Manager) SetOnLiveAudioChanged(fn func(itemKey string)) {
+	m.mu.Lock()
+	m.c.OnLiveAudioChanged = fn
+	m.mu.Unlock()
+}
+
 // admit checks the limits and adds s, returning sessions to stop to make
 // room under the per-user limit and the background conversion that gave
 // up its slot for s, if any (wait for it with waitYielded).
@@ -714,7 +782,18 @@ func (s *Session) startRun(at time.Duration) (*run, error) {
 	s.runs++
 	n := s.runs
 	rawOnly := !s.encoding
+	ingestMedia := s.media
+	if s.ingestMedia != nil {
+		ingestMedia = *s.ingestMedia
+	}
+	looseMaps := s.looseMaps
+	settle := func() {}
+	if s.live != nil && old != nil && old.settled == nil {
+		old.settled = make(chan struct{})
+		settle = sync.OnceFunc(func() { close(old.settled) })
+	}
 	s.mu.Unlock()
+	defer settle()
 	// A live restart continues the segment numbering of the run it
 	// replaces, so players keep their place, and marks the break.
 	startNumber := 0
@@ -768,6 +847,7 @@ func (s *Session) startRun(at time.Duration) (*run, error) {
 		Discontinuity:   old != nil && s.live != nil,
 		Joined:          s.parent != nil,
 		LongProbe:       s.live != nil && m.needsLongProbe(s.itemKey),
+		LooseMaps:       s.live != nil && looseMaps,
 	}
 	var args []string
 	var err error
@@ -785,7 +865,9 @@ func (s *Session) startRun(at time.Duration) (*run, error) {
 	}
 	var ingestArgs []string
 	if job.Live && s.parent == nil {
-		if ingestArgs, err = IngestArgs(job); err != nil {
+		ingestJob := job
+		ingestJob.Media = ingestMedia
+		if ingestArgs, err = IngestArgs(ingestJob); err != nil {
 			return nil, err
 		}
 	}
@@ -799,7 +881,7 @@ func (s *Session) startRun(at time.Duration) (*run, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &run{n: n, start: at, files: files, cancel: cancel, done: make(chan struct{}), stderr: newRing(32 << 10),
 		placebo: slices.ContainsFunc(args, func(a string) bool { return strings.Contains(a, "libplacebo=") }), rawOnly: rawOnly,
-		longProbe: job.Joined || job.LongProbe}
+		longProbe: job.Joined || job.LongProbe, looseMaps: job.LooseMaps}
 	// A raw-only run has no encoder: the ingest is its process.
 	var cmd *exec.Cmd
 	if !rawOnly {
@@ -888,6 +970,7 @@ func (s *Session) startRun(at time.Duration) (*run, error) {
 	m.wg.Add(1)
 	s.mu.Unlock()
 	m.mu.Unlock()
+	settle()
 	if wantRaw {
 		if _, err := ing.attachRaw(); err != nil {
 			m.log.Warn("playback: raw segmenter didn't start", "session", s.id, "run", n, "err", s.redactor.Text(err.Error()))
@@ -928,9 +1011,13 @@ func (s *Session) startRun(at time.Duration) (*run, error) {
 		if r.err != nil && ctx.Err() == nil {
 			s.placeboFailedIn(r)
 			s.probeFailedIn(r)
+			s.streamsChangedIn(r)
 		}
+		// Decided first: once done closes, a start may replace this run,
+		// which cancels ctx, and the failure would go unlogged.
+		failed := r.err != nil && ctx.Err() == nil
 		close(r.done)
-		if r.err != nil && ctx.Err() == nil {
+		if failed {
 			m.log.Warn("playback: ffmpeg failed", "session", s.id, "run", n, "source", s.sourceID, "item", s.itemKey,
 				"method", s.decision.Method, "err", r.err, "stderr", s.redactor.Text(tail(r.stderr.String(), 10)))
 		}
@@ -945,6 +1032,10 @@ func (s *Session) startRun(at time.Duration) (*run, error) {
 			// Once more, with the long probe; startReady may have
 			// restarted it already.
 			s.restartLive(r, "the video's parameters came after the probe")
+			return
+		}
+		if s.live != nil && ctx.Err() == nil && r.streamsChanged {
+			s.restartLive(r, "the source's streams changed")
 			return
 		}
 		if on != nil && ctx.Err() == nil {
@@ -1034,32 +1125,101 @@ func (s *Session) startReadyRun(ctx context.Context, at, timeout time.Duration) 
 	if err != nil {
 		return nil, err
 	}
-	err = s.waitReady(ctx, r, timeout)
+	deadline := time.Now().Add(timeout)
+	r, err = s.waitStarted(ctx, r, deadline, timeout)
 	if err == nil || !s.retryable(r) || ctx.Err() != nil {
 		return r, err
 	}
-	return s.retryRun(ctx, r, at, timeout)
+	return s.retryRun(ctx, r, at, deadline, timeout)
+}
+
+// errReplaced is waitReady's answer for a live run that a restart stopped
+// and replaced before it was ready.
+var errReplaced = errors.New("playback: the run was replaced while starting")
+
+// waitStarted is waitReady for a start that ends at deadline, its limit
+// being limit: a live run that a restart replaces while it is starting (its
+// source's clock jumped before the first segment) hasn't failed, so the
+// wait goes on with the run in its place, to the same deadline. The restart
+// budget (permitRestart) bounds how often a run is replaced. It returns the
+// run it waited for last.
+func (s *Session) waitStarted(ctx context.Context, r *run, deadline time.Time, limit time.Duration) (*run, error) {
+	for {
+		// waitReady looks at the files first: a viewer who left, or a limit
+		// that passed, before this wait mustn't become a start.
+		if err := startOver(ctx, deadline, limit); err != nil {
+			return r, err
+		}
+		err := s.waitReadyFor(ctx, r, time.Until(deadline), limit)
+		if !errors.Is(err, errReplaced) {
+			return r, err
+		}
+		r = s.current()
+	}
+}
+
+// startOver is why a start may not go on: its viewer left, or its deadline
+// passed.
+func startOver(ctx context.Context, deadline time.Time, limit time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !time.Now().Before(deadline) {
+		return fmt.Errorf("%w: no segments after %s", ErrFailed, limit)
+	}
+	return nil
+}
+
+// handover is the channel closed once the run a restart stopped r for is
+// in place or given up; nil if r, a run that exited, wasn't stopped for
+// another, or if it is one that another try fixes (retryRun sees to it).
+func (s *Session) handover(r *run) <-chan struct{} {
+	if s.retryable(r) {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return r.settled
 }
 
 // retryable reports whether run r exited in a way another try fixes: it
 // tone mapped with libplacebo and Vulkan failed (the next run tone maps on
-// the CPU), or its probe ended before the video's parameters (the next
-// run probes longer).
+// the CPU), its probe ended before the video's parameters (the next run
+// probes longer), or it restarted a channel whose streams had moved (the
+// next run maps the first video and audio).
 func (s *Session) retryable(r *run) bool {
-	return r.exited() && ((r.placebo && s.m.placeboFailed.Load()) || r.probeFailed)
+	return r.exited() && ((r.placebo && s.m.placeboFailed.Load()) || r.probeFailed || r.streamsChanged)
 }
 
 // retryRun starts a run again at at in place of r, which failed in a way
-// another try fixes, and waits for its first segments.
-func (s *Session) retryRun(ctx context.Context, r *run, at, timeout time.Duration) (*run, error) {
+// another try fixes, and waits for its first segments. The start it is
+// part of ends at deadline. Only a channel whose streams moved keeps to
+// that: r was already in another's place, so this is the same wait
+// (waitStarted). The other tries have the limit anew.
+func (s *Session) retryRun(ctx context.Context, r *run, at time.Duration, deadline time.Time, limit time.Duration) (*run, error) {
+	anew := !r.streamsChanged
+	if anew {
+		deadline = time.Now().Add(limit)
+	}
 	s.m.log.Warn("playback: starting again", "session", s.id, "run", r.n, "without_libplacebo", r.placebo && s.m.placeboFailed.Load(),
-		"long_probe", r.probeFailed)
+		"long_probe", r.probeFailed, "streams_changed", r.streamsChanged)
 	var nr *run
 	var err error
 	if s.live != nil {
 		// The run's waiter restarts a live run too (restartLive):
 		// whichever comes first replaces r, and the other uses its run.
-		s.seekMu.Lock()
+		// A restart may hold seekMu: the viewer leaving and the limit still
+		// end the wait for it.
+		for !s.seekMu.TryLock() {
+			if err := startOver(ctx, deadline, limit); err != nil {
+				return nil, err
+			}
+			time.Sleep(retryPoll)
+		}
+		if err := startOver(ctx, deadline, limit); err != nil {
+			s.seekMu.Unlock()
+			return nil, err
+		}
 		s.mu.Lock()
 		cur, stopped := s.run, s.stopped
 		s.mu.Unlock()
@@ -1079,16 +1239,29 @@ func (s *Session) retryRun(ctx context.Context, r *run, at, timeout time.Duratio
 	if err != nil {
 		return nil, err
 	}
-	return nr, s.waitReady(ctx, nr, timeout)
+	if anew {
+		deadline = time.Now().Add(limit)
+	}
+	return s.waitStarted(ctx, nr, deadline, limit)
 }
+
+// retryPoll is how often retryRun looks whether a restart is over.
+const retryPoll = 10 * time.Millisecond
 
 // rawReadyStarts is how many times waitReady starts a raw-only run's
 // stopped raw segmenter again.
 const rawReadyStarts = 3
 
 // waitReady waits until r has written enough to play: readySegments
-// segments with the first of a useful size, or the whole (short) item.
+// segments with the first of a useful size, or the whole (short) item. It
+// returns errReplaced if a restart replaced r first (waitStarted).
 func (s *Session) waitReady(ctx context.Context, r *run, timeout time.Duration) error {
+	return s.waitReadyFor(ctx, r, timeout, timeout)
+}
+
+// waitReadyFor is waitReady for what is left of a start's limit, which it
+// names if that runs out.
+func (s *Session) waitReadyFor(ctx context.Context, r *run, timeout, limit time.Duration) error {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	tick := time.NewTicker(pollInterval)
@@ -1119,6 +1292,12 @@ func (s *Session) waitReady(ctx context.Context, r *run, timeout time.Duration) 
 		}
 		return false
 	}
+	tooSlow := func() error {
+		s.m.log.Error("playback: ffmpeg too slow to start", "session", s.id, "run", r.n,
+			"source", s.sourceID, "item", s.itemKey, "method", s.decision.Method,
+			"timeout", limit, "stderr", s.redactor.Text(tail(r.stderr.String(), 10)))
+		return fmt.Errorf("%w: no segments after %s", ErrFailed, limit)
+	}
 	for {
 		// Check the files before the exit: a short item can be complete
 		// and FFmpeg gone by the first look.
@@ -1127,6 +1306,18 @@ func (s *Session) waitReady(ctx context.Context, r *run, timeout time.Duration) 
 		}
 		select {
 		case <-r.done:
+			if settled := s.handover(r); settled != nil {
+				select {
+				case <-settled:
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-deadline.C:
+					return tooSlow()
+				}
+				if s.current() != r {
+					return errReplaced
+				}
+			}
 			// One last look: FFmpeg may have written them between the two
 			// checks. If it failed after that, what it wrote still plays.
 			if ready() {
@@ -1142,10 +1333,7 @@ func (s *Session) waitReady(ctx context.Context, r *run, timeout time.Duration) 
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-deadline.C:
-			s.m.log.Error("playback: ffmpeg too slow to start", "session", s.id, "run", r.n,
-				"source", s.sourceID, "item", s.itemKey, "method", s.decision.Method,
-				"timeout", timeout, "stderr", s.redactor.Text(tail(r.stderr.String(), 10)))
-			return fmt.Errorf("%w: no segments after %s", ErrFailed, timeout)
+			return tooSlow()
 		case <-tick.C:
 		}
 	}
@@ -1300,6 +1488,11 @@ func (s *Session) Stop() {
 	r := s.run
 	s.mu.Unlock()
 
+	s.finishStop(r)
+}
+
+// finishStop runs once after the transition to stopped, without either lock.
+func (s *Session) finishStop(r *run) {
 	// A session's FFmpeg holds its source connection (a tuner) until it
 	// exits, so the session counts toward its group until then.
 	m := s.m
@@ -1596,17 +1789,38 @@ func (m *Manager) reap() {
 		for _, s := range m.sessions {
 			s.mu.Lock()
 			// A channel whose rungs are watched lives as long as they do.
-			if s.busy == 0 && len(s.rungs) == 0 && now.Sub(s.lastAccess) > m.c.IdleTimeout {
+			if s.idleLocked(now) {
 				idle = append(idle, s)
 			}
 			s.mu.Unlock()
 		}
 		m.mu.Unlock()
 		for _, s := range idle {
-			m.log.Info("playback: session idle, stopping", "session", s.id)
-			s.Stop()
+			m.stopIdle(s, now)
 		}
 	}
+}
+
+func (s *Session) idleLocked(now time.Time) bool {
+	return !s.stopped && s.busy == 0 && len(s.rungs) == 0 && now.Sub(s.lastAccess) > s.m.c.IdleTimeout
+}
+
+// JoinLive can refresh a candidate while we wait for another session to
+// exit. Recheck and claim the stop under the same locks as a join.
+func (m *Manager) stopIdle(s *Session, now time.Time) {
+	m.mu.Lock()
+	s.mu.Lock()
+	if m.sessions[s.id] != s || !s.idleLocked(now) {
+		s.mu.Unlock()
+		m.mu.Unlock()
+		return
+	}
+	s.stopped = true
+	r := s.run
+	s.mu.Unlock()
+	m.mu.Unlock()
+	m.log.Info("playback: session idle, stopping", "session", s.id)
+	s.finishStop(r)
 }
 
 // Close stops every session, waits for their FFmpeg processes to exit

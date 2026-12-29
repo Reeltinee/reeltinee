@@ -3,6 +3,7 @@
 package playback
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +32,8 @@ type hlsUpstream struct {
 	mu   sync.Mutex
 	hits map[string]int
 	down atomic.Bool
+	// segDown fails every segment while the playlists still answer.
+	segDown atomic.Bool
 }
 
 func newHLSUpstream(t *testing.T) *hlsUpstream {
@@ -38,7 +42,7 @@ func newHLSUpstream(t *testing.T) *hlsUpstream {
 		u.mu.Lock()
 		u.hits[r.URL.Path]++
 		u.mu.Unlock()
-		if u.down.Load() {
+		if u.down.Load() || u.segDown.Load() && strings.HasSuffix(r.URL.Path, ".ts") {
 			http.Error(w, "gone", http.StatusBadGateway)
 			return
 		}
@@ -260,6 +264,46 @@ func TestPassFails(t *testing.T) {
 	}
 }
 
+// TestPassSegmentsFail: a provider that keeps answering for its playlists
+// while every segment fails ends the session after passFailFor, as one
+// whose playlists fail does; playlist fetches don't hold it open.
+func TestPassSegmentsFail(t *testing.T) {
+	u := newHLSUpstream(t)
+	tm := passManager(t, u)
+	old := passFailFor
+	passFailFor = 100 * time.Millisecond
+	t.Cleanup(func() { passFailFor = old })
+	s, err := tm.StartPass(context.Background(), passRequest(t, u, "media.m3u8"), LiveOptions{Key: "k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := rawGet(t, func(w http.ResponseWriter, r *http.Request) { tm.ServePlaylist(w, r, s.ID(), MasterPlaylist, nil) })
+	names := passNameLine.FindAllString(w.Body.String(), -1)
+	if len(names) != 2 {
+		t.Fatalf("master names %q", names)
+	}
+	video := names[1]
+	u.segDown.Store(true)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		w := rawGet(t, func(w http.ResponseWriter, r *http.Request) { tm.ServePlaylist(w, r, s.ID(), video, nil) })
+		if _, ok := tm.Get(s.ID()); !ok {
+			break
+		}
+		segs := passNameLine.FindAllString(w.Body.String(), -1)
+		if w.Code != http.StatusOK || len(segs) != 5 {
+			t.Fatalf("media playlist: %d %q", w.Code, segs)
+		}
+		if w := rawGet(t, func(w http.ResponseWriter, r *http.Request) { tm.ServeSegment(w, r, s.ID(), segs[2]) }); w.Code == http.StatusOK {
+			t.Fatal("a failing segment served")
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the session outlived its segments")
+		}
+		time.Sleep(passListTTL / 2)
+	}
+}
+
 func TestPassRewrite(t *testing.T) {
 	var got []string
 	out := passRewrite("#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"k\"\n#EXT-X-I-FRAME-STREAM-INF:URI=\"i.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv\n",
@@ -365,5 +409,245 @@ func TestPassNamesKeepWhatIsUsed(t *testing.T) {
 	}
 	if len(p.order) != passKeep || len(p.names) != passKeep || len(p.byURL) != passKeep {
 		t.Errorf("%d names, %d, %d; want %d", len(p.order), len(p.names), len(p.byURL), passKeep)
+	}
+}
+
+// Forgetting a byte-range name forgets its range's key too: the same
+// range named again later gets a new name, not the forgotten one.
+func TestPassRangeNamesForgotten(t *testing.T) {
+	defer func(n int) { passKeep = n }(passKeep)
+	passKeep = 3
+	p, err := newPassState("http://up.example/master.m3u8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	u, _ := url.Parse("http://up.example/film.mp4")
+	first := p.nameRange(u, "", dir, &passRange{offset: 0, length: 100})
+	for i := 1; i <= 10; i++ {
+		p.nameRange(u, "", dir, &passRange{offset: int64(i) * 100, length: 100})
+	}
+	if len(p.order) != passKeep || len(p.names) != passKeep || len(p.byURL) != passKeep || len(p.ranges) != passKeep {
+		t.Fatalf("%d names, %d, %d keys, %d ranges; want %d", len(p.order), len(p.names), len(p.byURL), len(p.ranges), passKeep)
+	}
+	again := p.nameRange(u, "", dir, &passRange{offset: 0, length: 100})
+	if again == first {
+		t.Errorf("a forgotten range came back under its old name %s", first)
+	}
+	if _, ok := p.upstream(again); !ok {
+		t.Error("the range named again has no upstream")
+	}
+}
+
+// A byte-range playlist names slices of one large file: each slice is
+// fetched as its own range and kept, so a file over passMaxSegment plays
+// when a player only needs its ranges.
+func TestPassByteRanges(t *testing.T) {
+	checkGoroutines(t)
+	const fileSize = 3 << 20
+	data := make([]byte, fileSize)
+	for i := range data {
+		data[i] = byte(i*31 + i>>7)
+	}
+	type br struct{ offset, length int64 }
+	mapRange := br{0, 1024}
+	segs := []br{
+		{1024, 300000},
+		{301024, 300000},
+		{601024, 300000},
+		{1500000, 250000},
+		{2000000, 400000},
+	}
+	var pl strings.Builder
+	pl.WriteString("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n" +
+		"#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n")
+	fmt.Fprintf(&pl, "#EXT-X-MAP:URI=\"media.mp4\",BYTERANGE=\"%d@%d\"\n", mapRange.length, mapRange.offset)
+	for i, s := range segs {
+		pl.WriteString("#EXTINF:4.0,\n")
+		if i == 2 {
+			fmt.Fprintf(&pl, "#EXT-X-BYTERANGE:%d\n", s.length)
+		} else {
+			fmt.Fprintf(&pl, "#EXT-X-BYTERANGE:%d@%d\n", s.length, s.offset)
+		}
+		pl.WriteString("media.mp4\n")
+	}
+	pl.WriteString("#EXT-X-ENDLIST\n")
+	playlist := pl.String()
+
+	var (
+		mu                   sync.Mutex
+		rangedReqs, fullGets int
+		bytesServed          int64
+	)
+	u := &hlsUpstream{hits: map[string]int{}}
+	u.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/relay/tok/0/vod.m3u8":
+			w.Write([]byte(playlist))
+		case "/relay/tok/0/media.mp4":
+			rng := r.Header.Get("Range")
+			if rng == "" {
+				mu.Lock()
+				fullGets++
+				bytesServed += int64(len(data))
+				mu.Unlock()
+				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+				w.WriteHeader(http.StatusOK)
+				w.Write(data)
+				return
+			}
+			var start, end int64
+			if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &start, &end); err != nil ||
+				start < 0 || end < start || end >= int64(len(data)) {
+				http.Error(w, "bad range", http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			chunk := data[start : end+1]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(chunk)))
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write(chunk)
+			mu.Lock()
+			rangedReqs++
+			bytesServed += int64(len(chunk))
+			mu.Unlock()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(u.srv.Close)
+	tm := passManager(t, u)
+	oldMax := passMaxSegment
+	passMaxSegment = 1 << 20
+	t.Cleanup(func() { passMaxSegment = oldMax })
+
+	s, err := tm.StartPass(context.Background(), passRequest(t, u, "vod.m3u8"), LiveOptions{Key: "k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := rawGet(t, func(w http.ResponseWriter, r *http.Request) { tm.ServePlaylist(w, r, s.ID(), MasterPlaylist, nil) })
+	if w.Code != http.StatusOK {
+		t.Fatalf("playlist: %d %s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+
+	attr := func(line, key string) string {
+		marker := key + `="`
+		i := strings.Index(line, marker)
+		if i < 0 {
+			return ""
+		}
+		rest := line[i+len(marker):]
+		j := strings.IndexByte(rest, '"')
+		if j < 0 {
+			return ""
+		}
+		return rest[:j]
+	}
+	parseBR := func(value string, prevEnd int64, havePrev bool) (int64, int64) {
+		t.Helper()
+		lstr, ostr, has := strings.Cut(value, "@")
+		length, err := strconv.ParseInt(lstr, 10, 64)
+		if err != nil || length <= 0 {
+			t.Fatalf("byte range %q", value)
+		}
+		var offset int64
+		if has {
+			offset, err = strconv.ParseInt(ostr, 10, 64)
+			if err != nil || offset < 0 {
+				t.Fatalf("byte range %q", value)
+			}
+		} else {
+			if !havePrev {
+				t.Fatalf("byte range %q without an offset", value)
+			}
+			offset = prevEnd
+		}
+		return offset, offset + length - 1
+	}
+	rangeHeader := func(value string, prevEnd int64, havePrev bool) string {
+		if value == "" {
+			return ""
+		}
+		start, end := parseBR(value, prevEnd, havePrev)
+		return fmt.Sprintf("bytes=%d-%d", start, end)
+	}
+
+	var (
+		mapURI, mapBR string
+		segURIs       []string
+		segBRs        []string
+	)
+	pendingBR := ""
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "":
+		case strings.HasPrefix(line, "#EXT-X-BYTERANGE:"):
+			pendingBR = strings.TrimPrefix(line, "#EXT-X-BYTERANGE:")
+		case strings.HasPrefix(line, "#EXT-X-MAP:"):
+			mapURI = attr(line, "URI")
+			mapBR = attr(line, "BYTERANGE")
+		case strings.HasPrefix(line, "#"):
+		default:
+			segURIs = append(segURIs, line)
+			segBRs = append(segBRs, pendingBR)
+			pendingBR = ""
+		}
+	}
+	if mapURI == "" || len(segURIs) != len(segs) {
+		t.Fatalf("rewritten playlist: map %q, segments %q:\n%s", mapURI, segURIs, body)
+	}
+	get := func(name, rng string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		if rng != "" {
+			req.Header.Set("Range", rng)
+		}
+		w := httptest.NewRecorder()
+		tm.ServeSegment(w, req, s.ID(), name)
+		return w
+	}
+	check := func(what, name string, want []byte, rng string) {
+		t.Helper()
+		w := get(name, rng)
+		ok := w.Code == http.StatusOK
+		if rng != "" {
+			ok = w.Code == http.StatusPartialContent || w.Code == http.StatusOK
+		}
+		if !ok || !bytes.Equal(w.Body.Bytes(), want) {
+			t.Errorf("%s %s (range %q): %d, %d bytes, want %d", what, name, rng, w.Code, w.Body.Len(), len(want))
+		}
+	}
+	check("map", mapURI, data[mapRange.offset:mapRange.offset+mapRange.length], rangeHeader(mapBR, 0, false))
+	var lastURI string
+	var lastEnd int64
+	var haveLast bool
+	for i, name := range segURIs {
+		want := data[segs[i].offset : segs[i].offset+segs[i].length]
+		var rng string
+		if segBRs[i] != "" {
+			if !strings.Contains(segBRs[i], "@") && (!haveLast || lastURI != name) {
+				t.Fatalf("segment %d range %q without a previous range", i, segBRs[i])
+			}
+			rng = rangeHeader(segBRs[i], lastEnd, haveLast && lastURI == name)
+			_, end := parseBR(segBRs[i], lastEnd, haveLast && lastURI == name)
+			lastEnd = end + 1
+		} else {
+			lastEnd = 0
+		}
+		lastURI = name
+		haveLast = true
+		check("segment", name, want, rng)
+	}
+	mu.Lock()
+	ranged, full, served := rangedReqs, fullGets, bytesServed
+	mu.Unlock()
+	wantBytes := mapRange.length
+	for _, s := range segs {
+		wantBytes += s.length
+	}
+	if full != 0 || ranged != 1+len(segs) || served != wantBytes {
+		t.Errorf("upstream: %d ranged, %d full, %d bytes; want %d ranged, 0 full, %d bytes",
+			ranged, full, served, 1+len(segs), wantBytes)
 	}
 }

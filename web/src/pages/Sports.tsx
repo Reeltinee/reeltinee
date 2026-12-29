@@ -19,6 +19,7 @@
 // that one game until the page is left. Followed teams are the person's
 // sports_teams, chosen in All teams….
 
+import { CardTitle } from '../components/CardTitle';
 import { pageTitle } from '../brand/theme';
 import { createContext, type ComponentChildren } from 'preact';
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
@@ -26,10 +27,12 @@ import { api, type Client } from '../api/client';
 import type { SportsGame, SportsStat, SportsTeam, SportsTeamEntry, SportsView } from '../api/types';
 import { CloseIcon, PlayIcon, PlusIcon, StarIcon } from '../components/Icons';
 import { useDVR } from '../components/Record';
-import { Badge, chip, ErrorBox, GUTTER, Loading, LiveTVTabs, NAV, PageTitle, Toggle } from '../components/ui';
-import { catchupPlayHref, guidePlayHref, setLastChannel } from '../lib/guide';
+import { Badge, chip, ErrorBox, Loading, LiveTVTabs, NAV, PageTitle, Toggle } from '../components/ui';
+import { findReturnKey, returnOrigin } from '../lib/passage';
+import { catchupPlayHref, guidePlayHref, setChannelOrder, setLastChannel } from '../lib/guide';
 import { timeOfDay } from '../lib/format';
 import { useGet } from '../lib/hooks';
+import { homeRowOrder } from '../lib/homeRows';
 import { savePrefs, usePrefs } from '../lib/prefs';
 import { navigate } from '../lib/router';
 import { arrowNav } from '../lib/spatial';
@@ -57,14 +60,22 @@ import {
 /** How long a press must be held to reveal one game's score. */
 export const HOLD_MS = 500;
 
-function play(ref: string) {
+function visibleGames(games: SportsGame[] = [], hidden: string[]) {
+  if (!hidden.length) return games;
+  const excluded = new Set(hidden);
+  return games.map(game => ({ ...game, channels: game.channels.filter(c => !excluded.has(c.channel.ref)) }));
+}
+
+function play(ref: string, link: HTMLElement | undefined) {
+  // A game has no lineup of its own. Ignore a previous search or category.
+  setChannelOrder([ref]);
   setLastChannel(ref);
-  navigate(guidePlayHref(ref));
+  navigate(guidePlayHref(ref), { link });
 }
 
 /** Plays a game that's over from its start, from the channel's archive. */
-function replay(c: SportsGame['channels'][number]) {
-  navigate(catchupPlayHref(c.channel.ref, { start: c.start, stop: c.stop, title: c.title }));
+function replay(c: SportsGame['channels'][number], link: HTMLElement | undefined) {
+  navigate(catchupPlayHref(c.channel.ref, { start: c.start, stop: c.stop, title: c.title }), { link });
 }
 
 /** The client team logos are fetched with; none (as in a test without one) keeps every badge to its letters. */
@@ -79,9 +90,9 @@ const BADGE_PX = { xs: 24, sm: 36, lg: 64 } as const;
 function TeamBadge({ team, size = 'sm' }: { team: { name: string; abbr: string; color?: string; logo?: string }; size?: 'xs' | 'sm' | 'lg' }) {
   const logo = useLogo(team.logo, BADGE_PX[size], useContext(LogoClient));
   const cls = {
-    xs: 'w-6 h-6 text-[8px]',
-    sm: 'w-9 h-9 text-[10px]',
-    lg: 'w-16 h-16 text-base',
+    xs: 'team-initials w-9 h-9 text-[12px]',
+    sm: 'team-initials w-10 h-10 text-[12px]',
+    lg: 'w-16 max-w-full aspect-square text-base',
   }[size];
   if (logo) {
     return (
@@ -94,7 +105,8 @@ function TeamBadge({ team, size = 'sm' }: { team: { name: string; abbr: string; 
     <span
       aria-hidden="true"
       class={'flex-shrink-0 inline-flex items-center justify-center rounded-full font-bold text-white ring-2 ring-white/15 ' + cls}
-      style={{ background: badgeColor(team) }}
+      // Even white team colors land at 40% gray behind the initials.
+      style={{ background: `linear-gradient(rgb(0 0 0 / 60%),rgb(0 0 0 / 60%)), ${badgeColor(team)}` }}
     >
       {team.abbr.slice(0, 3)}
     </span>
@@ -103,15 +115,13 @@ function TeamBadge({ team, size = 'sm' }: { team: { name: string; abbr: string; 
 
 function TeamRow({ team, score }: { team: SportsTeam; score: boolean }) {
   return (
-    <div class="flex items-center gap-3 min-w-0">
+    <div class="game-team flex items-center gap-3 min-w-0">
       <TeamBadge team={team} />
-      <span class="flex-1 min-w-0 truncate text-lg sm:text-xl text-gray-100">
-        {team.name}
-        {team.followed && (
-          <span class="text-amber-300 ml-1.5" aria-label="followed">
-            ★
-          </span>
-        )}
+      <span class="flex-1 min-w-0 text-gray-100">
+        <CardTitle class="team-title">
+          {team.name}
+          {team.followed && <span class="text-amber-300 ml-1.5" aria-label="followed">★</span>}
+        </CardTitle>
       </span>
       {score && team.score !== undefined && <span class="text-2xl sm:text-3xl font-bold tabular-nums">{team.score}</span>}
     </div>
@@ -151,6 +161,8 @@ function useHold(onHold: () => void) {
   };
 }
 
+const isPhone = () => window.matchMedia?.('(max-width: 639px)').matches;
+
 function GameCard({
   game,
   hidden,
@@ -185,18 +197,19 @@ function GameCard({
         <button
           {...NAV}
           type="button"
-          class="text-left rounded-lg flex flex-col gap-2.5 focus-visible:outline-none"
+          data-return-key={'game/' + game.id}
+          class="card w-full text-left rounded-lg flex flex-col gap-2.5 focus-visible:outline-none"
           aria-pressed={selected}
           aria-label={`${game.teams[0].name} ${game.home_known ? 'at' : 'versus'} ${game.teams[1].name}${status ? ', ' + status : ''}`}
-          onFocus={onSelect}
+          onFocus={() => { if (!isPhone()) onSelect(); }}
           onClick={() => {
             if (!swallow()) onSelect();
           }}
         >
-          <div class="flex items-center gap-2 text-xs sm:text-[13px]">
-            <span class="font-semibold tracking-[0.2em] uppercase text-amber-300 truncate">{game.league}</span>
-            <span class="ml-auto flex items-center gap-2 text-gray-300 whitespace-nowrap">
-              {game.state === 'live' && game.scored && <Badge tone="live">LIVE</Badge>}
+          <div class="flex flex-wrap items-center gap-x-2 text-xs sm:text-[13px]">
+            <span class="font-semibold text-white break-words min-w-0">{game.league}</span>
+            <span class="flex flex-wrap items-center gap-x-2 text-gray-300 wrap-anywhere">
+              {game.state === 'live' && game.scored && <Badge tone="live">Live</Badge>}
               {status}
             </span>
           </div>
@@ -224,7 +237,8 @@ function GameCard({
                     {...NAV}
                     type="button"
                     class={'rounded hover:underline ' + (i === 0 ? 'font-semibold text-gray-100' : '')}
-                    onClick={() => play(c.channel.ref)}
+                    data-return-key={'watch/' + game.id + '/' + c.channel.ref}
+                    onClick={e => play(c.channel.ref, e.currentTarget)}
                     aria-label={`Watch on ${c.channel.number ?? ''} ${c.channel.title}`.replace('  ', ' ')}
                   >
                     {c.channel.number ? `${c.channel.number} ` : ''}
@@ -247,16 +261,16 @@ function LaterCard({ game, now, onSelect }: { game: SportsGame; now: number; onS
   const first = game.channels[0];
   return (
     <li class="w-64 sm:w-72 flex-shrink-0">
-      <button {...NAV} type="button" onClick={onSelect} class="w-full h-full text-left rounded-xl bg-white/6 p-3.5 flex flex-col gap-1.5">
+      <button {...NAV} type="button" data-return-key={'game/' + game.id} onClick={onSelect} class="card w-full h-full text-left rounded-xl bg-white/6 p-3.5 flex flex-col gap-1.5">
         <span class="text-amber-300 font-semibold">{startLabel(game.start, now)}</span>
-        <span class="flex items-center gap-1.5 text-[15px] text-gray-100 min-w-0">
-          <TeamBadge team={game.teams[0]} size="xs" />
-          <span class="truncate">{shortName(game.teams[0])}</span>
-          <span class="text-gray-400">{game.home_known ? 'at' : 'vs'}</span>
-          <TeamBadge team={game.teams[1]} size="xs" />
-          <span class="truncate">{shortName(game.teams[1])}</span>
-        </span>
-        <span class="text-[13px] text-gray-300 truncate">{first ? 'On ' + first.channel.title : 'Not on your channels'}</span>
+        {game.teams.map((team, index) => (
+          <span key={team.name} class="flex items-center gap-2 min-w-0">
+            <TeamBadge team={team} size="xs" />
+            {index === 1 && <span class="text-gray-400">{game.home_known ? 'at' : 'vs'}</span>}
+            <span class="min-w-0 flex-1"><CardTitle>{team.name}</CardTitle></span>
+          </span>
+        ))}
+        <CardTitle>{first ? 'On ' + first.channel.title : 'Not on your channels'}</CardTitle>
       </button>
     </li>
   );
@@ -272,30 +286,33 @@ function FinalCard({ game, now, hidden, revealed, selected, onSelect }: { game: 
       <button
         {...NAV}
         type="button"
+        data-return-key={'game/' + game.id}
         onClick={onSelect}
         aria-pressed={selected}
         aria-label={`${game.teams[0].name} ${game.home_known ? 'at' : 'versus'} ${game.teams[1].name}, ${status}, ${endedLabel(game.start, now)}`}
-        class={'w-full h-full text-left rounded-xl bg-white/6 p-3.5 flex flex-col gap-1.5 ' + (selected ? 'ring-4 ring-white/90' : '')}
+        class={'card w-full h-full text-left rounded-xl bg-white/6 p-3.5 flex flex-col gap-1.5 ' + (selected ? 'ring-4 ring-white/90' : '')}
       >
-        <span class="flex items-center gap-2 text-xs">
-          <span class="font-semibold tracking-[0.2em] uppercase text-amber-300 truncate">{game.league}</span>
-          <span class="ml-auto text-gray-300 whitespace-nowrap">
+        <span class="flex flex-wrap items-center gap-x-2 text-xs">
+          <span class="font-semibold text-white break-words min-w-0">{game.league}</span>
+          <span class="text-gray-300 wrap-anywhere">
             {status} · {endedLabel(game.start, now)}
           </span>
         </span>
         {game.teams.map((t) => (
           <span key={t.name} class="flex items-center gap-2 min-w-0 text-[15px] text-gray-100">
             <TeamBadge team={t} size="xs" />
-            <span class={'flex-1 truncate ' + (score && t.winner ? 'font-bold' : '')}>
-              {shortName(t)}
-              {t.followed && <span class="text-amber-300"> ★</span>}
+            <span class="flex-1 min-w-0">
+              <CardTitle>
+                {score && t.winner ? <strong>{t.name}</strong> : t.name}
+                {t.followed && <span class="text-amber-300"> ★</span>}
+              </CardTitle>
             </span>
             {score && t.score !== undefined && <span class={'tabular-nums ' + (t.winner ? 'font-bold' : 'text-gray-300')}>{t.score}</span>}
           </span>
         ))}
-        <span class="text-[13px] text-gray-300 truncate">
+        <CardTitle>
           {again.length ? 'Watch from the start on ' + again[0]!.channel.title : game.channels.length ? 'On ' + game.channels[0]!.channel.title : 'Not on your channels'}
-        </span>
+        </CardTitle>
       </button>
     </li>
   );
@@ -340,25 +357,25 @@ function GamePanel({
   const status = statusLabel(game, !score);
   const over = game.state === 'post';
   return (
-    <div class="flex flex-col gap-4">
-      <div class="text-xs sm:text-[13px] font-semibold tracking-[0.2em] uppercase text-amber-300">
+    <div class="game-panel clear-both flex flex-col gap-4 wrap-anywhere">
+      <div class="text-xs sm:text-[13px] font-semibold text-white">
         {game.league}
         {status && game.state !== 'pre' ? ' · ' + status : game.state === 'pre' ? ' · ' + startLabel(game.start) : ''}
       </div>
-      <div class="flex items-center justify-between gap-3">
-        <div class="flex flex-col items-center gap-1 w-20 text-center">
+      <div class="matchup flex items-center justify-between gap-3">
+        <div class="flex flex-col items-center gap-1 flex-1 min-w-0 text-center">
           <TeamBadge team={game.teams[0]} size="lg" />
-          <span class="text-sm text-gray-300 truncate max-w-full">
+          <span class="text-sm text-gray-300 wrap-anywhere max-w-full">
             {shortName(game.teams[0])}
             {game.teams[0].followed && ' ★'}
           </span>
         </div>
-        <div class="text-5xl font-bold tabular-nums whitespace-nowrap" aria-label={score ? `${game.teams[0].score} to ${game.teams[1].score}` : 'No score shown'}>
+        <div class="game-score text-5xl font-bold tabular-nums whitespace-nowrap" aria-label={score ? `${game.teams[0].score} to ${game.teams[1].score}` : 'No score shown'}>
           {score ? `${game.teams[0].score ?? '–'} – ${game.teams[1].score ?? '–'}` : game.home_known ? 'at' : 'vs'}
         </div>
-        <div class="flex flex-col items-center gap-1 w-20 text-center">
+        <div class="flex flex-col items-center gap-1 flex-1 min-w-0 text-center">
           <TeamBadge team={game.teams[1]} size="lg" />
-          <span class="text-sm text-gray-300 truncate max-w-full">
+          <span class="text-sm text-gray-300 wrap-anywhere max-w-full">
             {shortName(game.teams[1])}
             {game.teams[1].followed && ' ★'}
           </span>
@@ -373,22 +390,26 @@ function GamePanel({
               <button
                 {...NAV}
                 type="button"
-                onClick={() => (over ? replay(c) : play(c.channel.ref))}
+                onClick={() => {
+                  const card = findReturnKey('game/' + game.id);
+                  if (over) replay(c, card);
+                  else play(c.channel.ref, card);
+                }}
                 disabled={over ? !c.catchup : !c.live && game.state !== 'live'}
                 class={
-                  'w-full flex items-center gap-4 rounded-xl px-4 py-3 text-left disabled:opacity-60 ' +
+                  'card w-full flex items-center gap-4 rounded-xl px-4 py-3 text-left disabled:opacity-60 ' +
                   (i === 0 && (over ? c.catchup : c.live) ? 'bg-accent text-ink' : 'bg-white/6 hover:bg-white/10')
                 }
               >
-                <span class="text-lg font-bold tabular-nums w-10">{c.channel.number ?? ''}</span>
+                <span class="text-lg font-bold tabular-nums">{c.channel.number}</span>
                 <span class="flex-1 min-w-0">
-                  <span class="block font-semibold truncate">{c.channel.title}</span>
-                  <span class="block text-[13px] opacity-80 truncate">
+                  <CardTitle>{c.channel.title}</CardTitle>
+                  <CardTitle>
                     {c.title}
                     {c.subtitle ? ': ' + c.subtitle : ''}
                     {!c.live ? ' · ' + timeOfDay(new Date(c.start).getTime()) : ''}
                     {over && !c.catchup ? " · not in the channel's archive" : ''}
-                  </span>
+                  </CardTitle>
                 </span>
                 {(over ? c.catchup : c.live) && <PlayIcon class="w-4 h-4" />}
               </button>
@@ -446,7 +467,7 @@ function Sheet({ label, onClose, children }: { label: string; onClose: () => voi
         } else arrowNav(e);
       }}
     >
-      <button type="button" class="float-right -mt-1 -mr-1 p-2 rounded-full hover:bg-white/10" aria-label="Close" onClick={onClose}>
+      <button {...NAV} type="button" class="float-right -mt-1 -mr-1 mb-3 ml-3 min-h-[44px] min-w-[44px] grid place-items-center p-2 rounded-full hover:bg-white/10" aria-label="Close" onClick={onClose}>
         <CloseIcon class="w-5 h-5" />
       </button>
       {children}
@@ -480,7 +501,7 @@ function TeamsSheet({ client, onClose }: { client: Client; onClose: () => void }
       {!teams.loading && !list.length && !teams.error && <p class="text-gray-400 py-4">No teams found in your guide this week.</p>}
       {[...bySport].map(([sport, ts]) => (
         <section key={sport} class="mb-3">
-          <h3 class="text-sm font-semibold text-gray-400 uppercase tracking-wider mb-1.5">{sportLabel(sport as SportsTeamEntry['sport'])}</h3>
+          <h3 class="text-sm font-semibold text-gray-400 mb-1.5">{sportLabel(sport as SportsTeamEntry['sport'])}</h3>
           <ul class="flex flex-col gap-1">
             {ts.map((t) => {
               const on = isFollowed(prefs.sports_teams, t.name);
@@ -490,14 +511,16 @@ function TeamsSheet({ client, onClose }: { client: Client; onClose: () => void }
                     {...NAV}
                     type="button"
                     aria-pressed={on}
-                    class="w-full flex items-center gap-3 rounded-lg px-2 py-1.5 hover:bg-white/8 text-left"
+                    class="team-choice w-full flex flex-wrap items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-white/8 text-left"
                     onClick={() =>
                       void savePrefs({ sports_teams: toggleFollow(prefs.sports_teams, { name: t.name, abbr: t.abbr, color: t.color, sport: t.sport }) }, client)
                     }
                   >
                     <TeamBadge team={t} size="xs" />
-                    <span class="flex-1 min-w-0 truncate">{t.name}</span>
-                    {t.league && <span class="text-xs text-gray-400 truncate max-w-[40%]">{t.league}</span>}
+                    <span class="flex flex-1 flex-wrap gap-x-2 items-baseline wrap-anywhere">
+                      <span>{t.name}</span>
+                      {t.league && <span class="text-xs text-gray-400">{t.league}</span>}
+                    </span>
                     <StarIcon class={'w-5 h-5 ' + (on ? 'text-amber-300' : 'text-gray-500')} on={on} />
                   </button>
                 </li>
@@ -542,12 +565,16 @@ export function SportsPage({ client = api }: { client?: Client }) {
   const prefs = usePrefs();
   const view = useGet<SportsView>('/sports', { finals: '1' }, client);
   const dvr = useDVR(client);
-  const [filter, setFilter] = useState<SportsFilter>('live');
-  const [chosen, setChosen] = useState('');
+  const [filter, setFilter] = useState<SportsFilter>(() => (returnOrigin()?.scope as SportsFilter) ?? 'live');
+  const [chosen, setChosen] = useState(() => {
+    const key = returnOrigin()?.returnKey;
+    return key?.startsWith('game/') ? key.slice('game/'.length) : '';
+  });
   const [sheet, setSheet] = useState<'' | 'game' | 'teams'>('');
   const [revealed, setRevealed] = useState<ReadonlySet<string>>(new Set());
   const [now, setNow] = useState(Date.now());
-  const games = view.data?.games ?? [];
+  const games = useMemo(() => visibleGames(view.data?.games, prefs.hidden_channels), [view.data, prefs.hidden_channels]);
+  const completed = useMemo(() => visibleGames(view.data?.finals, prefs.hidden_channels), [view.data, prefs.hidden_channels]);
   const hidden = prefs.sports_hide_scores;
   const scoresOn = !!view.data?.scores_source;
 
@@ -572,8 +599,8 @@ export function SportsPage({ client = api }: { client?: Client }) {
   const { live, later } = useMemo(() => splitGames(filter === 'live' ? games : shown), [games, shown, filter]);
   const main = filter === 'live' ? live : shown.filter((g) => g.state !== 'pre');
   const laterList = filter === 'live' ? later : shown.filter((g) => g.state === 'pre');
-  const finals = useMemo(() => finalsFor(view.data?.finals, filter), [view.data, filter]);
-  const game = games.find((g) => g.id === chosen) ?? view.data?.finals?.find((g) => g.id === chosen) ?? main[0] ?? laterList[0] ?? finals[0];
+  const finals = useMemo(() => finalsFor(completed, filter), [completed, filter]);
+  const game = games.find((g) => g.id === chosen) ?? completed.find((g) => g.id === chosen) ?? main[0] ?? laterList[0] ?? finals[0];
   const reveal = (id: string) => setRevealed((r) => new Set([...r, id]));
   const followed = prefs.sports_teams;
   const chips: { f: SportsFilter | 'teams'; label: string }[] = [
@@ -582,7 +609,6 @@ export function SportsPage({ client = api }: { client?: Client }) {
     ...(view.data?.sports ?? []).map((s) => ({ f: s as SportsFilter, label: sportLabel(s) })),
     { f: 'teams', label: 'All teams…' },
   ];
-  const isPhone = () => typeof window !== 'undefined' && window.matchMedia?.('(max-width: 639px)').matches;
   const select = (g: SportsGame) => {
     setChosen(g.id);
     if (isPhone()) setSheet('game');
@@ -596,26 +622,25 @@ export function SportsPage({ client = api }: { client?: Client }) {
 
   return (
     <LogoClient.Provider value={client}>
-    <div class={'min-w-0 pb-10 pt-3 sm:pt-8 ' + GUTTER} onKeyDown={arrowNav}>
-      <div class="flex items-center gap-4 mb-4 sm:hidden">
-        <PageTitle class="!mb-0">Live TV</PageTitle>
-      </div>
-      <div class="sm:hidden mb-4">
+    <div class="min-w-0 pb-10 sports-page" data-return-scope={filter} onKeyDown={arrowNav}>
+      <div class="live-head">
+        <PageTitle>Live TV</PageTitle>
         <LiveTVTabs at="sports" recordings={!!dvr?.enabled} />
       </div>
-      <h1 class="sr-only sm:not-sr-only sm:text-3xl sm:font-bold sm:mb-5">Sports</h1>
+      <h1 class="sr-only">Sports</h1>
+      {homeRowOrder(prefs.home_rows).includes('sports_now') && filter === 'live' && <SportsNowShelf client={client} />}
 
       {/* A phone: the followed teams across the top. */}
       <ul class="sm:hidden flex gap-4 overflow-x-auto pb-3 -mx-1 px-1" aria-label="Your teams">
         {followed.map((t) => (
-          <li key={t.name} class="flex flex-col items-center gap-1 w-14 flex-shrink-0">
+          <li key={t.name} class="card flex flex-col items-center gap-1 w-16 flex-shrink-0">
             <button type="button" class="rounded-full" aria-label={`${t.name}: show their games`} onClick={() => setFilter('mine')}>
               <TeamBadge team={{ name: t.name, abbr: t.abbr || t.name.slice(0, 3).toUpperCase(), color: t.color }} size="lg" />
             </button>
-            <span class="text-[11px] text-gray-300 truncate max-w-full">{t.name.split(' ').slice(-1)[0]}</span>
+            <span class="w-full" aria-hidden="true"><CardTitle>{t.name}</CardTitle></span>
           </li>
         ))}
-        <li class="flex flex-col items-center gap-1 w-14 flex-shrink-0">
+        <li class="card flex flex-col items-center gap-1 w-16 flex-shrink-0">
           <button
             type="button"
             onClick={() => setSheet('teams')}
@@ -631,7 +656,7 @@ export function SportsPage({ client = api }: { client?: Client }) {
         <HideScores on={hidden} card client={client} />
       </div>
 
-      <div class="flex items-center gap-3 mb-6">
+      <div class="flex flex-wrap items-center gap-3 mb-6">
         <div role="toolbar" aria-label="Filters" class="flex gap-2.5 overflow-x-auto min-w-0 -mx-1 px-1 py-1">
           {chips.map((c) => (
             <button
@@ -713,7 +738,7 @@ export function SportsPage({ client = api }: { client?: Client }) {
             )}
           </div>
           {game && (
-            <aside class="hidden sm:block w-[min(36%,30rem)] flex-shrink-0 sticky top-20 rounded-3xl bg-white/6 p-6" aria-label="The game">
+            <aside class="hidden sm:block w-[min(36%,30rem)] flex-shrink-0 sticky top-20 rounded-3xl bg-white/6 p-[min(1.5rem,2vw)]" aria-label="The game">
               <GamePanel game={game} hidden={hidden} revealed={revealed.has(game.id)} scoresOn={scoresOn} client={client} />
             </aside>
           )}
@@ -739,7 +764,7 @@ export function SportsPage({ client = api }: { client?: Client }) {
 export function SportsNowShelf({ client = api }: { client?: Client }) {
   const prefs = usePrefs();
   const view = useGet<SportsView>('/sports', { live: '1' }, client);
-  const games = (view.data?.games ?? []).filter((g) => g.state === 'live' && g.channels.length > 0);
+  const games = visibleGames(view.data?.games, prefs.hidden_channels).filter((g) => g.state === 'live' && g.channels.length > 0);
   useEffect(() => {
     const t = setInterval(() => {
       if (document.visibilityState !== 'hidden') view.reload(true);
@@ -753,23 +778,22 @@ export function SportsNowShelf({ client = api }: { client?: Client }) {
       {games.map((g) => {
         const score = showsScore(g, prefs.sports_hide_scores, new Set());
         return (
-          <li key={g.id} class="w-64 sm:w-80 flex-shrink-0">
-            <button {...NAV} type="button" class="card w-full text-left rounded-xl bg-white/6 p-3.5 flex flex-col gap-2" onClick={() => play(g.channels[0]!.channel.ref)}>
-              <span class="flex items-center gap-2 text-[11px] sm:text-xs">
-                <span class="font-semibold tracking-[0.2em] uppercase text-amber-300 truncate">{g.league}</span>
-                <span class="ml-auto text-gray-300 whitespace-nowrap">{statusLabel(g, !score)}</span>
+          <li key={g.id} class="w-64 sm:w-80 max-w-full flex-shrink-0">
+            <button {...NAV} type="button" class="card w-full text-left rounded-xl bg-white/6 p-3.5 flex flex-col gap-2" data-return-key={'live-game/' + g.id} onClick={e => play(g.channels[0]!.channel.ref, e.currentTarget)}>
+              <span class="flex flex-wrap items-center gap-x-2 text-[11px] sm:text-xs">
+                <span class="font-semibold text-white break-words min-w-0">{g.league}</span>
+                <span class="text-gray-300 wrap-anywhere">{statusLabel(g, !score)}</span>
               </span>
               {g.teams.map((t) => (
                 <span key={t.name} class="flex items-center gap-2 min-w-0">
                   <TeamBadge team={t} size="xs" />
-                  <span class="flex-1 truncate text-[15px]">
-                    {t.name}
-                    {t.followed && <span class="text-amber-300"> ★</span>}
+                  <span class="flex-1 min-w-0">
+                    <CardTitle>{t.name}{t.followed && <span class="text-amber-300"> ★</span>}</CardTitle>
                   </span>
                   {score && <span class="font-bold tabular-nums">{t.score}</span>}
                 </span>
               ))}
-              <span class="text-[12px] text-gray-300 truncate">{channelsLine(g)}</span>
+              <CardTitle>{channelsLine(g)}</CardTitle>
             </button>
           </li>
         );

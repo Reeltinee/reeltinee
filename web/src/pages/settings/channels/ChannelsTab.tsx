@@ -165,7 +165,7 @@ export function ChannelsTab({ query, sources }: { query: URLSearchParams; source
   return (
     <div>
       <div class="flex flex-wrap gap-2 mb-3">
-        <label class="relative flex-1 min-w-[16rem]">
+        <label class="relative flex-1 min-w-[min(100%,16rem)]">
           <span class="sr-only">Search channels</span>
           <SearchIcon class="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
           <input type="search" class={INPUT + ' pl-9'} placeholder="Name, number, guide ID or what's on" value={words} onInput={(e) => setWords((e.target as HTMLInputElement).value)} />
@@ -188,7 +188,7 @@ export function ChannelsTab({ query, sources }: { query: URLSearchParams; source
 
       <div class="flex flex-wrap gap-2 mb-4" role="group" aria-label="Show channels">
         {STATES.map((s) => (
-          <button key={s.id} type="button" class={chip(f.state === s.id)} aria-pressed={f.state === s.id} onClick={() => setFilter({ state: s.id })}>
+          <button key={s.id} type="button" class={chip(f.state === s.id) + ' max-w-full whitespace-normal! h-auto! py-2'} aria-pressed={f.state === s.id} onClick={() => setFilter({ state: s.id })}>
             {s.label}
             {counts && <span class="ml-1.5 font-normal opacity-75">{formatCount(counts[s.count])}</span>}
           </button>
@@ -236,7 +236,7 @@ export function ChannelsTab({ query, sources }: { query: URLSearchParams; source
           <div class="panel overflow-x-auto">
             <table class="w-full text-sm">
               <thead>
-                <tr class="text-left text-xs uppercase tracking-wide text-gray-400 border-b border-white/8">
+                <tr class="text-left text-xs text-gray-400 border-b border-white/8">
                   <th class="p-3 w-10">
                     <input
                       type="checkbox"

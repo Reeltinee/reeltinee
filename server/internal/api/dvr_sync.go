@@ -168,6 +168,9 @@ func (s *Service) syncDVR(ctx context.Context) error {
 		return err
 	}
 	now := time.Now()
+	if _, err := s.st.W.ExecContext(ctx, `DELETE FROM series_skips WHERE programme_stop <= ?`, now.Unix()); err != nil {
+		return err
+	}
 	synced := map[string]bool{}
 	for _, l := range s.recorders() {
 		if err := s.syncRecorder(ctx, set, l, now); err != nil {
@@ -260,7 +263,7 @@ func (s *Service) syncRecorder(ctx context.Context, set DVRSettings, l *loaded, 
 // adoptRec records in Reeltinee a recording series rule sr made.
 func (s *Service) adoptRec(ctx context.Context, l *loaded, sr seriesRow, u source.Recording, now time.Time) error {
 	x := recRow{ID: newRecordingID(), SourceID: l.id, UpstreamID: u.ID, ChannelItem: u.ChannelID, UserID: sr.UserID,
-		Shared: sr.Shared, SeriesID: sr.ID, Title: u.Title, Subtitle: u.Subtitle, Description: u.Description,
+		ProfileID: sr.ProfileID, HouseholdID: sr.HouseholdID, Shared: sr.Shared, SeriesID: sr.ID, Title: u.Title, Subtitle: u.Subtitle, Description: u.Description,
 		EPGID: u.EPGID, ProgStart: u.ProgrammeStart, ProgStop: u.Stop, Start: u.Start, Stop: u.Stop, State: u.State,
 		Bytes: u.Bytes, CreatedAt: now}
 	if x.ProgStart.IsZero() {

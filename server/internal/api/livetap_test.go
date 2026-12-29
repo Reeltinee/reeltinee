@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -181,6 +182,112 @@ func TestRelayLiveTapNotShared(t *testing.T) {
 		t.Fatal("each read should start at the PAT, the PMT and the same picture")
 	}
 }
+
+// A reader that attaches after the picture to join at was found, as on a
+// busy server, still starts there: nothing is let go before it reads.
+func TestLiveTapKeepsTheStartForALateReader(t *testing.T) {
+	ts := captureTS(t, "mpeg2-a53-captions.ts")[20*tsPacket:]
+	var j tsJoin
+	j.feed(ts)
+	if !j.found || len(ts) < int(j.off)+100*tsPacket {
+		t.Fatal("the fixture has no picture with 100 packets after it")
+	}
+	want := append(append([]byte(nil), j.prefix...), ts[j.off:][:100*tsPacket]...)
+	body, provider := io.Pipe()
+	tap := newLiveTap(&http.Response{StatusCode: http.StatusOK, Header: http.Header{}}, body, func() {}, false, time.Now(), time.Now())
+	defer tap.close()
+	// The pipe stays open, so the tap then waits for more, as on a channel.
+	go provider.Write(ts)
+	waitFor(t, "the tap to find the picture and read past it", func() bool {
+		tap.mu.Lock()
+		defer tap.mu.Unlock()
+		return tap.join.decided && tap.base+int64(len(tap.data)) >= tap.join.off+100*tsPacket
+	})
+	r, ok := tap.attach()
+	if !ok {
+		t.Fatal("the tap took no reader")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	w := httptest.NewRecorder()
+	served := make(chan struct{})
+	go func() { tap.serve(ctx, w, r); close(served) }()
+	waitFor(t, "the reader to catch up", func() bool {
+		tap.mu.Lock()
+		defer tap.mu.Unlock()
+		return r.pos >= tap.join.off+100*tsPacket
+	})
+	cancel()
+	<-served
+	if got := w.Body.Bytes(); !bytes.HasPrefix(got, want) {
+		t.Fatal("the late reader didn't start at the PAT, the PMT and the picture")
+	}
+}
+
+// While no reader has attached, a tap, shared or not, keeps liveTapKeep and
+// at most one read more: the provider waits. A reader, or the tap closing,
+// lets it go on.
+func TestLiveTapWaitsForItsFirstReader(t *testing.T) {
+	ts := captureTS(t, "mpeg2-a53-captions.ts")[20*tsPacket:]
+	for _, c := range []struct{ share, closing bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
+		body, provider := io.Pipe()
+		tap := newLiveTap(&http.Response{StatusCode: http.StatusOK, Header: http.Header{}}, body, func() {}, c.share, time.Now(), time.Now())
+		defer tap.close()
+		var sent atomic.Int64
+		over := make(chan struct{})
+		go func() {
+			for {
+				n, err := provider.Write(ts)
+				sent.Add(int64(n))
+				if err != nil {
+					break
+				}
+			}
+			over <- struct{}{}
+		}()
+		waitFor(t, "the tap to fill", func() bool { return sent.Load() > liveTapKeep })
+		time.Sleep(50 * time.Millisecond)
+		tap.mu.Lock()
+		kept := len(tap.data)
+		tap.mu.Unlock()
+		if kept > liveTapKeep+liveTapChunk {
+			t.Fatalf("share %v: the tap keeps %d bytes with no reader, want at most %d", c.share, kept, liveTapKeep+liveTapChunk)
+		}
+		if !c.closing {
+			r, ok := tap.attach()
+			if !ok {
+				t.Fatal("the tap took no reader")
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			served := make(chan struct{})
+			go func() {
+				tap.serve(ctx, discardResponse{http.Header{}}, r)
+				served <- struct{}{}
+			}()
+			was := sent.Load()
+			waitFor(t, "the provider to go on once a reader is there", func() bool { return sent.Load() > was+liveTapKeep })
+			cancel()
+			<-served // the only reader left: that closes the tap
+		} else {
+			tap.close()
+		}
+		select {
+		case <-over:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the provider's stream wasn't let go")
+		}
+		tap.mu.Lock()
+		if tap.data != nil {
+			t.Error("a closed tap keeps data")
+		}
+		tap.mu.Unlock()
+	}
+}
+
+type discardResponse struct{ h http.Header }
+
+func (d discardResponse) Header() http.Header         { return d.h }
+func (d discardResponse) WriteHeader(int)             {}
+func (d discardResponse) Write(b []byte) (int, error) { return len(b), nil }
 
 // A stream with no picture tsJoin can join at is handed on from its start
 // after liveJoinWait, not after tsJoinScanFor bytes.

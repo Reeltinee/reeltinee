@@ -125,3 +125,16 @@ func TestParseIcon(t *testing.T) {
 		t.Errorf("icons without a base: %q %q %q %q", g.Programmes[0].Icon, g.Programmes[1].Icon, g.Programmes[2].Icon, g.Programmes[3].Icon)
 	}
 }
+
+func TestCategoryLimit(t *testing.T) {
+	g, err := Parse(strings.NewReader(`<tv><programme start="20251225000000 +0000" stop="20251225010000 +0000">` + strings.Repeat("<category>TV</category>", 129) + "</programme></tv>"))
+	if err != nil || len(g.Programmes) != 1 || len(g.Programmes[0].Categories) != 128 {
+		t.Fatalf("categories not truncated: %v", err)
+	}
+}
+
+func TestChannelLimit(t *testing.T) {
+	if _, err := parseLimited(strings.NewReader(`<tv><channel id="A"/><channel id="B"/></tv>`), Options{}, 1); err == nil {
+		t.Fatal("accepted second channel")
+	}
+}

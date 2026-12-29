@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/reeltinee/reeltinee/internal/mediaenv"
 	"github.com/reeltinee/reeltinee/internal/source"
 	"github.com/reeltinee/reeltinee/internal/store"
 )
@@ -85,6 +88,22 @@ func (r *Recorder) lost(rec *recording, err error) bool {
 func (r *Recorder) Run(ctx context.Context) {
 	// The lead this Run records in: what it starts keeps it.
 	term := r.currentTerm()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tickCleanup := time.NewTicker(tick)
+		defer tickCleanup.Stop()
+		for {
+			r.cleanup(ctx, term)
+			select {
+			case <-ctx.Done():
+				return
+			case <-tickCleanup.C:
+			case <-r.cleanupWake:
+			}
+		}
+	}()
+	defer func() { <-done }()
 	t := time.NewTicker(tick)
 	defer t.Stop()
 	for {
@@ -119,14 +138,17 @@ func (r *Recorder) running(id string) bool {
 // asked for: DeleteRecording there marks the row being deleted and leaves
 // a recording running here to this server, which stops it, deletes its
 // objects, then its row. It also finishes a marked row whose delete was cut
-// short (that server died). A row that is simply gone (its source was
-// removed) is left alone, as with one server. With one server (no Changed
-// hook) it does nothing.
+// short and drains the IDs left by a source removal.
 func (r *Recorder) dropDeleted(ctx context.Context, term store.Term) {
-	if r.changed == nil {
-		return
+	r.scanDeleted(ctx, term, true)
+}
+
+func (r *Recorder) scanDeleted(ctx context.Context, term store.Term, remove bool) {
+	q := `SELECT id FROM recording_cleanup`
+	if r.changed != nil {
+		q += ` UNION ALL SELECT id FROM native_recordings WHERE state = 'failed' AND error = 'being deleted'`
 	}
-	rows, err := r.st.R.QueryContext(ctx, `SELECT id FROM native_recordings WHERE state = 'failed' AND error = 'being deleted'`)
+	rows, err := r.st.R.QueryContext(ctx, q)
 	if err != nil {
 		return
 	}
@@ -153,7 +175,11 @@ func (r *Recorder) dropDeleted(ctx context.Context, term store.Term) {
 			r.stopSignal(id, source.RecordingStopped, true)
 			continue
 		}
-		r.dropDeletedFinish(ctx, term, id)
+		if remove {
+			dctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			r.dropDeletedFinish(dctx, term, id)
+			cancel()
+		}
 	}
 }
 
@@ -168,6 +194,13 @@ func (r *Recorder) dropDeletedFinish(ctx context.Context, term store.Term, id st
 		r.log.Warn("recorder: forgetting a deleted recording; retried", "recording", id, "err", err)
 		return
 	}
+	if n == 0 {
+		n, err = r.execN(ctx, term, `DELETE FROM recording_cleanup WHERE id = ?`, id)
+		if err != nil {
+			r.log.Warn("recorder: forgetting a cleanup job; retried", "recording", id, "err", err)
+			return
+		}
+	}
 	if n > 0 {
 		r.log.Info("recorder: deleted", "recording", id)
 	}
@@ -175,7 +208,7 @@ func (r *Recorder) dropDeletedFinish(ctx context.Context, term store.Term, id st
 
 // startDue starts what is due and settles what was missed.
 func (r *Recorder) startDue(ctx context.Context, term store.Term) {
-	r.dropDeleted(ctx, term)
+	r.scanDeleted(ctx, term, false)
 	now := r.now()
 	rows, err := r.rows(ctx, `WHERE state IN ('scheduled', 'recording') AND start <= ? ORDER BY start`, now.Unix())
 	if err != nil {
@@ -229,6 +262,9 @@ func (r *Recorder) launch(ctx context.Context, x row, term store.Term) {
 	}
 	r.runs[x.ID] = rec
 	r.mu.Unlock()
+	if r.launched != nil {
+		r.launched(x.ID)
+	}
 	// Started only if it is still what was read: a delete or a stop from
 	// another server since then wins, as does another server's lead.
 	q := `UPDATE native_recordings SET state = 'recording' WHERE id = ? AND state = 'scheduled'`
@@ -244,6 +280,8 @@ func (r *Recorder) launch(ctx context.Context, x row, term store.Term) {
 		delete(r.runs, x.ID)
 		r.mu.Unlock()
 		cancel()
+		// A stop or a delete that found it listed meanwhile waits on done.
+		close(rec.done)
 		if err == nil {
 			r.Poke() // it looks again: a stop or a delete is settled there
 		}
@@ -325,22 +363,47 @@ func (r *Recorder) finishStopped(ctx context.Context, term store.Term, x row) {
 		r.finish(ctx, term, x.ID, source.RecordingFailed, "stopped before anything was recorded")
 		return
 	}
-	if r.finish(ctx, term, x.ID, source.RecordingStopped, "") == nil {
-		r.writeFinalPlaylist(ctx, x.ID)
-	}
+	r.finish(ctx, term, x.ID, source.RecordingStopped, "")
 }
 
-// writeFinalPlaylist writes a recording's ended playlist to the bucket.
-func (r *Recorder) writeFinalPlaylist(ctx context.Context, id string) {
+// Storage work has its own worker. Pending rows survive shutdown or a
+// failed PUT, and another pass retries them after leadership changes.
+func (r *Recorder) cleanup(ctx context.Context, term store.Term) {
+	pending, err := r.rows(ctx, `WHERE final_pending = 1 AND state IN ('completed','interrupted','stopped')`)
+	if err == nil {
+		for _, x := range pending {
+			if ctx.Err() != nil {
+				return
+			}
+			if !r.running(x.ID) {
+				r.writeFinalPlaylist(ctx, term, x.ID)
+			}
+		}
+	}
+	r.dropDeleted(ctx, term)
+}
+
+func (r *Recorder) writeFinalPlaylist(ctx context.Context, term store.Term, id string) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if term.Fences() {
+		if err := r.st.Tx(ctx, func(tx *sql.Tx) error { return term.Check(ctx, tx) }); err != nil {
+			return
+		}
+	}
 	segs, err := r.segments(ctx, id)
 	if err != nil || len(segs) == 0 {
 		return
 	}
 	body := buildPlaylist(segs, true, func(name string) string { return name })
-	pctx, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
-	if err := r.storage.Put(pctx, r.key(id, playlistName), []byte(body), "application/vnd.apple.mpegurl"); err != nil {
-		r.log.Warn("recorder: writing the playlist", "recording", id, "err", err)
+	if err := r.storage.Put(ctx, r.key(id, playlistName), []byte(body), "application/vnd.apple.mpegurl"); err != nil {
+		r.log.Warn("recorder: writing the final playlist; retrying", "recording", id, "err", err)
+		return
+	}
+	n, err := r.execN(ctx, term, `UPDATE native_recordings SET final_pending = 0 WHERE id = ?`, id)
+	if err == nil && n == 0 {
+		// A delete completed during the PUT.
+		_, _ = r.storage.DeletePrefix(ctx, r.key(id, ""))
 	}
 }
 
@@ -370,7 +433,7 @@ var errNotSettled = errors.New("recorder: nothing to settle")
 // being written is settled: a row marked for deletion (failed, being
 // deleted) stays as it is, for the delete (errNotSettled).
 func (r *Recorder) finish(ctx context.Context, term store.Term, id string, state source.RecordingState, why string) error {
-	n, err := r.execN(ctx, term, `UPDATE native_recordings SET state = ?, error = ? WHERE id = ? AND state IN ('scheduled', 'recording')`,
+	n, err := r.execN(ctx, term, `UPDATE native_recordings SET state = ?, error = ?, final_pending = CASE WHEN bytes > 0 THEN 1 ELSE 0 END WHERE id = ? AND state IN ('scheduled', 'recording')`,
 		string(state), why, id)
 	if err != nil {
 		r.log.Warn("recorder: settling a recording", "recording", id, "err", err)
@@ -378,6 +441,10 @@ func (r *Recorder) finish(ctx context.Context, term store.Term, id string, state
 	}
 	if n == 0 {
 		return errNotSettled
+	}
+	select {
+	case r.cleanupWake <- struct{}{}:
+	default:
 	}
 	if r.settled != nil {
 		r.settled()
@@ -389,8 +456,22 @@ func (r *Recorder) finish(ctx context.Context, term store.Term, id string, state
 // record writes x until its stop time, opening the stream again after
 // each break, then settles its state and writes its final playlist.
 func (r *Recorder) record(ctx context.Context, rec *recording, x row) {
-	up := newUploader(r, x, rec)
-	runs := x.Runs
+	up, err := newUploader(ctx, r, x, rec)
+	if err != nil {
+		// Keep the active row for the next scheduler pass. Never guess seq 0.
+		rec.mu.Lock()
+		stopped := rec.endState != "" && !rec.deleting && !rec.fenced
+		rec.mu.Unlock()
+		if stopped {
+			r.finishStopped(context.WithoutCancel(ctx), rec.term, x)
+		} else if ctx.Err() == nil {
+			r.log.Warn("recorder: reading segment history; retrying", "recording", x.ID, "err", err)
+		}
+		return
+	}
+	// A previous run may have listed segments after its counter write failed.
+	runs := max(x.Runs, up.lastRun)
+	lastEarlyRun := 0
 	var lastErr string
 	for ctx.Err() == nil {
 		remaining := x.Stop.Sub(r.now())
@@ -412,8 +493,15 @@ func (r *Recorder) record(ctx context.Context, rec *recording, x row) {
 		if ctx.Err() != nil {
 			break
 		}
-		if x.Stop.Sub(r.now()) < 2*time.Second {
+		gap := x.Stop.Sub(r.now())
+		if gap < 2*time.Second {
 			break
+		}
+		// Buffered media can finish a few seconds early. Keep retrying,
+		// but only remember a substantial gap. Empty retries near the
+		// end must not hide an earlier outage.
+		if gap > 15*time.Second {
+			lastEarlyRun = runs
 		}
 		lastErr = "the stream broke off"
 		if err != nil {
@@ -467,16 +555,7 @@ func (r *Recorder) record(ctx context.Context, rec *recording, x row) {
 		up.writePlaylist(bg, false)
 		return
 	}
-	state := source.RecordingCompleted
-	why := ""
-	switch {
-	case up.bytes() == 0:
-		state, why = source.RecordingFailed, cmpStr(lastErr, "nothing was recorded")
-	case endState != "":
-		state = endState
-	case up.gaps() > 0:
-		state, why = source.RecordingInterrupted, fmt.Sprintf("the stream broke off %d times", up.gaps())
-	}
+	state, why := up.outcome(endState, lastEarlyRun, lastErr)
 	// Settled first: a server that lost the lead meanwhile is refused
 	// there and leaves the playlist unended to the one recording now.
 	if err := r.finish(bg, rec.term, x.ID, state, why); errors.Is(err, store.ErrFenced) {
@@ -486,7 +565,26 @@ func (r *Recorder) record(ctx context.Context, rec *recording, x row) {
 		// Marked for deletion meanwhile: the delete has it.
 		return
 	}
-	up.writePlaylist(bg, true)
+	r.writeFinalPlaylist(bg, rec.term, x.ID)
+}
+
+// outcome is called after the worker drains. A break followed by no
+// more media never gets a playlist discontinuity of its own.
+func (up *uploader) outcome(endState source.RecordingState, lastEarlyRun int, lastErr string) (source.RecordingState, string) {
+	switch {
+	case up.total == 0:
+		return source.RecordingFailed, cmpStr(lastErr, "nothing was recorded")
+	case endState != "":
+		return endState, ""
+	case up.dropped:
+		return source.RecordingInterrupted, "some segments could not be saved"
+	case lastEarlyRun > 0 && up.lastRun <= lastEarlyRun:
+		return source.RecordingInterrupted, "the stream broke off before the end"
+	case up.breaks > 0:
+		return source.RecordingInterrupted, fmt.Sprintf("the stream broke off %d times", up.breaks)
+	default:
+		return source.RecordingCompleted, ""
+	}
 }
 
 func cmpStr(a, b string) string {
@@ -514,6 +612,10 @@ func (r *Recorder) ffmpegArgs(input, base string, run, startNumber int, d time.D
 		// and its address guard) may open another protocol or demuxer.
 		// The same lists as playback's (internal/playback inputArgs).
 		"-protocol_whitelist", "http,tcp,crypto", "-format_whitelist", formatWhitelist,
+		// The relay is the input's HTTP proxy as well, so a URL on any other
+		// host goes to it and is refused (api.Relay.Env). An option, not the
+		// environment: the output below is PUT to the recorder itself.
+		"-http_proxy", origin(input),
 		"-i", input,
 		"-map", "0:v:0?", "-map", "0:a?", "-sn", "-dn", "-c", "copy",
 		"-t", secs,
@@ -524,6 +626,15 @@ func (r *Recorder) ffmpegArgs(input, base string, run, startNumber int, d time.D
 		"-hls_segment_filename", base + "r" + strconv.Itoa(run) + "-%06d.ts",
 		base + "ffmpeg.m3u8",
 	}
+}
+
+// origin is the scheme, host and port of a URL.
+func origin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // ffmpegRun opens the stream and runs FFmpeg on it until it ends, the
@@ -542,6 +653,9 @@ func (r *Recorder) ffmpegRun(ctx context.Context, x row, run int, d time.Duratio
 	fctx, fcancel := context.WithTimeout(ctx, d+r.stopGrace)
 	defer fcancel()
 	cmd := exec.CommandContext(fctx, r.ffmpeg, r.ffmpegArgs(input, base, run, 0, d)...)
+	// The server's own proxy settings apply to neither the relay nor the
+	// receiver, and no_proxy would switch off the input's -http_proxy.
+	cmd.Env = append(mediaenv.Child(os.Environ()), "http_proxy=", "no_proxy=")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("opening ffmpeg's input: %w", err)

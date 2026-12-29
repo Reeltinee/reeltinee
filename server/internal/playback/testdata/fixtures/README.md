@@ -46,8 +46,8 @@ every other file as it is. The other modes are served as they are.
 ## Copying them into a client
 
 `sync.sh <client checkout> <directory in it>` replaces that directory with this one and writes `SOURCE` there:
-the server commit it came from. A client keeps its copy in its own repository (CI job tokens read only their own
-repository) and syncs it when the server's fixtures change:
+a SHA-256 digest of the files it copied and the date they last changed. A client keeps its copy in its own
+repository and syncs it when the server's fixtures change:
 
 - reeltinee-android: `app/src/androidTest/assets/playback-fixtures`
 - reeltinee-ios: `Tests/Fixtures/Playback`
@@ -55,9 +55,8 @@ repository) and syncs it when the server's fixtures change:
 ## When they change
 
 `TestPlaybackFixtureArgs` (plain `go test`) fails when the server writes other FFmpeg arguments for a mode than
-its fixture records, and `TestPlaybackFixtureModes` when a delivery mode has no fixture. CI's `live-ffmpeg` job
-remakes every fixture with the production FFmpeg (`TestRealPlaybackFixtures`), checks each decodes cleanly, and
-that its sessions ran the arguments recorded here.
+its fixture records, and `TestPlaybackFixtureModes` when a delivery mode has no fixture. `TestRealPlaybackFixtures`
+remakes every fixture with the production FFmpeg, checks each decodes cleanly, and that its sessions ran the arguments recorded here.
 
 To remake them, from `server/`, with FFmpeg 9.0 (the version of `ffmpeg/`, libx264 included)
 and ffprobe on `PATH`:

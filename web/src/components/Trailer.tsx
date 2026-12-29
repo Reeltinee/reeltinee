@@ -30,6 +30,7 @@ export function TrailerDialog({ id, title, onClose }: { id: string; title: strin
   }, [onClose]);
   return (
     <div
+      data-stop-mini=""
       role="dialog"
       aria-modal="true"
       aria-label={`${title} trailer`}

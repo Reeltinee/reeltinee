@@ -34,6 +34,7 @@ describe('ProfilesSection', () => {
     async () => {
       setup();
       const list = await screen.findByRole('list', { name: 'Profiles' });
+      expect(screen.getByText(/Continue watching, Saved and settings/)).toBeTruthy();
       const rows = within(list).getAllByRole('listitem').map((li) => li.textContent);
       expect(rows[0]).toContain('Sam (you)');
       expect(rows[0]).toContain('Grown-up, PIN on');
@@ -130,12 +131,13 @@ describe('ProfilesSection', () => {
   it('sets another grown-up’s forgotten PIN', async () => {
     const { calls } = setup(undefined, undefined, { 'PUT /api/v1/profiles/*': () => noContent() });
     fireEvent.click(await screen.findByRole('button', { name: 'Edit Alex' }));
+    fireEvent.input(screen.getByLabelText('Your current PIN'), { target: { value: '4821' } });
     fireEvent.input(screen.getByLabelText('PIN for Alex'), { target: { value: '2468' } });
     fireEvent.click(screen.getByRole('button', { name: 'Set PIN' }));
     expect(await screen.findByText("Alex's PIN is set.")).toBeTruthy();
     const put = calls.find((c) => c.method === 'PUT')!;
     expect(put.url).toBe(`/api/v1/profiles/${ALEX}/pin`);
-    expect(put.body).toEqual({ pin: '2468' });
+    expect(put.body).toEqual({ pin: '2468', current_pin: '4821' });
   });
 
   it('keeps "ask again after 4 hours" this browser’s, off by default', async () => {

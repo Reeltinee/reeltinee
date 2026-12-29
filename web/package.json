@@ -17,8 +17,6 @@
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
   "dependencies": {
-    "@fontsource/barlow-condensed": "5.3.1",
-    "@fontsource/dm-sans": "5.3.1",
     "hls.js": "1.7.5",
     "preact": "11.3.0"
   },
@@ -33,6 +31,7 @@
     "axe-core": "4.14.1",
     "eslint": "^10.17.0",
     "jsdom": "^31.2.0",
+    "lightningcss": "1.33.0",
     "tailwindcss": "4.3.5",
     "typescript": "npm:@typescript/typescript6@6.0.2",
     "typescript-eslint": "^8.75.0",

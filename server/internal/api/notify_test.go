@@ -188,7 +188,8 @@ func TestFollowedSeriesNotification(t *testing.T) {
 	expect(t, e.do("PUT", "/api/v1/items/"+ref("show")+"/favorite", ann, nil), http.StatusNoContent, "")
 	expect(t, e.do("PUT", "/api/v1/items/"+ref("film")+"/favorite", ann, nil), http.StatusNoContent, "")
 
-	t0 := time.Now().Add(-48 * time.Hour)
+	now := time.Now()
+	t0 := now.Add(-48 * time.Hour)
 	ep := func(n int, at time.Time) source.Item {
 		return source.Item{ID: "show/s1/e" + string(rune('0'+n)), Kind: source.KindEpisode, Title: "Ep", Number: float64(n), Season: 1, Added: at}
 	}
@@ -213,8 +214,8 @@ func TestFollowedSeriesNotification(t *testing.T) {
 	// One new episode is an item naming it; one still to come isn't new.
 	// Episode 3's time is fixed once: rebuilt from a later clock, it moves
 	// past the noted newest (kept in whole seconds) and counts as new again.
-	ep3 := time.Now().Add(-time.Minute)
-	set(ep(1, t0), ep(2, t0.Add(time.Hour)), ep(3, ep3), ep(4, time.Now().Add(24*time.Hour)))
+	ep3 := now.Add(-time.Minute)
+	set(ep(1, t0), ep(2, t0.Add(time.Hour)), ep(3, ep3), ep(4, now.Add(24*time.Hour)))
 	e.svc.checkFollows(ctx)
 	e.svc.checkFollows(ctx)
 	w := e.do("GET", "/api/v1/me/notifications", ann, nil)
@@ -224,7 +225,7 @@ func TestFollowedSeriesNotification(t *testing.T) {
 	}
 
 	// Several at once are one item.
-	later := time.Now().Add(-30 * time.Second)
+	later := now.Add(-30 * time.Second)
 	set(ep(1, t0), ep(2, t0.Add(time.Hour)), ep(3, ep3), ep(4, later), ep(5, later))
 	e.svc.checkFollows(ctx)
 	got = decode[Notifications](t, e.do("GET", "/api/v1/me/notifications", ann, nil))
@@ -242,5 +243,20 @@ func TestFollowedSeriesNotification(t *testing.T) {
 	}
 	if !knownHomeRow("ready_for_you") {
 		t.Error("ready_for_you isn't a Home row preference")
+	}
+}
+
+func TestPushSession(t *testing.T) {
+	p := &fakePusher{}
+	e := newEnvWith(t, func(o *Options) { o.Push = p })
+	id, token := e.user("ann", false)
+	expect(t, e.do("PUT", "/api/v1/me/push-devices/"+tokA, token, `{"platform":"ios"}`), 204, "")
+	e.exec("DELETE FROM sessions WHERE user_id=?", id)
+	if _, err := e.svc.notify(t.Context(), note{profileID: id, kind: notifyRecording, dedup: "recording:r1", title: "Test"}); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.notifyS.pushes.Wait()
+	if len(p.sent) != 0 {
+		t.Error("sent to a signed-out device")
 	}
 }

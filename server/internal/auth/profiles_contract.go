@@ -38,6 +38,7 @@ var ProfileErrorCodes = []string{
 	"grown_up_pin_needed",   // 409: set a grown-up PIN before adding a kids profile
 	"last_grown_up_pin",     // 409: the last grown-up PIN can't be cleared while kids profiles exist
 	"last_grown_up",         // 409: the household's last grown-up profile can't be deleted
+	"kids_login_default",    // 409: removing it would promote a child's login
 	"profile_active",        // 409: the profile is in use by this session
 	"profile_limit",         // 409: the household has the most profiles allowed
 	"invalid_profile",       // 422: a field is out of range (message says which)
@@ -94,7 +95,8 @@ type ProfileList struct {
 	ActiveProfileID string    `json:"active_profile_id"`
 	// Grant is the paired device's grant, absent for a browser or a
 	// password sign-in.
-	Grant string `json:"grant,omitempty"`
+	Grant         string `json:"grant,omitempty"`
+	KidsPINExempt bool   `json:"kids_pin_exempt,omitempty"`
 }
 
 // SwitchProfileRequest is POST /api/v1/profiles/switch. PIN is the one PIN
@@ -102,6 +104,36 @@ type ProfileList struct {
 type SwitchProfileRequest struct {
 	ProfileID string  `json:"profile_id"`
 	PIN       *string `json:"pin,omitempty"`
+	// Prepare asks for a switch in two steps: the answer is a
+	// SwitchPrepared, and nothing changes until it is confirmed.
+	Prepare bool `json:"prepare,omitempty"`
+}
+
+// SwitchPrepared answers a switch asked with prepare. SwitchToken confirms
+// (POST /profiles/switch/confirm) or cancels it, for ExpiresIn seconds.
+type SwitchPrepared struct {
+	SwitchToken string  `json:"switch_token"`
+	ExpiresIn   int     `json:"expires_in"`
+	Profile     Profile `json:"profile"`
+}
+
+// SwitchTokenRequest is POST /api/v1/profiles/switch/confirm and /cancel.
+type SwitchTokenRequest struct {
+	SwitchToken string `json:"switch_token"`
+}
+
+// What became of a switch, as canceling it says: it can't happen anymore;
+// it has happened; or no such switch waits (canceled before, or its session
+// has ended), so it can't happen anymore either.
+const (
+	SwitchCanceled  = "canceled"
+	SwitchCommitted = "committed"
+	SwitchUnknown   = "unknown"
+)
+
+// SwitchCancelResponse answers POST /api/v1/profiles/switch/cancel.
+type SwitchCancelResponse struct {
+	Status string `json:"status"`
 }
 
 // CreateProfileRequest is POST /api/v1/profiles.

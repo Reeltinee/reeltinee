@@ -396,16 +396,19 @@ func (s *Service) updateSource(w http.ResponseWriter, r *http.Request) {
 		pos = *req.Position
 	}
 	err := s.st.Tx(ctx, func(tx *sql.Tx) error {
-		var version int64
-		if err := tx.QueryRowContext(ctx, `SELECT version FROM sources WHERE id = ?`, row.ID).Scan(&version); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE sources SET name = ?, enabled = ?, position = ?, config = ?, allow_hosts = ?,
+ updated_at = ?, version = version + 1 WHERE id = ? AND version = ?`, name, enabled, pos, enc, mustJSON(hosts), time.Now().Unix(), row.ID, row.Version)
+		if err != nil {
 			return err
 		}
-		if version != row.Version {
-			return errSourceChanged
+		if n, err := res.RowsAffected(); err != nil || n != 0 {
+			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE sources SET name = ?, enabled = ?, position = ?, config = ?, allow_hosts = ?,
-			updated_at = ?, version = version + 1 WHERE id = ?`, name, enabled, pos, enc, mustJSON(hosts), time.Now().Unix(), row.ID)
-		return err
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM sources WHERE id=?`, row.ID).Scan(&exists); err != nil {
+			return err
+		}
+		return errSourceChanged
 	})
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -436,6 +439,22 @@ func (s *Service) deleteSource(w http.ResponseWriter, r *http.Request) {
 	// policy names a source that doesn't exist (which would also make
 	// that policy fail validation when next saved).
 	err := s.st.Tx(ctx, func(tx *sql.Tx) error {
+		// Hold off new native jobs between collecting their IDs and the
+		// cascade. SQLite already serializes writers.
+		if s.st.Postgres {
+			var id string
+			if err := tx.QueryRowContext(ctx, `SELECT id FROM sources WHERE id = ? FOR UPDATE`, row.ID).Scan(&id); err != nil {
+				return err
+			}
+		}
+		if err := s.sourceRecordings(ctx, tx, row.ID); err != nil {
+			return err
+		}
+		// What is left was never recorded, or its delete is under way.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO recording_cleanup (id)
+            SELECT id FROM native_recordings WHERE source_id = ? ON CONFLICT (id) DO NOTHING`, row.ID); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM sources WHERE id = ?`, row.ID); err != nil {
 			return err
 		}
@@ -461,6 +480,11 @@ func (s *Service) deleteSource(w http.ResponseWriter, r *http.Request) {
 		_, err := tx.ExecContext(ctx, strip("settings", "value")+` AND settings.key = ?2`, row.ID, defaultPolicyKey)
 		return err
 	})
+	var kept errSourceRecordings
+	if errors.As(err, &kept) {
+		httpapi.Error(w, http.StatusConflict, "source_has_recordings", kept.Error())
+		return
+	}
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -474,6 +498,68 @@ func (s *Service) deleteSource(w http.ResponseWriter, r *http.Request) {
 	}
 	s.reload(ctx)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// errSourceRecordings refuses to remove a source that still has recordings
+// made by Reeltinee: they can't be played without it, and removing the
+// source must not delete them unasked.
+type errSourceRecordings struct {
+	count, active int
+	bytes         int64
+}
+
+func (e errSourceRecordings) Error() string {
+	what := "1 recording"
+	if e.count != 1 {
+		what = fmt.Sprintf("%d recordings", e.count)
+	}
+	what += fmt.Sprintf(" (%.1f GB)", float64(e.bytes)/1e9)
+	if e.active > 0 {
+		what += fmt.Sprintf(", %d in progress", e.active)
+	}
+	return "Reeltinee still has " + what + " from this source. Delete them under Recordings first, with the source turned on; or turn the source off to keep them."
+}
+
+// sourceRecordings is errSourceRecordings if the source has any. On
+// Postgres it holds the rows, so none starts recording before the source
+// is gone.
+func (s *Service) sourceRecordings(ctx context.Context, tx *sql.Tx, sourceID string) error {
+	q := `SELECT state, bytes, error FROM native_recordings WHERE source_id = ?`
+	if s.st.Postgres {
+		q += ` ORDER BY id FOR UPDATE`
+	}
+	rows, err := tx.QueryContext(ctx, q, sourceID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var kept errSourceRecordings
+	for rows.Next() {
+		var state, why string
+		var bytes int64
+		if err := rows.Scan(&state, &bytes, &why); err != nil {
+			return err
+		}
+		switch source.RecordingState(state) {
+		case source.RecordingScheduled:
+			continue
+		case source.RecordingFailed:
+			if bytes == 0 || why == "being deleted" {
+				continue
+			}
+		case source.RecordingActive:
+			kept.active++
+		}
+		kept.count++
+		kept.bytes += bytes
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if kept.count > 0 {
+		return kept
+	}
+	return nil
 }
 
 func (s *Service) enableSource(on bool) http.HandlerFunc {

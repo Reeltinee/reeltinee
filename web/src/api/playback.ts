@@ -4,7 +4,7 @@
 import { forgetGets, forgetLists } from '../lib/hooks';
 import type { PlaySummary } from '../lib/playHealth';
 import { api, type Client } from './client';
-import type { Home, KeepState, NextEpisode, PlayRequest, SeekResult, Ticket } from './types';
+import type { Home, KeepState, NextEpisode, OnScreen, PlayRequest, SeekResult, Ticket } from './types';
 
 const ticketPath = (id: string) => '/playback/' + encodeURIComponent(id);
 const itemPath = (ref: string) => '/items/' + encodeURIComponent(ref);
@@ -93,6 +93,11 @@ export function reportPlayerPlay(sum: PlaySummary, c: Client = api): Promise<voi
 export function stopPlayback(id: string, positionMs?: number, c: Client = api, keepalive = false): Promise<void> {
   const body = positionMs === undefined ? undefined : { position_ms: Math.max(0, Math.round(positionMs)) };
   return c.delete<void>(ticketPath(id), { body, keepalive, noAuthRetry: keepalive });
+}
+
+/** Who is on screen, and when, in what the ticket plays: GET /playback/{id}/on-screen. Both lists are empty when unknown. */
+export function getOnScreen(id: string, c: Client = api, signal?: AbortSignal): Promise<OnScreen> {
+  return c.get<OnScreen>(ticketPath(id) + '/on-screen', { signal });
 }
 
 /** The episode to play after an episode, if there is one: GET /items/{ref}/next. */

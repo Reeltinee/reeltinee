@@ -242,8 +242,8 @@ gives the usual ticket, so the page plays it the usual way without a word.
   timestamp searches that segment, so a track that starts ahead of the playlist's timeline (AAC's
   priming puts FFmpeg's audio about 21 ms before the video) finds its first packets. Without it the
   audio cursor's seek to its first packet found none and failed an assertion as playback started. And the MPEG-TS
-  demuxer keeps parameter sets that come ahead of an access unit delimiter (some live streams, ABC
-  News Live's among them, send SPS, PPS, AUD, SEI, IDR), and hands the decoder that access unit with
+  demuxer keeps parameter sets that come ahead of an access unit delimiter (some live
+  streams send SPS, PPS, AUD, SEI, IDR), and hands the decoder that access unit with
   the delimiter first, as Chromium's WebCodecs needs to read it as a key frame. Before, it dropped
   the parameter sets ("could not extract AVCDecoderConfigurationRecord"). And ADTS audio whose
   headers say AAC Main gets the codec string `mp4a.40.2` instead of `mp4a.40.1`, which no

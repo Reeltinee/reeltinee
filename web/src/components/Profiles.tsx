@@ -3,11 +3,11 @@
 // All of it shows only when the server has the profiles capability.
 
 import type { ComponentChildren } from 'preact';
-import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { api, type Client, errorMessage } from '../api/client';
 import { getProfiles, pinAsked, type PinAsk, profileError, verifyGrownUpPin, verifyMyPin } from '../api/profiles';
 import type { Profile, ProfileList } from '../api/types';
-import { allowed, avatarSrc, canManageProfiles, colorValue, firstName, initial, INITIALS_TEXT, notePicked, onKidsProfile, pinFor, profilesOn } from '../lib/profiles';
+import { allowed, avatarSrc, canManageProfiles, colorValue, firstName, initial, INITIALS_TEXT, notePicked, onKidsProfile, pinFor, profilesOn, wantsPicker } from '../lib/profiles';
 import { Link, navigate } from '../lib/router';
 import { useSession } from '../lib/session';
 import { LockIcon } from './Icons';
@@ -44,6 +44,8 @@ export function pinTitle(ask: PinAsk, who?: Pick<Profile, 'name'>): string {
 export function PinDialog({ title, hint, onPin, onCancel }: { title: string; hint?: string; onPin: (pin: string) => Promise<void>; onCancel: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
+  // Its own ids: one can be open over another (SwitchCover's over the picker's).
+  const id = useId();
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -78,7 +80,7 @@ export function PinDialog({ title, hint, onPin, onCancel }: { title: string; hin
   return (
     <dialog
       ref={dialog}
-      aria-labelledby="pin-dialog-title"
+      aria-labelledby={id + '-title'}
       aria-modal="true"
       class="popover m-auto w-[min(90vw,22rem)] p-5 text-white backdrop:bg-black/70"
       onCancel={(e) => {
@@ -87,17 +89,17 @@ export function PinDialog({ title, hint, onPin, onCancel }: { title: string; hin
       }}
     >
       <form onSubmit={submit}>
-        <h2 id="pin-dialog-title" class="text-lg font-semibold mb-1">
+        <h2 id={id + '-title'} class="text-lg font-semibold mb-1">
           {title}
         </h2>
         {hint && <p class="text-sm text-gray-400 mb-3">{hint}</p>}
         <ErrorBox class="mb-3">{error}</ErrorBox>
-        <label for="pin-input" class="sr-only">
+        <label for={id + '-input'} class="sr-only">
           PIN
         </label>
         <input
           ref={input}
-          id="pin-input"
+          id={id + '-input'}
           type="password"
           inputMode="numeric"
           autocomplete="off"
@@ -122,6 +124,7 @@ export function PinDialog({ title, hint, onPin, onCancel }: { title: string; hin
 
 interface Asking {
   ask: PinAsk;
+  manage?: boolean;
   profile: Profile;
 }
 
@@ -131,23 +134,35 @@ interface Asking {
  * /me/pin/verify); choosing another switches, with at most one PIN.
  * `onClose` makes it dismissable (opened from the menu); at launch a choice is needed.
  */
-export function ProfilePicker({ onDone, onClose, client = api }: { onDone: () => void; onClose?: () => void; client?: Client }) {
+export function ProfilePicker({ onDone, onClose, launch = false, client = api }: { launch?: boolean; onDone: () => void; onClose?: () => void; client?: Client }) {
   const { me, switchProfile } = useSession();
   const [list, setList] = useState<ProfileList | null>(null);
   const [error, setError] = useState('');
   const [asking, setAsking] = useState<Asking | null>(null);
   const [busy, setBusy] = useState('');
+  const [retry, setRetry] = useState(0);
   const heading = useRef<HTMLHeadingElement>(null);
 
   useEffect(() => {
     const ac = new AbortController();
     getProfiles(client, ac.signal)
-      .then(setList)
+      .then((l) => {
+        if (ac.signal.aborted) return;
+        if (!l.profiles.some((p) => p.id === l.active_profile_id) || l.active_profile_id !== me?.profile?.id) {
+          setError('This session changed. Reload the page to continue.');
+          return;
+        }
+        if (launch && !wantsPicker(l.profiles, Date.now(), l.active_profile_id, me?.session?.id)) {
+          onDone();
+          return;
+        }
+        setList(l);
+      })
       .catch((e: unknown) => {
         if (!ac.signal.aborted) setError(errorMessage(e));
       });
     return () => ac.abort();
-  }, []);
+  }, [retry]);
   useEffect(() => {
     if (list) heading.current?.focus();
   }, [!!list]);
@@ -155,13 +170,14 @@ export function ProfilePicker({ onDone, onClose, client = api }: { onDone: () =>
   const active = list?.profiles.find((p) => p.id === list.active_profile_id);
 
   function done(p: Profile) {
-    notePicked(p.id);
+    if (p.id === active?.id) notePicked(p.id, me?.session?.id);
     onDone();
   }
 
-  async function go(p: Profile, pin?: string) {
+  async function go(p: Profile, pin?: string, manage = false) {
     if (p.id === active?.id) {
       if (pin) await verifyMyPin(pin, client);
+      if (manage) navigate('/settings/profiles');
       done(p);
       return;
     }
@@ -170,17 +186,17 @@ export function ProfilePicker({ onDone, onClose, client = api }: { onDone: () =>
     done(p);
   }
 
-  async function choose(p: Profile) {
+  async function choose(p: Profile, manage = false) {
     if (busy) return;
     setError('');
     const ask = p.id === active?.id ? (p.pin_set ? 'profile' : null) : pinFor(active, p, list?.grant === 'kids');
     if (ask) {
-      setAsking({ ask, profile: p });
+      setAsking({ ask, profile: p, manage });
       return;
     }
     setBusy(p.id);
     try {
-      await go(p);
+      await go(p, undefined, manage);
     } catch (e) {
       const again = pinAsked(e);
       if (again) setAsking({ ask: again, profile: p });
@@ -192,6 +208,7 @@ export function ProfilePicker({ onDone, onClose, client = api }: { onDone: () =>
 
   return (
     <div
+      data-stop-mini=""
       role="dialog"
       aria-modal="true"
       aria-labelledby="who-title"
@@ -235,17 +252,13 @@ export function ProfilePicker({ onDone, onClose, client = api }: { onDone: () =>
         </ul>
       )}
       <div class="flex flex-wrap justify-center gap-3 mt-10">
-        {list && canManageProfiles(me) && (
-          <Link
-            href="/settings/profiles"
-            class={BTN_SECONDARY}
-            onClick={() => {
-              if (active) notePicked(active.id);
-              onDone();
-            }}
-          >
+        {!list && error && (
+          <button type="button" class={BTN_SECONDARY} onClick={() => { setError(''); setRetry(retry + 1); }}>Try again</button>
+        )}
+        {active && canManageProfiles(me) && (
+          <button type="button" class={BTN_SECONDARY} disabled={!!busy} onClick={() => void choose(active, true)}>
             Manage profiles
-          </Link>
+          </button>
         )}
         {onClose && (
           <button type="button" class={BTN_SECONDARY} onClick={onClose}>
@@ -260,7 +273,7 @@ export function ProfilePicker({ onDone, onClose, client = api }: { onDone: () =>
           onCancel={() => setAsking(null)}
           onPin={async (pin) => {
             try {
-              await go(asking.profile, pin);
+              await go(asking.profile, pin, asking.manage);
             } catch (e) {
               const again = pinAsked(e);
               // The server asked for the other PIN: ask for that one instead.
@@ -388,25 +401,21 @@ export function leavePlayback(): void {
   if (window.location.pathname.startsWith('/play/')) navigate('/', { replace: true });
 }
 
-/** The kids profiles a grown-up's PIN has unlocked Settings for, in this tab, until the next switch. */
-const unlocked = new Set<string>();
-
 /**
  * The kids lock (server/docs/profiles.md): on a kids profile, Settings and
  * pairing a TV wait for a grown-up's PIN, checked with
  * /profiles/grown-up-pin/verify. Anything else passes straight through.
  */
-export function KidsGate({ children, client = api }: { children: ComponentChildren; client?: Client }) {
+export function KidsGate({ children, client = api, destination = 'continue' }: { children: ComponentChildren; client?: Client; destination?: string }) {
   const { me, server } = useSession();
   const [asking, setAsking] = useState(false);
-  const [, setOpen] = useState(0);
-  const id = me?.profile?.id ?? '';
-  if (!profilesOn(server) || !onKidsProfile(me) || unlocked.has(id)) return <>{children}</>;
+  const [open, setOpen] = useState(false);
+  if (!profilesOn(server) || !onKidsProfile(me) || me?.kids_pin_exempt || open) return <>{children}</>;
   return (
     <div class="max-w-md mx-auto text-center pt-10">
       <h1 class="text-xl font-bold mb-2">Ask a grown-up</h1>
-      <p class="text-sm text-gray-400 mb-5">Settings on a kids profile need a grown-up's PIN.</p>
-      <button type="button" class={BTN_PRIMARY} onClick={() => setAsking(true)}>
+      <p class="text-sm text-gray-400 mb-5">To {destination}, enter a grown-up's PIN.</p>
+      <button type="button" class={BTN_PRIMARY + ' max-w-full whitespace-normal! h-auto! py-2'} onClick={() => setAsking(true)}>
         Enter a grown-up's PIN
       </button>
       {asking && (
@@ -415,9 +424,8 @@ export function KidsGate({ children, client = api }: { children: ComponentChildr
           onCancel={() => setAsking(false)}
           onPin={async (pin) => {
             await verifyGrownUpPin(pin, client);
-            unlocked.add(id);
             setAsking(false);
-            setOpen((n) => n + 1);
+            setOpen(true);
           }}
         />
       )}
@@ -428,7 +436,7 @@ export function KidsGate({ children, client = api }: { children: ComponentChildr
 /**
  * Draws its children only when this session may do `what` (/me's
  * permissions, with profiles on): a kids profile sees no Record, Keep or
- * problem report (owner: "Same screens + limits"). Without profiles the
+ * problem report; its screens are otherwise the same. Without profiles the
  * server's own answers decide, as before.
  */
 export function Allowed({ what, children }: { what: 'record' | 'keep' | 'report_problems'; children: ComponentChildren }) {

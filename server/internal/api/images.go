@@ -54,6 +54,13 @@ import (
 //     is answered 503. Requests for one image share one fetch (load), and
 //     an image sent from the cache needs no slot.
 //
+// A request may ask for the image at most ?w= pixels wide. The width is
+// rounded up to one of imageWidths, so the cache holds a few sizes of an
+// image rather than one per screen, and passed to a source that can scale
+// its images (source.ImageSizer); any other source, or a width past the
+// last step, gets the image as the source named it. Each size is its own
+// cache entry, keyed by the URL the source gave for it.
+//
 // The ETag is a hash of the image, and a request whose If-None-Match has
 // it is answered 304. Browsers may keep an image for as long as the cache
 // will (Cache-Control max-age is the time its entry has left, an hour at
@@ -74,6 +81,26 @@ const (
 	imagePerUser     = 6
 	imageTimeout     = 20 * time.Second
 )
+
+// imageWidths are the widths ?w= is rounded up to: steps a card, a wide
+// card and a hero land near at one and two device pixels per CSS pixel.
+var imageWidths = []int{160, 240, 320, 480, 640, 960, 1280}
+
+// imageWidth is the step ?w= (q) rounds up to, or 0 for the image as the
+// source named it: no width, one that isn't a positive number, or one past
+// the last step.
+func imageWidth(q string) int {
+	n, err := strconv.Atoi(q)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	for _, w := range imageWidths {
+		if n <= w {
+			return w
+		}
+	}
+	return 0
+}
 
 // imageWait is how long a fetch waits for a slot; a variable for tests.
 // Long enough that a screenful of posters from a slow source queues
@@ -282,6 +309,11 @@ func (s *Service) image(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		g, client = v.net.images()
+		if is, ok := v.src.(source.ImageSizer); ok {
+			if w := imageWidth(r.URL.Query().Get("w")); w > 0 {
+				raw = is.ImageWidth(raw, w)
+			}
+		}
 		if ia, ok := v.src.(source.ImageAuthorizer); ok {
 			hdr = ia.ImageHeader(raw)
 		}
@@ -328,6 +360,12 @@ func (s *Service) serveImage(w http.ResponseWriter, r *http.Request, userID, sou
 			return
 		}
 	}
+	writeImage(w, r, img)
+}
+
+// writeImage sends img, a fetched image or one from a cache, and closes
+// its file.
+func writeImage(w http.ResponseWriter, r *http.Request, img *cachedImage) {
 	if img.file != nil {
 		defer img.file.Close()
 	}

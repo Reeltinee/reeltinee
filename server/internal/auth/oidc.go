@@ -184,6 +184,9 @@ func (c *oidcClient) verifyIDToken(ctx context.Context, p *oidc.Provider, raw st
 // sealed with the server key, so starting sign-ins writes nothing to the
 // database. The callback's state must match the one inside.
 type oidcLogin struct {
+	Started int64  `json:"t,omitempty"`
+	KidsID  string `json:"k,omitempty"`
+
 	State      string `json:"s"`
 	Nonce      string `json:"n"`
 	Verifier   string `json:"v"`
@@ -220,10 +223,23 @@ func (s *Service) oidcStart(w http.ResponseWriter, r *http.Request) {
 		ReturnTo: returnTo, DeviceName: clip(q.Get("device_name"), 100), Reauth: q.Get("reauth") == "1",
 		Expires: s.now().Add(oidcLoginTTL).Unix(),
 	}
+	if s.cfg.Profiles {
+		login.Started = s.now().Unix()
+		if sid := s.cookieSession(r); sid != "" {
+			_, sess, err := s.kidsLockPIN(r.Context(), sid)
+			if err != nil {
+				s.busy(w)
+				return
+			}
+			if sess != nil && sess.Kids() {
+				login.KidsID = sess.ProfileID
+			}
+		}
+	}
 	b, _ := json.Marshal(login)
 	http.SetCookie(w, s.cookie(oidcCookie, s.keys.seal(string(b), oidcLoginContext), oidcLoginTTL))
 	opts := []oauth2.AuthCodeOption{oidc.Nonce(login.Nonce), oauth2.S256ChallengeOption(login.Verifier)}
-	if login.Reauth {
+	if login.Reauth || s.cfg.Profiles {
 		// Make the provider ask again rather than reuse its own session, so
 		// the sign-in counts as recent for admin actions.
 		opts = append(opts, oauth2.SetAuthURLParam("prompt", "login"), oauth2.SetAuthURLParam("max_age", "0"))
@@ -328,7 +344,8 @@ func (s *Service) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	// word (auth_time), or, without it, when Reeltinee made the provider ask
 	// (reauth=1). Otherwise it might be an old provider session reused.
 	var authAt time.Time
-	switch now := s.now(); {
+	now := s.now()
+	switch {
 	case cl.AuthTime > 0:
 		authAt = time.Unix(min(cl.AuthTime, now.Unix()), 0)
 	case login.Reauth:
@@ -339,9 +356,23 @@ func (s *Service) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	if tok.RefreshToken == "" {
 		s.log.Warn("OIDC provider gave no refresh token (is offline_access allowed?); the user's sessions end at the first re-check")
 	}
+	// Only a fresh provider authentication may resume the default profile.
+	// With no proof, keep the sealed kids profile or refuse the sign-in.
+	var keepKids string
+	// Allow provider clock skew, with little leeway for authentication
+	// before this sign-in. The session time above is still capped at now.
+	const behindSeconds, aheadSeconds = 5, 60
+	if s.cfg.Profiles && (login.Started == 0 || cl.AuthTime < login.Started-behindSeconds || cl.AuthTime > now.Unix()+aheadSeconds) {
+		keepKids = login.KidsID
+		if keepKids == "" {
+			httpapi.Error(w, http.StatusForbidden, "reauth_required", "sign in again with your provider")
+			return
+		}
+		authAt = time.Unix(0, 0)
+	}
 	replace := s.cookieSession(r)
 	t, u, applied, err := s.signInOIDC(ctx, idt.Issuer, idt.Subject, cl, oidcSignIn{
-		authAt: authAt, providerRefresh: tok.RefreshToken, deviceName: login.DeviceName, replace: replace,
+		authAt: authAt, providerRefresh: tok.RefreshToken, deviceName: login.DeviceName, replace: replace, keepKids: keepKids,
 	})
 	switch {
 	case errors.Is(err, errNotProvisioned):
@@ -381,6 +412,7 @@ func (s *Service) oidcCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 type oidcSignIn struct {
+	keepKids        string
 	authAt          time.Time
 	providerRefresh string
 	deviceName      string
@@ -461,6 +493,11 @@ func (s *Service) signInOIDC(ctx context.Context, issuer, subject string, cl cla
 			noAccess = true // keep the membership changes, refuse the sign-in
 			return nil
 		}
+		if created && s.onNewLogin != nil {
+			if err := s.onNewLogin(ctx, tx, userID); err != nil {
+				return err
+			}
+		}
 		if !created {
 			if _, err := tx.ExecContext(ctx, `UPDATE users SET display_name = ?, email = ?, oidc_revoked_at = NULL, updated_at = ?
 				WHERE id = ?`, clip(cl.Name, 200), clip(cl.Email, 200), now, userID); err != nil {
@@ -477,13 +514,23 @@ func (s *Service) signInOIDC(ctx context.Context, issuer, subject string, cl cla
 		if applied, err = applyPendingAccounts(ctx, tx, userID, cl); err != nil {
 			return err
 		}
+		if in.keepKids != "" {
+			var id string
+			err := tx.QueryRowContext(ctx, `SELECT p.id FROM household_logins hl JOIN profiles p ON p.household_id=hl.household_id WHERE hl.user_id=? AND p.id=? AND p.kind=?`, userID, in.keepKids, ProfileKids).Scan(&id)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errNoAccess
+			}
+			if err != nil {
+				return err
+			}
+		}
 		if in.replace != "" {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, in.replace); err != nil {
 				return err
 			}
 		}
 		t, err = s.createSession(ctx, tx, newSession{
-			userID: userID, method: MethodOIDC, deviceName: in.deviceName, deviceKind: "web", authAt: in.authAt,
+			profileID: in.keepKids, userID: userID, method: MethodOIDC, deviceName: in.deviceName, deviceKind: "web", authAt: in.authAt,
 		})
 		if err != nil {
 			return err
@@ -510,6 +557,13 @@ func (s *Service) OnAccountsApplied(f func(sourceIDs []string)) { s.onAccounts =
 // context bounded by signInHookTimeout. Set it before serving.
 func (s *Service) OnOIDCSignIn(f func(ctx context.Context, userID, issuer, subject string)) {
 	s.onSignedIn = f
+}
+
+// OnNewLogin sets f to limit a login an OIDC sign-in is making, in the
+// transaction that makes it and once its groups are known; an error makes
+// none. Set it before serving.
+func (s *Service) OnNewLogin(f func(ctx context.Context, tx *sql.Tx, userID string) error) {
+	s.onNewLogin = f
 }
 
 // OnRestricted sets f to say whether a user has a kids profile, for

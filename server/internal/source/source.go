@@ -353,8 +353,8 @@ type Stream struct {
 	// whatever its answer's Accept-Ranges and Content-Length say: a
 	// catch-up archive, which a provider answers as a whole file of the
 	// window asked for. A probe of a seekable one reads its end for the
-	// duration and its start again, three to eight opens of a second or
-	// more each (production, 2026-12-10), and the reopen can take the
+	// duration and its start again, several opens that can take a second or
+	// more each, and the reopen can take the
 	// read the relay holds for FFmpeg.
 	Sequential bool
 	// DirectOK is true when a device may read URL directly (no secret in it).
@@ -372,6 +372,9 @@ type Stream struct {
 	// form of it (an older one): the ticket lists this one. Empty when it
 	// is the same.
 	FoundID string
+	// VersionID is the version opened, when the source has versions and
+	// knows: also of an item's only one, which is opened without naming it.
+	VersionID string
 	// Client, when set, is what URL (and every URL its playlist names) is
 	// read through instead of the source's own client: a recording in
 	// object storage, whose reads are signed (recorder.OpenRecording).
@@ -470,7 +473,7 @@ type Versioner interface {
 // providers, for a source that finds streams of any title (StreamFinder):
 // a film's IMDb or TMDB ID, or an episode's series' and its season and
 // episode numbers. Titles and years are never part of it: two records of
-// one title (The Odyssey (2026) under two TMDB IDs) are two titles.
+// one title (the same name and year under two TMDB IDs) are two titles.
 type StreamQuery struct {
 	Kind ItemKind // KindMovie or KindEpisode
 	// IMDb is an IMDb ID ("tt0113277"); TMDB a TMDB ID ("949"). The IMDb
@@ -610,6 +613,36 @@ type Trickplayer interface {
 	TrickplaySheet(itemID, versionID string, width, index int) (url string, h http.Header, err error)
 }
 
+// OnScreen says who is on screen when in one version of an item: People,
+// and the Scenes that name them by their place in it.
+type OnScreen struct {
+	// Preview is a rough first result the source will replace.
+	Preview bool
+	People  []Person
+	Scenes  []Scene
+}
+
+// Scene is a stretch of an item, from Start up to but not including End in
+// the version's own time, with the people in it (indexes into
+// OnScreen.People, leading roles first).
+type Scene struct {
+	Start, End time.Duration
+	People     []int
+}
+
+// OnScreener is implemented by a source that can know who is on screen in
+// a film or episode (Jellyfin with the X-Ray plugin).
+type OnScreener interface {
+	// OffersOnScreen is false for a source of a kind that never knows
+	// (Emby, which shares Jellyfin's adapter); true promises nothing.
+	OffersOnScreen() bool
+	// OnScreen gives a version's scenes, by the ID OpenVersion takes, or ""
+	// for the only version of an item. It returns ErrNotFound when the
+	// viewer may not play the item, the version isn't one of the item's for
+	// them, or the source has no result for it.
+	OnScreen(ctx context.Context, v Viewer, itemID, versionID string) (OnScreen, error)
+}
+
 // ExternalSubtitle is a text subtitle a media server keeps beside a
 // version's video file (a downloaded or uploaded .srt, say), which isn't
 // among the streams inside the file. Index is the server's own number for
@@ -632,6 +665,47 @@ type ExternalSubtitler interface {
 	// ExternalSubtitleVTT returns the subtitle with the given index as
 	// WebVTT, when the version lists it for the viewer, else ErrNotFound.
 	ExternalSubtitleVTT(ctx context.Context, v Viewer, itemID, versionID string, index int) ([]byte, error)
+}
+
+// TextSubtitle is one of the subtitle streams of an item's version, inside
+// the file or beside it (External), as a TextSubtitler lists it: picture
+// formats (PGS, VobSub) included, so a caller can tell them apart by
+// Format and leave them out. Index is the server's own number for it.
+type TextSubtitle struct {
+	Index    int
+	Language string // ISO 639 code as the server has it, lowercase; may be empty
+	Title    string
+	Format   string // the codec, lowercase: subrip, ass, webvtt, mov_text, pgssub...
+	Forced   bool
+	Default  bool
+	External bool
+}
+
+// TextSubtitleSet is what a TextSubtitler lists of an item: its first
+// version's subtitle streams, and what says which to read.
+type TextSubtitleSet struct {
+	// VersionID names the version they belong to, what TextSubtitleVTT
+	// takes.
+	VersionID string
+	// Remote is set when the version is media the source relays from
+	// another host (see Stream.Remote). Nothing may be read from it: the
+	// server would have to fetch the whole stream to find a subtitle in
+	// it.
+	Remote bool
+	// OriginalLanguage is the item's (or, for an episode, its own when the
+	// source keeps one), an ISO 639 code; "" if unknown.
+	OriginalLanguage string
+	Subtitles        []TextSubtitle
+}
+
+// TextSubtitler is implemented by a media server that converts an item's
+// text subtitles, embedded or external, to WebVTT for Reeltinee to read
+// itself (dialogue search). Both calls are made as the viewer.
+// TextSubtitleVTT returns ErrNotFound for a subtitle that isn't one of
+// the version's text subtitles, or a version that is Remote.
+type TextSubtitler interface {
+	TextSubtitles(ctx context.Context, v Viewer, itemID string) (TextSubtitleSet, error)
+	TextSubtitleVTT(ctx context.Context, v Viewer, itemID, versionID string, index int) ([]byte, error)
 }
 
 // RemoteSubtitle is a subtitle a media server's subtitle provider offers
@@ -743,9 +817,10 @@ func genreKey(g string) string {
 
 // Position is a viewer's place in an item.
 type Position struct {
-	At       time.Duration
-	Duration time.Duration
-	Played   bool
+	WatchedAt time.Time // original offline play time, zero for an online report
+	At        time.Duration
+	Duration  time.Duration
+	Played    bool
 	// Idle, in a position reported (ProgressTracker.ReportProgress), is
 	// a play whose place hasn't moved since its last write: a paused
 	// player still reporting. A source that orders the viewer's resume
@@ -911,6 +986,16 @@ func IsLibrary(s Source) bool {
 // only, and keeps them across a redirect only within the same origin.
 type ImageAuthorizer interface {
 	ImageHeader(raw string) http.Header
+}
+
+// ImageSizer is implemented by a source whose server scales its images
+// (Jellyfin's and Emby's maxWidth, Plex's photo transcoder), so a client
+// showing a poster 160 pixels wide needn't fetch and decode a 400 pixel
+// one. ImageWidth returns raw, an image URL the source named in an Item or
+// Detail, asking for it at most width pixels wide; raw itself when the
+// image already is no wider or raw isn't on the source's own server.
+type ImageSizer interface {
+	ImageWidth(raw string, width int) string
 }
 
 // SubjectLinker is implemented by a PerUser source that can say which of

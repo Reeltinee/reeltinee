@@ -2,13 +2,18 @@
 // all built from: buttons, chips, inputs, selects, panels, badges and the
 // page title, drawn by the component classes in index.css.
 
-import type { ComponentChildren } from 'preact';
-import { useState } from 'preact/hooks';
-import type { Item } from '../api/types';
-import { comingLabel, rating, ratingLabels } from '../lib/format';
+import { CardTitle } from './CardTitle';
+import type { ComponentChildren, RefObject } from 'preact';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import type { HomeItem, Item } from '../api/types';
+import { comingLabel, episodeNumbers, rating, ratingLabels } from '../lib/format';
 import { guidePlayHref, timeRange } from '../lib/guide';
+import { imageSizes } from '../lib/images';
 import { Link } from '../lib/router';
-import { EyeIcon } from './Icons';
+import { useGet } from '../lib/hooks';
+import type { Client } from '../api/client';
+import { watchVisibility } from '../lib/visibility';
+import { EyeIcon, LiveTVIcon } from './Icons';
 
 /** The page's side margin, which rows scroll into and headings line up with (and the top bar's). */
 export const GUTTER = 'px-4 sm:px-12';
@@ -18,28 +23,51 @@ export function PageTitle({ children, class: cls = '' }: { children: ComponentCh
   return <h1 class={'text-[28px] sm:text-4xl font-semibold ' + cls}>{children}</h1>;
 }
 
+/** Keep the current tab visible on direct visits and after text resizing.
+ * Scroll only the tab strip so the page keeps its restored position. */
+export function useCurrentTab(key: string | null, count?: number) {
+  const ref = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const bar = ref.current;
+    const tab = bar?.querySelector('[aria-current="page"]');
+    if (!bar || !tab) return;
+    const reveal = () => {
+      const bounds = bar.getBoundingClientRect();
+      const item = tab.getBoundingClientRect();
+      if (item.left < bounds.left || item.right > bounds.right) {
+        bar.scrollLeft += item.left - bounds.left - Math.max(0, (bounds.width - item.width) / 2);
+      }
+    };
+    reveal();
+    if (typeof ResizeObserver === 'undefined') return;
+    const resize = new ResizeObserver(reveal);
+    resize.observe(bar);
+    resize.observe(tab);
+    return () => resize.disconnect();
+  }, [key, count]);
+  return ref;
+}
+
 /**
  * Live TV's parts, Guide, Recordings and Sports, as one segmented control
  * beside the page title, on every screen size. Recordings shows while the
  * DVR is on, and always on the Recordings page itself.
  */
-export function LiveTVTabs({ at, recordings = true }: { at: 'guide' | 'recordings' | 'sports'; recordings?: boolean }) {
-  const tab = (on: boolean) =>
-    'flex items-center h-8 sm:h-9 px-3.5 sm:px-4 rounded-full text-[13px] sm:text-sm font-semibold whitespace-nowrap transition-colors ' +
-    (on ? 'bg-surface-raised text-white' : 'text-gray-300 hover:text-white');
+export function LiveTVTabs({ at, recordings = true }: { at: 'channels' | 'guide' | 'recordings' | 'sports'; recordings?: boolean }) {
   return (
-    <nav aria-label="Live TV" class="inline-flex flex-shrink-0 p-[3px] rounded-full bg-white/8">
-      <Link href="/channels" aria-current={at === 'guide' ? 'page' : undefined} class={tab(at === 'guide')}>
+    <nav ref={useCurrentTab(at)} aria-label="Live TV" class="words">
+      <Link href="/live" aria-current={at === 'channels' ? 'page' : undefined}>Channels</Link>
+      <Link href="/channels"  aria-current={at === 'guide' ? 'page' : undefined}>
         Guide
       </Link>
+      <Link href="/sports" aria-current={at === 'sports' ? 'page' : undefined}>
+        Sports
+      </Link>
       {recordings && (
-        <Link href="/recordings" aria-current={at === 'recordings' ? 'page' : undefined} class={tab(at === 'recordings')}>
+        <Link href="/recordings" aria-current={at === 'recordings' ? 'page' : undefined}>
           Recordings
         </Link>
       )}
-      <Link href="/sports" aria-current={at === 'sports' ? 'page' : undefined} class={tab(at === 'sports')}>
-        Sports
-      </Link>
     </nav>
   );
 }
@@ -58,7 +86,7 @@ const TONES = {
   red: 'bg-red-500/20 text-red-300',
   yellow: 'bg-yellow-500/20 text-yellow-200',
   /** On the air: the one solid badge. */
-  live: 'bg-live text-live-text text-[10px] font-bold tracking-widest',
+  live: 'bg-live text-live-text text-[10px] font-bold',
 };
 
 /** A small pill beside a name: a kind, a role, a state. */
@@ -111,13 +139,20 @@ export function Notice({ children, class: cls = '' }: { children: ComponentChild
   );
 }
 
-/** The "Loading movies..." page from vod.html. */
+/** The "Loading movies..." page from vod.html; like a skeleton, it shows only after 180 ms. */
 export function Loading({ what }: { what: string }) {
   return (
     <div class="flex flex-col h-full items-center justify-center" role="status">
-      <p class="text-xl text-gray-400">Loading {what}...</p>
+      <p class="appear-late text-xl text-gray-400">Loading {what}...</p>
     </div>
   );
+}
+
+export function ChannelMark({ src }: { src?: string }) {
+  return <span class="channel-mark">
+    <Poster key={src} src={src} alt="" class="object-contain" />
+    <LiveTVIcon />
+  </span>;
 }
 
 /** A poster that hides itself if the image fails, as the Python UI's onerror did. */
@@ -137,11 +172,21 @@ export function tint(title: string, lightness = 26): string {
   return `hsl(${Math.abs(h) % 360} 32% ${lightness}%)`;
 }
 
+/** How wide a poster is shown: a row's (POSTER_W) or a grid's, about the same. */
+export const POSTER_SIZES = 'auto, (min-width: 640px) 184px, 120px';
+/** How wide a 16:9 card in a row is shown. */
+export const WIDE_SIZES = 'auto, (min-width: 640px) 300px, 224px';
+
 /**
  * Artwork that fills its (relative) box: the image, or, when there is none
  * or it fails to load, the title on its tinted card. With named, the title
  * is the card's text either way (hidden behind an image), so a link around
  * it is named by it; otherwise the fallback is a plain tint.
+ *
+ * The image is asked for at about the size it is shown (sizes, see
+ * lib/images.ts). It stays hidden over the title's tint until it has
+ * decoded, then fades in, so a card never paints in strips; one already
+ * in the browser's cache shows at once, and reduced motion skips the fade.
  */
 export function Artwork({
   src,
@@ -149,23 +194,49 @@ export function Artwork({
   named = true,
   big,
   class: cls = 'object-cover',
+  sizes = POSTER_SIZES,
 }: {
   src?: string;
   title: string;
   named?: boolean;
   big?: boolean;
   class?: string;
+  /** How wide it is shown, as an <img> sizes attribute. */
+  sizes?: string;
 }) {
   const [failed, setFailed] = useState('');
+  // The src that is ready to show, and whether it became ready after mounting (and so fades in).
+  const [ready, setReady] = useState<{ src: string; fade: boolean } | null>(null);
+  const img = useRef<HTMLImageElement>(null);
+  useLayoutEffect(() => {
+    const el = img.current;
+    if (el && src && el.complete && el.naturalWidth > 0) setReady({ src, fade: false });
+  }, [src]);
   if (src && failed !== src) {
+    const shown = ready?.src === src;
+    const fade = shown && ready.fade;
+    const onLoad = () => {
+      const el = img.current;
+      const decoded = el?.decode ? el.decode() : Promise.resolve();
+      decoded.catch(() => undefined).then(() => {
+        if (img.current?.getAttribute('src') === src) setReady((r) => (r?.src === src ? r : { src, fade: true }));
+      });
+    };
     return (
       <>
+        {!shown && <span class="absolute inset-0" style={{ backgroundColor: tint(title) }} />}
         <img
+          ref={img}
+          // Before src: an <img> starts loading when src is set, so the
+          // size it should pick and its laziness have to be there first.
+          loading="lazy"
+          {...imageSizes(src, sizes)}
           src={src}
           alt=""
-          class={'absolute inset-0 w-full h-full ' + cls}
-          loading="lazy"
+          class={'absolute inset-0 w-full h-full ' + cls + (fade ? ' art-fade' : '')}
+          style={shown ? undefined : { opacity: 0 }}
           decoding="async"
+          onLoad={onLoad}
           onError={() => setFailed(src)}
         />
         {named && <span class="sr-only">{title}</span>}
@@ -174,7 +245,6 @@ export function Artwork({
   }
   return (
     <span class="absolute inset-0 flex items-end" style={{ backgroundColor: tint(title) }}>
-      <span class="absolute inset-0 bg-gradient-to-br from-white/10 to-black/40" />
       {named && (
         <span
           class={
@@ -206,7 +276,7 @@ export function Progress({ pct, class: cls = 'absolute inset-x-0 bottom-0' }: { 
   );
 }
 
-export const POSTER_GRID = 'grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-2.5 sm:gap-3.5 pb-4';
+export const POSTER_GRID = 'poster-grid grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-2.5 sm:gap-3.5 pb-4';
 
 /** Cards and chips that arrow keys move between (lib/spatial.ts). */
 export const NAV = { 'data-nav': '' };
@@ -218,7 +288,7 @@ export function titleHref(item: Item): string {
 
 /** A poster's corner mark, top left: the YOURS and STREAM badges' and the release date's. */
 export const POSTER_BADGE =
-  'absolute top-1.5 left-1.5 z-10 pointer-events-none px-1.5 py-0.5 rounded text-[9px] sm:text-[10px] font-bold tracking-wider uppercase shadow ';
+  'absolute top-1.5 left-1.5 z-10 pointer-events-none px-1.5 py-0.5 rounded text-[12px] font-bold shadow ';
 
 /** A title yet to come out: the day it does ("Dec 12"), in the poster's corner. */
 export function ReleaseBadge({ label }: { label: string }) {
@@ -230,12 +300,32 @@ export function ReleaseBadge({ label }: { label: string }) {
   );
 }
 
+// A parent lookup is only needed for episodes without a season number.
+// Start it on first appearance and leave the number in place after scrolling.
+export function useEpisodeSeason(item: HomeItem | undefined, ref: RefObject<HTMLElement | null>, client?: Client) {
+  const parent = item?.season == null && item?.parent;
+  const [seen, setSeen] = useState<string>();
+  useEffect(() => {
+    if (!parent || seen === parent || !ref.current) return;
+    return watchVisibility(ref.current, visible => { if (visible) setSeen(parent); });
+  }, [parent, seen, ref]);
+  const season = useGet<Item>(parent && seen === parent ? '/items/' + encodeURIComponent(parent) : null, undefined, client);
+  return item?.season ?? (season.data?.ref === parent ? season.data?.number : undefined);
+}
+
+function EpisodeCaption({ item, client }: { item: HomeItem; client?: Client }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const season = useEpisodeSeason(item, ref, client);
+  const series = item.series_title === item.title ? '' : item.series_title;
+  return <span ref={ref}>{[episodeNumbers(season, item.number), series, item.title].filter(Boolean).join(' · ')}</span>;
+}
+
 /**
- * A film or series poster: the artwork alone, named by the title (its
+ * A poster with a title under the picture (its
  * scores in the tooltip), with an optional watch progress bar; one yet to
  * come out carries the day it does (ReleaseBadge).
  */
-export function PosterCard({ item, href: dest, progress }: { item: Item; href?: string; progress?: number }) {
+export function PosterCard({ item, href: dest, progress, client }: { item: HomeItem; href?: string; progress?: number; client?: Client }) {
   const r = rating(item.rating);
   const scores = ratingLabels(item.ratings)
     .map((l) => l.label)
@@ -245,16 +335,21 @@ export function PosterCard({ item, href: dest, progress }: { item: Item; href?: 
     <Link
       {...NAV}
       href={dest ?? titleHref(item)}
-      class="card relative block aspect-[2/3] rounded-lg overflow-hidden bg-white/5"
+      class="card relative block rounded-lg"
       title={item.title + (coming ? `\nComing ${coming}` : '') + (scores ? `\n${scores}` : r ? `\n★ ${r}` : '')}
     >
-      <Artwork src={item.image} title={item.title} />
+      <span class="card-picture relative block aspect-[2/3] rounded-lg overflow-hidden bg-white/5">
+        <Artwork src={item.image} title={item.title} named={false} />
+        {progress !== undefined && <Progress pct={progress} />}
+      </span>
+      <CardTitle>
+        {item.kind === 'episode' ? <EpisodeCaption item={item} client={client} /> : item.title}
+      </CardTitle>
       {coming ? (
         <ReleaseBadge label={coming} />
       ) : (
         item.streams && <span class={POSTER_BADGE + 'bg-black/70 text-gray-100'}>Stream</span>
       )}
-      {progress !== undefined && <Progress pct={progress} />}
     </Link>
   );
 }
@@ -275,7 +370,7 @@ export function ChannelCard({ item, now = Date.now(), onPlay }: { item: Item; no
     <Link
       href={guidePlayHref(item.ref)}
       onClick={onPlay}
-      class="card flex flex-col items-center h-full p-4 rounded-lg bg-white/5 text-sm"
+      class="card min-w-0 flex flex-col h-full p-2.5 sm:p-4 rounded-lg bg-white/5 text-sm"
       title={
         item.title +
         (item.source ? `\n${item.source.name}` : '') +
@@ -283,14 +378,11 @@ export function ChannelCard({ item, now = Date.now(), onPlay }: { item: Item; no
       }
       aria-label={`${name}${on ? `, ${on.title}, on now` : ''}, play live`}
     >
-      <Poster src={item.image} alt="" class="w-16 h-16 object-contain mb-2" />
-      <span class="text-center line-clamp-2">
-        {item.number ? <span class="text-gray-400">{item.number} </span> : null}
-        {item.title}
-      </span>{' '}
+      <Poster src={item.image} alt="" class="self-center w-16 h-16 object-contain mb-2" />
+      <CardTitle>{name}</CardTitle>{' '}
       {on && (
-        <span class="w-full mt-2">
-          <span class="block text-xs text-gray-400 text-center truncate">{on.title}</span>
+        <>
+          <CardTitle>{on.title}</CardTitle>
           <span
             class="block mt-1 h-1 rounded-full bg-white/25 overflow-hidden"
             role="progressbar"
@@ -301,7 +393,7 @@ export function ChannelCard({ item, now = Date.now(), onPlay }: { item: Item; no
           >
             <span class="block h-full bg-progress" style={{ width: `${pct}%` }} />
           </span>
-        </span>
+        </>
       )}
     </Link>
   );

@@ -28,7 +28,7 @@ export function markOf(changes: MarkChanges, channel: string, p: Programme): Pro
     const id = changes.series.get(sk);
     if (id) return p.recording ?? { state: 'series', series: id };
     // The rule is gone: its scheduled airings with it, what it recorded stays.
-    if (p.recording?.id && p.recording.state !== 'scheduled') return p.recording;
+    if (p.recording?.id && p.recording.state !== 'scheduled') return { id: p.recording.id, state: p.recording.state };
     return undefined;
   }
   return p.recording;
@@ -85,7 +85,7 @@ export function expiresLabel(expiresAt: string | null, now: number): string {
   const left = Date.parse(expiresAt) - now;
   if (left <= 60 * 60_000) return 'Deletes soon';
   const hours = Math.round(left / (60 * 60_000));
-  if (hours < 48) return `Deletes in ${hours} hours`;
+  if (hours < 48) return `Deletes in ${hours} hour${hours === 1 ? '' : 's'}`;
   return `Deletes in ${Math.round(hours / 24)} days`;
 }
 
@@ -93,8 +93,4 @@ type DVRPermission = Pick<Recording | RecordingSeries, 'mine' | 'owner' | 'can_d
 
 export function scheduledBy(entry?: DVRPermission): string {
   return entry && !entry.mine && entry.owner ? `Scheduled by ${entry.owner.username}` : '';
-}
-
-export function sharedDVRConfirmation(entry: DVRPermission, action: 'Cancel' | 'Delete'): string {
-  return entry.mine ? '' : `${entry.owner?.username ?? 'Another member'} scheduled this. ${action} it for everyone?`;
 }

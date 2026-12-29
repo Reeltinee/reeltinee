@@ -112,8 +112,17 @@ func (s *Service) trickplaySheet(w http.ResponseWriter, r *http.Request) {
 	}
 	idx, ok := strings.CutSuffix(r.PathValue("name"), ".jpg")
 	index, err := strconv.Atoi(idx)
+	if !ok || err != nil || index < 0 || t.trickplay == nil || index >= t.trickplay.Sheets() {
+		httpapi.Error(w, http.StatusNotFound, "not_found", "no such trickplay sheet")
+		return
+	}
+	if t.thumbs != nil {
+		// A streamed copy's, which the server makes (streamed_trickplay.go).
+		s.streamedSheet(w, r, t, index)
+		return
+	}
 	tp, isTP := t.src.src.(source.Trickplayer)
-	if !ok || err != nil || index < 0 || !isTP || t.trickplay == nil || index >= t.trickplay.Sheets() {
+	if !isTP {
 		httpapi.Error(w, http.StatusNotFound, "not_found", "no such trickplay sheet")
 		return
 	}

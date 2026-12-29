@@ -20,16 +20,19 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/reeltinee/reeltinee/internal/assistant"
 	"github.com/reeltinee/reeltinee/internal/auth"
 	"github.com/reeltinee/reeltinee/internal/catalog"
 	"github.com/reeltinee/reeltinee/internal/httpapi"
 	"github.com/reeltinee/reeltinee/internal/ratings"
 	"github.com/reeltinee/reeltinee/internal/recorder"
+	"github.com/reeltinee/reeltinee/internal/skiptimes"
 	"github.com/reeltinee/reeltinee/internal/source"
 	"github.com/reeltinee/reeltinee/internal/store"
 	"github.com/reeltinee/reeltinee/internal/watch"
@@ -39,6 +42,11 @@ import (
 type Guard interface {
 	RequireUser(http.Handler) http.Handler
 	RequireAdmin(http.Handler) http.Handler
+}
+
+// AssistantStatus tells the assistant's month so far (assistant.Service).
+type AssistantStatus interface {
+	Status(ctx context.Context) (assistant.Status, error)
 }
 
 // Resolver looks up host names, for CheckURL and the image fetcher.
@@ -79,6 +87,9 @@ type Options struct {
 	// those rows Home shows, 0 for none, at most MaxRecommendationRows.
 	Recommendations    bool
 	RecommendationRows int
+	// SkipTimes, when set, asks community databases for skip markers an
+	// item's source doesn't have (skiptimes.go).
+	SkipTimes *skiptimes.Client
 	// Ratings adds the review-site scores kept from MDBList to items;
 	// nil for only those the sources give.
 	Ratings *ratings.Service
@@ -115,12 +126,18 @@ type Options struct {
 	DownloadPrefix  string
 	// Profiles switches nested profiles on (REELTINEE_PROFILES; profiles.go).
 	Profiles bool
+	// DialogueSearch turns on dialogue search: its indexer (RunDialogue)
+	// and GET /api/v1/search/dialogue (REELTINEE_DIALOGUE_SEARCH; dialogue.go).
+	DialogueSearch bool
 	// Push sends "Ready for you" items to iPhones and iPads through APNs
 	// (see notify.go); nil for none.
 	Push Pusher
 	// LogKeep is how long a log an app sent is kept (see diagnostics.go);
 	// DefaultLogKeep if 0.
 	LogKeep time.Duration
+	// Assistant is the "Describe it" assistant, for its month's spending
+	// on the admin's Server page (internal/assistant); nil for none.
+	Assistant AssistantStatus
 	// Cluster coordinates the servers sharing a Postgres database: which
 	// one leads background work, and their wakes (see cluster.go). Nil for
 	// one server that always leads.
@@ -169,17 +186,30 @@ type Service struct {
 	telemetry *userLimiter
 	// starts limits each user's play starts.
 	starts *userLimiter
+	// prepares limits each user's play warm-ups (prepare.go).
+	prepares *userLimiter
+	// probes remembers probes for the plays that follow (prepare.go).
+	probes mediaCache
+	// skipTimes is Options' SkipTimes.
+	skipTimes *skiptimes.Client
 	// keeps limits each user's requests to keep a title (see keep.go).
 	keeps *userLimiter
 	// subtitles limits each user's subtitle searches and downloads (see subtitles.go).
 	subtitles *userLimiter
 	// downloadAsks: POST /downloads, which reads the source twice.
 	downloadAsks *userLimiter
-	// searches limits each user's searches (see sourcesearch.go).
-	searches *userLimiter
+	// searches limits each user's searches (see sourcesearch.go), and
+	// dialogueSearches their dialogue searches, which the Search page
+	// makes beside them.
+	searches         *userLimiter
+	dialogueSearches *userLimiter
+	// dlg is dialogue search's indexer (see dialogue.go).
+	dlg dialogueState
 	// logSends: POST /diagnostics/logs; logKeep is Options.LogKeep.
 	logSends *userLimiter
 	logKeep  time.Duration
+	// assistant: see Options.Assistant.
+	assistant AssistantStatus
 
 	pb    *Playback
 	media *mediaSigner
@@ -197,6 +227,8 @@ type Service struct {
 	fallbacks fallbackLog
 	// streamed keeps titles' streamed versions a little while (see streamed.go).
 	streamed streamedCache
+	// thumbs makes streamed copies' previews (see streamed_trickplay.go).
+	thumbs thumbSheets
 
 	// info, imageDir and imageMax are Options' Server, ImageCacheDir and
 	// ImageCacheBytes; version is the server's, known from Register.
@@ -294,15 +326,20 @@ func New(st *store.Store, log *slog.Logger, opts Options) (*Service, error) {
 	}
 	s.telemetry = newUserLimiter(telemetryBurst, telemetryEvery)
 	s.starts = newUserLimiter(playStartBurst, playStartEvery)
+	s.prepares = newUserLimiter(prepareBurst, prepareEvery)
 	s.keeps = newUserLimiter(keepBurst, keepEvery)
 	s.subtitles = newUserLimiter(subtitleBurst, subtitleEvery)
 	s.downloadAsks = newUserLimiter(downloadAskBurst, downloadAskEvery)
 	s.searches = newUserLimiter(searchBurst, searchEvery)
+	s.dialogueSearches = newUserLimiter(searchBurst, searchEvery)
+	s.dlg.on = opts.DialogueSearch
 	s.logSends = newUserLimiter(logBurst, logEvery)
 	s.logKeep = opts.LogKeep
+	s.assistant = opts.Assistant
 	if s.logKeep <= 0 {
 		s.logKeep = DefaultLogKeep
 	}
+	s.skipTimes = opts.SkipTimes
 	s.recs.on, s.recs.rows = opts.Recommendations, min(max(opts.RecommendationRows, 0), MaxRecommendationRows)
 	s.overviews.max, s.colls.max, s.watched.max = cacheEntries, cacheEntries, cacheEntries
 	s.reg = &registry{s: s}
@@ -324,6 +361,9 @@ func New(st *store.Store, log *slog.Logger, opts Options) (*Service, error) {
 		}
 		s.native = rec
 	}
+	if s.pb != nil && s.pb.Manager != nil {
+		s.pb.Manager.SetOnLiveAudioChanged(s.forgetLiveProbeByItem)
+	}
 	s.handleWakes()
 	return s, nil
 }
@@ -343,6 +383,19 @@ func (s *Service) Register(api *httpapi.Server, g Guard) {
 	}
 
 	s.version = api.Version
+	// Dialogue search is one of the server's capabilities while it is on,
+	// beside those already listed (auth registers profiles' first).
+	caps := api.Capabilities
+	api.Capabilities = func(r *http.Request) []string {
+		var out []string
+		if caps != nil {
+			out = caps(r)
+		}
+		if s.dlg.on {
+			out = append(slices.Clone(out), CapabilityDialogueSearch)
+		}
+		return out
+	}
 
 	// The API description is public, like the health probe.
 	api.HandleFunc("GET /api/v1/openapi.json", s.openapiSpec)
@@ -354,6 +407,7 @@ func (s *Service) Register(api *httpapi.Server, g Guard) {
 	user("GET /api/v1/channels/{ref}/now", s.channelNow)
 	user("GET /api/v1/guide", s.guide)
 	user("GET /api/v1/search", limited(s.searches, s.search))
+	user("GET /api/v1/search/dialogue", limited(s.dialogueSearches, s.searchDialogue))
 	user("GET /api/v1/categories", s.categories)
 	user("GET /api/v1/genres", s.genres)
 	user("GET /api/v1/library/landing", s.landing)
@@ -399,10 +453,12 @@ func (s *Service) Register(api *httpapi.Server, g Guard) {
 	user("POST /api/v1/player-fallbacks", limited(s.telemetry, s.playerFallback))
 	user("POST /api/v1/player-plays", limited(s.telemetry, s.playerPlay))
 	user("POST /api/v1/playback", limited(s.starts, s.play))
+	user("POST /api/v1/playback/prepare", limited(s.prepares, s.prepare))
 	user("POST /api/v1/playback/{id}/seek", s.seek)
 	user("POST /api/v1/playback/{id}/progress", s.progress)
 	user("DELETE /api/v1/playback/{id}", s.stopPlay)
 	user("GET /api/v1/playback/{id}/trickplay/{name}", s.trickplaySheet)
+	user("GET /api/v1/playback/{id}/on-screen", s.onScreen)
 	// Signed, or signed in: players fetch these without credentials.
 	api.Handle("GET /api/v1/playback/{id}/{name}", s.mediaHandler(g))
 	api.HandleFunc("OPTIONS /api/v1/playback/{id}/{name}", mediaPreflight)

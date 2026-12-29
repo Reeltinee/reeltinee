@@ -108,7 +108,7 @@ describe('wantsPicker', () => {
 
 describe('avatars', () => {
   it('has the contract’s preset ids and colors, with art for each', () => {
-    // The contract lies outside web/, which CI checks out alone.
+    // The contract lies outside web/, which can be checked out alone.
     const contract = resolve(__dirname, '../../../server/docs/profiles.md');
     if (existsSync(contract)) {
       const doc = readFileSync(contract, 'utf8').replace(/\s+/g, ' ');
@@ -137,7 +137,7 @@ describe('avatars', () => {
 });
 
 describe('the contract fixtures', () => {
-  // CI checks out web/ alone; locally, the copy must match the server's.
+  // web/ can be checked out alone; beside the server, the copy must match its.
   const server = resolve(__dirname, '../../../server/docs/profiles-fixtures');
   it.runIf(existsSync(server))('are a byte-for-byte copy of server/docs/profiles-fixtures', () => {
     const here = resolve(__dirname, '../test/profiles-fixtures');

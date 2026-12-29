@@ -3,7 +3,7 @@
 // ingest, or a movie's or an episode's original file, in the browser and
 // draws it with WebGPU. It is not
 // part of this build: the server image carries its prebuilt files under
-// /webgpu/ (server-image.yml), and the app imports them at run time, so a
+// /webgpu/, and the app imports them at run time, so a
 // build or server without them simply has no new player.
 //
 // It is the player a play starts in unless the viewer switched it off (the

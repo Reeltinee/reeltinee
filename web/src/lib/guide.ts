@@ -5,7 +5,10 @@
 // Also the order of the channels the guide shows, kept for the player's
 // channel up/down.
 
-import type { Programme } from '../api/types';
+import { shownChannels } from './prefs';
+import { getGuide } from '../api/guide';
+import type { Client } from '../api/client';
+import type { Item, Page, Programme } from '../api/types';
 import { type ClockPref, timeOfDay } from './format';
 
 export const MINUTE = 60_000;
@@ -157,17 +160,129 @@ const ORDER_KEY = 'reeltinee:guide-order';
 let order: string[] | null = null;
 let lastChannel: string | null = null;
 
-export function setChannelOrder(refs: string[]): void {
+// Only the current page's labels are needed during a channel change.
+// Keep display names out of session storage.
+let names = new Map<string, string>();
+
+// A Home preview or the first page is usable immediately. Complete it
+// from /channels after opening, without touching the playing ticket.
+let partial = false;
+let origin = 0;
+export function lineupOrigin() { return origin; }
+
+// The mini guide can open while the player is still paging the lineup.
+const listeners = new Set<() => void>();
+export function watchLineup(update: () => void) {
+  listeners.add(update);
+  return () => { listeners.delete(update); };
+}
+
+export function channelLabel(ref: string) {
+  return names.get(ref);
+}
+
+type Continuation = { kind: 'saved' | 'channels'; cursor: string }
+  | { kind: 'guide'; cursor: string; category: string; from: number; to: number; limit: number;
+      savedOnly: boolean; favorites: ReadonlySet<string> | null };
+let tail: { query: Continuation; items: Item[] } | undefined;
+
+async function nextPage(q: Continuation | undefined, client: Client, signal: AbortSignal): Promise<Page> {
+  if (q?.kind === 'guide') {
+    const page = await getGuide({
+      from: new Date(q.from), to: new Date(q.to), category: q.category || undefined,
+      limit: q.limit, cursor: q.cursor,
+    }, client, signal);
+    const items = page.channels.map(c => c.channel).filter(c => !q.savedOnly || q.favorites?.has(c.ref));
+    return { items, next: page.next };
+  }
+  const saved = q?.kind === 'saved';
+  return client.get(saved ? '/favorites' : '/channels', {
+    query: { limit: saved ? 50 : 500, sort: saved ? undefined : 'number', cursor: q?.cursor, kind: saved ? 'channel' : undefined }, signal,
+  });
+}
+
+/** Keep the cursor on failure or minimization. Only a new selection replaces
+ * the source. A lone result gets neighbors from the full channel list. */
+export async function completeLineup(ref: string, client: Client, signal: AbortSignal, changed: () => void) {
+  if (!partial && stepChannel(ref, 1)) return;
+  const source = origin;
+  if (!order?.includes(ref)) tail = undefined;
+  do {
+    const query = tail?.query;
+    const page = await nextPage(query, client, signal);
+    if (signal.aborted || source !== origin) return;
+    let items = [...(tail?.items ?? []), ...shownChannels(page.items.filter(c => c.kind === 'channel'), c => c.ref)];
+    if (query?.kind === 'saved') items.sort(byNumber);
+    if (query?.kind === 'guide' && !query.savedOnly && query.favorites) {
+      const saved = query.favorites;
+      items = [...items.filter(c => saved.has(c.ref)), ...items.filter(c => !saved.has(c.ref))];
+    }
+    tail = page.next ? { query: { ...(query ?? { kind: 'channels' }), cursor: page.next }, items } : undefined;
+    const refs = items.map(c => c.ref);
+    if (!refs.includes(ref)) {
+      if (tail) continue;
+      refs.unshift(ref);
+    }
+    // Only one visible result in the entire filter, not just its first page.
+    if (!tail && refs.length === 1 && query && query.kind !== 'channels') {
+      return completeLineup(ref, client, signal, changed);
+    }
+    installOrder(refs, !!tail);
+    rememberNames(items);
+    for (const update of listeners) update();
+    changed();
+  } while (tail);
+}
+
+// Search, recent rows and Saved are ranked independently of channel
+// numbers. Keep their membership, but step in guide order. The Guide
+// itself supplies its own order (including custom groups and favorites first).
+const byNumber = (a: Item, b: Item) => (a.number ?? 0) - (b.number ?? 0);
+
+export function setNumberedLineup(items: Item[], more: boolean | Continuation = false) {
+  setLineup(items.slice().sort(byNumber), more);
+}
+
+export function setLineup(items: Item[], more: boolean | Continuation = false) {
+  setChannelOrder(items.map((c) => c.ref), !!more);
+  if (typeof more === 'object') tail = { query: more, items };
+  rememberNames(items);
+}
+
+function rememberNames(items: Item[]) {
+  names = new Map(items.map((c) => [c.ref, [c.number, c.title].filter(Boolean).join(' ')]));
+}
+
+export function channelLabels(ref: string, dir: 1 | -1) {
+  const order = channelOrder();
+  const index = order.indexOf(ref);
+  if (index < 0 || order.length < 2) return [];
+  const before = stepChannel(ref, dir === 1 ? -1 : 1, order);
+  const after = stepChannel(ref, dir, order);
+  if (!before || !after) return [];
+  const refs = [before, ref, after];
+  return refs.map((r) => names.get(r) ?? '').filter(Boolean);
+}
+
+export function setChannelOrder(refs: string[], more = false): void {
+  origin++;
+  tail = undefined;
+  installOrder(refs, more);
+}
+
+function installOrder(refs: string[], more: boolean) {
+  partial = more;
+  names.clear();
   order = refs.slice();
   try {
-    sessionStorage.setItem(ORDER_KEY, JSON.stringify(order));
+    sessionStorage.setItem(ORDER_KEY, JSON.stringify(more ? [] : order));
   } catch {
     // Private mode or full: the order lasts as long as the page.
   }
 }
 
 export function channelOrder(): string[] {
-  if (order) return order;
+  if (order) return shownChannels(order, ref => ref);
   try {
     const raw = sessionStorage.getItem(ORDER_KEY);
     const v: unknown = raw ? JSON.parse(raw) : null;
@@ -175,14 +290,21 @@ export function channelOrder(): string[] {
   } catch {
     // Unreadable: no order.
   }
-  return order ?? [];
+  return shownChannels(order ?? [], ref => ref);
 }
 
 /** The channel dir steps from ref in the guide's order, wrapping round; null if ref isn't in it. */
 export function stepChannel(ref: string, dir: 1 | -1, refs = channelOrder()): string | null {
   const i = refs.indexOf(ref);
   if (i < 0 || refs.length < 2) return null;
-  return refs[(i + dir + refs.length) % refs.length]!;
+  if (partial && (i + dir < 0 || i + dir >= refs.length)) return null;
+  const next = refs[(i + dir + refs.length) % refs.length]!;
+  // Later favorites can still be inserted between these two groups.
+  const q = tail?.query;
+  // Any remaining Saved page can insert a nearer neighbor.
+  if (q?.kind === 'saved') return null;
+  if (q?.kind === 'guide' && q.favorites && q.favorites.has(ref) !== q.favorites.has(next)) return null;
+  return next;
 }
 
 /**
@@ -246,4 +368,17 @@ export function livePlayHref(ref: string, fromGuide = false): string {
 /** Where the guide opens a channel: the player, told it came from the guide (for channel up and down). */
 export function guidePlayHref(ref: string): string {
   return '/play/' + encodeURIComponent(ref) + '?start=0&from=guide';
+}
+
+/** Channel up (the next channel in the guide, as a TV's CH+) and down. */
+const KEY_CH_UP = new Set(['ChannelUp', 'PageUp']);
+const KEY_CH_DOWN = new Set(['ChannelDown', 'PageDown']);
+// Tizen's and webOS's channel keys, which some send with no key name.
+const KEYCODE_CH_UP = new Set([427, 33]);
+const KEYCODE_CH_DOWN = new Set([428, 34]);
+
+export function channelKey(e: KeyboardEvent) {
+  if (KEY_CH_UP.has(e.key) || KEYCODE_CH_UP.has(e.keyCode)) return 1;
+  if (KEY_CH_DOWN.has(e.key) || KEYCODE_CH_DOWN.has(e.keyCode)) return -1;
+  return undefined;
 }

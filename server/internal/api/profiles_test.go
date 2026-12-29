@@ -87,7 +87,8 @@ func TestProfilesKidsLimitsFollowTheProfile(t *testing.T) {
 func TestProfilesHouseholdSources(t *testing.T) {
 	e := newKidsEnv(t)
 	_, adultHH := e.profileOf(e.adultID)
-	expect(t, e.do("GET", "/api/v1/admin/households", e.root, nil), http.StatusNotFound, "profiles_off")
+	expect(t, e.do("GET", "/api/v1/admin/households", e.root, nil), http.StatusOK, "")
+	expect(t, e.do("PUT", "/api/v1/admin/households/"+adultHH+"/sources", e.root, map[string]any{"sources": nil}), http.StatusNotFound, "profiles_off")
 	e.svc.profiles = true
 	w := e.do("GET", "/api/v1/admin/households", e.root, nil)
 	expect(t, w, http.StatusOK, "")
@@ -201,16 +202,42 @@ func TestProfilesHouseholdRecordings(t *testing.T) {
 		}
 		return d
 	}
-	if d := view(false); d.mayDelete(partner) {
+	_, tinyHH := e.profileOf(e.tinyLogin())
+	if d := view(false); d.mayDelete(partner, adultHH) {
 		t.Error("profiles off: may delete another login's recording")
 	}
 	d := view(true)
-	if !d.mayDelete(partner) || !d.mayDelete(e.adultID) || d.mayDelete(e.tiny) {
-		t.Errorf("profiles on: partner %v self %v other household %v", d.mayDelete(partner), d.mayDelete(e.adultID), d.mayDelete(e.tiny))
+	if !d.mayDelete(partner, adultHH) || !d.mayDelete(e.adultID, adultHH) || d.mayDelete(e.tinyLogin(), tinyHH) {
+		t.Error("profiles on: a grown-up deletes the household's recordings and no other's")
 	}
-	if src := e.src; !d.sees(src, "live-kids", partner, false) {
+	if !d.sees(e.src, "live-kids", partner, adultHH, false) {
 		t.Error("profiles on: a household recording isn't listed")
 	}
+	// The recording stays the household's once the login that made it is gone.
+	e.exec(`INSERT INTO recordings (id, source_id, upstream_id, channel_item, user_id, household_id, shared, title, programme_start,
+		programme_stop, start, stop, state, created_at) VALUES ('gone', ?, 'u-gone', 'live-kids', ?, ?, 0, 'Kept', 1, 2, 1, 2, 'recorded', 1)`,
+		e.src, partner, adultHH)
+	e.exec(`DELETE FROM users WHERE id = ?`, partner)
+	list, err := e.svc.queryRecs(ctx, `WHERE r.id = 'gone'`)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("recordings %v %v", list, err)
+	}
+	x := list[0]
+	if x.UserID != "" || !d.sees(x.SourceID, x.ChannelItem, x.UserID, x.HouseholdID, x.Shared) || !d.mayDelete(x.UserID, x.HouseholdID) {
+		t.Errorf("a removed login's recording isn't the household's: %+v", x)
+	}
+	if view(false).mayDelete(x.UserID, x.HouseholdID) {
+		t.Error("profiles off: a recording with no owner may be deleted")
+	}
+}
+
+// tinyLogin is the id of the login "tiny".
+func (e *kidsEnv) tinyLogin() (id string) {
+	e.t.Helper()
+	if err := e.st.R.QueryRow(`SELECT id FROM users WHERE username = 'tiny'`).Scan(&id); err != nil {
+		e.t.Fatal(err)
+	}
+	return id
 }
 
 // errCode is a JSON error answer's code.

@@ -824,3 +824,39 @@ func (c *Catalog) Titles(ctx context.Context, limit int) ([]Titled, error) {
 	}
 	return out, rows.Err()
 }
+
+// ChannelLabels returns channel titles and images for a recording list.
+// The caller's scopes and content restrictions apply as they do in Get.
+func (c *Catalog) ChannelLabels(ctx context.Context, a Access, keys map[ItemKey]bool) (map[ItemKey]source.Item, error) {
+	allowed := map[Scope]bool{}
+	for _, sc := range a.Scopes {
+		allowed[sc] = true
+	}
+	var pairs [][3]string
+	for k := range keys {
+		if allowed[k.Scope()] {
+			pairs = append(pairs, [3]string{k.SourceID, k.ViewKey, k.ItemID})
+		}
+	}
+	if len(pairs) == 0 {
+		return nil, nil
+	}
+	rows, err := c.st.R.QueryContext(ctx, `SELECT i.source_id,i.view_key,i.item_id,i.title,i.image
+ FROM json_each(:pairs) k JOIN catalog_items i ON i.source_id=k.value ->> 0
+ AND i.view_key=k.value ->> 1 AND i.item_id=k.value ->> 2
+ WHERE i.kind='channel'`+a.restrictAnd("i"), append(a.kidsArgs(), sql.Named("pairs", mustJSON(pairs)))...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[ItemKey]source.Item, len(pairs))
+	for rows.Next() {
+		var k ItemKey
+		var it source.Item
+		if err := rows.Scan(&k.SourceID, &k.ViewKey, &k.ItemID, &it.Title, &it.Image); err != nil {
+			return nil, err
+		}
+		out[k] = it
+	}
+	return out, rows.Err()
+}

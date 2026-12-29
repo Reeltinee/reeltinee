@@ -259,8 +259,7 @@ func archiveUntil(now time.Time) time.Time {
 // minute of the channel's clock: the archive is asked for from the
 // minute (archiveFrom), and the session's first run waits until it has
 // read past the position, so everything between the two was read before
-// the first picture (57 s of it, 7 s of a 23 s open, production
-// 2026-12-09).
+// the first picture.
 func startOverAt(progStart time.Time, start, aired time.Duration) time.Duration {
 	start = max(min(start, aired-time.Minute), 0)
 	return max(progStart.Add(start).Truncate(time.Minute).Sub(progStart), 0)
@@ -484,7 +483,7 @@ func (s *Service) playCatchup(w http.ResponseWriter, r *http.Request, a *access,
 	pj.Catchup = true
 	pj.StartOver = startOver
 	t := &ticket{
-		id: sess.ID(), userID: a.userID, sessionID: sessionOf(r), ref: ref, src: v, title: title,
+		id: sess.ID(), userID: a.userID, profileID: a.profileID, sessionID: sessionOf(r), ref: ref, src: v, title: title,
 		method: decision.Method, reasons: decision.Reasons, duration: length, start: sess.Info().Offset,
 		started: time.Now(), session: sess, revoke: revoke, programme: &pj, raw: copied, copied: copied,
 		startOver: startOver, progStart: prog.Start,

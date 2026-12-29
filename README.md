@@ -3,7 +3,7 @@
 # Reeltinee
 
 Reeltinee is a self-hosted TV server for a household. It puts live TV, a program
-guide, films and series from the sources you already have behind one web app,
+guide, movies and shows from the sources you already have behind one web app,
 and plays them in any modern browser, converting on the server only what the
 browser in front of it can't play.
 
@@ -12,21 +12,40 @@ It reads:
 - **Live TV**: HDHomeRun tuners, Xtream providers and M3U playlists, with
   XMLTV guides and catch-up where the source has it.
 - **Addons** (optional, off unless you add one): a self-hosted AIOStreams
-  instance, as a Stremio addon, for films and series it finds streams for.
-- **Libraries**: Jellyfin, Emby and Plex, with each film's versions, resume
-  points and favorites. Plex is supported but untested by the maintainers,
+  instance, as a Stremio addon, for movies and shows it finds streams for.
+- **Libraries**: Jellyfin, Emby and Plex, with each movie's versions, resume
+  points and saved titles. Plex is supported but untested by the maintainers,
   who run Jellyfin: it is built to Plex's API documentation, and reports and
   pull requests from Plex users are welcome.
 
 Reeltinee provides no content. You bring your own tuner, subscriptions and
 libraries. See [Your sources and the law](#your-sources-and-the-law).
 
-<p align="center">
-  <img src="docs/screenshots/home.jpg" alt="The home page: continue watching, and rows of films and series" width="49%">
-  <img src="docs/screenshots/guide.jpg" alt="The live TV guide" width="49%">
-  <img src="docs/screenshots/detail-movie.jpg" alt="A film's page" width="49%">
-  <img src="docs/screenshots/player-menu.jpg" alt="The player and its settings menu" width="49%">
-</p>
+## Finding your way around
+
+Home fits up to seven tiles on one screen. On a TV, select Live TV to
+open the guide on your last channel, or press Play/Pause to watch it
+right away. On a phone, tablet or computer, tap or click Live TV to play.
+With no history, the tile shows your first saved channel or the first
+available channel. Hold it or right-click for Channels, Guide, Sports
+and Recordings.
+
+Continue watching has your next episodes. Suggestions has new arrivals and
+personal picks. Movies and Shows open on the full library. Saved keeps titles,
+channels and available recordings together. Search works as you type.
+
+While watching live TV on a TV or computer, press Up or Down to browse
+three channels over the picture. Left and Right move through time.
+Press Select to watch or Back to keep watching your channel. Channel
+Up and Channel Down still change channels right away.
+
+Press Select on the picture to open the channel list beside it. On an
+upright phone or tablet, Channels and Guide sit below the picture. Swipe across the
+video to change channels or pull it down to keep watching in a small player.
+
+Use the arrow keys and Enter with a remote or keyboard. Back returns to your
+place. On a phone, use the dock or pull down from the top of a page. See the
+[web navigation guide](docs/web-navigation.md) for individual controls.
 
 ## Status
 
@@ -46,7 +65,7 @@ on one kind of hardware. Expect rough edges, read the
   film's original language unless you have set your own, and lets you switch.
 - Accounts with a password, OpenID Connect, or a code typed on another device
   for a TV's browser. Groups decide who sees which source.
-- Ratings (IMDb, Rotten Tomatoes, TMDb) on films and series, from the library
+- Ratings (IMDb, Rotten Tomatoes, TMDb) on movies and shows, from the library
   and, with a free [MDBList](https://mdblist.com) API key, MDBList; trailers
   from YouTube in its privacy-enhanced player, or the library's own trailer
   files in Reeltinee's player.

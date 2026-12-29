@@ -73,8 +73,13 @@ export async function restoreSession(): Promise<Me | null> {
     await logoutFromServer();
     return null;
   }
-  const early = api.get<Me>('/me', { noAuthRetry: true }).catch(() => null);
+  let early = api.get<Me>('/me', { noAuthRetry: true }).catch(() => null);
   let refreshed = await api.refresh();
+  if (!refreshed && api.switchedAway) {
+    // Another tab switched profiles meanwhile: signed in still, with its cookies.
+    early = Promise.resolve(null);
+    refreshed = await api.refresh();
+  }
   for (const ms of RESTORE_RETRY_MS) {
     if (refreshed || !api.refreshUnavailable) break;
     await sleep(ms);

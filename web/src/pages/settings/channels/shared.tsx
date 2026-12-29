@@ -191,7 +191,7 @@ export function plural(n: number | undefined | null, one: string, many = one + '
 export function Card({ title, children, class: cls = '' }: { title?: ComponentChildren; children: ComponentChildren; class?: string }) {
   return (
     <section class={'panel p-4 ' + cls}>
-      {title && <h3 class="text-sm font-semibold uppercase tracking-wide text-gray-400 mb-3">{title}</h3>}
+      {title && <h3 class="text-sm font-semibold text-gray-400 mb-3">{title}</h3>}
       {children}
     </section>
   );

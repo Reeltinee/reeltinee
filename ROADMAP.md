@@ -12,9 +12,10 @@ already released.
   iPhone and iPad, and then in each other browser.
 - **Matroska files whose audio is compressed inside the container**
   (content-encoded tracks) in the Reeltinee engine.
-- **HE-AAC in the Reeltinee engine where the browser can't decode it**, with
-  the engine's own decoder, as AC-3 has. Where the browser's decoder handles
-  it (Chrome, Edge), it plays in the engine already.
+- **HE-AAC files in the Reeltinee engine where the browser can't decode it**,
+  with the engine's own decoder, as AC-3 has. Where the browser's decoder
+  handles it (Chrome, Edge), it plays in the engine already. Live channels'
+  HE-AAC reaches every player as AAC-LC, converted by the server's ingest.
 - **DVB subtitles on live channels in the Reeltinee engine.** Films' picture
   subtitles play in it already; a channel's still need the browser's player.
 - **Closed captions in other video (VC-1) and CEA-708 captions** in the

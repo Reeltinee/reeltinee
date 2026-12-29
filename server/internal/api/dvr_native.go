@@ -2,12 +2,14 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/reeltinee/reeltinee/internal/auth"
 	"github.com/reeltinee/reeltinee/internal/catalog"
 	"github.com/reeltinee/reeltinee/internal/httpapi"
 	"github.com/reeltinee/reeltinee/internal/id"
@@ -264,7 +266,13 @@ func (s *Service) scheduleNativeSeries(ctx context.Context, set DVRSettings, l *
 	if idx == nil {
 		return nil
 	}
+	// Read recordings before skips. A cancellation commits its skip before
+	// deleting the recording outside the lock, so we see at least one.
 	recs, err := s.queryRecs(ctx, `WHERE r.source_id = ?`, l.id)
+	if err != nil {
+		return err
+	}
+	skips, err := s.seriesSkips(ctx, now, now.Add(seriesLookahead))
 	if err != nil {
 		return err
 	}
@@ -281,6 +289,21 @@ func (s *Service) scheduleNativeSeries(ctx context.Context, set DVRSettings, l *
 		}
 	}
 	limit := concurrentLimit(set, l)
+	// admins are the rules' owners who are admins, whom no quota limits.
+	admins := map[string]bool{}
+	if set.QuotaRecordings > 0 || set.QuotaGB > 0 {
+		for _, x := range rules {
+			if x.UserID == "" {
+				continue
+			}
+			var admin bool
+			if err := s.st.R.QueryRowContext(ctx, `SELECT `+auth.IsAdminSQL+` FROM users u WHERE u.id = ?`, x.UserID).
+				Scan(&admin); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			admins[x.UserID] = admin
+		}
+	}
 	if s.dvr.problems == nil {
 		s.dvr.problems = map[string]string{}
 	}
@@ -305,32 +328,45 @@ func (s *Service) scheduleNativeSeries(ctx context.Context, set DVRSettings, l *
 			if p.Title != x.Title || !p.Stop.After(now) || have[airing{x.ChannelItem, p.Start.Unix()}] {
 				continue
 			}
+			if skips[seriesAiring{x.ID, p.Start.Unix()}] {
+				continue
+			}
 			if x.NewOnly && p.Subtitle != "" && episodes[x.ID+"\x00"+p.Subtitle] {
 				continue
 			}
-			want := recRow{SourceID: l.id, ChannelItem: x.ChannelItem, SeriesID: x.ID, UserID: x.UserID, Shared: x.Shared,
-				Title: p.Title, Subtitle: p.Subtitle, Description: p.Description, EPGID: epgID, ProgStart: p.Start,
+			want := recRow{SourceID: l.id, ChannelItem: x.ChannelItem, SeriesID: x.ID, UserID: x.UserID, ProfileID: x.ProfileID, HouseholdID: x.HouseholdID,
+				Shared: x.Shared, Title: p.Title, Subtitle: p.Subtitle, Description: p.Description, EPGID: epgID, ProgStart: p.Start,
 				ProgStop: p.Stop, Start: p.Start.Add(-time.Duration(set.PaddingBeforeMin) * time.Minute),
 				Stop: p.Stop.Add(time.Duration(set.PaddingAfterMin) * time.Minute), State: source.RecordingScheduled,
 				CreatedAt: now}
-			if over := overlapping(recs, want); limit > 0 && len(over)+1 > limit {
+			if over := overlapping(recs, want); limit > 0 && peakOverlap(over, want) >= limit {
 				s.log.Info("DVR: series airing not scheduled: too many recordings at that time", "series", x.ID,
 					"title", p.Title, "start", p.Start.UTC(), "limit", limit)
 				have[airing{x.ChannelItem, p.Start.Unix()}] = true
 				continue
 			}
+			// The rule's owner's quota counts each airing, as it did the
+			// rule (createSeries) and counts a single recording.
+			if x.UserID != "" && !admins[x.UserID] {
+				msg, err := s.overQuota(ctx, set, x.UserID)
+				if err != nil {
+					return err
+				}
+				if msg != "" {
+					s.log.Info("DVR: series airing not scheduled: the rule's owner is at their quota", "series", x.ID,
+						"title", p.Title, "start", p.Start.UTC())
+					have[airing{x.ChannelItem, p.Start.Unix()}] = true
+					continue
+				}
+			}
 			rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			got, err := m.native.Schedule(rctx, source.RecordRequest{ChannelID: x.ChannelItem, Start: want.Start, Stop: want.Stop, Programme: p})
+			want.ID = newRecordingID()
+			err := s.scheduleRec(rctx, m, &want, p)
 			cancel()
 			if err != nil {
 				return err
 			}
-			want.ID, want.UpstreamID, want.Start, want.Stop = newRecordingID(), got.ID, got.Start, got.Stop
-			if err := s.insertRec(ctx, want); err != nil {
-				_ = m.native.DeleteRecording(context.WithoutCancel(ctx), got.ID)
-				return err
-			}
-			s.log.Info("DVR: series airing scheduled", "recording", want.ID, "upstream", got.ID, "series", x.ID,
+			s.log.Info("DVR: series airing scheduled", "recording", want.ID, "upstream", want.UpstreamID, "series", x.ID,
 				"title", p.Title, "start", want.Start.UTC())
 			recs = append(recs, want)
 			have[airing{x.ChannelItem, p.Start.Unix()}] = true
@@ -425,7 +461,7 @@ func (s *Service) playNative(w http.ResponseWriter, r *http.Request, a *access, 
 	start := time.Duration(req.StartMs) * time.Millisecond
 	now := time.Now()
 	t := &ticket{
-		id: id.New(), userID: a.userID, sessionID: sessionOf(r), ref: ref, src: v, title: s.titleOf(r.Context(), a, v, ref),
+		id: id.New(), userID: a.userID, profileID: a.profileID, sessionID: sessionOf(r), ref: ref, src: v, title: s.titleOf(r.Context(), a, v, ref),
 		method: playback.Remux, reasons: []string{"the recording plays from its storage as it is"}, duration: dur,
 		startAt: start, started: now, lastActive: now, native: &nativeTicket{src: n, id: upID, recording: live},
 	}

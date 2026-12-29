@@ -1,5 +1,3 @@
-// Appearance: the theme, Mid-Century Modern (the default) or Sunset Matinee,
-// as two cards; the chosen one has the focus-colored outline and a check.
 // The theme is this device's (brand/theme.ts), so it shows at once and
 // needs no saving. Below, the typefaces' licenses.
 
@@ -20,17 +18,11 @@ function Swatch({ theme }: { theme: Theme }) {
   const t = themeTokens(theme);
   return (
     <span class="relative block aspect-[16/9] rounded-[10px] overflow-hidden" style={{ backgroundColor: t.background }} aria-hidden="true">
-      <span class="absolute left-[8%] top-[14%] font-display font-medium uppercase text-[10px] tracking-[0.2em]" style={{ color: t.highlight }}>
-        Now showing
+      <span class="absolute inset-[8%] grid grid-cols-4 grid-rows-2 gap-[4%]">
+        {[t.tileLive, t.tileContinue, t.tileSuggestions, t.tileMovies, t.tileShows, t.tileSaved, t.tileSearch].map((color, i) => (
+          <span key={color} class={'rounded-md ' + (i === 0 ? 'col-span-2' : '')} style={{ background: color }} />
+        ))}
       </span>
-      <span class="absolute left-[8%] top-[32%] w-[46%] h-[34%] rounded-md" style={{ backgroundColor: t.surface }}>
-        <span class="absolute left-[10%] right-[10%] bottom-[16%] h-[8%] rounded-full" style={{ backgroundColor: t.surfaceRaised }}>
-          <span class="block h-full w-1/2 rounded-full" style={{ backgroundColor: t.progress }} />
-        </span>
-      </span>
-      <span class="absolute left-[60%] top-[32%] w-[30%] h-[15%] rounded-full" style={{ backgroundColor: t.action }} />
-      <span class="absolute left-[60%] top-[53%] w-[30%] h-[13%] rounded-full" style={{ boxShadow: `inset 0 0 0 1.5px ${t.text}` }} />
-      <span class="absolute left-[8%] bottom-[12%] w-[60%] h-[6%] rounded-full" style={{ backgroundColor: t.textMuted, opacity: 0.6 }} />
     </span>
   );
 }
@@ -42,7 +34,7 @@ export function AppearanceSection() {
   // A radio group: the arrow keys move the choice, and focus with it.
   const onKey = (e: KeyboardEvent) => {
     const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
-    if (!step) return;
+    if (!step || (innerWidth >= 640 && (e.key === 'ArrowUp' || e.key === 'ArrowDown'))) return;
     e.preventDefault();
     const i = THEMES.findIndex((t) => t.id === theme);
     const next = THEMES[(i + step + THEMES.length) % THEMES.length]!;
@@ -57,7 +49,7 @@ export function AppearanceSection() {
         <h2 id="theme-title" class={SECTION_TITLE}>
           Theme
         </h2>
-        <div ref={group} role="radiogroup" aria-labelledby="theme-title" class="grid grid-cols-2 gap-3 sm:gap-4" onKeyDown={onKey}>
+        <div ref={group} role="radiogroup" aria-labelledby="theme-title" class="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4" onKeyDown={onKey}>
           {THEMES.map((t) => {
             const on = t.id === theme;
             return (
@@ -87,22 +79,18 @@ export function AppearanceSection() {
             );
           })}
         </div>
-        <p class="text-[13px] text-gray-400 mt-3">Both are dark, with the same layout. Mid-Century Modern is the default.</p>
+        <p class="text-[13px] text-gray-400 mt-3">All three use the same layout. Color Tiles is the default.</p>
       </section>
       <section class={SECTION} aria-labelledby="fonts-title">
         <h2 id="fonts-title" class={SECTION_TITLE}>
           Typefaces
         </h2>
         <p class="text-sm text-gray-300">
-          Barlow Condensed and DM Sans, served by this server, under the SIL Open Font License 1.1:{' '}
-          <a href="/licenses/Barlow-Condensed-OFL.txt" class="text-accent underline underline-offset-2">
-            Barlow Condensed
-          </a>
-          ,{' '}
-          <a href="/licenses/DM-Sans-OFL.txt" class="text-accent underline underline-offset-2">
-            DM Sans
-          </a>
-          .
+          This server provides{' '}
+          <a href="/licenses/BricolageGrotesque-OFL.txt" class="text-accent underline underline-offset-2">
+            Bricolage Grotesque
+          </a>{' '}
+          under the SIL Open Font License 1.1.
         </p>
       </section>
     </div>

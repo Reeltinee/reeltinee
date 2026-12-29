@@ -85,7 +85,7 @@ func (x *dlFixture) startCopy(slow *slowStorage) (Download, <-chan error) {
 	}
 	set, _ := x.svc.downloadSettings(ctx)
 	done := make(chan error, 1)
-	go func() { done <- x.svc.makeDownload(ctx, rows[0], set) }()
+	go func() { done <- x.svc.makeDownload(ctx, &rows[0], set) }()
 	return dl, done
 }
 
@@ -200,7 +200,11 @@ func TestDownloadStalledFails(t *testing.T) {
 		if !errors.As(err, &je) || !strings.Contains(je.msg, "stalled") || je.permanent {
 			t.Fatalf("stalled copy ended with %v", err)
 		}
-		x.svc.requeueDownload(ctx, dl.ID, true, err.Error()) // as the worker does
+		rows, readErr := x.svc.downloadRows(ctx, "WHERE d.id=?", dl.ID)
+		if readErr != nil || len(rows) != 1 {
+			t.Fatalf("read stalled job: %v", readErr)
+		}
+		x.svc.requeueDownload(ctx, rows[0], true, false, err.Error()) // as the worker does
 	case <-time.After(10 * time.Second):
 		t.Fatal("stalled copy never ended")
 	}

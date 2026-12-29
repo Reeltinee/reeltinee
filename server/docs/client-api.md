@@ -189,6 +189,8 @@ object with each play request.
 | GET | /api/v1/series/{ref}/seasons | 0.1.0 | Seasons |
 | GET | /api/v1/series/{ref}/seasons/{season}/episodes | 0.1.0 | Episodes |
 | GET | /api/v1/search | 0.1.0 | Search |
+| GET | `/api/v1/search/dialogue` | 1.21.0 | Lines spoken in films and episodes, with the moment (below) |
+| POST | `/api/v1/assistant` | 1.21.0 | "Describe it": find a title from a description; a reply and actions to offer (below) |
 | GET | /api/v1/items/{ref} | 0.1.0 | Title detail |
 | PUT | /api/v1/items/{ref}/favorite | 0.1.0 | Favorite |
 | DELETE | /api/v1/items/{ref}/favorite | 0.1.0 | Unfavorite |
@@ -199,12 +201,14 @@ object with each play request.
 | GET | /api/v1/collections/{ref} | 0.21.0 | A collection |
 | GET | /api/v1/library/landing | 0.21.0 | Library landing rows |
 | POST | /api/v1/playback | 0.1.0 | Start playback: a ticket. A channel's play may name `next_channels`, the channels beside it in the lineup, for the server to probe ahead (1.17.0) |
+| POST | /api/v1/playback/prepare | 1.20.0 | Warm up a play: the body of POST /playback, probed with no ticket and no limit counted; the next play of that version within 5 minutes uses the probe. Send it after a moment on a title page, or on a Continue Watching card in focus |
 | POST | /api/v1/playback/{id}/progress | 0.1.0 | Report position |
 | POST | /api/v1/playback/{id}/seek | 0.1.0 | Seek through the server |
 | DELETE | /api/v1/playback/{id} | 0.1.0 | Stop |
 | GET | /api/v1/playback/{id}/trickplay/{name} | 1.11.0 | A preview thumbnail sheet (`{n}.jpg`) of the ticket's `trickplay` (Jellyfin) |
+| GET | /api/v1/playback/{id}/on-screen | 1.24.0 | Who is on screen, and when, if the ticket's `on_screen` is true (Jellyfin with the X-Ray plugin); without scenes, the title's `cast` (1.25.0) |
 | GET | /api/v1/playback/{id}/{name} | 0.1.0 | The ticket's stream (the ticket's `url` and `raw_url`; `raw_url` since 0.8.0) |
-| GET | /api/v1/images/{ref} | 0.1.0 | Artwork, by the paths the server returns |
+| GET | /api/v1/images/{ref} | 0.1.0 | Artwork, by the paths the server returns; `?w=` asks for it at most that many pixels wide (rounded up to 160, 240, 320, 480, 640, 960 or 1280; 1.21.0), from Jellyfin, Emby and Plex, and is ignored elsewhere |
 | GET | /api/v1/dvr | 0.19.0 | Whether recording is offered |
 | GET | /api/v1/recordings | 0.19.0 | Recordings |
 | POST | /api/v1/recordings | 0.19.0 | Record a program |
@@ -231,6 +235,52 @@ plays (absent when unknown), `kind` is `actor` or `director`, and `image` is
 a path on this server like `backdrop` (absent when the source has no photo).
 `cast` and `directors` stay as bare names for older clients; a server that
 predates `people` sends none.
+
+### Dialog search (1.21.0)
+
+When `GET /api/v1/server` lists the `"dialogue_search"` capability, Search
+can find a line a person remembers. `GET /api/v1/search/dialogue?q=` (3 to
+200 characters, 2 of them letters; `limit` 1 to 20) answers `{"hits":
+[...]}`, each `{item, start_ms, end_ms, line, before, after, phrase}`:
+`item` is the film or episode as other lists give it (an episode with
+`series`, `series_title`, `season` and `number`), `line` the line without
+markup, `before` and `after` the lines either side (absent at either end),
+and `phrase` true when the line has the words as typed, in order (those
+come first). Show the title, the line and the time, and offer "Play from
+here": start playback with `start_ms` a few seconds before the line (the
+web app takes 3 s). A line matches when it has every word of `q`, whole
+words, without regard to case or accents, so ask on submit rather than per
+keystroke. The server indexes one text subtitle of each title in the
+background, a title every few seconds, so a library's first pass takes
+hours and answers meanwhile are partial. Without the capability (an older
+server, or `REELTINEE_DIALOGUE_SEARCH=false`) the endpoint answers 404
+`dialogue_search_off` or 404 `not_found`: show no Lines section.
+
+### Describe it (1.21.0)
+
+When `GET /api/v1/server` lists the `"assistant"` capability, Search can
+offer a "Describe it" mode. `POST /api/v1/assistant` with `{"text": "the
+episode where they go to the beach"}` (1 to 500 characters) answers
+`{"reply", "actions", "conversation"}`: `reply` is one or two plain
+sentences to show, and `actions` (at most 3, best first) are each `{type,
+item, start_ms?}`. `type` `play` means start playback of `item` (a film or
+episode) the usual way, from `start_ms` when it is there (a line's moment;
+the web app starts 3 s before it); `open` means show the title's page (an
+episode's series page when the app has no episode page). `item` is `{ref,
+kind, title, year?, image?}`, an episode with `series`, `series_title`,
+`season` and `episode`. Offer each action as a button; never start playback
+without the person choosing it. `actions` is empty when nothing fit: show
+the reply alone.
+
+To follow up ("no, the newer one"), send the answer's `conversation` with
+the next text. The server keeps it for 10 minutes and 5 turns; an empty
+`conversation` in an answer means start over. A request can take several
+seconds (30 at most): show that it is working. The server's monthly cap may
+put the assistant to rest: the answer is then 200 with `"resting": true`
+and the reply "The assistant is resting until next month." Each person may
+ask 20 times an hour and 100 a day (429 `rate_limited` with `Retry-After`).
+502 `assistant_unavailable` means the model couldn't be reached; 404
+`assistant_off` means the server has no key (hide the mode).
 
 ### Offline downloads (1.17.0)
 

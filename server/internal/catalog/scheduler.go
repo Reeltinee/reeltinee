@@ -49,6 +49,7 @@ type Scheduler struct {
 	ran      map[string]time.Time // when each source's last run here ended
 	running  map[string]bool
 	again    map[string]bool // triggered while running
+	replan   map[string]bool // interval changed since the last target read
 	wake     chan struct{}
 	initOnce sync.Once
 }
@@ -59,6 +60,7 @@ func (s *Scheduler) init() {
 		s.ran = map[string]time.Time{}
 		s.running = map[string]bool{}
 		s.again = map[string]bool{}
+		s.replan = map[string]bool{}
 		s.wake = make(chan struct{}, 1)
 		if s.SharedEvery <= 0 {
 			s.SharedEvery = 6 * time.Hour
@@ -98,13 +100,12 @@ func (s *Scheduler) Trigger(sourceID string) {
 
 // Reschedule recomputes when sourceID is next due, from its last run and
 // its target's current interval, as when an admin changes its schedule.
-// A source indexing now, or asked for now, keeps its place.
+// One asked for now keeps its place; one indexing now is recomputed when
+// that run ends.
 func (s *Scheduler) Reschedule(sourceID string) {
 	s.init()
 	s.mu.Lock()
-	if due, ok := s.next[sourceID]; ok && !due.IsZero() && !s.running[sourceID] {
-		delete(s.next, sourceID)
-	}
+	s.replan[sourceID] = true
 	s.mu.Unlock()
 	s.poke()
 }
@@ -162,6 +163,21 @@ func (s *Scheduler) Run(ctx context.Context) error {
 
 // startDue starts every due target there is a free slot for.
 func (s *Scheduler) startDue(ctx context.Context, last map[string]time.Time, sem chan struct{}, wg *sync.WaitGroup) {
+	// Invalidate before reading targets. A change during that read must
+	// survive until the next pass, or this pass can cache the old interval
+	// again. An active run also writes its old interval when it finishes
+	// and wakes us for another pass.
+	s.mu.Lock()
+	for id := range s.replan {
+		if s.running[id] {
+			continue
+		}
+		if !s.next[id].IsZero() { // preserve an explicit Trigger
+			delete(s.next, id)
+		}
+		delete(s.replan, id)
+	}
+	s.mu.Unlock()
 	targets, err := s.Targets(ctx)
 	if err != nil {
 		s.Log.Warn("catalog scheduler: listing sources", "error", err)
@@ -171,6 +187,10 @@ func (s *Scheduler) startDue(ctx context.Context, last map[string]time.Time, sem
 	for _, t := range targets {
 		id := t.Source.ID()
 		s.mu.Lock()
+		if s.replan[id] { // the interval we just read may already be stale
+			s.mu.Unlock()
+			continue
+		}
 		due, known := s.next[id]
 		if !known {
 			at, ok := s.ran[id]

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { api, type Client, errorMessage, type RequestOptions } from '../api/client';
+import { returnOrigin } from './passage';
 import type { Item, Page } from '../api/types';
 
 export interface Loaded<T> {
@@ -35,6 +36,8 @@ interface Cache {
   lists: Map<string, ListEntry>;
   /** Pages' own memos (clientMemo), dropped with the rest at sign-out. */
   memos: Map<string, Map<string, unknown>>;
+  /** GETs prefetchGet asked for and no page has shown yet: when each was asked. */
+  prefetched: Map<string, number>;
 }
 
 // Per client: the app has one, and each test's fake starts empty.
@@ -42,7 +45,7 @@ const caches = new WeakMap<Client, Cache>();
 
 function cacheOf(client: Client): Cache {
   let c = caches.get(client);
-  if (!c) caches.set(client, (c = { got: new Map(), gotAt: new Map(), flights: new Map(), lists: new Map(), memos: new Map() }));
+  if (!c) caches.set(client, (c = { got: new Map(), gotAt: new Map(), flights: new Map(), lists: new Map(), memos: new Map(), prefetched: new Map() }));
   return c;
 }
 
@@ -97,6 +100,44 @@ function fetchShared<T>(client: Client, key: string, path: string, query: Reques
   return p;
 }
 
+/**
+ * How long a prefetched answer stands in for the page's own GET: a page
+ * opened within this long of the pointer resting on its link shows it
+ * without asking again, so prefetching doesn't double the requests.
+ */
+const PREFETCH_FRESH_MS = 30_000;
+
+/** useGet's key for path asked with no query. */
+function plainKey(path: string): string {
+  return path + '?' + JSON.stringify({});
+}
+
+/**
+ * GETs path (no query) into the cache useGet reads, so a page about to
+ * open shows it at once. A path already remembered or under way isn't
+ * asked again. Resolves with the answer, or undefined when it fails (the
+ * page asks again itself).
+ */
+export function prefetchGet<T>(path: string, client: Client = api): Promise<T | undefined> {
+  const key = plainKey(path);
+  const c = cacheOf(client);
+  if (c.got.has(key)) return Promise.resolve(c.got.get(key) as T);
+  if (!c.flights.has(key)) remember(c.prefetched, key, Date.now());
+  return fetchShared<T>(client, key, path, undefined, false).catch(() => undefined);
+}
+
+/**
+ * Whether key's answer was prefetched recently enough for the page to show
+ * it without asking again. The first page to ask for key uses up the mark.
+ */
+function takePrefetched(client: Client, key: string): boolean {
+  const c = cacheOf(client);
+  const asked = c.prefetched.get(key);
+  if (asked === undefined) return false;
+  c.prefetched.delete(key);
+  return Date.now() - asked < PREFETCH_FRESH_MS;
+}
+
 export interface GetOptions {
   /** Wait for the server's answer instead of showing the remembered one first. */
   fresh?: boolean;
@@ -112,7 +153,7 @@ export function forgetGets(client: Client, path: string): void {
   const c = caches.get(client);
   if (!c) return;
   const prefix = path + '?';
-  for (const m of [c.got, c.gotAt, c.flights] as Map<string, unknown>[]) {
+  for (const m of [c.got, c.gotAt, c.flights, c.prefetched] as Map<string, unknown>[]) {
     for (const k of [...m.keys()]) if (k.startsWith(prefix)) m.delete(k);
   }
 }
@@ -175,8 +216,9 @@ export function useGet<T>(
     } else if (!silently) setLoading(true);
     setError('');
     setFailure(null);
-    // A recent enough answer is used as it is.
-    if (seen !== undefined && opts.fresh) return;
+    // A recent enough answer is used as it is, as is one just prefetched.
+    const prefetched = takePrefetched(client, key);
+    if (seen !== undefined && (opts.fresh || prefetched)) return;
     fetchShared<T>(client, key, path, query, force)
       .then((d) => {
         if (gone) return;
@@ -207,6 +249,7 @@ export interface CursorList {
   error: string;
   loading: boolean;
   done: boolean;
+  next?: string;
   /** Put on an element at the end of the list: reaching it loads the next page. */
   sentinel: (el: Element | null) => void;
   /** Asks again for the page that failed. */
@@ -222,12 +265,14 @@ export function useCursorList(
   query: Record<string, string | undefined>,
   pageSize = 60,
   client: Client = api,
+  loadAll = false,
 ): CursorList {
   const key = path + '?' + JSON.stringify(query) + '#' + pageSize;
   // What this list showed lately, so coming back to it finds the same pages.
   const kept = (): ListEntry | undefined => {
     const e = cacheOf(client).lists.get(key);
-    return e && Date.now() - e.at < LIST_FRESH_MS ? e : undefined;
+    // Back resumes the loaded cursors even after a long stay on a title.
+    return e && (returnOrigin() || Date.now() - e.at < LIST_FRESH_MS) ? e : undefined;
   };
   const [items, setItems] = useState<Item[]>(() => kept()?.items ?? []);
   const [error, setError] = useState('');
@@ -242,15 +287,18 @@ export function useCursorList(
   const gen = useRef(0);
   const busy = useRef(false);
   const visible = useRef(false);
+  const request = useRef<AbortController | null>(null);
 
   const load = useCallback(
     (cursor: string | undefined, g: number) => {
       busy.current = true;
       setLoading(true);
+      const ac = new AbortController();
+      request.current = ac;
       // The cache of whoever asked: a page that arrives after sign-out isn't the next viewer's.
       const c = cacheOf(client);
       client
-        .get<Page>(path, { query: { ...query, limit: pageSize, cursor } })
+        .get<Page>(path, { query: { ...query, limit: pageSize, cursor }, signal: ac.signal })
         .then((p) => {
           if (g !== gen.current) return;
           const all = cursor ? shown.current.concat(p.items) : p.items;
@@ -268,6 +316,7 @@ export function useCursorList(
         })
         .finally(() => {
           if (g !== gen.current) return;
+          request.current = null;
           busy.current = false;
           setLoading(false);
         });
@@ -289,14 +338,16 @@ export function useCursorList(
     // A page that arrives after the list has gone answers no one.
     return () => {
       gen.current++;
+      request.current?.abort();
+      request.current = null;
     };
   }, [load]);
 
   // After a page arrives, keep going while the sentinel is still on screen
   // (a tall window shows more than one page).
   useEffect(() => {
-    if (!loading && visible.current && next && !error && !busy.current) load(next, gen.current);
-  }, [loading, next, error, load]);
+    if (!loading && (loadAll || visible.current) && next && !error && !busy.current) load(next, gen.current);
+  }, [loading, next, error, load, loadAll]);
 
   const observer = useRef<IntersectionObserver | null>(null);
   const nextRef = useRef(next);
@@ -307,9 +358,11 @@ export function useCursorList(
     (el: Element | null) => {
       observer.current?.disconnect();
       observer.current = null;
+      visible.current = false;
       if (!el || typeof IntersectionObserver === 'undefined') return;
       observer.current = new IntersectionObserver(
-        (entries) => {
+        (entries, source) => {
+          if (source && source !== observer.current) return;
           visible.current = entries.some((e) => e.isIntersecting);
           if (visible.current && nextRef.current && !busy.current && !errRef.current) load(nextRef.current, gen.current);
         },
@@ -325,7 +378,7 @@ export function useCursorList(
     load(shown.current.length > 0 ? nextRef.current : undefined, gen.current);
   }, [load]);
 
-  return { items, error, loading, done, sentinel, retry };
+  return { items, error, loading, done, next, sentinel, retry };
 }
 
 /**
@@ -366,4 +419,80 @@ export function useClock(intervalMs: number): [number, () => number] {
     return t;
   }, []);
   return [now, sync];
+}
+
+/**
+ * Saves the latest wanted value of one thing, one request at a time: a
+ * change asked for while a save is out waits for it, and only the newest
+ * wanted value is sent next (none when it is what the server already has).
+ * A failed save drops what waited and answers with the server's last
+ * confirmed value, for the caller to show again.
+ */
+export class LatestSave<T> {
+  private wanted: T;
+  private running = false;
+
+  constructor(
+    private confirmed: T,
+    private readonly save: (value: T) => Promise<void>,
+    private readonly failed: (confirmed: T, error: unknown) => void,
+  ) {
+    this.wanted = confirmed;
+  }
+
+  want(value: T): void {
+    this.wanted = value;
+    if (!this.running) void this.run();
+  }
+
+  private async run() {
+    this.running = true;
+    try {
+      while (this.wanted !== this.confirmed) {
+        const value = this.wanted;
+        try {
+          await this.save(value);
+          this.confirmed = value;
+        } catch (e) {
+          this.wanted = this.confirmed;
+          this.failed(this.confirmed, e);
+          return;
+        }
+      }
+    } finally {
+      this.running = false;
+    }
+  }
+}
+
+/**
+ * An on/off mark (Favorite, Played) that flips the moment it is pressed
+ * and is saved behind it (LatestSave): a failed save puts back what the
+ * server last confirmed and gives its error.
+ */
+export function useInstantToggle(initial: boolean, save: (on: boolean) => Promise<void>): { on: boolean; error: string; toggle: () => void } {
+  const [on, setOn] = useState(initial);
+  const [error, setError] = useState('');
+  const shown = useRef(initial);
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  const saver = useRef<LatestSave<boolean> | null>(null);
+  if (!saver.current) {
+    saver.current = new LatestSave(
+      initial,
+      (v) => saveRef.current(v),
+      (confirmed, e) => {
+        shown.current = confirmed;
+        setOn(confirmed);
+        setError(errorMessage(e));
+      },
+    );
+  }
+  const toggle = useCallback(() => {
+    shown.current = !shown.current;
+    setOn(shown.current);
+    setError('');
+    saver.current!.want(shown.current);
+  }, []);
+  return { on, error, toggle };
 }

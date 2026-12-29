@@ -205,7 +205,7 @@ function ChannelForm({
       <div class="space-y-5">
         {seriesVia === 'dispatcharr' && (
           <div role="note" class="p-3 rounded-lg border border-yellow-500/40 bg-yellow-500/10 text-sm text-yellow-100">
-            Series recordings on {ch.source.name} are made by Dispatcharr, by its own names and guide. A new name or guide here doesn't change which programs it records.
+            Recurring recordings on {ch.source.name} are made by Dispatcharr, by its own names and guide. A new name or guide here doesn't change which programs it records.
           </div>
         )}
         {conflict ? (
@@ -415,7 +415,7 @@ function ChannelForm({
           <ul class="space-y-1.5">
             {ch.now ? (
               <li class="rounded-lg border-l-4 border-action bg-white/10 px-3 py-2 text-sm">
-                <div class="text-xs font-semibold uppercase tracking-wide text-gray-300">
+                <div class="text-xs font-semibold text-gray-300">
                   On now · {clock(ch.now.start)}–{clock(ch.now.stop)}
                 </div>
                 <div class="font-medium">{ch.now.title}</div>

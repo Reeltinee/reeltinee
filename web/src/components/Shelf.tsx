@@ -2,17 +2,18 @@
 // row of cards that scrolls sideways, the landscape "Continue watching"
 // card, the filter chips, and rows filled from home rows or the catalog.
 
+import { CardTitle } from './CardTitle';
 import type { ComponentChildren } from 'preact';
 import { useRef } from 'preact/hooks';
 import type { Client } from '../api/client';
 import { type Kind, listPath } from '../api/catalog';
 import type { HomeItem, Items, Page, Sort } from '../api/types';
-import { comingLabel, span } from '../lib/format';
+import { comingLabel, episodeNumbers, span } from '../lib/format';
 import { guidePlayHref } from '../lib/guide';
 import { useGet } from '../lib/hooks';
 import { Link } from '../lib/router';
 import { BackIcon } from './Icons';
-import { Artwork, chip, GUTTER, NAV, playHref, POSTER_BADGE, PosterCard, Progress } from './ui';
+import { Artwork, chip, GUTTER, NAV, playHref, POSTER_BADGE, PosterCard, Progress, WIDE_SIZES } from './ui';
 
 export { GUTTER };
 
@@ -76,7 +77,7 @@ export function Shelf({
           aria-hidden="true"
           onClick={() => page(side === 'left' ? -1 : 1)}
           class={
-            'hidden sm:flex absolute bottom-2 top-9 w-10 items-center justify-center text-white bg-ink/70 opacity-0 group-hover/shelf:opacity-100 hover:bg-ink/90 transition-opacity ' +
+            'hidden sm:[@media(hover:hover)]:flex absolute bottom-2 top-9 w-10 items-center justify-center text-white bg-ink/70 opacity-0 group-hover/shelf:opacity-100 hover:bg-ink/90 transition-opacity ' +
             (side === 'left' ? 'left-0' : 'right-0')
           }
         >
@@ -98,7 +99,7 @@ export function resumeLine(it: HomeItem): string {
   const pos = it.position_ms ?? 0;
   if (it.kind === 'episode') {
     const left = it.duration_ms ? `${span(it.duration_ms - pos, true)} left` : '';
-    return [it.number ? `E${it.number}` : '', left].filter(Boolean).join(' · ');
+    return [episodeNumbers(it.season, it.number), left].filter(Boolean).join(' · ');
   }
   return it.duration_ms ? `${span(pos)} of ${span(it.duration_ms, true)}` : span(pos);
 }
@@ -110,10 +111,10 @@ export function ResumeCard({ item }: { item: HomeItem }) {
     <li class="w-56 sm:w-[300px] flex-shrink-0">
       <Link {...NAV} href={playHref(item.ref, item.position_ms ?? 0)} class="card group block rounded-lg">
         <span class="relative block aspect-video rounded-lg overflow-hidden bg-white/5">
-          <Artwork src={item.image} title={item.title} named={false} class="object-cover object-[50%_25%]" />
+          <Artwork src={item.image} title={item.title} named={false} class="object-cover object-[50%_25%]" sizes={WIDE_SIZES} />
           <Progress pct={percent(item)} />
         </span>
-        <span class="block mt-1.5 text-[13px] sm:text-sm font-semibold text-gray-100 truncate">{item.title}</span>
+        <CardTitle>{item.title}</CardTitle>
         {sub && <span class="block text-[11px] sm:text-xs text-gray-400">{sub}</span>}
       </Link>
     </li>
@@ -145,12 +146,23 @@ export function cardHref(it: HomeItem): string | undefined {
   return undefined;
 }
 
+/**
+ * A row while it loads: the heading at once, and cards laid out as the
+ * row's will be (a wide card's two lines under it too), so nothing moves
+ * when it fills; the cards themselves show only after 180 ms (.skeleton).
+ */
 export function SkeletonShelf({ id, title, wide }: { id: string; title: string; wide?: boolean }) {
   return (
     <Shelf id={id} title={title}>
       {Array.from({ length: 8 }, (_, i) => (
         <li key={i} class={wide ? 'w-56 sm:w-[300px] flex-shrink-0' : POSTER_W} aria-hidden="true">
-          <span class={'block rounded-lg bg-white/5 animate-pulse ' + (wide ? 'aspect-video' : 'aspect-[2/3]')} />
+          <span class={'skeleton block ' + (wide ? 'rounded-xl aspect-video' : 'rounded-lg aspect-[2/3]')} />
+          {wide && (
+            <>
+              <span class="block mt-1.5 text-[13px] sm:text-sm">&nbsp;</span>
+              <span class="block text-[11px] sm:text-xs">&nbsp;</span>
+            </>
+          )}
         </li>
       ))}
     </Shelf>
@@ -172,6 +184,7 @@ export function OwnedBadge({ owned }: { owned: boolean }) {
  * release date (ReleaseBadge) is its badge instead.
  */
 export function PosterShelf({
+  client,
   id,
   title,
   items,
@@ -182,6 +195,7 @@ export function PosterShelf({
   id: string;
   title: string;
   items: HomeItem[];
+  client?: Client;
   more?: string;
   badges?: boolean;
   eyebrow?: string;
@@ -191,7 +205,7 @@ export function PosterShelf({
     <Shelf id={id} title={title} more={more} eyebrow={eyebrow}>
       {items.map((it) => (
         <li key={it.ref} class={'relative ' + POSTER_W}>
-          <PosterCard item={it} href={cardHref(it)} />
+          <PosterCard client={client} item={it} href={cardHref(it)} />
           {badges && it.owned !== undefined && !comingLabel(it) && !it.streams && <OwnedBadge owned={it.owned} />}
         </li>
       ))}
@@ -222,7 +236,7 @@ export function ListShelf({
 }) {
   const page = useGet<Page>(listPath(kind), { sort, genre, limit: 20 }, client);
   if (page.loading) return <SkeletonShelf id={id} title={title} />;
-  return <PosterShelf id={id} title={title} items={(page.data?.items ?? []).filter((it) => it.ref !== exclude)} more={more} />;
+  return <PosterShelf client={client} id={id} title={title} items={(page.data?.items ?? []).filter((it) => it.ref !== exclude)} more={more} />;
 }
 
 
@@ -235,6 +249,6 @@ export function SimilarShelf({ id, title, kind, itemRef, genre, client }: { id: 
   const similar = useGet<Items>('/items/' + encodeURIComponent(itemRef) + '/similar', { limit: 20 }, client);
   if (similar.loading) return <SkeletonShelf id={id} title={title} />;
   const items = (similar.data?.items ?? []).filter((it) => it.ref !== itemRef);
-  if (items.length) return <PosterShelf id={id} title={title} items={items} badges />;
+  if (items.length) return <PosterShelf client={client} id={id} title={title} items={items} badges />;
   return genre ? <ListShelf id={id} title={title} kind={kind} sort="rating" genre={genre} exclude={itemRef} client={client} /> : null;
 }

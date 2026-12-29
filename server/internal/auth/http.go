@@ -85,7 +85,7 @@ func (s *Service) RequireAdmin(h http.Handler) http.Handler {
 			return
 		}
 		// A paired TV watches, records and keeps its own settings, never
-		// admin, whoever approved it (owner).
+		// admin, whoever approved it.
 		if SessionFrom(r.Context()).Paired() {
 			httpapi.Error(w, http.StatusForbidden, "forbidden", "a paired TV can't make admin changes; use a phone or computer")
 			return
@@ -379,6 +379,14 @@ func (s *Service) login(w http.ResponseWriter, r *http.Request) {
 	}
 	var t Tokens
 	err = s.st.Tx(ctx, func(tx *sql.Tx) error {
+		// Serialize the final password check and session creation with
+		// password changes on other servers.
+		if err := s.holdLogin(ctx, tx, userID); err != nil {
+			if errors.Is(err, errDisabled) {
+				return errPasswordChanged
+			}
+			return err
+		}
 		// The password may have been changed or reset, or the account
 		// disabled, since it was checked: a session is only made, and the
 		// hash only upgraded, for the password as it still is.
@@ -412,6 +420,10 @@ func (s *Service) login(w http.ResponseWriter, r *http.Request) {
 		})
 		return err
 	})
+	if errors.Is(err, errSessionEnded) {
+		httpapi.Error(w, http.StatusForbidden, "oidc_reauth_required", "sign in with your identity provider first")
+		return
+	}
 	if errors.Is(err, errPasswordChanged) {
 		s.log.Info("sign-in failed", "addr", addr, "user_id", userID, "reason", "password changed while signing in")
 		httpapi.Error(w, http.StatusUnauthorized, "invalid_credentials", "wrong username or password")
@@ -472,6 +484,12 @@ func (s *Service) refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fail := func(err error) {
+		// A tab that slept through a profile switch asks with the cookie the
+		// switch replaced: clearing would take the new ones from the browser.
+		if viaCookie && errors.Is(err, errInvalidToken) && s.switchedFrom(r.Context(), token) {
+			unauthorized(w, "session_switched", "this browser has switched to another profile")
+			return
+		}
 		// No cookie came (a cross-site POST carries none of the Lax
 		// cookies): clear nothing unless the app itself asked, so another
 		// site can't sign the browser out.
@@ -542,7 +560,7 @@ func (s *Service) logout(w http.ResponseWriter, r *http.Request) {
 			s.authError(w, err)
 			return
 		}
-		if len(hashes) > 0 {
+		if hashes != nil {
 			if body.GrownUpPIN == nil || *body.GrownUpPIN == "" {
 				httpapi.Error(w, http.StatusForbidden, "grown_up_pin_required", "signing out of a kids profile needs a grown-up's PIN")
 				return
@@ -639,10 +657,11 @@ type Me struct {
 	// With the profiles capability on (server/docs/profiles.md): the
 	// caller's household, the session's active profile, what that profile
 	// may do here, and a paired device's grant. Absent otherwise.
-	Household   *Household     `json:"household,omitempty"`
-	Profile     *Profile       `json:"profile,omitempty"`
-	Permissions *MePermissions `json:"permissions,omitempty"`
-	Grant       string         `json:"grant,omitempty"`
+	Household     *Household     `json:"household,omitempty"`
+	Profile       *Profile       `json:"profile,omitempty"`
+	Permissions   *MePermissions `json:"permissions,omitempty"`
+	Grant         string         `json:"grant,omitempty"`
+	KidsPINExempt bool           `json:"kids_pin_exempt,omitempty"`
 }
 
 // MeSession describes the caller's own session.
@@ -709,6 +728,11 @@ func (s *Service) buildMe(ctx context.Context, u *User, sess *Session) (*Me, err
 		me.Household, me.Profile, me.Grant = &h, &p.Profile, sess.Grant
 		me.Permissions = s.permissionsFor(ctx, u, sess)
 		me.Kids = p.kids()
+		if me.Kids {
+			if err := s.st.R.QueryRowContext(ctx, `SELECT NOT EXISTS (SELECT 1 FROM profiles WHERE household_id = ? AND kind = 'grown_up')`, sess.HouseholdID).Scan(&me.KidsPINExempt); err != nil {
+				return nil, err
+			}
+		}
 		me.PINSet = &p.PINSet
 		me.NewMember = s.newMember != nil && s.newMember(ctx, sess.ProfileID)
 		return me, nil
@@ -812,6 +836,9 @@ func (s *Service) changePassword(w http.ResponseWriter, r *http.Request) {
 	var ended int64
 	errChanged := errors.New("auth: password changed meanwhile")
 	err = s.st.Tx(ctx, func(tx *sql.Tx) error {
+		if err := HoldLoginToChange(ctx, tx, s.st, u.ID); err != nil {
+			return err
+		}
 		// The hash just checked: a change made meanwhile isn't undone.
 		res, err := tx.ExecContext(ctx, `UPDATE passwords SET hash = ?, updated_at = ? WHERE user_id = ? AND hash = ?`,
 			newHash, s.now().Unix(), u.ID, hash)

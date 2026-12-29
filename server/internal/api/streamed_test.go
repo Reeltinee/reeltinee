@@ -25,7 +25,7 @@ type fakeLibVersions struct{ *fakeVersions }
 
 // shortRuntime is the short-martian's runtime, against its streamed
 // copies' 100 seconds.
-const shortRuntime = 100 * time.Second * 10355744 / 10607008
+const shortRuntime = 100 * time.Second * 10000 / 10240
 
 func init() {
 	source.Register("fakelibversions", func(c source.Config) (source.Source, error) {
@@ -72,6 +72,17 @@ func (f *fakeLibVersions) Trickplay(_ context.Context, _ source.Viewer, itemID s
 	return nil, nil
 }
 
+func (f *fakeLibVersions) OffersOnScreen() bool { return true }
+
+// OnScreen: "single" and "recut" have a result for their version "only".
+func (f *fakeLibVersions) OnScreen(_ context.Context, _ source.Viewer, itemID, versionID string) (source.OnScreen, error) {
+	if (itemID == "single" || itemID == "recut") && versionID == "only" {
+		return source.OnScreen{People: []source.Person{{Name: "Jessica Chastain", Kind: "actor"}},
+			Scenes: []source.Scene{{Start: time.Second, End: 2 * time.Second, People: []int{0}}}}, nil
+	}
+	return source.OnScreen{}, source.ErrNotFound
+}
+
 func (f *fakeLibVersions) TrickplaySheet(itemID, versionID string, width, index int) (string, http.Header, error) {
 	return f.url + "/sheets/" + itemID + "/" + versionID + "/" + fmt.Sprint(index) + ".jpg", nil, nil
 }
@@ -79,9 +90,9 @@ func (f *fakeLibVersions) TrickplaySheet(itemID, versionID string, width, index 
 func (f *fakeLibVersions) Detail(ctx context.Context, v source.Viewer, itemID string) (source.Detail, error) {
 	d, err := f.fake.Detail(ctx, v, itemID)
 	d.Runtime = 100 * time.Second
+	d.People = []source.Person{{Name: "Ridley Scott", Kind: "director"}, {Name: "Matt Damon", Role: "Mark Watney", Kind: "actor"}}
 	if itemID == "short-martian" {
-		// Shorter than its streamed copies by the Odyssey's share
-		//: 2:52:35.7 owned, 2:56:47 streamed.
+		// Shorter than its streamed copies by about 2.4%.
 		d.Runtime = shortRuntime
 	}
 	return d, err
@@ -89,7 +100,7 @@ func (f *fakeLibVersions) Detail(ctx context.Context, v source.Viewer, itemID st
 
 // The streams the AIOStreams fixture has of the library's titles, by
 // exact ID: The Martian (four with URLs and a torrent), Breaking Bad's
-// S1E2, the Odyssey record the library's copy is not, and one title
+// S1E2, the Paper Comet record the library's copy is not, and one title
 // whose streams never come.
 func streamedAddon(w http.ResponseWriter, r *http.Request, p, up string) bool {
 	js := func(streams ...map[string]any) {
@@ -105,8 +116,8 @@ func streamedAddon(w http.ResponseWriter, r *http.Request, p, up string) bool {
 			map[string]any{"name": "[RD] 480p", "title": "The Martian x264", "url": up + "/media/streamed-480.mkv"})
 	case "/stream/series/tt0903747:1:2.json":
 		js(map[string]any{"name": "[RD+] AIOStreams", "title": "Breaking.Bad.S01E02.1080p.x264", "url": up + "/media/bb-s1e2.mkv"})
-	case "/stream/movie/tmdb:1756234.json":
-		js(map[string]any{"name": "[RD+] AIOStreams", "title": "The.Odyssey.2026.1080p.x264", "url": up + "/media/odyssey.mkv"})
+	case "/stream/movie/tmdb:9000011.json":
+		js(map[string]any{"name": "[RD+] AIOStreams", "title": "The.Paper.Comet.2026.1080p.x264", "url": up + "/media/comet.mkv"})
 	case "/stream/movie/tt0000777.json":
 		// Low data mode's choice (prefer_test.go): over the cap, then
 		// without a size, then a 720p copy of about 3.2 Mbps over the
@@ -156,11 +167,11 @@ func newStreamedFixture(t *testing.T) *streamedFixture {
 		{ID: "short-martian", Kind: source.KindMovie, Title: "The Martian", Year: 2015, ProviderIDs: source.ProviderIDs{"imdb": "tt3659388"}},
 		{ID: "recut", Kind: source.KindMovie, Title: "The Martian", Year: 2015, ProviderIDs: source.ProviderIDs{"imdb": "tt3659388"}},
 		{ID: "dead-martian", Kind: source.KindMovie, Title: "The Martian", Year: 2015, ProviderIDs: source.ProviderIDs{"imdb": "tt3659388"}},
-		// The library's The Odyssey (2026): no provider IDs, then
+		// The library's The Paper Comet (2026): no provider IDs, then
 		// another TMDB record than AIOStreams's. Neither is matched by
 		// title and year.
-		{ID: "odyssey", Kind: source.KindMovie, Title: "The Odyssey", Year: 2026},
-		{ID: "odyssey-tmdb", Kind: source.KindMovie, Title: "The Odyssey", Year: 2026, ProviderIDs: source.ProviderIDs{"tmdb": "1698863"}},
+		{ID: "comet", Kind: source.KindMovie, Title: "The Paper Comet", Year: 2026},
+		{ID: "comet-tmdb", Kind: source.KindMovie, Title: "The Paper Comet", Year: 2026, ProviderIDs: source.ProviderIDs{"tmdb": "9000012"}},
 		{ID: "slow", Kind: source.KindMovie, Title: "Slow", Year: 2001, ProviderIDs: source.ProviderIDs{"imdb": "tt0000666"}},
 		{ID: "lowdata", Kind: source.KindMovie, Title: "Film", Year: 2020, ProviderIDs: source.ProviderIDs{"imdb": "tt0000777"}},
 		{ID: "vanish", Kind: source.KindMovie, Title: "Gone", Year: 2022, ProviderIDs: source.ProviderIDs{"imdb": "tt0000779"}},
@@ -308,19 +319,19 @@ func TestStreamedVersions(t *testing.T) {
 	}
 }
 
-// Only the exact ID matches: the library's The Odyssey with no provider
+// Only the exact ID matches: the library's The Paper Comet with no provider
 // IDs, or under another TMDB record than AIOStreams's, gets no streamed
 // copy, though AIOStreams lists one of that title and year.
 func TestStreamedExactIDOnly(t *testing.T) {
 	x := newStreamedFixture(t)
-	for _, item := range []string{"odyssey", "odyssey-tmdb"} {
+	for _, item := range []string{"comet", "comet-tmdb"} {
 		tk, _ := x.ticket(item, nil)
 		if len(streamedOnes(tk)) != 0 {
 			t.Fatalf("%s: %+v", item, tk.Versions)
 		}
 	}
 	reqs := x.streamRequests()
-	if slices.Contains(reqs, "/stream/movie/tmdb:1756234.json") || !slices.Contains(reqs, "/stream/movie/tmdb:1698863.json") || len(reqs) != 1 {
+	if slices.Contains(reqs, "/stream/movie/tmdb:9000011.json") || !slices.Contains(reqs, "/stream/movie/tmdb:9000012.json") || len(reqs) != 1 {
 		t.Fatalf("stream requests %v", reqs)
 	}
 	// A film from a source that is no library (AIOStreams's own) lists
@@ -344,6 +355,12 @@ func TestStreamedTimeout(t *testing.T) {
 	}
 	if took > 3*time.Second {
 		t.Errorf("the ticket took %s", took)
+	}
+	// The search ends at the same deadline as the ticket's wait, and may
+	// log it just after the ticket is answered.
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end) &&
+		!strings.Contains(x.logs.String(), "playback: streamed versions left out"); {
+		time.Sleep(5 * time.Millisecond)
 	}
 	if !strings.Contains(x.logs.String(), "playback: streamed versions left out") {
 		t.Errorf("logs:\n%s", x.logs.String())
@@ -598,6 +615,35 @@ func TestStreamedTrickplay(t *testing.T) {
 	tk, _ = x.ticket("martian", map[string]any{"version": st[1].ID})
 	if !tk.Streamed || tk.Trickplay != nil {
 		t.Fatalf("streamed copy of martian: streamed %v, trickplay %+v", tk.Streamed, tk.Trickplay)
+	}
+}
+
+// A streamed copy as long as an owned version shows who is on screen by
+// that version's times, by the previews' rule; any other gets the cast.
+func TestStreamedOnScreen(t *testing.T) {
+	x := newStreamedFixture(t)
+	for _, c := range []struct {
+		item  string
+		names bool
+	}{{"single", true}, {"recut", false}, {"martian", false}} {
+		tk, _ := x.ticket(c.item, nil)
+		w := x.do("POST", "/api/v1/playback", x.ann, map[string]any{"item": source.Ref{Source: x.lib, Item: c.item}.String(),
+			"profile": "chrome", "version": streamedOnes(tk)[1].ID})
+		expect(t, w, http.StatusCreated, "")
+		tk = decode[Ticket](t, w)
+		w = x.do("GET", "/api/v1/playback/"+tk.ID+"/on-screen", x.ann, nil)
+		expect(t, w, http.StatusOK, "")
+		got := decode[OnScreen](t, w)
+		if !tk.Streamed || !tk.OnScreen {
+			t.Errorf("%s: streamed %v, on_screen %v", c.item, tk.Streamed, tk.OnScreen)
+		}
+		if c.names && (len(got.Scenes) != 1 || got.People[0].Name != "Jessica Chastain" || got.Cast != nil) {
+			t.Errorf("%s, as long as its copy: %+v", c.item, got)
+		}
+		if !c.names && (len(got.Scenes) != 0 || len(got.People) != 0 || len(got.Cast) != 1 || got.Cast[0].Name != "Matt Damon") {
+			t.Errorf("%s: %+v, want its cast alone", c.item, got)
+		}
+		expect(t, x.do("DELETE", "/api/v1/playback/"+tk.ID, x.ann, nil), http.StatusNoContent, "")
 	}
 }
 

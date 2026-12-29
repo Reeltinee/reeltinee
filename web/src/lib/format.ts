@@ -19,6 +19,12 @@ function dayOf(s: string | undefined): [number, number, number] | undefined {
   return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : undefined;
 }
 
+export function airDate(released?: string): string {
+  const day = dayOf(released);
+  return day && MONTHS[day[1] - 1] && day[2] > 0 && day[2] <= 31
+    ? `${MONTHS[day[1] - 1]} ${day[2]}, ${day[0]}` : '';
+}
+
 /**
  * When a title yet to come out comes out, as the server's released (a
  * YYYY-MM-DD day) has it: "Dec 12", with the year when it isn't this one
@@ -64,6 +70,11 @@ export function youtubeID(url: string | undefined): string {
   } catch {
     return '';
   }
+}
+
+/** Card labels can arrive with only a season or an episode number. */
+export function episodeNumbers(season?: number, episode?: number) {
+  return [season != null ? 'S' + season : '', episode != null ? 'E' + episode : ''].filter(Boolean).join(' ');
 }
 
 /** "S01E02" */
@@ -149,9 +160,15 @@ export function clock(ms: number): string {
  */
 export function span(ms: number, up = false): string {
   const s = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
-  const m = up ? Math.max(1, Math.ceil(s / 60)) : Math.floor(s / 60);
+  const m = up ? Math.max(1, Math.ceil((Number.isFinite(ms) ? ms : 0) / 60_000)) : Math.floor(s / 60);
   if (!m) return `${s}s`;
   const h = Math.floor(m / 60);
   if (!h) return `${m}m`;
   return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
+}
+
+export function timeLeft(stop: string, now: number) {
+  const minutes = Math.max(0, Math.ceil((Date.parse(stop) - now) / 60_000));
+  const hours = Math.floor(minutes / 60);
+  return [hours && hours + ' h', (!hours || minutes % 60) && minutes % 60 + ' min'].filter(Boolean).join(' ') + ' left';
 }

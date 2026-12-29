@@ -242,7 +242,7 @@ func TestDownloadYieldsToPlay(t *testing.T) {
 	}
 	set, _ := x.svc.downloadSettings(ctx)
 	done := make(chan error, 1)
-	go func() { done <- x.svc.makeDownload(ctx, rows[0], set) }()
+	go func() { done <- x.svc.makeDownload(ctx, &rows[0], set) }()
 	deadline := time.Now().Add(10 * time.Second)
 	for x.list(x.ann).Downloads[0].State != downloadPreparing {
 		if time.Now().After(deadline) {
@@ -318,5 +318,151 @@ func TestDownloadAskAgain(t *testing.T) {
 	}
 	if l := x.list(x.ann); len(l.Downloads) != 1 || l.Downloads[0].State != downloadReady || l.Downloads[0].PlaylistURL == "" {
 		t.Fatalf("made again %+v", l)
+	}
+}
+
+// TestDownloadHeightChangedWhileProbing: a copy asked for again at another
+// height while the worker probed the first ask isn't made at the old one.
+func TestDownloadHeightChangedWhileProbing(t *testing.T) {
+	x := newDLFixture(t, 0, mp4Probe, "FAKE_MODE=ok")
+	ctx := context.Background()
+	w := x.do("POST", "/api/v1/downloads", x.ann, map[string]any{"item": x.heat.String(), "height": 720})
+	expect(t, w, http.StatusCreated, "")
+	dl := decode[Download](t, w)
+	set, err := x.svc.downloadSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := x.svc.downloadRows(ctx, `WHERE d.id = ?`, dl.ID)
+	if err != nil || len(rows) != 1 || rows[0].height != 720 {
+		t.Fatalf("rows %+v %v", rows, err)
+	}
+	// The member asks again at 1080p while the worker holds the 720p row.
+	w = x.do("POST", "/api/v1/downloads", x.ann, map[string]any{"item": x.heat.String(), "height": 1080})
+	expect(t, w, http.StatusOK, "")
+	if err := x.svc.makeDownload(ctx, &rows[0], set); err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	var height int
+	if err := x.svc.st.R.QueryRow(`SELECT state, height FROM downloads WHERE id = ?`, dl.ID).Scan(&state, &height); err != nil {
+		t.Fatal(err)
+	}
+	if state != downloadQueued || height != 1080 {
+		t.Fatalf("the stale run claimed the copy: %s at %d", state, height)
+	}
+}
+
+func TestDownloadWorkerRecovery(t *testing.T) {
+	x := newDLFixture(t, 0, mp4Probe, "FAKE_MODE=ok")
+	ctx := t.Context()
+	w := x.do("POST", "/api/v1/downloads", x.ann, map[string]any{"item": x.heat.String()})
+	expect(t, w, 201, "")
+	dl := decode[Download](t, w)
+	x.exec("UPDATE downloads SET state='preparing',files_prefix='old' WHERE id=?", dl.ID)
+	rows, err := x.svc.downloadRows(ctx, "WHERE d.id=?", dl.ID)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("read: %v", err)
+	}
+	old := rows[0]
+	x.exec("UPDATE downloads SET files_prefix='new' WHERE id=?", dl.ID)
+	x.exec("INSERT INTO download_files(prefix,download_id,delete_at) VALUES('new',?,4000000000)", dl.ID)
+	x.svc.requeueDownload(ctx, old, false, false, "")
+	check := func(state string, until int64) {
+		t.Helper()
+		var got string
+		var at int64
+		if err := x.st.R.QueryRow("SELECT d.state,f.delete_at FROM downloads d JOIN download_files f ON f.download_id=d.id WHERE f.prefix='new'").Scan(&got, &at); err != nil || got != state || at != until {
+			t.Fatalf("got %s %d, err %v", got, at, err)
+		}
+	}
+	check(downloadPreparing, 4000000000)
+	fail, unfail := `CREATE TRIGGER fail_reset BEFORE UPDATE ON downloads BEGIN SELECT RAISE(ABORT,'temporary failure'); END`, "DROP TRIGGER fail_reset"
+	if x.st.Postgres {
+		fail = `/* reeltinee:raw */ CREATE FUNCTION fail_reset() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN RAISE EXCEPTION 'temporary failure'; END $$;
+			CREATE TRIGGER fail_reset BEFORE UPDATE ON downloads FOR EACH ROW EXECUTE FUNCTION fail_reset()`
+		unfail += " ON downloads"
+	}
+	x.exec(fail)
+	term := x.svc.cluster.Term()
+	if x.svc.resetDownloads(ctx, term) == nil {
+		t.Fatal("reset succeeded")
+	}
+	check(downloadPreparing, 4000000000)
+	x.exec(unfail)
+	if err := x.svc.resetDownloads(ctx, term); err != nil {
+		t.Fatal(err)
+	}
+	if x.count("SELECT count(*) FROM downloads WHERE state='queued' AND files_prefix=''") != 1 || x.count("SELECT count(*) FROM download_files WHERE delete_at<4000000000") != 1 {
+		t.Error("retry did not recover job and files")
+	}
+}
+
+func TestOfflinePositionOrder(t *testing.T) {
+	f := newFixture(t, 0)
+	uid, tok := f.user("root", true)
+	ref := source.Ref{Source: f.playSource(tok, "fakeplay", "films"), Item: "m1"}
+	a, err := f.svc.accessForProfile(t.Context(), uid, uid, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := a.sources[ref.Source]
+	v.localState = true
+	for _, n := range []int64{10, 40, 20} {
+		at := time.Unix(1000+n, 0)
+		ms := n * 1000
+		f.svc.syncPosition(t.Context(), a, v, ref, downloadRow{durationMs: 100000}, DownloadSyncEntry{PositionMs: &ms, WatchedAt: &at}, downloadPlays{})
+	}
+	if p, err := f.svc.watch.Get(t.Context(), uid, ref); err != nil || p.At != 40*time.Second {
+		t.Fatalf("wrong offline position %+v %v", p, err)
+	}
+}
+
+func TestOfflineHistoryUnavailable(t *testing.T) {
+	x := newDLFixture(t, 0, mp4Probe)
+	w := x.do("POST", "/api/v1/downloads", x.ann, map[string]any{"item": x.heat.String()})
+	expect(t, w, 201, "")
+	dl := decode[Download](t, w)
+	at := time.Unix(1000, 0)
+	ms := int64(30000)
+	out := x.sync(x.ann, DownloadSyncEntry{ID: dl.ID, PositionMs: &ms, WatchedAt: &at})
+	if len(out.Renewed) != 1 || len(out.Pending) != 1 || out.Pending[0] != dl.ID || len(x.jf.requests("/UserItems/"+jfHeat+"/UserData")) != 0 {
+		t.Fatalf("expected renewal with pending position: %+v", out)
+	}
+}
+
+func TestOfflineMissingDates(t *testing.T) {
+	x := newDLFixture(t, 0, mp4Probe)
+	w := x.do("POST", "/api/v1/downloads", x.ann, map[string]any{"item": x.heat.String()})
+	expect(t, w, 201, "")
+	dl := decode[Download](t, w)
+	at := time.Unix(1000, 0)
+	ms := int64(30000)
+	for _, tc := range []struct {
+		name            string
+		state           map[string]any
+		watched         *time.Time
+		writes, pending int
+	}{
+		{"played", map[string]any{"Played": true}, &at, 0, 0},
+		{"position", map[string]any{"PlaybackPositionTicks": 10000000}, &at, 0, 0},
+		{"bad date", map[string]any{"LastPlayedDate": "invalid"}, &at, 0, 1},
+		{"empty", map[string]any{}, &at, 1, 0},
+		{"omitted", map[string]any{}, nil, 1, 0},
+		{"zero", map[string]any{}, &time.Time{}, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x.jf.mu.Lock()
+			x.jf.heatState = tc.state
+			x.jf.mu.Unlock()
+			path := "/UserItems/" + jfHeat + "/UserData"
+			before := len(x.jf.requests(path))
+			out := x.sync(x.ann, DownloadSyncEntry{ID: dl.ID, PositionMs: &ms, WatchedAt: tc.watched})
+			writes := len(x.jf.requests(path)) - before
+			if len(out.Renewed) != 1 || len(out.Pending) != tc.pending || writes != tc.writes {
+				t.Errorf("renewals %d, pending %d, writes %d", len(out.Renewed), len(out.Pending), writes)
+			}
+		})
 	}
 }

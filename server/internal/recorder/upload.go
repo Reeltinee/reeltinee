@@ -3,6 +3,7 @@ package recorder
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/reeltinee/reeltinee/internal/source"
+	"github.com/reeltinee/reeltinee/internal/store"
 )
 
 // playlistName is the recording's playlist in the bucket.
@@ -39,36 +41,48 @@ type uploader struct {
 	cancel   context.CancelFunc
 	stopOnce sync.Once
 
-	mu      sync.Mutex
-	lens    map[string]time.Duration
-	lensCh  chan struct{} // closed and replaced when lens grows
+	mu     sync.Mutex
+	lens   map[string]time.Duration
+	lensCh chan struct{} // closed and replaced when lens grows
+
+	// Owned by the upload worker until drain returns.
 	seq     int
 	total   int64
-	dur     time.Duration
 	lastRun int
-	skipped bool
+	skipped bool // put a discontinuity before the next segment
+	dropped bool // any lost segment, including at the start or end
 	breaks  int
 }
 
-func newUploader(r *Recorder, x row, rec *recording) *uploader {
+func newUploader(ctx context.Context, r *Recorder, x row, rec *recording) (*uploader, error) {
 	u := &uploader{r: r, id: x.ID, rec: rec, q: make(chan segment, uploadQueue), draining: make(chan struct{}),
-		abandoned: make(chan struct{}), stopped: make(chan struct{}), lens: map[string]time.Duration{},
-		lensCh: make(chan struct{}), total: x.Bytes, dur: x.Duration}
-	// A resumed recording continues after what it has.
-	var last sql.NullString
-	var n sql.NullInt64
-	_ = r.st.R.QueryRow(`SELECT MAX(seq) + 1, (SELECT name FROM native_segments WHERE recording_id = ? ORDER BY seq DESC LIMIT 1),
-		(SELECT COUNT(*) FROM native_segments WHERE recording_id = ? AND discontinuity = 1)
-		FROM native_segments WHERE recording_id = ?`, x.ID, x.ID, x.ID).Scan(&n, &last, &u.breaks)
-	if n.Valid {
-		u.seq = int(n.Int64)
-	}
-	if last.Valid {
-		u.lastRun = runOf(last.String)
+		abandoned: make(chan struct{}), stopped: make(chan struct{}), lens: map[string]time.Duration{}, lensCh: make(chan struct{})}
+	if _, err := u.reload(ctx); err != nil {
+		return nil, err
 	}
 	u.ctx, u.cancel = context.WithCancel(context.Background())
 	go u.work()
-	return u
+	return u, nil
+}
+
+// reload takes one snapshot of the committed tail and its counters, both
+// on resume and when a commit's result is uncertain.
+func (u *uploader) reload(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var last string
+	var seq, breaks int
+	var total int64
+	err := u.r.st.R.QueryRowContext(ctx, `SELECT bytes,
+		COALESCE((SELECT MAX(seq) + 1 FROM native_segments WHERE recording_id = n.id), 0),
+		COALESCE((SELECT name FROM native_segments WHERE recording_id = n.id ORDER BY seq DESC LIMIT 1), ''),
+		(SELECT COUNT(*) FROM native_segments WHERE recording_id = n.id AND discontinuity = 1)
+		FROM native_recordings n WHERE id = ?`, u.id).Scan(&total, &seq, &last, &breaks)
+	if err != nil {
+		return "", err
+	}
+	u.total, u.seq, u.lastRun, u.breaks = total, seq, runOf(last), breaks
+	return last, nil
 }
 
 // runOf is the FFmpeg run a segment name says it came from.
@@ -126,6 +140,7 @@ func (u *uploader) work() {
 
 // drain uploads what is queued and stops; FFmpeg has exited.
 func (u *uploader) drain(ctx context.Context) {
+	defer u.cancel()
 	u.stopOnce.Do(func() { close(u.draining) })
 	select {
 	case <-u.stopped:
@@ -138,6 +153,7 @@ func (u *uploader) drain(ctx context.Context) {
 			close(u.abandoned)
 		}
 		<-u.stopped
+		u.dropped = true
 	}
 }
 
@@ -147,18 +163,6 @@ func (u *uploader) abandon() {
 	u.stopOnce.Do(func() { close(u.abandoned) })
 	u.cancel()
 	<-u.stopped
-}
-
-func (u *uploader) bytes() int64 {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	return u.total
-}
-
-func (u *uploader) gaps() int {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	return u.breaks
 }
 
 // length is the segment's length from FFmpeg's playlist, waiting for it
@@ -226,49 +230,61 @@ func (u *uploader) handle(s segment) {
 	}
 	if err != nil {
 		u.r.log.Warn("recorder: segment upload failed; skipped", "recording", u.id, "segment", s.name, "err", err)
-		u.mu.Lock()
-		u.skipped = true
-		u.mu.Unlock()
+		u.dropped, u.skipped = true, true
 		return
 	}
-	d := u.length(s.name)
-	run := runOf(s.name)
-	u.mu.Lock()
-	disc := u.seq > 0 && (u.skipped || run != u.lastRun)
-	seq := u.seq
-	u.mu.Unlock()
-	err = u.r.st.Tx(ctx, func(tx *sql.Tx) error {
-		if err := u.rec.term.Check(ctx, tx); err != nil {
-			return err
+	if err := u.list(ctx, s, u.length(s.name)); err != nil {
+		if !u.r.lost(u.rec, err) {
+			u.r.log.Warn("recorder: listing a segment", "recording", u.id, "segment", s.name, "err", err)
+			u.dropped, u.skipped = true, true
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO native_segments (recording_id, seq, name, duration_ms, bytes, discontinuity)
-			VALUES (?, ?, ?, ?, ?, ?)`, u.id, seq, s.name, d.Milliseconds(), len(s.body), disc); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE native_recordings SET bytes = bytes + ?, duration_ms = duration_ms + ? WHERE id = ?`,
-			len(s.body), d.Milliseconds(), u.id)
-		return err
-	})
-	if err != nil {
-		// Deleted meanwhile (the row is gone), or the database failed:
-		// the object is left to the delete or the lifecycle rule. Or
-		// another server leads and records it now: this one stops.
-		if u.r.lost(u.rec, err) {
-			return
-		}
-		u.r.log.Warn("recorder: listing a segment", "recording", u.id, "segment", s.name, "err", err)
 		return
 	}
-	u.mu.Lock()
-	u.seq++
-	u.total += int64(len(s.body))
-	u.dur += d
-	u.lastRun, u.skipped = run, false
-	if disc {
-		u.breaks++
-	}
-	u.mu.Unlock()
+	u.skipped = false
 	u.writePlaylist(ctx, false)
+}
+
+// list retries once from the committed sequence. A failed commit may
+// already have added the segment and advanced the recording's totals.
+func (u *uploader) list(ctx context.Context, s segment, d time.Duration) error {
+	run := runOf(s.name)
+	for attempt := 0; ; attempt++ {
+		disc := u.seq > 0 && (u.skipped || run != u.lastRun)
+		err := u.r.st.Tx(ctx, func(tx *sql.Tx) error {
+			if err := u.rec.term.Check(ctx, tx); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO native_segments (recording_id, seq, name, duration_ms, bytes, discontinuity)
+			VALUES (?, ?, ?, ?, ?, ?)`, u.id, u.seq, s.name, d.Milliseconds(), len(s.body), disc); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `UPDATE native_recordings SET bytes = bytes + ?, duration_ms = duration_ms + ? WHERE id = ?`,
+				len(s.body), d.Milliseconds(), u.id)
+			return err
+		})
+		if err == nil {
+			u.seq++
+			u.total += int64(len(s.body))
+			u.lastRun = run
+			if disc {
+				u.breaks++
+			}
+			return nil
+		}
+		if errors.Is(err, store.ErrFenced) {
+			return err
+		}
+		last, readErr := u.reload(ctx)
+		if readErr != nil {
+			return fmt.Errorf("checking segment after %v: %w", err, readErr)
+		}
+		if last == s.name {
+			return nil
+		}
+		if attempt > 0 {
+			return err
+		}
+	}
 }
 
 // writePlaylist mirrors the recording's playlist to the bucket: segment

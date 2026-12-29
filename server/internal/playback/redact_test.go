@@ -67,3 +67,10 @@ func TestRedactorArgs(t *testing.T) {
 		t.Errorf("user agent blanked: %s", got)
 	}
 }
+
+func TestRelayLog(t *testing.T) {
+	r := &Redactor{}
+	if got := r.Text("opening http://localhost/relay/example/path"); got != "opening http://localhost/relay/***" {
+		t.Error(got)
+	}
+}

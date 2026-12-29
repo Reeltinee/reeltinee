@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 
@@ -104,8 +103,8 @@ func (s *Source) fetchGuide(ctx context.Context) (xmltv.Guide, error) {
 
 // guideLookup maps channel numbers and normalized names to XMLTV channel IDs.
 type guideLookup struct {
-	numbers map[string][]string
-	names   map[string][]string
+	numbers map[string]string
+	names   map[string]string
 }
 
 // mapGuide returns a copy of chs with each channel's EPGID set from the
@@ -122,8 +121,8 @@ func mapGuide(chs []channel, g xmltv.Guide, nameMatch bool) []channel {
 
 func newGuideLookup(g xmltv.Guide) guideLookup {
 	l := guideLookup{
-		numbers: make(map[string][]string),
-		names:   make(map[string][]string),
+		numbers: make(map[string]string),
+		names:   make(map[string]string),
 	}
 	for _, ch := range g.Channels {
 		for _, lcn := range ch.LCNs {
@@ -141,14 +140,14 @@ func newGuideLookup(g xmltv.Guide) guideLookup {
 
 func (l guideLookup) find(number, name string, nameMatch bool) string {
 	if key, ok := numberKey(number); ok {
-		if ids := l.numbers[key]; len(ids) > 0 {
-			return ids[0]
+		if id := l.numbers[key]; id != "" {
+			return id
 		}
 	}
 	if nameMatch {
 		if key := normalizeName(name); key != "" {
-			if ids := l.names[key]; len(ids) > 0 {
-				return ids[0]
+			if id := l.names[key]; id != "" {
+				return id
 			}
 		}
 	}
@@ -157,13 +156,17 @@ func (l guideLookup) find(number, name string, nameMatch bool) string {
 
 func (l guideLookup) addNumber(raw, id string) {
 	if key, ok := numberKey(raw); ok {
-		l.numbers[key] = appendUnique(l.numbers[key], id)
+		if l.numbers[key] == "" {
+			l.numbers[key] = id
+		}
 	}
 }
 
 func (l guideLookup) addName(raw, id string) {
 	if key := normalizeName(raw); key != "" {
-		l.names[key] = appendUnique(l.names[key], id)
+		if l.names[key] == "" {
+			l.names[key] = id
+		}
 	}
 }
 
@@ -199,11 +202,4 @@ func normalizeName(raw string) string {
 		}
 	}
 	return strings.Join(parts, "")
-}
-
-func appendUnique(ids []string, id string) []string {
-	if id == "" || slices.Contains(ids, id) {
-		return ids
-	}
-	return append(ids, id)
 }

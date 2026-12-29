@@ -694,7 +694,7 @@ func makeFixture(t *testing.T, ffmpeg, ffprobe, srcDir, dir string, spec fixture
 	u, _ := url.Parse(srv.URL)
 	policy := source.URLPolicy{AllowHosts: []string{u.Hostname()}}
 	st := spec.stream(srv.URL + "/" + spec.file)
-	m, err := (&Prober{FFprobe: ffprobe, Policy: policy}).Probe(context.Background(), st)
+	m, err := (&Prober{FFprobe: ffprobe, Policy: policy, Env: relayEnv(srv.URL)}).Probe(context.Background(), st)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -725,7 +725,7 @@ func makeFixture(t *testing.T, ffmpeg, ffprobe, srcDir, dir string, spec fixture
 		e.Files, e.SegmentType, e.DurationSeconds = []string{spec.file}, "file", m.Duration.Seconds()
 		// The engine's questions about the file, as the API answers them
 		// (Prober.ProbeFile), the source's address made the file's name.
-		prober := &Prober{FFprobe: ffprobe, Policy: policy}
+		prober := &Prober{FFprobe: ffprobe, Policy: policy, Env: relayEnv(srv.URL)}
 		for _, kind := range []string{"streams", "frame"} {
 			body, err := prober.ProbeFile(context.Background(), st, kind)
 			if err != nil {
@@ -741,7 +741,7 @@ func makeFixture(t *testing.T, ffmpeg, ffprobe, srcDir, dir string, spec fixture
 	}
 
 	logs := &syncBuffer{}
-	mgr, err := NewManager(Config{FFmpeg: ffmpeg, FFprobe: ffprobe, WorkDir: t.TempDir(), Policy: policy,
+	mgr, err := NewManager(Config{FFmpeg: ffmpeg, FFprobe: ffprobe, WorkDir: t.TempDir(), Policy: policy, Env: relayEnv(srv.URL),
 		Encoder: Encoder{Accel: Software}, StartTimeout: 40 * time.Second,
 		Log: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
 	if err != nil {

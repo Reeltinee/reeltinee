@@ -22,6 +22,7 @@ import (
 
 	"github.com/reeltinee/reeltinee/internal/agentapi"
 	"github.com/reeltinee/reeltinee/internal/api"
+	"github.com/reeltinee/reeltinee/internal/assistant"
 	"github.com/reeltinee/reeltinee/internal/auth"
 	"github.com/reeltinee/reeltinee/internal/catalog"
 	"github.com/reeltinee/reeltinee/internal/config"
@@ -31,6 +32,7 @@ import (
 	"github.com/reeltinee/reeltinee/internal/push"
 	"github.com/reeltinee/reeltinee/internal/ratings"
 	"github.com/reeltinee/reeltinee/internal/recorder"
+	"github.com/reeltinee/reeltinee/internal/skiptimes"
 	"github.com/reeltinee/reeltinee/internal/store"
 	"github.com/reeltinee/reeltinee/internal/webui"
 
@@ -250,7 +252,18 @@ func run() error {
 	} else if cfg.APNs.KeyFile != "" || cfg.APNs.KeyID != "" || cfg.APNs.TeamID != "" {
 		log.Warn("push: off; REELTINEE_APNS_KEY_FILE, REELTINEE_APNS_KEY_ID and REELTINEE_APNS_TEAM_ID are all needed")
 	}
-	lib, err := api.New(st, log, api.Options{Catalog: cat, Scheduler: sched, Key: key, Playback: pb, Ratings: scores, Seerr: keep, RecheckSignIn: authn.RecheckUser,
+	var skipTimes *skiptimes.Client
+	if cfg.CommunitySkipTimes {
+		skipTimes = skiptimes.New("Reeltinee/"+version+" (+https://reeltinee.app)", log)
+	}
+	httpAPI := httpapi.New(st, log, version)
+	// "Describe it": off without an Anthropic API key. Its tools read the
+	// library through httpAPI as the member asking.
+	asst, err := newAssistant(cfg, st, log, httpAPI)
+	if err != nil {
+		return err
+	}
+	lib, err := api.New(st, log, api.Options{Assistant: asst, SkipTimes: skipTimes, Catalog: cat, Scheduler: sched, Key: key, Playback: pb, Ratings: scores, Seerr: keep, RecheckSignIn: authn.RecheckUser,
 		ImageCacheDir: cfg.ImageCacheDir, ImageCacheBytes: int64(cfg.ImageCacheMB) << 20,
 		ReportDir:       filepath.Join(cfg.DataDir, "player-reports"),
 		BaseURL:         cfg.BaseURL.String(),
@@ -265,14 +278,17 @@ func run() error {
 		DVRStorage: dvrStorage, DVRPrefix: dvrPrefix, Push: pusher, Cluster: cluster,
 		Downloads: &api.DownloadSettings{Enabled: cfg.Downloads.Enabled, MaxHeight: cfg.Downloads.MaxHeight,
 			KeepDays: cfg.Downloads.KeepDays},
-		DownloadStorage: dlStorage, DownloadPrefix: dlPrefix, Profiles: cfg.Profiles})
+		DownloadStorage: dlStorage, DownloadPrefix: dlPrefix, Profiles: cfg.Profiles,
+		DialogueSearch: cfg.DialogueSearch})
 	if err != nil {
 		return err
 	}
-	// Once after the upgrade to households: each login's kids limits onto
-	// its profile (server/docs/profiles.md).
+	// Until profiles are on: each login's kids and source limits onto its
+	// profile and household (server/docs/profiles.md).
 	if n, err := lib.CopyKidsLimits(ctx); err != nil {
-		log.Warn("profiles: copying kids limits", "err", err)
+		// Whatever failed, it may be what says that profiles were on, and
+		// going on without them would then drop limits.
+		return fmt.Errorf("profiles: %w", err)
 	} else if n > 0 {
 		log.Info("profiles: copied kids limits", "profiles", n)
 	}
@@ -295,13 +311,15 @@ func run() error {
 	authn.OnRestricted(lib.Restricted)
 	authn.OnLibrary(lib.LibraryState)
 	authn.OnNewMember(lib.NewMember)
+	authn.OnNewLogin(lib.LimitNewLogin)
 	authn.OnLoginRights(lib.LoginRights)
 	authn.OnSessionReplaced(lib.EndSessionPlays)
 	var background sync.WaitGroup
 	// What runs once among the servers sharing the database, on the
 	// leading one (store.Cluster): catalog indexing, ratings, the DVR sync
 	// and retention (api/dvr_sync.go), Reeltinee's recorder
-	// (api/dvr_native.go), "Ready for you" checks (api/notify.go) and, below, agent token upkeep.
+	// (api/dvr_native.go), "Ready for you" checks (api/notify.go), dialogue search's
+	// indexer (api/dialogue.go) and, below, agent token upkeep.
 	cluster.Lead(func(ctx context.Context) {
 		if err := sched.Run(ctx); err != nil {
 			log.Error("catalog scheduler", "err", err)
@@ -313,6 +331,7 @@ func run() error {
 	cluster.Lead(lib.RunDownloads)
 	cluster.Lead(lib.RunNotify)
 	cluster.Lead(lib.RunDiagnostics)
+	cluster.Lead(lib.RunDialogue)
 	cluster.Lead(lib.LeadGuides)
 	// Ends every play ticket at shutdown, writing their last positions;
 	// the store isn't closed until it has (see below).
@@ -328,12 +347,12 @@ func run() error {
 	// This server's plays, for the limits counted across servers
 	// (api/fleet.go); nothing on SQLite.
 	background.Go(func() { lib.RunFleet(ctx) })
-	httpAPI := httpapi.New(st, log, version)
 	httpAPI.Ready = lib.Ready
 	// No new play from the signal on, even while RunPlayback is busy.
 	context.AfterFunc(ctx, lib.Drain)
 	authn.Register(httpAPI)
 	lib.Register(httpAPI, authn)
+	asst.Register(httpAPI, authn)
 	// Agents act as one user each through the library's own routes.
 	agents := agentapi.New(agentapi.Options{Store: st, Log: log, Auth: authn, Library: httpAPI, Env: agentTokens, Enabled: agentsOn,
 		Delegates: delegates, BaseURL: cfg.BaseURL.String(),
@@ -556,16 +575,17 @@ func startPlayback(c config.Playback, log *slog.Logger) (*api.Playback, playback
 		MaxTranscodes: c.MaxTranscodes,
 		LiveWindow:    c.LiveWindow,
 		Policy:        relay.Policy(),
+		Env:           relay.Env(),
 		Log:           log,
 	})
 	if err != nil {
 		relay.Close()
 		return nil, playback.PlaceboOff, nil, err
 	}
-	log.Info("playback", "ffmpeg", ffmpeg, "hwaccel", c.HWAccel, "libplacebo", enc.Libplacebo.String(), "max_height", c.MaxHeight, "max_height_applies_to", c.MaxHeightAppliesTo, "prefer_streamed", c.PreferStreamed, "auto_skip_intros", c.AutoSkipIntros, "passthrough", c.Passthrough, "subtitle_languages", c.SubtitleLanguages, "live_window", m.LiveWindow(), "work_dir", c.TranscodeDir)
+	log.Info("playback", "ffmpeg", ffmpeg, "hwaccel", c.HWAccel, "libplacebo", enc.Libplacebo.String(), "max_height", c.MaxHeight, "max_height_applies_to", c.MaxHeightAppliesTo, "prefer_streamed", c.PreferStreamed, "streamed_trickplay", c.StreamedTrickplay, "auto_skip_intros", c.AutoSkipIntros, "passthrough", c.Passthrough, "subtitle_languages", c.SubtitleLanguages, "live_window", m.LiveWindow(), "work_dir", c.TranscodeDir)
 	pb := &api.Playback{
 		Manager: m,
-		Prober: &playback.Prober{FFprobe: ffprobe, Policy: relay.Policy(), Log: log, MaxRuns: probeRuns(c.MaxTranscodes),
+		Prober: &playback.Prober{FFprobe: ffprobe, Policy: relay.Policy(), Env: relay.Env(), Log: log, MaxRuns: probeRuns(c.MaxTranscodes),
 			Upstream: relay.UpstreamTimes},
 		Relay:              relay,
 		MaxHeight:          c.MaxHeight,
@@ -579,6 +599,8 @@ func startPlayback(c config.Playback, log *slog.Logger) (*api.Playback, playback
 		MaxPerUser:         c.MaxSessionsPerUser,
 		MaxTranscodes:      c.MaxTranscodes,
 	}
+	pb.StreamedTrickplay, pb.TrickplayCacheDir = c.StreamedTrickplay, c.TrickplayCacheDir
+	pb.TrickplayCacheBytes = int64(c.TrickplayCacheMB) << 20
 	return pb, enc.Libplacebo, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -594,6 +616,21 @@ func startPlayback(c config.Playback, log *slog.Logger) (*api.Playback, playback
 // wakeAgents is the wake servers sharing a database send when an admin
 // changed the agents setting.
 const wakeAgents = "agents"
+
+// newAssistant is the "Describe it" assistant: on with an Anthropic API
+// key (REELTINEE_ANTHROPIC_API_KEY or _FILE), whose value is never logged.
+func newAssistant(cfg config.Config, st *store.Store, log *slog.Logger, library http.Handler) (*assistant.Service, error) {
+	opts := assistant.Options{Store: st, Log: log, Library: library, CapUSD: cfg.Assistant.MonthlyCapUSD, Dialog: cfg.DialogueSearch}
+	if cfg.Assistant.On() {
+		key, err := cfg.Assistant.Key()
+		if err != nil {
+			return nil, err
+		}
+		opts.Key, opts.Messages = key, assistant.NewClient(key)
+		log.Info("assistant: on", "model", assistant.Model, "monthly_cap_usd", cfg.Assistant.MonthlyCapUSD)
+	}
+	return assistant.New(opts), nil
+}
 
 func serverInfo(cfg config.Config, started time.Time, placebo playback.Placebo) api.ServerInfo {
 	return api.ServerInfo{

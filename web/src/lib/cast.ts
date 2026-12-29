@@ -38,6 +38,7 @@ export interface CastCallbacks {
   onChange(status: CastStatus): void;
   /** A receiver session started: the local video pauses. */
   onSessionStart(): void;
+  onLoadError(): void;
   /** The session ended; position is the receiver's last time in seconds, or null if unknown. */
   onSessionEnd(position: number | null): void;
 }
@@ -172,6 +173,8 @@ export class Cast {
   private session: CastSession | null = null;
   /** The media the viewer asked to cast, waiting for a session. */
   private pending: CastMedia | null = null;
+  /** Ignore a late session event after load failure until the viewer retries. */
+  private failedSession: CastSession | null = null;
   /** The session pending was loaded on, so session events don't load it twice. */
   private loadedFor: CastSession | null = null;
   private lastTime: number | null = null;
@@ -211,6 +214,7 @@ export class Cast {
   async cast(media: CastMedia): Promise<void> {
     const ctx = this.ctx;
     if (!ctx) return;
+    this.failedSession = null;
     this.pending = media;
     this.loadedFor = null;
     const current = ctx.getCurrentSession();
@@ -225,6 +229,7 @@ export class Cast {
       this.pending = null;
       throw e;
     }
+    if (this.stopped || this.pending !== media) return;
     // The session event usually adopts and loads it; this covers a
     // framework that answers only the promise.
     const session = ctx.getCurrentSession();
@@ -249,7 +254,7 @@ export class Cast {
   }
 
   private adopt(session: CastSession) {
-    if (this.session === session) return;
+    if (this.session === session || this.failedSession === session) return;
     this.session = session;
     this.setStatus({ connected: true, deviceName: session.getCastDevice?.()?.friendlyName ?? '' });
     this.cb.onSessionStart();
@@ -270,19 +275,26 @@ export class Cast {
     info.metadata = metadata;
     if (!media.live) info.currentTime = media.currentTime;
     const request = new api.media.LoadRequest(info);
+    // The session event and requestSession can answer in either order.
+    // Ignore late answers for a previous request or receiver.
+    const current = () => !this.stopped && this.pending === media && this.session === session;
+    const failed = () => {
+      if (!current()) return;
+      this.failedSession = session;
+      this.disconnect();
+      this.cb.onLoadError();
+    };
     let result: Promise<CastMediaSession | null> | void;
     try {
       result = session.loadMedia(request);
     } catch {
-      this.loadedFor = null;
+      failed();
       return;
     }
     if (result && typeof result.then === 'function') {
       result.then(
-        (loaded) => this.loaded(media, loaded),
-        () => {
-          this.loadedFor = null;
-        },
+        (loaded) => { if (current()) this.loaded(media, loaded); },
+        failed,
       );
     } else {
       this.loaded(media, session.getMediaSession?.() ?? null);
@@ -341,12 +353,17 @@ export class Cast {
     if (state !== states.SESSION_ENDED) return;
     const wasConnected = this.status.connected;
     const at = this.lastTime;
+    this.failedSession = null;
+    this.disconnect();
+    if (wasConnected) this.cb.onSessionEnd(at);
+  };
+
+  private disconnect() {
     this.stopPolling();
     this.session = null;
     this.pending = null;
     this.loadedFor = null;
     this.lastTime = null;
     this.setStatus({ connected: false, deviceName: '' });
-    if (wasConnected) this.cb.onSessionEnd(at);
-  };
+  }
 }

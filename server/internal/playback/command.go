@@ -101,8 +101,14 @@ type Job struct {
 	// LongProbe gives a channel's own encoder the joined probe as well: a
 	// channel whose first keyframe came without its parameter sets left
 	// the short probe with no picture size, and FFmpeg exited before its
-	// first segment (ESPN 2 on 2026-11-28).
+	// first segment.
 	LongProbe bool
+	// LooseMaps: the live ingest maps the source's first video and first
+	// audio stream (the audio optional) instead of the probed stream
+	// numbers. A restart onto a source whose streams changed (the provider
+	// behind the channel switched) found the old numbers gone, and FFmpeg
+	// refused to start ("matches no streams").
+	LooseMaps bool
 }
 
 // Live runs read the channel through an ingest FFmpeg (IngestArgs) that
@@ -150,14 +156,29 @@ func IngestArgs(j Job) ([]string, error) {
 	args = append(args, reconnectArgs(j.Stream.URL)...)
 	args = append(args, "-probesize", "5000000", "-analyzeduration", "1000000")
 	args = append(args, inputArgs(j.Stream, j.Media.Container == "hls" || j.Stream.Container == "hls")...)
-	args = append(args, "-map", fmt.Sprintf("0:%d", j.Media.Video.Index))
-	if j.Decision.Audio.Index >= 0 {
-		args = append(args, "-map", fmt.Sprintf("0:%d", j.Decision.Audio.Index))
-	}
+	video, audio, burn := fmt.Sprintf("0:%d", j.Media.Video.Index), fmt.Sprintf("0:%d", j.Decision.Audio.Index), ""
 	if v := j.Decision.Video; v.Action == Encode && v.Burn {
-		args = append(args, "-map", fmt.Sprintf("0:%d", v.BurnIndex))
+		burn = fmt.Sprintf("0:%d", v.BurnIndex)
 	}
-	return append(args, "-c", "copy", "-f", "mpegts", "pipe:1"), nil
+	if j.LooseMaps {
+		video, audio = "0:v:0", "0:a:0?"
+		if burn != "" {
+			burn = "0:s:0?"
+		}
+	}
+	args = append(args, "-map", video)
+	if j.Decision.Audio.Index >= 0 {
+		args = append(args, "-map", audio)
+	}
+	if burn != "" {
+		args = append(args, "-map", burn)
+	}
+	args = append(args, "-c", "copy")
+	// AAC that isn't LC is converted here, for every player (ingestaudio.go).
+	if a, ok := j.Media.AudioByIndex(j.Decision.Audio.Index); ok && j.Decision.Audio.Index >= 0 && a.IngestFrom != "" {
+		args = append(args, ingestAudioArgs(a)...)
+	}
+	return append(args, "-f", "mpegts", "pipe:1"), nil
 }
 
 // livePipeInput reads one copy of the ingest's MPEG-TS from pipe. MPEG-2
@@ -905,9 +926,9 @@ func (f Files) Segment(n int) string { return fmt.Sprintf(f.SegmentPattern, n) }
 // Vision metadata, leaving the HDR10 or HLG picture underneath. The fMP4
 // muxer writes no Dolby Vision configuration box (FFmpeg keeps dvcC
 // behind -strict unofficial), so a copy carried the RPU NAL units in a
-// plain hvc1 track. Apple TV's player read such a remux's playlists and
-// never asked for its first segment, for 45 s, until the app gave up and
-// asked for a transcode (a 4K Dolby Vision 8.1 WEB release, 2026-12-12).
+// plain hvc1 track. Apple TV's player reads such a remux's playlists and
+// never asks for its first segment, until the app gives up and asks for a
+// transcode (profile 8.1, the usual 4K WEB release).
 // Without the RPU the copy is an honest HDR10 (or HLG) stream. Profile 5,
 // whose base layer is no HDR10, keeps its metadata: it is copied only to
 // a device that lists Dolby Vision.

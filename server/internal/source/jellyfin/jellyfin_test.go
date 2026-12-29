@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -853,6 +854,7 @@ func TestReportProgress(t *testing.T) {
 		p    source.Position
 		body string
 	}{
+		{source.Position{At: time.Second, WatchedAt: time.Unix(1, 0)}, `{"PlaybackPositionTicks":10000000,"LastPlayedDate":"1970-01-01T00:00:01Z"}`},
 		{source.Position{At: 90 * time.Second, Duration: 100 * time.Minute}, `{"PlaybackPositionTicks":900000000,"LastPlayedDate":"2026-11-29T04:00:00Z"}`},
 		{source.Position{At: 94 * time.Minute, Duration: 100 * time.Minute}, `{"PlaybackPositionTicks":56400000000,"LastPlayedDate":"2026-11-29T04:00:00Z"}`},
 		{source.Position{At: 95 * time.Minute, Duration: 100 * time.Minute}, `{"PlaybackPositionTicks":0,"Played":true,"LastPlayedDate":"2026-11-29T04:00:00Z"}`},
@@ -1346,16 +1348,40 @@ func TestSSOSettings(t *testing.T) {
 }
 
 // An episode names its show and season, so Home's Continue Watching can
-// say whose episode "Hades" is.
+// say whose episode "Low Tide" is.
 func TestEpisodeNamesItsSeries(t *testing.T) {
 	s, _, _ := newTest(t)
 	season := 1
-	it := s.c.mapItem(itemDTO{ID: episode1, Name: "Hades", Type: "Episode", SeriesID: series1, SeriesName: "Blade Runner 2099",
+	it := s.c.mapItem(itemDTO{ID: episode1, Name: "Low Tide", Type: "Episode", SeriesID: series1, SeriesName: "Harbor Lights",
 		SeasonID: season1, ParentIndexNumber: &season}, "")
-	if it.SeriesID != series1 || it.SeriesTitle != "Blade Runner 2099" || it.Season != 1 || it.ParentID != season1 {
+	if it.SeriesID != series1 || it.SeriesTitle != "Harbor Lights" || it.Season != 1 || it.ParentID != season1 {
 		t.Errorf("episode %+v", it)
 	}
 	if m := s.c.mapItem(itemDTO{ID: movie1, Name: "Heat", Type: "Movie", SeriesName: "x"}, ""); m.SeriesTitle != "" {
 		t.Errorf("a film named a series: %+v", m)
+	}
+}
+
+func TestImageWidth(t *testing.T) {
+	s, _, srv := newTest(t)
+	poster := s.c.imageURL("m1", "Primary", "t1", "maxHeight=600&quality=80")
+	u, _ := url.Parse(s.ImageWidth(poster, 240))
+	q := u.Query()
+	if q.Get("maxWidth") != "240" || q.Get("maxHeight") != "600" || q.Get("quality") != "80" || q.Get("tag") != "t1" || u.Path != "/Items/m1/Images/Primary" {
+		t.Errorf("poster at 240: %s", u)
+	}
+	backdrop := s.c.imageURL("m1", "Backdrop", "t2", "maxWidth=1920&quality=80")
+	if u, _ := url.Parse(s.ImageWidth(backdrop, 960)); u.Query().Get("maxWidth") != "960" {
+		t.Errorf("backdrop at 960: %s", u)
+	}
+	// No wider than it is, or not this server's image: as it was.
+	for _, raw := range []string{
+		s.c.imageURL("m1", "Logo", "t3", "maxWidth=800&quality=90"),
+		"http://elsewhere.example/Items/m1/Images/Primary?maxHeight=600",
+		srv.URL + "/Users/x",
+	} {
+		if got := s.ImageWidth(raw, 960); got != raw {
+			t.Errorf("%s became %s", raw, got)
+		}
 	}
 }

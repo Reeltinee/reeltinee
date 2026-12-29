@@ -1,3 +1,4 @@
+import { canAdmin } from '../../../lib/profiles';
 // Settings › Channels & guide, for admins: the lineup people see, made from
 // what the sources send. Four tabs, the open one in ?tab=: Channels (every
 // channel, edited one by one or many at once), Groups & rules, Guide
@@ -47,7 +48,7 @@ export function ChannelsFrame({ title, crumbs, aside, children }: { title: strin
   useEffect(() => {
     document.title = pageTitle(title);
   }, [title]);
-  if (!me?.is_admin) {
+  if (!canAdmin(me)) {
     return (
       <div class="max-w-3xl mx-auto">
         <PageTitle class="mb-4">{title}</PageTitle>
@@ -78,7 +79,7 @@ export function TabBar({ at }: { at: ChannelsTabId }) {
     'flex items-center h-9 px-4 rounded-full text-sm font-semibold whitespace-nowrap transition-colors ' +
     (on ? 'bg-surface-raised text-white' : 'text-gray-300 hover:text-white');
   return (
-    <nav aria-label="Channels & guide" class="inline-flex flex-wrap p-[3px] rounded-full bg-white/8">
+    <nav aria-label="Channels & guide" class="inline-flex flex-wrap p-[3px] rounded-[var(--button)] bg-white/8">
       {CHANNEL_TABS.map((t) => (
         <Link key={t.id} href={channelsHref(t.id)} aria-current={at === t.id ? 'page' : undefined} class={tab(at === t.id)}>
           {t.label}

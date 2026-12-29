@@ -300,6 +300,9 @@ func (s *Service) createUser(w http.ResponseWriter, r *http.Request) {
 		if err := store.AddLoginHousehold(ctx, tx, uid, name); err != nil {
 			return err
 		}
+		if err := s.LimitNewLogin(ctx, tx, uid); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO passwords (user_id, hash, updated_at) VALUES (?, ?, ?)`, uid, hash, time.Now().Unix())
 		return err
 	})
@@ -358,6 +361,9 @@ func (s *Service) updateUser(w http.ResponseWriter, r *http.Request) {
 		keepSession = auth.SessionFrom(ctx).ID
 	}
 	err := s.st.Tx(ctx, func(tx *sql.Tx) error {
+		if err := auth.HoldLoginToChange(ctx, tx, s.st, uid); err != nil {
+			return err
+		}
 		var n int
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE id = ?`, uid).Scan(&n); err != nil {
 			return err

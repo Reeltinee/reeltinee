@@ -14,10 +14,9 @@ import (
 //
 // A catch-up program is read twice as it starts: ffprobe reads its first
 // seconds, then FFmpeg opens it again from the start. A provider's
-// archive is slow to open and comes no faster than it plays (production,
-// 2026-12-08: 10–27 s for the probe, 12–17 s more for FFmpeg's first
-// segments, and a ticket past 30 s was a 502), so the second open cost
-// as much as the first. For a token made with hold, the relay reads the
+// archive can be slow to open and comes no faster than it plays, so a
+// second open can cost as much as the first, and the two together can
+// outlast the ticket's 30 s (a 502). For a token made with hold, the relay reads the
 // first whole-body request's upstream into a buffer, keeps reading it
 // for holdFor after that reader leaves, and gives the next whole-body
 // request the same bytes from the start and then the rest as it comes:
@@ -194,6 +193,10 @@ func (h *heldRead) serve(w http.ResponseWriter, ctx context.Context, second bool
 		off += int64(n)
 		if consume {
 			h.mu.Lock()
+			if h.closed { // during the write: buf is gone
+				h.mu.Unlock()
+				break
+			}
 			h.buf = h.buf[off-h.base:]
 			h.base = off
 			h.cond.Broadcast()
@@ -275,7 +278,7 @@ func takeHeld(e *relayEntry) *heldRead {
 // none yet. It reports false when req isn't one a held read answers, and
 // the caller fetches it as usual.
 func (r *Relay) serveHeld(w http.ResponseWriter, req *http.Request, e *relayEntry, token string, header http.Header) bool {
-	if req.Method != http.MethodGet || !wholeRange(req.Header) || isPlaylistName(e.upstream.Path) {
+	if req.Method != http.MethodGet || !wholeRange(req.Header) {
 		return false
 	}
 	r.mu.Lock()
@@ -286,6 +289,11 @@ func (r *Relay) serveHeld(w http.ResponseWriter, req *http.Request, e *relayEntr
 	h := e.held
 	r.mu.Unlock()
 	if h == nil {
+		// Not begun for a playlist's name. One checkStart began is media,
+		// whatever its name: a .m3u8 can redirect to MPEG-TS.
+		if isPlaylistName(e.upstream.Path) {
+			return false
+		}
 		if h, _ = r.startHeld(e, token, header, req.Header); h == nil {
 			return false
 		}
@@ -349,7 +357,7 @@ func (r *Relay) startHeld(e *relayEntry, token string, header, in http.Header) (
 // sets (an H.264 SPS and PPS) come only much later: neither ffprobe nor
 // FFmpeg can decode anything until they arrive, and a catch-up program
 // whose position fell in such a minute never started (a 502 after 30 s,
-// every time: production, 2026-12-09). checkStart opens a held stream's
+// every time). checkStart opens a held stream's
 // read before anything reads it and waits until its start shows whether
 // it can be decoded from there, so the caller can ask for the archive
 // from the minute before instead. Nothing is read twice for it: the

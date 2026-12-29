@@ -336,3 +336,23 @@ func TestArchiveDays(t *testing.T) {
 		}
 	}
 }
+
+func TestOptionalKodi(t *testing.T) {
+	ch, _ := parseM3U([]byte("#EXTINF:-1,News\nhttp://example.com/news"))
+	if len(ch) != 1 || ch[0].kodi != nil {
+		t.Error("allocated options for a plain channel")
+	}
+}
+
+// parseM3U parses M3U playlist content, returning the channels (in playlist
+// order) and any url-tvg/x-tvg-url guide URL from the #EXTM3U line.
+func parseM3U(body []byte) ([]channel, string) {
+	chs, epg, _ := parsePlaylist(body, 500_000)
+	return chs, epg
+}
+
+func TestChannelLimit(t *testing.T) {
+	if _, _, ok := parsePlaylist([]byte("#EXTINF:-1,A\na\n#EXTINF:-1,B\nb"), 1); ok {
+		t.Fatal("accepted second channel")
+	}
+}

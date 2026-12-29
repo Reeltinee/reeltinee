@@ -392,6 +392,7 @@ type DownloadSyncEntry struct {
 // DownloadSyncResponse answers a sync: the downloads renewed, with their
 // new expiry, and those the device must delete.
 type DownloadSyncResponse struct {
+	Pending []string          `json:"pending,omitempty"` // IDs whose position should be sent again
 	Enabled bool              `json:"enabled"`
 	Allowed bool              `json:"allowed"`
 	Renewed []Download        `json:"renewed"`
@@ -742,7 +743,9 @@ func (s *Service) syncDownloads(w http.ResponseWriter, r *http.Request) {
 		}
 		ref, v, visible := s.downloadVisible(ctx, a, x)
 		if visible && (e.PositionMs != nil || e.Played) {
-			s.syncPosition(ctx, a, v, ref, x, e, played)
+			if !s.syncPosition(ctx, a, v, ref, x, e, played) {
+				out.Pending = append(out.Pending, e.ID)
+			}
 		}
 		reason := revokeAll
 		if reason == "" && !visible {
@@ -808,7 +811,7 @@ func (s *Service) kidsAllowDownload(ctx context.Context, a *access, v visible, x
 // syncPosition saves where the member got to offline in x, unless a play
 // since moved the title on: a play later than e.WatchedAt wins, by the
 // source's own record when it keeps watch state, else Reeltinee's.
-func (s *Service) syncPosition(ctx context.Context, a *access, v visible, ref source.Ref, x downloadRow, e DownloadSyncEntry, plays downloadPlays) {
+func (s *Service) syncPosition(ctx context.Context, a *access, v visible, ref source.Ref, x downloadRow, e DownloadSyncEntry, plays downloadPlays) bool {
 	dur := time.Duration(x.durationMs) * time.Millisecond
 	at := dur
 	if e.PositionMs != nil {
@@ -817,21 +820,31 @@ func (s *Service) syncPosition(ctx context.Context, a *access, v visible, ref so
 	if dur > 0 && at > dur {
 		at = dur
 	}
-	if e.WatchedAt != nil {
-		if tracksProgressAt(v) {
-			if last, ok := plays.last(ctx, s, a, v, ref.Item); ok && last.After(*e.WatchedAt) {
-				return
-			}
-		} else if last, ok, err := s.watch.Updated(ctx, a.profileID, ref); err == nil && ok && last.After(*e.WatchedAt) {
-			return
-		}
-	}
 	p := source.Position{At: at, Duration: dur, Played: e.Played}
+	// Older devices may omit the timestamp or send its zero value.
+	if e.WatchedAt != nil && !e.WatchedAt.IsZero() {
+		p.WatchedAt = *e.WatchedAt
+		if now := time.Now(); p.WatchedAt.After(now) {
+			p.WatchedAt = now
+		}
+		if tracksProgressAt(v) {
+			keep, err := plays.keepSource(ctx, a, v, ref.Item, p.WatchedAt)
+			if err != nil {
+				return false
+			}
+			if keep {
+				return true
+			}
+		}
+		// Local watch state checks the time atomically in the upsert.
+	}
 	wctx, cancel := context.WithTimeout(ctx, downloadSourceTimeout)
 	defer cancel()
 	if err := s.writePosition(wctx, v, a.userID, a.profileID, ref, p); err != nil {
 		s.log.Warn("downloads: saving an offline position failed", "download", x.id, "source", v.id, "err", redactText(err.Error()))
+		return false
 	}
+	return true
 }
 
 // downloadPlays is, per source, when the member last played each title
@@ -841,7 +854,9 @@ type downloadPlays map[string]map[string]time.Time
 // downloadPlaysLimit is how many recent plays a sync reads per source.
 const downloadPlaysLimit = 500
 
-func (p downloadPlays) last(ctx context.Context, s *Service, a *access, v visible, itemID string) (time.Time, bool) {
+// keepSource keeps existing progress if it is newer or has no date
+// to compare. Only a failed lookup needs another sync.
+func (p downloadPlays) keepSource(ctx context.Context, a *access, v visible, itemID string, watched time.Time) (bool, error) {
 	m, ok := p[v.id]
 	if !ok {
 		m = map[string]time.Time{}
@@ -849,18 +864,34 @@ func (p downloadPlays) last(ctx context.Context, s *Service, a *access, v visibl
 			hctx, cancel := context.WithTimeout(ctx, downloadSourceTimeout)
 			list, err := h.RecentlyPlayed(hctx, v.viewer(a.userID), downloadPlaysLimit)
 			cancel()
-			if err == nil {
-				for _, r := range list {
-					if r.LastPlayed.After(m[r.ItemID]) {
-						m[r.ItemID] = r.LastPlayed
-					}
+			if err != nil {
+				p[v.id] = nil
+				return false, source.ErrUnavailable
+			}
+			for _, r := range list {
+				if r.LastPlayed.After(m[r.ItemID]) {
+					m[r.ItemID] = r.LastPlayed
 				}
 			}
 		}
 		p[v.id] = m
 	}
-	t, ok := m[itemID]
-	return t, ok
+	if m == nil {
+		return false, source.ErrUnavailable
+	}
+	if t, ok := m[itemID]; ok {
+		return t.After(watched), nil
+	}
+	h, ok := v.src.(interface {
+		LastPlayed(context.Context, source.Viewer, string) (time.Time, bool, error)
+	})
+	if !ok {
+		return false, source.ErrUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, downloadSourceTimeout)
+	defer cancel()
+	last, hasState, err := h.LastPlayed(ctx, v.viewer(a.userID), itemID)
+	return hasState && (last.IsZero() || last.After(watched)), err
 }
 
 // tracksProgressAt reports whether v keeps watch state itself.

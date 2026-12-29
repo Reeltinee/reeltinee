@@ -3,6 +3,8 @@ package auth
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -504,7 +506,7 @@ func TestPairingGrants(t *testing.T) {
 	expect(t, approve(PairApproveProfiles{Grant: GrantKids, ProfileID: h.alex}), 422, "invalid_grant")
 	expect(t, approve(PairApproveProfiles{Grant: GrantKids, ProfileID: "nope"}), 422, "invalid_grant")
 
-	// Household grant (the default): starts on the approver's default.
+	// Household grant (the default): starts on the approver's profile, Sam.
 	tv := h.tv(PairApproveProfiles{})
 	if m := h.me(tv.AccessToken); m.Profile.ID != h.sam || m.Grant != GrantHousehold || m.IsAdmin {
 		t.Fatalf("household tv me %+v", m)
@@ -546,6 +548,99 @@ func TestPairingGrants(t *testing.T) {
 	expect(t, approve(PairApproveProfiles{Grant: GrantKids}), 409, "no_kids_profile")
 }
 
+// TestPairingStartsOnTheApproversProfile: a household TV opens as the
+// profile its approver was using, never as the login's default (Sam, who
+// has a PIN nobody typed), and needs a new code when that profile is gone.
+func TestPairingStartsOnTheApproversProfile(t *testing.T) {
+	h := newHousehold(t)
+	e := h.e
+	approve := func(token, grant string) PairStartResponse {
+		t.Helper()
+		p := e.pairStart("TV")
+		expect(t, e.do(req{method: "POST", path: "/api/v1/auth/pair/approve", bearer: token,
+			body: PairApproveProfiles{Code: p.Code, Grant: grant}}), 200, "")
+		return p
+	}
+	collect := func(p PairStartResponse) Me {
+		t.Helper()
+		code, status, tr := e.poll(p.DeviceSecret)
+		if code != 200 || status != "approved" {
+			t.Fatalf("poll: %d %s", code, status)
+		}
+		return h.me(tr.AccessToken)
+	}
+	gone := func(p PairStartResponse, why string) {
+		t.Helper()
+		before := e.count(`SELECT count(*) FROM sessions`)
+		w := e.do(req{method: "POST", path: "/api/v1/auth/pair/poll", body: PairPollRequest{DeviceSecret: p.DeviceSecret}})
+		expect(t, w, 410, "pairing_expired")
+		if n := e.count(`SELECT count(*) FROM sessions`); n != before {
+			t.Errorf("%s: %d sessions, want %d", why, n, before)
+		}
+	}
+	alex := h.switched(e.login("sam", "pw-pw-pw-pw").AccessToken, h.alex, nil)
+	for _, grant := range []string{"", GrantHousehold} {
+		if m := collect(approve(alex.AccessToken, grant)); m.Profile.ID != h.alex || m.Grant != GrantHousehold {
+			t.Errorf("grant %q approved on Alex starts on %s", grant, m.Profile.Name)
+		}
+		if m := collect(approve(h.phone.AccessToken, grant)); m.Profile.ID != h.sam {
+			t.Errorf("grant %q approved on Sam starts on %s", grant, m.Profile.Name)
+		}
+	}
+	// The TV stays on the profile that approved it, though the login's
+	// default changes later.
+	p := approve(h.phone.AccessToken, "")
+	if n := e.count(`SELECT count(*) FROM pairings WHERE status = 'approved' AND profile_id = ?`, h.sam); n != 1 {
+		t.Errorf("the default profile wasn't recorded by its id: %d", n)
+	}
+	e.exec(`UPDATE household_logins SET default_profile_id = ? WHERE user_id = ?`, h.alex, h.login)
+	if m := collect(p); m.Profile.ID != h.sam {
+		t.Errorf("starts on %s after the default changed", m.Profile.Name)
+	}
+	e.exec(`UPDATE household_logins SET default_profile_id = ? WHERE user_id = ?`, h.sam, h.login)
+	// The approver switching afterward changes nothing.
+	p = approve(alex.AccessToken, "")
+	h.switched(alex.AccessToken, h.mia, nil)
+	if m := collect(p); m.Profile.ID != h.alex {
+		t.Errorf("starts on %s after the approver switched", m.Profile.Name)
+	}
+	// An approval an older server recorded no profile for.
+	p = approve(h.phone.AccessToken, "")
+	e.exec(`UPDATE pairings SET profile_id = NULL WHERE status = 'approved'`)
+	gone(p, "no recorded profile")
+	// A profile that is no longer in the login's household, or removed.
+	robin := h.create(h.phone.AccessToken, CreateProfileRequest{Name: "Robin", Kind: ProfileGrownUp}).ID
+	onRobin := h.switched(e.login("sam", "pw-pw-pw-pw").AccessToken, robin, nil)
+	p = approve(onRobin.AccessToken, GrantHousehold)
+	expect(t, e.do(req{method: "DELETE", path: "/api/v1/profiles/" + robin, bearer: h.phone.AccessToken}), 204, "")
+	gone(p, "removed profile")
+}
+
+// TestPairingApprovalReadsTheLiveSession: the profile is read inside the
+// approval, not from the request's start: a session that has moved to a
+// kids profile, or ended, meanwhile approves nothing.
+func TestPairingApprovalReadsTheLiveSession(t *testing.T) {
+	h := newHousehold(t)
+	ctx := t.Context()
+	read := func(sid string) (id string, err error) {
+		err = h.e.st.Tx(ctx, func(tx *sql.Tx) error {
+			id, err = h.e.svc.approverProfile(ctx, tx, sid, h.login)
+			return err
+		})
+		return id, err
+	}
+	if id, err := read(h.phone.SessionID); err != nil || id != h.sam {
+		t.Errorf("on Sam: %q, %v", id, err)
+	}
+	mia := h.switched(h.phone.AccessToken, h.mia, nil)
+	if _, err := read(mia.SessionID); !errors.Is(err, errKidsApproval) {
+		t.Errorf("on Mia: %v", err)
+	}
+	if _, err := read(h.phone.SessionID); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("ended: %v", err)
+	}
+}
+
 func TestProfileSwitchMovesPush(t *testing.T) {
 	h := newHousehold(t)
 	e := h.e
@@ -554,6 +649,25 @@ func TestProfileSwitchMovesPush(t *testing.T) {
 	mia := h.switched(h.phone.AccessToken, h.mia, nil)
 	if n := e.count(`SELECT count(*) FROM push_devices WHERE token = 'tok' AND session_id = ? AND profile_id = ?`, mia.SessionID, h.mia); n != 1 {
 		t.Fatal("push registration didn't follow the switch")
+	}
+}
+
+// TestProfileDeleteDropsPush: a removed profile's push registrations go
+// with it, rather than falling to the login's default profile.
+func TestProfileDeleteDropsPush(t *testing.T) {
+	h := newHousehold(t)
+	e := h.e
+	alex := h.switched(e.login("sam", "pw-pw-pw-pw").AccessToken, h.alex, nil)
+	e.exec(`INSERT INTO push_devices (token, user_id, platform, created_at, seen_at, session_id, profile_id)
+		VALUES ('alex', ?, 'ios', 0, 0, ?, ?)`, h.login, alex.SessionID, h.alex)
+	e.exec(`INSERT INTO push_devices (token, user_id, platform, created_at, seen_at, session_id, profile_id)
+		VALUES ('sam', ?, 'ios', 0, 0, ?, ?)`, h.login, h.phone.SessionID, h.sam)
+	expect(t, e.do(req{method: "DELETE", path: "/api/v1/profiles/" + h.alex, bearer: h.phone.AccessToken}), 204, "")
+	if n := e.count(`SELECT count(*) FROM push_devices WHERE token = 'alex'`); n != 0 {
+		t.Fatal("the removed profile's push registration was kept")
+	}
+	if n := e.count(`SELECT count(*) FROM push_devices WHERE token = 'sam'`); n != 1 {
+		t.Fatal("another profile's push registration went")
 	}
 }
 
@@ -585,4 +699,136 @@ func TestProfileSwitchTwoReplicas(t *testing.T) {
 		t.Fatalf("replica two sees %s", m.Profile.ID)
 	}
 	_ = context.Background()
+}
+
+// TestAgentKeepsTheKidsLock: an agent acts as its login's default profile,
+// so a kids one keeps the kids lock (with profiles on) as in the app.
+func TestAgentKeepsTheKidsLock(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		var e *env
+		if on {
+			e = newEnv(t, profilesOn)
+		} else {
+			e = newEnv(t)
+		}
+		kid := e.user("kid", "pw-pw-pw-pw", false)
+		grown := e.user("grown", "pw-pw-pw-pw", false)
+		e.exec(`UPDATE profiles SET kind = 'kids', kids_limits = '{"max_age":10}' WHERE id =
+			(SELECT default_profile_id FROM household_logins WHERE user_id = ?)`, kid)
+		for _, tc := range []struct {
+			user string
+			kids bool
+		}{{kid, on}, {grown, false}} {
+			ctx, err := e.svc.ActAs(context.Background(), tc.user)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := e.svc.KidsProfile(ctx); got != tc.kids {
+				t.Errorf("profiles on %v, user %s: kids lock %v, want %v", on, tc.user, got, tc.kids)
+			}
+		}
+	}
+}
+
+// TestNewOIDCLoginLimits: the hook that limits a new login runs in the
+// sign-in that makes it, once its groups are known, and never again; if it
+// fails there is no login.
+func TestNewOIDCLoginLimits(t *testing.T) {
+	e, idp := oidcEnv(t)
+	idp.addUser(&idpUser{sub: "sub-1", username: "mia", groups: []string{"friends"}})
+	fail, calls := true, 0
+	e.svc.OnNewLogin(func(ctx context.Context, tx *sql.Tx, userID string) error {
+		calls++
+		var groups int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM group_members WHERE user_id = ?`, userID).Scan(&groups); err != nil || groups != 1 {
+			t.Errorf("groups %d %v", groups, err)
+		}
+		if fail {
+			return errors.New("no limits")
+		}
+		return nil
+	})
+	users := func() (n int) {
+		if err := e.st.R.QueryRow(`SELECT count(*) FROM users WHERE username = 'mia'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	e.oidcSignIn(idp, "sub-1")
+	if users() != 0 {
+		t.Error("a login was made without its limits")
+	}
+	fail = false
+	e.oidcSignIn(idp, "sub-1")
+	e.oidcSignIn(idp, "sub-1")
+	if users() != 1 || calls != 2 {
+		t.Errorf("users %d, hook calls %d", users(), calls)
+	}
+}
+
+func TestProfileSignInDefault(t *testing.T) {
+	h := newHousehold(t)
+	h.e.exec("UPDATE household_logins SET default_profile_id=? WHERE user_id=?", h.alex, h.login)
+	h.e.exec("DELETE FROM profiles WHERE id=?", h.sam)
+	ctx, err := h.e.svc.ActAs(t.Context(), h.login)
+	if err != nil || ProfileFrom(ctx) != h.alex {
+		t.Fatalf("default profile %v, err %v", ProfileFrom(ctx), err)
+	}
+}
+
+func TestProfileSignInTries(t *testing.T) {
+	h := newHousehold(t)
+	mia := h.switched(h.phone.AccessToken, h.mia, nil)
+	for range 5 {
+		expect(t, h.switchTo(mia.AccessToken, h.alex, strp("0000")), 403, "wrong_pin")
+	}
+	again := h.e.login("sam", "pw-pw-pw-pw")
+	mia = h.switched(again.AccessToken, h.mia, nil)
+	expect(t, h.switchTo(mia.AccessToken, h.alex, strp(h.samPIN)), 429, "rate_limited")
+}
+
+func TestProfileSignInOIDC(t *testing.T) {
+	e, idp := oidcEnv(t)
+	idp.addUser(&idpUser{sub: "s", username: "sam", groups: []string{"friends"}})
+	w, jar := e.oidcSignIn(idp, "s")
+	expect(t, w, 302, "")
+	e.svc.cfg.Profiles = true
+	e.exec(`INSERT INTO profiles (id, household_id,name,kind,avatar,color,kids_limits,created_at)
+ SELECT 'mia',household_id,'Mia','kids',avatar,color,'{"max_age":10}',1 FROM profiles LIMIT 1`)
+	e.exec("UPDATE sessions SET active_profile_id='mia'")
+	idp.set(func(p *fakeIdP) { p.noAuthTime = true })
+	w = e.do(req{method: "GET", path: "/api/v1/auth/oidc/start", cookies: jar})
+	cb := idp.authorize(w.Header().Get("Location"), "s")
+	w = e.do(req{method: "GET", path: cb, cookies: append(jar, cookies(w)[oidcCookie])})
+	expect(t, w, 302, "")
+	sid, _, err := e.svc.sessionForRefresh(t.Context(), cookies(w)[refreshCookie].Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sess, err := e.svc.kidsLockPIN(t.Context(), sid)
+	if err != nil || sess == nil || sess.ProfileID != "mia" {
+		t.Fatalf("expected Mia after sign-in: %+v %v", sess, err)
+	}
+}
+
+func TestProfileSignInOIDCClock(t *testing.T) {
+	e, idp := oidcEnv(t, profilesOn)
+	idp.addUser(&idpUser{sub: "s", username: "sam", groups: []string{"friends"}})
+	for _, delta := range []time.Duration{-6 * time.Second, -5 * time.Second, time.Minute, 61 * time.Second} {
+		t.Run(delta.String(), func(t *testing.T) {
+			now := e.clock.Now()
+			at := now.Add(delta)
+			idp.set(func(p *fakeIdP) { p.authTimeUnix = at.Unix() })
+			w, jar := e.oidcSignIn(idp, "s")
+			if delta < -5*time.Second || delta > time.Minute {
+				expect(t, w, 403, "reauth_required")
+				return
+			}
+			expect(t, w, 302, "")
+			code, me := e.me(jar)
+			if code != 200 || me.Session.SignedInAt.Unix() != min(at.Unix(), now.Unix()) {
+				t.Errorf("status %d, signed in at %v", code, me.Session.SignedInAt)
+			}
+		})
+	}
 }

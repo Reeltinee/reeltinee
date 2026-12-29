@@ -265,14 +265,14 @@ func newFixtureWith(t *testing.T, maxTranscodes int, probe string, opt func(*Opt
 	f := &fixture{up: newUpstream(t), relay: relay, ffmpegDir: t.TempDir(), probeDir: t.TempDir()}
 	f.mgr, err = playback.NewManager(playback.Config{
 		FFmpeg: exe, FFprobe: exe, WorkDir: t.TempDir(), Policy: relay.Policy(), MaxTranscodes: maxTranscodes,
-		Env: append([]string{"REELTINEE_FAKE=ffmpeg", "FAKE_DIR=" + f.ffmpegDir}, env...),
+		Env: slices.Concat(relay.Env(), []string{"REELTINEE_FAKE=ffmpeg", "FAKE_DIR=" + f.ffmpegDir}, env),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { f.mgr.Close(context.Background()) })
 	prober := &playback.Prober{FFprobe: exe, Policy: relay.Policy(), Timeout: 10 * time.Second,
-		Env: []string{"REELTINEE_FAKE=ffprobe", "FAKE_MODE=ok", "FAKE_DIR=" + f.probeDir, "FAKE_PROBE_JSON=" + probe}}
+		Env: append(relay.Env(), "REELTINEE_FAKE=ffprobe", "FAKE_MODE=ok", "FAKE_DIR="+f.probeDir, "FAKE_PROBE_JSON="+probe)}
 	f.env = newEnvWith(t, func(o *Options) {
 		o.Playback = &Playback{Manager: f.mgr, Prober: prober, Relay: relay, MaxTranscodes: maxTranscodes, Passthrough: true}
 		if opt != nil {
@@ -845,10 +845,7 @@ func TestProgressRouting(t *testing.T) {
 		t.Errorf("per-user progress in Reeltinee: %+v", p)
 	}
 
-	// A play whose place hasn't moved since its last write (a paused
-	// player still reporting) writes it idle, so the source leaves when
-	// the item was last played as it is; its first write and one that
-	// moved don't.
+	// Skip identical reports. A small movement still counts as idle.
 	tk = f.play(ann, source.Ref{Source: perUser, Item: "m2"}, "chrome")
 	due := func() {
 		t.Helper()
@@ -865,7 +862,7 @@ func TestProgressRouting(t *testing.T) {
 	due()
 	progress(tk.ID, 30000)
 	got = reports("library")[2:]
-	if len(got) != 4 || got[0].Idle || !got[1].Idle || !got[2].Idle || got[3].Idle || got[3].At != 30*time.Second {
+	if len(got) != 3 || got[0].Idle || !got[1].Idle || got[1].At != 20400*time.Millisecond || got[2].Idle || got[2].At != 30*time.Second {
 		t.Errorf("paused reports %+v", got)
 	}
 	expect(t, f.do("DELETE", "/api/v1/playback/"+tk.ID, ann, nil), http.StatusNoContent, "")
@@ -1183,8 +1180,8 @@ func TestCarriedStart(t *testing.T) {
 	for _, c := range []struct {
 		start, from, to, want time.Duration
 	}{
-		// The Odyssey: 2:56:47 streamed, 2:52:55 owned, near the end.
-		{170 * m, 176*m + 47*time.Second, 172*m + 55*time.Second, 166*m + 17*time.Second},
+		// A streamed copy longer than the owned one, near the end.
+		{168 * m, 180 * m, 175 * m, 163*m + 20*time.Second},
 		{60 * m, 120 * m, 126 * m, 63 * m},
 		// Within 1%: the same timeline.
 		{60 * m, 120 * m, 121 * m, 60 * m},
@@ -1247,16 +1244,16 @@ func TestCarriedStart(t *testing.T) {
 func TestSavedPosition(t *testing.T) {
 	const (
 		ms       = time.Millisecond
-		owned    = 10355744 * ms // The Odyssey's owned copy
-		streamed = 10607008 * ms // ...and its streamed one
+		owned    = 10000000 * ms // a film's owned copy
+		streamed = 10240000 * ms // ...and its streamed one
 	)
 	for _, c := range []struct {
 		at, copyLen, runtime, want, wantLen time.Duration
 	}{
-		// 2:02:54.7 on the streamed copy is 2h of the item's.
-		{7374695 * ms, streamed, owned, 2 * time.Hour, owned},
+		// 2:02:52.8 on the streamed copy is 2h of the item's.
+		{7372800 * ms, streamed, owned, 2 * time.Hour, owned},
 		// The item's own copy, or one within 1%: as reported.
-		{7374695 * ms, owned, owned, 7374695 * ms, owned},
+		{7372800 * ms, owned, owned, 7372800 * ms, owned},
 		{60 * time.Minute, 120 * time.Minute, 121 * time.Minute, 60 * time.Minute, 120 * time.Minute},
 		// A length unknown: as reported.
 		{60 * time.Minute, 120 * time.Minute, 0, 60 * time.Minute, 120 * time.Minute},
@@ -1274,7 +1271,7 @@ func TestSavedPosition(t *testing.T) {
 		}
 	}
 	// Carried back to the streamed copy, where it came from.
-	if at := carriedStart(savedPosition(7374695*ms, streamed, owned).At, owned, streamed); at < 7374694*ms || at > 7374696*ms {
+	if at := carriedStart(savedPosition(7372800*ms, streamed, owned).At, owned, streamed); at < 7372799*ms || at > 7372801*ms {
 		t.Errorf("there and back: %s", at)
 	}
 }

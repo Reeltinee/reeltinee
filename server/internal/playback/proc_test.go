@@ -3,12 +3,14 @@ package playback
 import (
 	"slices"
 	"testing"
+
+	"github.com/reeltinee/reeltinee/internal/mediaenv"
 )
 
 // FFmpeg gets the server's environment without Reeltinee's settings or any
 // variable named as a secret; what the GPU and the system need passes.
 func TestChildEnv(t *testing.T) {
-	got := childEnv([]string{
+	got := mediaenv.Child([]string{
 		"PATH=/usr/bin", "HOME=/data", "TZ=UTC", "NVIDIA_DRIVER_CAPABILITIES=all", "LIBVA_DRIVER_NAME=iHD",
 		"CUDA_CACHE_PATH=/data/cuda", "VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia.json",
 		"REELTINEE_OIDC_CLIENT_SECRET=s", "REELTINEE_ADMIN_PASSWORD=p", "REELTINEE_BASE_URL=https://tv",

@@ -1,65 +1,43 @@
-// The app shell, one header rule on every root screen, as the Apple TV and
-// iPhone apps have it (owner, 2026-12-11): on a computer or TV a top bar
-// (the wordmark, Home, Live TV, Movies and Shows, then search, the person
-// and the gear for Settings on their own at the right; the person, the
-// active profile's avatar and first name, only when the server has profiles
-// switched on); on a phone the same wordmark, search and gear at the top
-// (PhoneHeader) and a bottom tab bar of Home, Live TV, Movies and Shows. The
-// main area scrolls between them. Home, the Movies and Shows landings and
-// title pages run full bleed under a see-through top bar, which turns solid
-// once they scroll; those landings and Home draw PhoneHeader themselves.
-//
-// Installed to a home screen the page also covers the status bar and the
-// notch (viewport-fit=cover), so the shell keeps clear of them with the
-// safe-area insets, which are zero in a browser tab: a full-bleed page's
-// picture runs under the status bar, and everything else starts below it.
-
-import type { ComponentChildren, JSX } from 'preact';
-import { useState } from 'preact/hooks';
-import { isLanding } from '../lib/browse';
-import { Link, match, rememberScroll, useLocation } from '../lib/router';
+import { backKey } from '../lib/liveTV';
+import { Preview } from './Preview';
+import type { ComponentChildren } from 'preact';
+import { returnOrigin } from '../lib/passage';
+import { api } from '../api/client';
+import { homeRowOrder } from '../lib/homeRows';
+import type { Page, Home } from '../api/types';
+import { DockPlaces, hasRecordings, hasResume, usePreview } from '../lib/dock';
+import { usePrefs } from '../lib/prefs';
+import { useWide } from '../lib/useWide';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { Link, back, rememberScroll } from '../lib/router';
+import { places, tileRows, type Place } from '../lib/tiles';
+import { reduced, spring } from '../lib/motion';
+import { timeOfDay } from '../lib/format';
+import { useClock, useGet } from '../lib/hooks';
 import { useSession } from '../lib/session';
-import { useReadyCount } from '../lib/ready';
-import type { Client } from '../api/client';
 import { APP_NAME, themeOf, useTheme } from '../brand/theme';
 import { profilesOn } from '../lib/profiles';
 import { ProfileMenu } from './Profiles';
-import { HomeIcon, LiveTVIcon, MoviesIcon, SearchIcon, SettingsIcon, ShowsIcon } from './Icons';
+import { HomeIcon, LiveTVIcon, MoviesIcon, SearchIcon, SettingsIcon, ShowsIcon, ChevronIcon, SavedIcon } from './Icons';
 import { GUTTER } from './ui';
 
-interface NavItem {
-  href: string;
-  title: string;
-  icon: (p: { class?: string }) => JSX.Element;
-  active: (path: string) => boolean;
-}
-
-const under = (p: string, root: string) => p === root || p.startsWith(root + '/');
-
-/** The tabs: the top bar's links, and a phone's bottom tab bar. Search and Settings are icons. */
-const NAV: NavItem[] = [
-  // Favorites is where Home's row leads.
-  { href: '/', title: 'Home', icon: HomeIcon, active: (p) => p === '/' || p === '/favorites' },
-  // Sports is part of Live TV on every screen size, beside Guide and Recordings.
-  { href: '/channels', title: 'Live TV', icon: LiveTVIcon, active: (p) => p === '/channels' || p === '/recordings' || p === '/sports' },
-  // A collection is a set of films.
-  { href: '/movies', title: 'Movies', icon: MoviesIcon, active: (p) => under(p, '/movies') || p.startsWith('/collections/') },
-  { href: '/series', title: 'Shows', icon: ShowsIcon, active: (p) => under(p, '/series') },
-];
+const icons = { home: HomeIcon, live: LiveTVIcon, movies: MoviesIcon, shows: ShowsIcon, saved: SavedIcon, search: SearchIcon };
+const dock = ['home', 'live', 'movies', 'shows', 'saved', 'search'] as const;
+const current = (path: string) => {
+  if (path === '/') return 'home';
+  if (path === '/live' || path === '/sports' || path === '/recordings') return 'live';
+  if (path.startsWith('/collections/')) return 'movies';
+  return (Object.keys(places) as Place[]).find((k) => path === places[k][1] || path.startsWith(places[k][1] + '/'));
+};
 
 const SETTINGS = '/settings';
 const inSettings = (p: string) => p.startsWith(SETTINGS) || p === '/pair';
-const SEARCH = '/search';
-
-/** The root screens with no full-bleed picture, which get a phone's header from the shell. */
-const phoneHeader = (p: string) => p === '/channels' || p === '/recordings' || p === '/sports' || p === '/favorites' || p === SEARCH || inSettings(p);
-
 /**
  * The gear, which opens Settings on every screen size. The person beside it
  * (ProfileMenu) comes only with the server's profiles capability; without it
  * the signed-in name is in the gear's tooltip and in Settings.
  */
-function SettingsLink({ path, small = false }: { path: string; small?: boolean }) {
+function SettingsLink({ path }: { path: string }) {
   const { me } = useSession();
   const name = me?.display_name || me?.username || '';
   const on = inSettings(path);
@@ -69,40 +47,11 @@ function SettingsLink({ path, small = false }: { path: string; small?: boolean }
       aria-label="Settings"
       aria-current={on ? 'page' : undefined}
       title={name ? `Settings (${name})` : 'Settings'}
-      class={
-        'flex items-center justify-center rounded-full ' +
-        (small ? 'w-10 h-10 bg-white/16 backdrop-blur-sm ' : 'w-11 h-11 ') +
-        (on ? 'text-accent' + (small ? '' : ' bg-white/10') : small ? 'text-white' : 'text-gray-200 hover:text-white')
-      }
+      class="flex items-center justify-center w-11 h-11 rounded-full"
     >
-      <SettingsIcon class={small ? 'w-[20px] h-[20px]' : 'w-[22px] h-[22px]'} />
+      <SettingsIcon class="size-6" />
     </Link>
   );
-}
-
-/**
- * The Home tab's badge: how many things became ready for the person since
- * they last opened Home (lib/ready.ts). Not drawn on Home itself.
- */
-function ReadyBadge({ count, class: cls = '' }: { count: number; class?: string }) {
-  if (count <= 0) return null;
-  return (
-    <span
-      class={'inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-accent text-ink text-[11px] font-bold leading-none ' + cls}
-      aria-hidden="true"
-    >
-      {count > 9 ? '9+' : count}
-    </span>
-  );
-}
-
-/** The Home link's name for assistive tech, with the badge's count. */
-const navLabel = (n: NavItem, count: number) => (n.href === '/' && count > 0 ? `${n.title}, ${count} new for you` : undefined);
-
-/** Pages drawn edge to edge, under the top bar: Home, the Movies and Shows landings, and title pages. */
-export function fullBleed(path: string, query: URLSearchParams = new URLSearchParams()): boolean {
-  if (path === '/movies' || path === '/series') return isLanding(query);
-  return path === '/' || !!match('/movies/:ref', path) || !!match('/series/:ref', path);
 }
 
 /**
@@ -117,161 +66,164 @@ export function Wordmark({ class: cls = 'h-8', large = false }: { class?: string
   return <img src={large ? t.wordmark : t.wordmarkSmall} alt={APP_NAME} width={754} height={245} class={'block w-auto ' + cls} />;
 }
 
-/** On a phone, the top of every root screen: the wordmark, then search and the avatar (Settings), which have no tab. */
 export function PhoneHeader({ class: cls = '' }: { class?: string }) {
-  const { path } = useLocation();
+  const [now] = useClock(15000);
   const profiles = profilesOn(useSession().server);
-  return (
-    <div class={'flex items-center gap-2 ' + cls}>
-      <Link href="/" class="rounded-lg mr-auto" aria-label={`${APP_NAME}, Home`}>
-        <Wordmark class="h-7" />
-      </Link>
-      <Link
-        href={SEARCH}
-        aria-label="Search"
-        aria-current={path === SEARCH ? 'page' : undefined}
-        class="flex items-center justify-center w-10 h-10 rounded-full bg-white/16 text-white backdrop-blur-sm"
-      >
-        <SearchIcon class="w-[18px] h-[18px]" />
-      </Link>
-      {profiles && <ProfileMenu small />}
-      <SettingsLink path={path} small />
-    </div>
-  );
+  return <header class={'masthead ' + cls}>
+    <Link href="/" aria-label={APP_NAME + ', Home'} class="mr-auto"><Wordmark /></Link>
+    {profiles && <ProfileMenu />}
+    <SettingsLink path={location.pathname} />
+    <time>{timeOfDay(now)}</time>
+  </header>;
 }
 
-/** The see-through top bar's box: the bar's 4rem below the status bar, taking no room in the page. */
-const SAFE_TOP_BAR =
-  'h-[calc(4rem+env(safe-area-inset-top))] pt-[env(safe-area-inset-top)] -mb-[calc(4rem+env(safe-area-inset-top))]';
+// A phone can open a bookmark or a preferred start page before Home.
+// Probe just the dock destinations once, deferring landing requests
+// until a kind has no catalog items. Wide layouts have no dock.
+function DirectDock({ path }: { path: string }) {
+  const { me } = useSession();
+  const { hidden_channels: hidden, home_rows } = usePrefs();
+  const channels = useGet<Page>('/channels', { limit: Math.min(500, hidden.length + 1) });
+  const movies = usePreview('movie', api, true);
+  const shows = usePreview('series', api, true);
+  const live = channels.loading || !!channels.error || !!channels.data?.next || !!channels.data?.items?.some(c => !hidden.includes(c.ref));
+  const films = me?.library !== 'not_connected' && movies.available;
+  const series = me?.library !== 'not_connected' && shows.available;
+  const order = homeRowOrder(home_rows);
+  // Saved already has a place with any source. Only a recording-only
+  // account needs a Home lookup on a direct visit.
+  const checkHome = !live && !films && !series;
+  const home = useGet<Home>(checkHome ? '/home' : null);
+  const rows = tileRows({
+    live, movies: films, shows: series,
+    recordings: hasRecordings(home), resume: checkHome && hasResume(order, home), suggestions: false,
+  });
+  return <Dock path={path} available={rows.flat()} />;
+}
 
-function TopBar({ path, overlay, solid, ready }: { path: string; overlay: boolean; solid: boolean; ready: number }) {
-  const searching = path === SEARCH;
-  const profiles = profilesOn(useSession().server);
-  return (
-    <header
-      class={
-        'hidden sm:flex items-center gap-6 lg:gap-9 px-6 lg:px-12 flex-shrink-0 z-30 transition-colors duration-200 ' +
-        (overlay ? 'sticky top-0 ' + SAFE_TOP_BAR + ' ' : 'h-16 ') +
-        (solid ? 'bg-ink/95 backdrop-blur border-b border-white/8' : 'bg-gradient-to-b from-ink/70 to-transparent')
+function Dock({ path, available }: { path: string; available?: Place[] }) {
+  const nav = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const el = nav.current!;
+    const app = el.closest<HTMLElement>('#app');
+    if (!app || typeof ResizeObserver === 'undefined') return;
+    // The player is a sibling of the screen. Include wrapped rows and safe
+    // area padding in the clearance for both bottom corners.
+    const measure = () => app.style.setProperty('--dock-height', el.offsetHeight + 'px');
+    const observer = new ResizeObserver(measure);
+    observer.observe(el, { box: 'border-box' });
+    measure();
+    return () => {
+      observer.disconnect();
+      app.style.removeProperty('--dock-height');
+    };
+  }, []);
+  return <nav ref={nav} class="dock" aria-label="Main">
+    {dock.filter(key => key === 'home' || !available || available.includes(key)).map((key) => {
+      const [name, href] = key === 'home' ? ['Home', '/'] : key === 'live' ? ['Live TV', '/live'] : places[key];
+      const Icon = icons[key];
+      return <Link key={key} href={href} aria-current={key === current(path) ? 'page' : undefined}>
+        <span class={'place-' + key}><Icon class="size-5" /></span>
+        {name}
+      </Link>;
+    })}
+  </nav>;
+}
+
+export function ClosePlace() {
+  return <button class="close-place" aria-label="Back" onClick={back}><ChevronIcon class="size-6" /></button>;
+}
+
+export function Shell({ path, children }: { path: string; children: ComponentChildren }) {
+  const [available, setAvailable] = useState<Place[]>();
+  const wide = useWide();
+  const place = current(path);
+  const title = /^\/(movies|series)\//.test(path);
+  const home = place === 'home';
+  const wall = !title && (place === 'movies' || place === 'shows' || place === 'saved' || place === 'suggestions' || place === 'continue');
+  const main = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const from = returnOrigin();
+    if (from && main.current) main.current.scrollTop = from.scroll;
+  }, [path, location.search]);
+  useEffect(() => {
+    const el = main.current;
+    if (!el || home) return;
+    let x = 0, start = 0, distance = 0, allowed = false;
+    const reset = spring(0, .3, (y) => { el.style.translate = y ? '0 ' + y + 'px' : ''; });
+    function begin(e: TouchEvent) {
+      const target = e.target as HTMLElement;
+      allowed = !el!.scrollTop && !target.closest('input,dialog,[role=dialog],[data-scroll]');
+      for (let node: HTMLElement | null = target; node && node !== el; node = node.parentElement) {
+        if (node.scrollTop || (node.scrollWidth > node.clientWidth && /auto|scroll/.test(getComputedStyle(node).overflowX))) allowed = false;
       }
-    >
-      <Link href="/" class="rounded-lg" aria-label={`${APP_NAME}, Home`}>
-        <Wordmark class="h-9" />
-      </Link>
-      <nav aria-label="Main" class="flex flex-1 min-w-0 items-center gap-5 lg:gap-9">
-        {NAV.map((n) => {
-          const on = n.active(path);
-          return (
-            <Link
-              key={n.href}
-              href={n.href}
-              aria-current={on ? 'page' : undefined}
-              aria-label={navLabel(n, on ? 0 : ready)}
-              class={
-                'inline-flex items-center gap-1.5 text-[15px] font-semibold whitespace-nowrap py-1.5 border-b-2 ' +
-                (on ? 'text-accent border-accent' : 'text-gray-300 border-transparent hover:text-white')
-              }
-            >
-              {n.title}
-              {n.href === '/' && !on && <ReadyBadge count={ready} />}
-            </Link>
-          );
-        })}
-        <span class="ml-auto flex items-center gap-2 lg:gap-4">
-          <Link
-            href={SEARCH}
-            aria-label="Search"
-            aria-current={searching ? 'page' : undefined}
-            class={'flex items-center justify-center w-11 h-11 rounded-full ' + (searching ? 'text-accent bg-white/10' : 'text-gray-200 hover:text-white')}
-          >
-            <SearchIcon class="w-[22px] h-[22px]" />
-          </Link>
-          {profiles && <ProfileMenu />}
-          <SettingsLink path={path} />
-        </span>
-      </nav>
-    </header>
-  );
-}
-
-function TabBar({ path, ready }: { path: string; ready: number }) {
-  return (
-    <nav
-      aria-label="Main"
-      class="sm:hidden flex-shrink-0 flex justify-around items-start pt-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))] bg-ink/95 border-t border-white/8"
-    >
-      {NAV.map((n) => {
-        const on = n.active(path);
-        const Icon = n.icon;
-        return (
-          <Link
-            key={n.href}
-            href={n.href}
-            aria-current={on ? 'page' : undefined}
-            aria-label={navLabel(n, on ? 0 : ready)}
-            class={
-              'flex flex-col items-center justify-center gap-0.5 min-w-16 min-h-11 rounded-lg text-[11px] font-medium ' +
-              (on ? 'text-accent' : 'text-gray-400')
-            }
-          >
-            <span class="relative">
-              <Icon class="w-[22px] h-[22px]" />
-              {n.href === '/' && !on && <ReadyBadge count={ready} class="absolute -top-1.5 left-3.5" />}
-            </span>
-            {n.title}
-          </Link>
-        );
-      })}
-    </nav>
-  );
-}
-
-export function Shell({ path, children, client }: { path: string; children: ComponentChildren; client?: Client }) {
-  const { query } = useLocation();
-  const bleed = fullBleed(path, query);
-  const [scrolled, setScrolled] = useState(false);
-  const ready = useReadyCount(client);
-  return (
-    <div
-      class={
-        'flex flex-col h-full min-w-0 overflow-hidden bg-ink pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] ' +
-        (bleed ? '' : 'pt-[env(safe-area-inset-top)]')
+      x = e.touches[0]!.clientX;
+      start = e.touches[0]!.clientY;
+      distance = 0;
+    }
+    function drag(e: TouchEvent) {
+      if (!allowed) return;
+      distance = Math.max(0, e.touches[0]!.clientY - start);
+      if (!distance && e.touches[0]!.clientY < start - 5 || Math.abs(e.touches[0]!.clientX - x) > distance + 5) {
+        allowed = false;
+        distance = 0;
+        reset.to(0);
+        return;
       }
-    >
-      <a href="#main" class="skip-link">
-        Skip to content
-      </a>
-      {!bleed && <TopBar path={path} overlay={false} solid ready={ready} />}
-      {!bleed && phoneHeader(path) && (
-        <header class={'sm:hidden flex-shrink-0 pt-3 ' + GUTTER}>
-          <PhoneHeader />
-        </header>
-      )}
-      <main
-        id="main"
-        tabIndex={-1}
-        onScroll={(e) => {
-          rememberScroll(e.currentTarget.scrollTop);
-          // Every page's scroll: a page without the overlay can leave the scroll at the top
-          // without another event, and the next full-bleed page must start clear.
-          setScrolled(e.currentTarget.scrollTop > 24);
-        }}
-        class={'flex-1 min-h-0 min-w-0 overflow-x-hidden overflow-y-auto ' + (bleed ? 'relative' : 'pt-3 pb-4 sm:pt-5 sm:pb-6 ' + GUTTER)}
-      >
-        {bleed && (
-          // On a phone, where there is no top bar: the status bar's strip, solid once the picture has scrolled away
-          <div
-            aria-hidden="true"
-            class={
-              'sm:hidden sticky top-0 z-30 h-[env(safe-area-inset-top)] -mb-[env(safe-area-inset-top)] ' +
-              (scrolled ? 'bg-ink' : '')
-            }
-          />
-        )}
-        {bleed && <TopBar path={path} overlay solid={scrolled} ready={ready} />}
-        {children}
-      </main>
-      <TabBar path={path} ready={ready} />
-    </div>
-  );
+      if (distance && e.cancelable) e.preventDefault();
+      if (!reduced()) reset.to(distance, undefined, true);
+    }
+    function end() {
+      if (allowed && distance > 96) back();
+      reset.to(0);
+    }
+    const abort = () => { allowed = false; reset.to(0); };
+    el.addEventListener('touchcancel', abort);
+    el.addEventListener('touchstart', begin);
+    el.addEventListener('touchmove', drag, { passive: false });
+    el.addEventListener('touchend', end);
+    return () => {
+      reset.stop();
+      el.style.translate = '';
+      el.removeEventListener('touchcancel', abort);
+      el.removeEventListener('touchstart', begin);
+      el.removeEventListener('touchmove', drag);
+      el.removeEventListener('touchend', end);
+    };
+  }, [path]);
+  useLayoutEffect(() => {
+    if (home) return;
+    // A deep link or a guide refresh can leave focus on the body.
+    const key = (e: KeyboardEvent) => {
+      if (!backKey(e) || e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const target = e.target;
+      if (!(target instanceof Element) || (target !== document.body && !main.current?.parentElement?.contains(target))) return;
+      // Chromium otherwise clears the search field on Escape.
+      if (e.key === 'Escape' && target.matches('input[type=search]')) e.preventDefault();
+      if (target.closest('dialog,[role=dialog],[role=menu],[role=menuitem],input,textarea,select,[contenteditable]')) return;
+      e.preventDefault();
+      if (e.repeat) return;
+      const details = target.closest('details');
+      if (details?.open) {
+        details.open = false;
+        details.querySelector('summary')?.focus();
+        return;
+      }
+      if (!target.closest('summary')) back();
+    };
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  }, [home]);
+  return <div class={'screen ' + (title ? 'title-screen' : 'place-' + (place ?? 'home'))}>
+    <a href="#main" class="skip-link">Skip to content</a>
+    {(home || inSettings(path)) && <PhoneHeader />}
+    <main ref={main} id="main" tabIndex={-1} onScroll={(e) => rememberScroll(e.currentTarget.scrollTop)}
+      class={(wall ? 'wall ' : '') + 'min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto ' + (!place ? GUTTER + ' pb-6' : '')}>
+      {!home && !title && !inSettings(path) && <ClosePlace />}
+      {(place === 'suggestions' || place === 'continue') && <h1 class="place-name display">{places[place][0]}</h1>}
+      <DockPlaces.Provider value={setAvailable}>{children}</DockPlaces.Provider>
+      {wall && place !== 'continue' && <Preview key={path} />}
+    </main>
+    {!wide && !home && !available ? <DirectDock path={path} /> : <Dock path={path} available={available} />}
+  </div>;
 }

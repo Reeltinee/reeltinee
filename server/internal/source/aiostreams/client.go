@@ -278,6 +278,9 @@ func (c *client) fetch(ctx context.Context, op, base, key string, lim limits) ([
 	if len(b) > lim.max {
 		return nil, fmt.Errorf("%s: response over %d bytes: %w", op, lim.max, source.ErrUnavailable)
 	}
+	if !source.JSONWithinLimit(b, 100_000) {
+		return nil, fmt.Errorf("%s: too many response entries: %w", op, source.ErrUnavailable)
+	}
 	return b, nil
 }
 

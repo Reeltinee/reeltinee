@@ -161,7 +161,7 @@ func (s *Service) pairLookup(w http.ResponseWriter, r *http.Request) {
 }
 
 // pairExpiredMessage is what a person entering an expired code is told:
-// that it expired, and how to get a new one (owner).
+// that it expired, and how to get a new one.
 const pairExpiredMessage = "That code has expired. On the TV, go back and open sign-in again for a new code, then enter the new one here."
 
 // pairMiss answers a code no TV is waiting with: 410 "pairing_expired"
@@ -206,15 +206,30 @@ func (s *Service) pairApprove(w http.ResponseWriter, r *http.Request) {
 	// The approving session must still exist as the row changes: one ended
 	// meanwhile (a password change, a sign-out everywhere) approves nothing,
 	// so a pairing can't outlive the revocation that raced it.
-	err := s.st.W.QueryRowContext(r.Context(), `UPDATE pairings SET status = 'approved', user_id = ?, approved_at = ?, approver_auth_at = ?,
+	err := s.st.Tx(r.Context(), func(tx *sql.Tx) error {
+		if err := s.holdHousehold(r.Context(), tx, u.ID); err != nil {
+			return err
+		}
+		if grant == GrantHousehold {
+			var err error
+			if startOn, err = s.approverProfile(r.Context(), tx, sess.ID, u.ID); err != nil {
+				return err
+			}
+		}
+		return tx.QueryRowContext(r.Context(), `UPDATE pairings SET status = 'approved', user_id = ?, approved_at = ?, approver_auth_at = ?,
 		device_grant = ?, profile_id = ?
 		WHERE code_hash = ? AND status = 'pending' AND expires_at > ?
-		AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND user_id = ?)
+		AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND user_id = ? AND expires_at > ?)
 		RETURNING device_name, device_kind, expires_at`, u.ID, s.now().Unix(), approverAuth, nullable(grant), nullable(startOn),
-		hash, s.now().Unix(), sess.ID, u.ID).
-		Scan(&d.DeviceName, &d.DeviceKind, &expires)
+			hash, s.now().Unix(), sess.ID, u.ID, s.now().Unix()).
+			Scan(&d.DeviceName, &d.DeviceKind, &expires)
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		s.pairMiss(w, r, hash)
+		return
+	}
+	if errors.Is(err, errKidsApproval) {
+		httpapi.Error(w, http.StatusForbidden, "kids_profile", "a kids profile can't do this; ask a grown-up")
 		return
 	}
 	if err != nil {
@@ -289,22 +304,22 @@ func (s *Service) pairPoll(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		// Approved: release, exactly once.
-		if _, err := tx.ExecContext(ctx, `UPDATE pairings SET status = 'released' WHERE id = ?`, pid); err != nil {
+		if err := s.holdHousehold(ctx, tx, userID.String); err != nil {
 			return err
 		}
-		var (
-			disabled bool
-			revoked  sql.NullInt64
-		)
-		if err := tx.QueryRowContext(ctx, `SELECT disabled, oidc_revoked_at FROM users WHERE id = ?`, userID.String).
-			Scan(&disabled, &revoked); err != nil {
+		// Keep the switch lock order (household, login, then the pairing).
+		if err := s.holdLogin(ctx, tx, userID.String); err != nil {
 			return err
 		}
-		if disabled {
-			return errDisabled
+		res, err := tx.ExecContext(ctx, `UPDATE pairings SET status = 'released' WHERE id = ? AND status = 'approved'`, pid)
+		if err != nil {
+			return err
 		}
-		if revoked.Valid {
-			return errSessionEnded
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			// Collected by another poll, or revoked, since it was read.
+			return errPairingUsed
 		}
 		profileID, err := s.pairStartProfile(ctx, tx, userID.String, grant.String, startOn.String)
 		if err != nil {
@@ -327,6 +342,8 @@ func (s *Service) pairPoll(w http.ResponseWriter, r *http.Request) {
 		httpapi.Error(w, http.StatusGone, "pairing_used", "this pairing has already been used; start again")
 	case errors.Is(err, errPairingExpired):
 		httpapi.Error(w, http.StatusGone, "pairing_expired", "the code expired; start again")
+	case errors.Is(err, errStartGone):
+		httpapi.Error(w, http.StatusGone, "pairing_expired", "the profile this was approved from is gone; start again")
 	case errors.Is(err, errNoKidsLeft):
 		httpapi.Error(w, http.StatusGone, "pairing_expired", "the household has no kids profile any more; start again")
 	case err != nil:
@@ -345,7 +362,7 @@ func (s *Service) pairPoll(w http.ResponseWriter, r *http.Request) {
 var errPairingExpired = errors.New("auth: pairing expired")
 
 // pairCancel is POST /api/v1/auth/pair/cancel, from the TV as it leaves
-// its sign-in screen: the code lasts only while it is on screen (owner). A canceled code can't be approved, and
+// its sign-in screen: the code lasts only while it is on screen. A canceled code can't be approved, and
 // entering it says it expired. Answers 204 whether or not there was one.
 func (s *Service) pairCancel(w http.ResponseWriter, r *http.Request) {
 	var req PairPollRequest

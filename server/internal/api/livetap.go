@@ -14,8 +14,7 @@ import (
 //
 // Starting a channel probes it (ffprobe) and then opens it again for the
 // ingest FFmpeg. Each open asks the provider for the channel anew, and
-// some take seconds to answer the second time (2.9 s at p90 in
-// production). So the relay reads a live channel's stream once, into a
+// some take seconds to answer the second time. So the relay reads a live channel's stream once, into a
 // liveTap, and hands what it read on to two readers in turn: the probe,
 // and whoever reads next within liveTapHold of the probe leaving (the
 // ingest, or a pass-through), who starts from the same place, with what
@@ -136,8 +135,9 @@ func (t *liveTap) pump() {
 			t.changed()
 			// A reader that falls liveTapKeep behind (an encoder slower than
 			// the channel) holds the provider back, as reading it directly
-			// would, rather than the tap keeping all it hasn't read.
-			for !t.closed && !t.second && t.join.decided && t.active > 0 && int64(len(t.data)) > liveTapKeep {
+			// would, rather than the tap keeping all it hasn't read. So does
+			// a first reader that hasn't attached yet, shared or not.
+			for !t.closed && t.join.decided && (t.readers == 0 || (!t.second && t.active > 0)) && int64(len(t.data)) > liveTapKeep {
 				more := t.more
 				t.mu.Unlock()
 				<-more
@@ -157,9 +157,10 @@ func (t *liveTap) pump() {
 	}
 }
 
-// trim lets go of data no reader can need any more; under t.mu.
+// trim lets go of data no reader can need any more; under t.mu. Before the
+// first reader attaches, that is nothing: the read starts ahead of it.
 func (t *liveTap) trim() {
-	if t.second || !t.join.decided {
+	if t.second || !t.join.decided || t.readers == 0 {
 		return
 	}
 	need := t.base + int64(len(t.data))

@@ -96,7 +96,7 @@ func TestFoundIDStable(t *testing.T) {
 	}
 	first := parse(`{"streams": [
 		{"name": "[RD+] 1080p", "url": "https://aio.test/pb/a?token=1", "infoHash": "ABCD", "fileIdx": 2},
-		{"name": "[RD+] 720p", "url": "https://aio.test/pb/b?token=1", "behaviorHints": {"filename": "Odyssey.720p.mkv", "videoSize": 4400000000}},
+		{"name": "[RD+] 720p", "url": "https://aio.test/pb/b?token=1", "behaviorHints": {"filename": "Comet.720p.mkv", "videoSize": 4400000000}},
 		{"name": "[TB+] 2160p", "url": "https://aio.test/pb/c?token=1#x"},
 		{"name": "torrent", "infoHash": "ffff"}
 	]}`)
@@ -105,7 +105,7 @@ func TestFoundIDStable(t *testing.T) {
 	again := parse(`{"streams": [
 		{"name": "[TB] 2160p", "url": "https://aio.test/pb/c?token=2"},
 		{"name": "torrent", "infoHash": "ffff"},
-		{"name": "[RD] 720p", "title": "now with a title", "url": "https://aio.test/pb/b2?token=2", "behaviorHints": {"filename": "Odyssey.720p.mkv", "videoSize": "4400000000"}},
+		{"name": "[RD] 720p", "title": "now with a title", "url": "https://aio.test/pb/b2?token=2", "behaviorHints": {"filename": "Comet.720p.mkv", "videoSize": "4400000000"}},
 		{"name": "[RD] 1080p", "url": "https://aio.test/pb/a2?token=2", "infoHash": "abcd", "fileIdx": "2"}
 	]}`)
 	a, b := foundIDs(first), foundIDs(again)

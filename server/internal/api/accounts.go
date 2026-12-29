@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/reeltinee/reeltinee/internal/auth"
 	"github.com/reeltinee/reeltinee/internal/httpapi"
 	"github.com/reeltinee/reeltinee/internal/source"
 )
@@ -227,7 +228,7 @@ func (s *Service) setPendingAccount(w http.ResponseWriter, r *http.Request) {
 	err := s.st.Tx(ctx, func(tx *sql.Tx) error {
 		// Someone who already signed in gets the account now; matched by
 		// email like the sign-in would, never by name.
-		rows, err := tx.QueryContext(ctx, `SELECT id FROM users WHERE lower(trim(email)) = ?`, email)
+		rows, err := tx.QueryContext(ctx, auth.UsersByEmailSQL, email)
 		if err != nil {
 			return err
 		}

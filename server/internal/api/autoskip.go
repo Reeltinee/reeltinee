@@ -41,7 +41,9 @@ func autoSkipIntros(pref string, def bool) bool {
 // episode is left alone: someone starting the show sees its intro once.
 // An error reading the preferences skips nothing; it never fails a play.
 func (s *Service) autoSkipFor(ctx context.Context, profileID string, lim PlaybackLimits, segs []Segment, detail func() source.Detail) []string {
-	if !slices.ContainsFunc(segs, func(sg Segment) bool { return sg.Type == "intro" }) {
+	// Only the source's own intro is skipped by itself: one from a
+	// community database (Credit) shows its button and waits for a press.
+	if !slices.ContainsFunc(segs, func(sg Segment) bool { return sg.Type == "intro" && sg.Credit == "" }) {
 		return nil
 	}
 	p, err := s.preferences(ctx, s.st.R, profileID)

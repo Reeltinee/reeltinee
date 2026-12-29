@@ -213,8 +213,18 @@ func decodePolicy(raw json.RawMessage) (Policy, error) {
 }
 
 func (s *Service) defaultPolicy(ctx context.Context) (Policy, error) {
+	return defaultPolicyIn(ctx, s.st.R)
+}
+
+// policyReader is the read pool, or the transaction a login is made in.
+type policyReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func defaultPolicyIn(ctx context.Context, q policyReader) (Policy, error) {
 	var raw string
-	err := s.st.R.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, defaultPolicyKey).Scan(&raw)
+	err := q.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, defaultPolicyKey).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DefaultPolicy(), nil
 	}
@@ -249,9 +259,11 @@ type access struct {
 	// profileID is the active profile (server/docs/profiles.md): whose
 	// watch state, favorites and preferences a request reads and writes.
 	profileID string
-	admin     bool
-	sources   map[string]visible
-	catalog   catalog.Access
+	// householdID is the profile's household with profiles on, else "".
+	householdID string
+	admin       bool
+	sources     map[string]visible
+	catalog     catalog.Access
 }
 
 // accessFor works out a user's access from their groups, the default
@@ -307,18 +319,19 @@ func (s *Service) accessForProfile(ctx context.Context, userID, profileID string
 		}
 	}
 
-	localState := false
+	localState, householdID := false, ""
 	if s.profiles {
 		// With profiles on (profiles.go): kids limits are the profile's,
 		// even on an admin's login, and every household sees every
 		// source unless the server owner narrowed its household's; group
-		// source limits and group kids limits no longer apply.
+		// source limits and group kids limits no longer apply. An admin's
+		// login sees every source, but not in a kids profile's hands.
 		sc, err := s.scopeOf(ctx, userID, profileID)
 		if err != nil {
 			return nil, err
 		}
-		kids, localState = sc.kids, !sc.isDefault
-		if !isAdmin {
+		kids, localState, householdID = sc.kids, !sc.isDefault, sc.householdID
+		if sc.missing || !isAdmin || sc.kids != nil {
 			all, allowed = sc.sources == nil, map[string]bool{}
 			if sc.sources != nil {
 				for _, id := range *sc.sources {
@@ -351,7 +364,7 @@ func (s *Service) accessForProfile(ctx context.Context, userID, profileID string
 	if err != nil {
 		return nil, err
 	}
-	a := &access{userID: userID, profileID: profileID, admin: isAdmin, sources: map[string]visible{}, catalog: catalog.Access{Prefer: prefer, Progress: progress, Kids: kids}}
+	a := &access{userID: userID, profileID: profileID, householdID: householdID, admin: isAdmin, sources: map[string]visible{}, catalog: catalog.Access{Prefer: prefer, Progress: progress, Kids: kids}}
 	for _, l := range s.reg.snapshot() {
 		if !all && !allowed[l.id] {
 			continue
@@ -372,7 +385,11 @@ func (s *Service) accessForProfile(ctx context.Context, userID, profileID string
 
 // groupPolicies are the policies of the user's groups, in group-name order.
 func (s *Service) groupPolicies(ctx context.Context, userID string) ([]Policy, error) {
-	rows, err := s.st.R.QueryContext(ctx, `SELECT g.policy FROM group_members gm JOIN groups g ON g.id = gm.group_id
+	return groupPoliciesIn(ctx, s.st.R, userID)
+}
+
+func groupPoliciesIn(ctx context.Context, q policyReader, userID string) ([]Policy, error) {
+	rows, err := q.QueryContext(ctx, `SELECT g.policy FROM group_members gm JOIN groups g ON g.id = gm.group_id
 		WHERE gm.user_id = ? ORDER BY g.name`, userID)
 	if err != nil {
 		return nil, err
@@ -396,6 +413,15 @@ func (s *Service) kidsOf(ctx context.Context, policies []Policy, isAdmin bool) (
 	if isAdmin {
 		return nil, nil
 	}
+	def, err := s.defaultPolicy(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return kidsIn(policies, def), nil
+}
+
+// kidsIn is kidsOf for someone who isn't an admin, given the default policy.
+func kidsIn(policies []Policy, def Policy) *catalog.Restriction {
 	var set []*Kids
 	for _, p := range policies {
 		if p.Kids != nil {
@@ -403,9 +429,8 @@ func (s *Service) kidsOf(ctx context.Context, policies []Policy, isAdmin bool) (
 		}
 	}
 	if len(set) == 0 {
-		def, err := s.defaultPolicy(ctx)
-		if err != nil || def.Kids == nil {
-			return nil, err
+		if def.Kids == nil {
+			return nil
 		}
 		set = append(set, def.Kids)
 	}
@@ -417,7 +442,7 @@ func (s *Service) kidsOf(ctx context.Context, policies []Policy, isAdmin bool) (
 			return !slices.ContainsFunc(k.LiveCategories, func(o string) bool { return strings.EqualFold(o, n) })
 		})
 	}
-	return r, nil
+	return r
 }
 
 // Restricted reports whether the user has a kids profile (GET /api/v1/me

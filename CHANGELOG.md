@@ -5,7 +5,479 @@ Reeltinee's releases, newest first. Versions follow
 settings, the API or the database in ways that need attention, and says so here
 under **Upgrading**.
 
-## Unreleased
+## 1.25.0 (2026-12-29)
+
+**Members:** the web app has a new look, Color Tiles, on phones, tablets,
+computers and TV browsers. Home opens on tiles for Live TV, Continue watching,
+Suggestions, Movies, Shows, Saved and Search. The older color palettes are
+still in Settings, under Appearance; they change the colors and keep the new
+layout. Favorites is now called Saved, and what you saved is still there.
+
+**Members:** live TV. The guide has your categories, saved channels and all
+channels. While a channel plays, Up or Down on a keyboard or remote opens a
+small guide over the picture; the channel plays on until you choose another.
+Channels follow their numbers there and in All channels. A channel that
+doesn't start shows what happened, with a Retry button. In a TV's browser,
+Live TV opens the guide, and Settings can change that. On an upright phone or
+tablet, Channels and Guide are below the picture: swipe across it to change
+channels, or pull it down to keep watching in a small player. Leave live TV
+stops playback and goes Home.
+
+**Members:** Movies and Shows open on a wall of posters with a Filter menu,
+and Back returns to the title you came from. Pictures have their titles below
+them; a long title scrolls when highlighted or held. Search updates as you
+type. Fields no longer make Safari zoom in on a phone.
+
+**Members:** with recording on, every profile can play the recordings it may
+see from Live TV and Saved, also without a movie or show library. Only
+profiles that may record can change them.
+
+**Members:** Who is on screen also shows on a streamed copy as long as your
+library's own file. On other streamed copies, and on Jellyfin titles the X-Ray
+plugin hasn't analyzed, the web app shows the title's cast in the same place,
+headed "Cast".
+
+**For other apps:** `on_screen` is now also true for streamed copies, and
+`GET /api/v1/playback/{id}/on-screen` has `cast` when it has no scenes.
+
+## 1.24.0 (2026-12-28)
+
+See who is on screen while you watch.
+
+**Members:** While a film or episode from Jellyfin plays in the web app, the
+actors in the scene show under the title whenever the controls do, with photo,
+name and role. Names come from face recognition and can be wrong or missing. A
+viewer gets this only for titles their own Jellyfin account may open.
+
+This needs the [X-Ray plugin](https://github.com/jobinlawrance/jellyfin-xray)
+on the Jellyfin server and a title it has analyzed; without them nothing
+changes. Streamed copies, recordings, Live TV, Emby and Plex don't have it.
+
+**Upgrading** — No database migration and no new setting. Rolling back to
+1.23.0 needs no restore.
+
+**For other apps:** `on_screen` on a play ticket, and
+`GET /api/v1/playback/{id}/on-screen`.
+
+## 1.23.0 (2026-12-27)
+
+Recordings survive interruptions, canceled airings stay canceled, and resume
+positions go to the right person.
+
+**Members:** A recording that was cut off picks up again, and says so if part
+of it is missing. An airing you cancel no longer comes back with the next guide
+update. Back-to-back recordings no longer count as a conflict. Resume positions
+stay with the profile that was watching, also for downloads watched offline.
+
+**Upgrading** — Five additive migrations, for SQLite and Postgres: profile
+switches (0033), canceled series airings (0034), recording playlists to retry
+(0035), recording files to clean up (0036), and episode ages in subtitle search
+with device cleanup (0037). No settings change.
+
+Rolling back to 1.22.0 needs no restore. While 1.22.0 runs, series airings you
+canceled are scheduled again. Update when nothing is being recorded: a recording
+goes on after the restart, but misses the time in between.
+
+A source that still has recordings Reeltinee made can't be removed, and the
+answer says how many there are and how much space they take. Delete them first,
+or turn the source off to keep them. Before, they became unreachable and their
+files stayed behind. The upgrade deletes no files, including those.
+
+Subtitles of episodes are indexed once more after the upgrade. Until that is
+done, people with kids limits don't find those episodes in subtitle search.
+
+- **Recordings:**
+  - A resumed recording continues after the last saved segment. One with a
+    missing ending or lost segments is marked interrupted, and gets a playable
+    playlist even after downtime.
+  - Canceling a series drops its upcoming recordings and keeps those already
+    started.
+  - The limit on recordings at once counts those that really run together, so
+    one that starts as another ends shares its slot.
+  - A new recording can start while old files are still being removed.
+  - The recordings list and the recordings row on Home load faster.
+- **Playback:**
+  - A paused player no longer overwrites a newer position, and stopping tries
+    again if the position couldn't be saved.
+  - Joining a live channel just as it was about to stop keeps it running.
+  - A live channel whose clock jumps while it starts now starts anyway.
+  - A rare stall when a catch-up play ended while it was being read is fixed.
+- **Downloads:** Positions watched offline are saved by the time you watched, so
+  an old one doesn't replace a newer one, and are sent again if a source was
+  unreachable. Preparing a download recovers by itself after a failed restart.
+- **Guide:** The guide and search name the same program when a channel's
+  programs overlap.
+- **Sources:** Stricter checks on what a stream's provider sends before FFmpeg
+  reads it, and size limits on imported channel lists and guides. Two admins
+  editing a source at once no longer overwrite each other.
+  A change to a source's indexing schedule takes effect even if the server was
+  reading the old one or indexing the source at the time.
+- **Signing in:**
+  - A device that is signed out gets no more notifications. One that hasn't
+    opened the app since before 1.19.0 gets them again once it does.
+  - Password sign-in and pairing follow account changes made on another server.
+  - An agent token bound by email matches a provider-linked user only through
+    the email the provider verified. A username binds as before.
+
+Household profiles stay off by default. Once they are on:
+
+- A profile switch whose answer is lost no longer signs the device out. The web
+  app lets you try again or stay on the profile you had.
+- A TV approved for the whole household starts on the profile that approved it.
+  If that profile is gone, the TV shows a new code.
+
+## 1.22.0 (2026-12-24)
+
+Record from the guide in a phone browser, and live channels start more
+reliably on a busy server.
+
+**Members:** On the web, you can record a program or a whole series from the
+guide on a phone, and the app always asks before it cancels, stops or deletes
+a recording. You can star channels right in the guide, and live channels start
+more reliably.
+
+**Upgrading** — Two additive migrations add household merge records (0031)
+and invitations (0032) to SQLite and Postgres. Existing columns stay in
+place. Back up the database and test a restore before upgrading. While
+household profiles have never been switched on (`REELTINEE_PROFILES`),
+rolling back to 1.21.3 needs no restore.
+
+The server now stops at startup, with the reason in its log, if it can't copy
+each login's kids and source limits. Before, it logged a warning and went on.
+
+After profiles have been switched on, the server refuses to start with them
+off if that would remove kids or source limits. The way back is then the
+backup taken before the switch. See the
+[household upgrade guide](server/docs/profiles.md#rollout-checklist).
+
+- In a phone browser, tap a program in the guide to watch, schedule a recording or record a series. Tap the channel logo to watch live right away.
+  A tap on what's on now used to start the channel, and still does when there is nothing to choose.
+- The web app now always asks before canceling, stopping or deleting a recording or canceling a series. It tells you whether the recording will be kept.
+  If a recording has already started or starts within two minutes, the server refuses the cancellation and the web app explains why. "Stop series" is now "Cancel series".
+- In the web app, someone with kids limits can play recordings but no longer sees the buttons to record, cancel or delete. This doesn't need profiles.
+- **Star a channel right in the web guide.** Every channel has a star beside
+  it, on a phone and on a computer, that adds it to Favorites or takes it
+  out. The empty Favorites guide says how to add one. The stars in
+  Settings → Live TV & Home now show even when "Favorite channels first" is off.
+- **A live channel starts at a whole picture on a busy server too.** A
+  channel opened again within about half an hour, or restarted, could lose
+  its first moments when the server was busy, and show a broken or missing
+  picture until the next full one. Since 1.17.0.
+- In Settings → Groups, the live TV categories of a kids group now say what
+  the server does: none checked means no live TV. They used to say that every
+  category was allowed.
+- Admins can preview a household merge in Settings → Households while
+  profiles are off. The preview lists the people, source access, recordings
+  and series rules that would move, and changes nothing. The default keeps
+  only sources allowed in every household.
+
+Household profiles stay off by default. The rest applies only once they are on:
+
+- Switching them on keeps each login's source limits as well as its kids
+  limits, a login made later starts with its groups' or the default policy's
+  limits, and a kids profile on an admin's login keeps to its household's
+  sources. A recording stays with its household when the login that scheduled
+  it is removed.
+- Admins can merge households after confirming a current preview. Each person
+  keeps their own history. Everyone signs in again, TVs need pairing, and
+  Apple devices may lose offline copies. A merge invalidates outstanding
+  invitations. Undo requires a restore.
+- Where password sign-in is on, admins can invite a new grown-up to a
+  household. Each private link works once for seven days and can be revoked.
+  Opening an invitation in the same browser tab starts a fresh form, even if a
+  previous request is still pending.
+- Kids settings stay protected across profile switches, and the web app checks
+  who is watching before it loads personal pages or playback.
+
+## 1.21.3 (2026-12-23)
+
+A live channel recovers its picture by itself after the provider reconnects.
+
+**Members:** A live channel that kept its sound but lost its picture now
+restarts by itself. Some streams that would not play before now do.
+
+No migrations: rolling back to 1.21.2 by digest works.
+
+- A live channel that loses its picture when the provider reconnects now restarts by itself and shows its picture again.
+- HLS streams whose playlists name one media file by byte range now pass through, fetching and keeping each named range on its own so files larger than a segment play.
+
+## 1.21.2 (2026-12-18)
+
+Seek-bar previews of streamed copies pull far less (about 1 MiB a thumbnail)
+from the stream's host, and wait for a playing stream of the same copy.
+
+**Members:** Scrubbing a streamed title uses much less of the server's
+connection, so playback of that title starts and keeps going more smoothly
+while its previews are made.
+
+No migrations: rolling back to 1.21.1 by digest works.
+
+- Each thumbnail reads one keyframe of the film, not three. FFmpeg decoding
+  only keyframes held each one back until two more keyframes came (the
+  decoder waits for frames a stream with B-frames may reorder), so a
+  thumbnail read three keyframe intervals of the film. A thumbnail is now
+  two FFmpegs: one copies the keyframe's packet out, the other decodes that
+  alone. Measured through the relay on a 10 Mbps 1080p H.264 MKV with
+  B-frames and a 10 s keyframe interval, 25 thumbnails: 352 MiB a sheet
+  (14 MiB a thumbnail) on 1.21.1, 20 to 26 MiB (about 1 MiB) now.
+- A thumbnail's read of the stream waits, up to 1 s a piece, while a
+  conversion of the same copy is reading it, so the conversion a member is
+  watching gets the link first and sheets fill in its pauses.
+
+## 1.21.1 (2026-12-18)
+
+- Seek-bar previews of streamed copies pull far less from the stream's host:
+  the server reads it in small bounded pieces, shares the header and index
+  among a sheet's thumbnails, and asks FFmpeg for bounded ranges, about
+  0.7 MB a thumbnail instead of 15 to 30 MB on a fast, distant link, and
+  sheets are made sooner.
+
+## 1.21.0 (2026-12-18)
+
+Skip Intro and Skip Credits on many more titles from community skip times,
+Search that finds a remembered line of dialog, seek-bar previews for
+streamed copies, title pages that open complete with right-sized artwork,
+more web player shortcuts, and an optional assistant that finds a title from
+a description.
+
+**Members:** Skip Intro and Skip Credits now show on many more episodes and
+films. Search finds a film or episode from a line you remember and plays from
+that moment. Streamed titles show previews when you scrub. Title pages open
+with their picture already there. On the web: hold Space for 2x, J and L to
+jump 10 s, 0–9 to jump through the title, and Favorite and Mark played answer
+at once.
+
+Two additive migrations (0029 dialog search, 0030 assistant spending): rolling
+back to 1.20.0 by digest works. To turn things on or off:
+`REELTINEE_COMMUNITY_SKIP_TIMES` (on; needs egress to `api.introdb.app` and
+`api.skipdb.tv`), `REELTINEE_DIALOGUE_SEARCH` (on), `REELTINEE_STREAMED_TRICKPLAY`
+(on), and the assistant, off until `REELTINEE_ANTHROPIC_API_KEY` (or `_FILE`)
+is set (needs egress to `api.anthropic.com`; monthly cap
+`REELTINEE_ASSISTANT_MONTHLY_CAP_USD`, at most 15).
+
+- **Describe it: find a title by describing it.** In Search, Describe it
+  takes what you remember, such as "the episode where they go to the beach",
+  "that space film with the robot" or a line from it, and answers in a
+  sentence with buttons to play it (from the moment the line is spoken,
+  when it found one) or open its page. It looks only at what you may watch:
+  a kids profile never finds a title it couldn't browse. Off unless the
+  server has an Anthropic API key (`REELTINEE_ANTHROPIC_API_KEY` or
+  `REELTINEE_ANTHROPIC_API_KEY_FILE`) and can reach `api.anthropic.com`;
+  then `GET /api/v1/server` lists the `assistant` capability and apps can
+  use `POST /api/v1/assistant`. Spending has a hard monthly cap,
+  `REELTINEE_ASSISTANT_MONTHLY_CAP_USD` (15 US dollars by default and at
+  most), kept in the database; once a month reaches it the assistant rests
+  until the next. Each member may ask 20 times an hour and 100 times a day.
+  The admin's Server page shows the month's spending. New table (migration
+  30, additive): rolling back works.
+- **Streamed copies show seek-bar previews.** A Discover streamed copy
+  with no owned version as long to borrow previews from now gets its own:
+  the server makes each sheet of thumbnails when a player first asks for it,
+  reading one keyframe of the stream per thumbnail (a few MB each, never the
+  whole film), and keeps it for the next play. Players that show previews
+  show these with no update. `REELTINEE_STREAMED_TRICKPLAY=false`
+  turns it off; `REELTINEE_TRICKPLAY_CACHE_DIR` and
+  `REELTINEE_TRICKPLAY_CACHE_MB` (1024) place and bound the sheets on disk.
+- **Search finds a line you remember.** Type a line from a film or episode
+  ("that's what she said") and Search shows a Lines section under the
+  titles: the film or episode, the line with the words you typed
+  highlighted, when it is spoken, and Play from here, which starts a few
+  seconds before it. Kids profiles only find lines of titles they may
+  watch. The server reads one text subtitle of each film and episode in
+  your Jellyfin libraries in the background (English first), one title
+  every few seconds, so the first pass over a library takes hours and
+  Lines fill in as it goes; titles streamed from elsewhere (STRM files,
+  Gelato) are left alone. On by default; `REELTINEE_DIALOGUE_SEARCH=false`
+  turns it off. New tables (migration 29, additive): rolling back to
+  1.19.7 works.
+- **Skip Intro and Skip Credits on far more titles.** Where the library
+  has no markers (Jellyfin hasn't scanned an episode, or it is a streamed
+  title), the server now asks the community skip-time databases IntroDB
+  and SkipDB by the title's IMDb ID and runtime, and takes only markers it
+  can trust: SkipDB's when its runtime matches the copy's, IntroDB's intros
+  and recaps timed by several people, and its credits only when they end
+  where the copy does. Answers are kept for a day; players never ask those
+  services. Their markers show the button with a "Skip times from …"
+  credit, and are never skipped by themselves; the web app's About lists
+  the credits the databases' license (ODbL) asks for.
+  `REELTINEE_COMMUNITY_SKIP_TIMES=false` turns it off. The server needs to
+  reach `api.introdb.app` and `api.skipdb.tv`.
+- **Title pages open complete, with calmer artwork.** On the web, resting
+  the pointer on a film, series or collection for a moment, or moving to it
+  with the keyboard, fetches its page's details and backdrop ahead of the
+  click, so the page opens with its title and picture in place (about 50 ms
+  instead of 260 ms in a local test). It holds back to two a second and
+  skips it all when the browser asks to save data, on 2G, or with low data
+  mode on. Artwork now waits over its color until it has decoded and fades
+  in, an image already loaded shows at once, and reduced motion skips the
+  fade. Loading placeholders wait 180 ms before showing, so a quick page
+  never flashes one, and keep the room of what they stand for.
+- **Artwork comes at the size it is shown.** Images take `?w=`, rounded up
+  to one of seven steps from 160 to 1280 pixels, and the server asks
+  Jellyfin, Emby or Plex to scale them; other sources send them as they
+  are. The web app asks for the width each card shows, so a poster in a
+  row now decodes 160 pixels across instead of 400, and in the test above
+  Home's first view downloaded less than half the bytes on an ordinary
+  screen (a quarter less on a high-density one).
+- **More keyboard shortcuts in the web player.** Hold Space to watch at
+  double speed until you let go (a tap still plays and pauses), press J or L
+  to go back or forward 10 seconds, and press 0 to 9 to jump to that tenth
+  of a film or episode. Live channels keep their speed and have no number
+  jumps. Click the time under the scrubber to switch between the time left
+  and the total length; the browser remembers your choice.
+- **Favorite and Mark played answer at once on the web.** On a title's page
+  the buttons flip the moment you press them and save in the background, one
+  change at a time, so quick taps end where you left them. If a save fails,
+  the button goes back to what the server has and says why. Starring
+  channels in Live TV settings saves the same way.
+## 1.20.0 (2026-12-18)
+
+Play starts sooner after a moment on a title page, and a new play no longer
+waits behind the same person's abandoned conversions.
+
+No database changes: rolling back to 1.19.7 by digest works. Nothing to set.
+
+- **Play starts sooner after a moment on a title page.** Apps can now ask
+  the server to prepare a play (`POST /api/v1/playback/prepare`): it looks
+  the title up, asks for its streamed copies and probes the version it
+  would play, with no ticket, so it counts against no play limit. The play
+  that follows within 5 minutes uses that probe instead of probing again.
+  The web app prepares after a second on a film's or series' page, and when
+  a Continue Watching card is pointed at or focused, at most twice a second
+  and not on data saver.
+- **A new play ends the same person's abandoned conversions.** A conversion
+  whose player was gone (a tab closed before its stop arrived, an app
+  killed) went on converting for 90 s and slowed the next conversion's
+  start: on the demo server a 4K HEVC film's ticket took 4.7–6.8 s beside
+  two such conversions, against 3.1–4.8 s alone. When someone starts a
+  play, their own conversions with no fetch or progress report for 30 s
+  now end first. Players report every 10 s while open, paused or not, so a
+  player still showing the title is never ended this way.
+
+## 1.19.7 (2026-12-16)
+
+A live channel whose picture stops after a provider switch reconnects within
+seconds instead of standing still until the viewer leaves.
+
+No database changes: rolling back to 1.19.6 by digest works. Nothing to set.
+
+- **A live channel that stops making segments reconnects.** After
+  Dispatcharr switched a channel's source mid-stream, FFmpeg could go on
+  reading it and write nothing more, saying nothing. A web client stood
+  frozen for minutes; before, only a full silence from the source (15 s
+  with no bytes) reconnected. The server now also reconnects when a live
+  run has written no new segment for 15 s while its source still sends
+  (`LiveOutputStall`, defaulting to the silence limit, because bursty feeds
+  pause for up to about 10 s). It takes from the same restart budget.
+
+## 1.19.6 (2026-12-15)
+
+A live channel whose provider changes during a reconnect plays on instead
+of ending.
+
+No database changes: rolling back to 1.19.5 by digest works. Nothing to set.
+
+- **A live channel survives a reconnect onto a provider with other
+  streams.** When a channel's source went quiet, the ingest reconnected with
+  the stream numbers its first probe found. If the provider behind the
+  channel had changed meanwhile (Dispatcharr moving it back to its first
+  choice), those numbers could be gone, FFmpeg refused to start ("matches no
+  streams") and the channel ended for every viewer; the channel's cached
+  probe then failed the next tune the same way. The reconnect now starts
+  again on the source's first video and audio, and the cached probe is
+  dropped so the next tune probes afresh.
+
+## 1.19.5 (2026-12-14)
+
+Live channels keep their sound when their provider changes mid-watch: every
+live channel's sound now reaches the players as AAC-LC, and the ingest
+restarts when a provider switch changes the codec or stops the sound.
+
+No database changes: rolling back to 1.19.4 by digest works. Nothing to set.
+
+- **A live channel keeps its sound when its provider changes mid-watch.**
+  Dispatcharr moves a running channel to another provider when one fails,
+  and providers' feeds of the same channel differ: AC-3 on one, AAC-LC or
+  HE-AAC on another, on the same stream. The ingest's copy kept the first
+  codec's type over the new codec's sound, so the sound broke until the
+  channel was tuned again, on every player. The ingest now converts AC-3,
+  E-AC-3 and MPEG audio to AAC-LC as it already did HE-AAC, so every live
+  channel's sound reaches the players as AAC-LC (AAC-LC itself is still
+  copied), and it watches the sound it writes: on a change of codec it
+  restarts and keeps writing the format the session began with. When a
+  converted channel's sound stops while its picture runs on (the decoder
+  can't read the new provider's codec), it restarts too, after 5 seconds,
+  and probes the source again. A change from 5.1 to 2.0 within AC-3
+  (commercials) is followed without a restart.
+  Members: on channels with several providers, the sound no longer drops out or garbles after a provider
+  switch; no app update is needed.
+
+## 1.19.4 (2026-12-14)
+
+Live channels with HE-AAC sound keep it in step with the picture on the Apple
+apps: the server now converts that sound to AAC-LC for every player.
+
+No database changes: rolling back to 1.19.3 by digest works. Nothing to set.
+
+- **Live channels with HE-AAC sound keep it in step with the picture on
+  Apple TV and iPhone.** A channel's HE-AAC (and AAC signaled as Main) is
+  now converted to AAC-LC by its ingest, the picture still copied, for
+  every player. Since 1.19.1 the Apple apps got such channels' raw stream,
+  and their engine re-encoded the sound on the device and stamped it from
+  its own count: after a gap in the provider's stream of several
+  seconds the sound fell behind the picture, cut in and out, and the
+  picture stalled, until the channel was tuned again. AAC-LC the apps play
+  as sent, following the source's timestamps across gaps and jumps as
+  AC-3 channels already did. Such a channel is no longer passed through
+  (`REELTINEE_PASSTHROUGH`), since the conversion needs the ingest.
+  Members: on Apple TV, channels with HE-AAC sound no longer lose
+  their sound's timing or stall after a hiccup in the channel; no app
+  update is needed.
+
+## 1.19.3 (2026-12-14)
+
+Fixes from a code review of 1.19.2: a passed-through channel whose segments
+fail ends, recordings deleted as they start no longer hang, series rules keep
+to quotas, offline copies keep their height, and several fixes to profiles
+(still off by default).
+
+No database changes: rolling back to 1.19.2 by digest works. Nothing to set.
+
+- **A passed-through channel whose segments keep failing ends.** A
+  channel passed through as the provider's HLS (`REELTINEE_PASSTHROUGH`)
+  ended after 30 seconds of failing playlist fetches, but not when the
+  provider kept answering for its playlists while every segment failed: the
+  session lived on, answering each segment with an error. Segment failures
+  now count on their own, and 30 seconds of them end the session as failing
+  playlists do, so its viewers start the channel again. Members: a channel
+  that went black while its picture stopped arriving starts over by itself
+  within about half a minute.
+- **A recording deleted as it starts no longer hangs the delete.** When a
+  delete or stop of one of Reeltinee's own recordings raced its start, the
+  start lost, as it should, but left the delete (or the server's shutdown)
+  waiting forever for it.
+- **Series rules followed by Reeltinee's recorder keep to the quota.** Each
+  airing a series rule schedules now counts against its owner's
+  `quota_recordings` and `quota_gb`, as a single recording does; an airing
+  over the quota is logged and left unscheduled until there is room.
+- **An offline copy asked for again at another height is made at that
+  height.** Asking for a copy at 1080p while the 720p one was about to be
+  made could leave a 720p copy labeled 1080p.
+- **Profiles (still off by default, `REELTINEE_PROFILES`):** a recording
+  notes the profile that scheduled it (a series rule's, for its airings), and
+  its Ready-for-you item goes to that profile, not the login's default; a
+  profile other than its login's default keeps its own favorites rather than
+  the login's account's on Jellyfin or Emby, as it already did its history;
+  an agent token of a login whose default profile is a kids profile keeps the
+  kids lock; removing a profile removes its devices' push registrations
+  instead of handing them to the login's default profile; and kids limits are
+  copied from group policy at every start while profiles are off, and once
+  more at the first start with them on, as the profiles document says (a
+  server before this release copied them only at its first start). A server
+  that already switched profiles on gets them copied once more at its next
+  start.
+- **Docs:** a channel's tracks follow `audio` and `subtitle`, never the
+  viewer's languages; the README said they were chosen as a film's are.
 
 ## 1.19.2 (2026-12-13)
 
@@ -59,8 +531,7 @@ No database changes: rolling back to 1.19.0 by digest works. Nothing to set.
   earlier). The apps' engine decodes HE-AAC v1 and v2 from the raw
   MPEG-TS, so a `tvos` or `ios` ticket for such a channel now carries
   `raw_url`. AAC Main still converts. Members: on Apple TV, channels that
-  said "Live source unavailable" (AMC, FX on a busy night and about 20
-  more) play again.
+  said "Live source unavailable" for this reason play again.
 - **Where a channel's start waits.** The `probed` log line for a channel now
   splits the probe into its steps, each the time since the one before:
   `to_request` (FFprobe starting), `to_answer` and `to_first_byte` (the
@@ -718,12 +1189,12 @@ DVR: stop a recording and keep it (no migration).
   rule now carries the `tvg_id` of the channel's EPG data (after a channel
   override, where Dispatcharr has them), which Dispatcharr can resolve.
 
-Live channels start sooner. In production, an Apple TV waited a median
-6 s for a channel nobody was watching, 3.3 s of it in the server's probe.
+Live channels start sooner. For a channel nobody was watching, about half
+the wait was the server's probe.
 
 - The relay reads a channel once for its probe and the ingest after it, from
   the first picture that carries the codec's parameter sets. The ingest no
-  longer opens the channel a second time (2.9 s at p90), and starts with what
+  longer opens the channel a second time, and starts with what
   the probe read.
 - The channel's probe analyzes half a second instead of two, and decodes 30
   packets for captions instead of 120. One that leaves the picture's size or
@@ -1273,7 +1744,7 @@ later, not 1.10.x.
 
 ## 1.5.0 (2026-12-01)
 
-- **Home, the owner's fuller layout:** top to bottom,
+- **Home, a fuller layout:** top to bottom,
   Continue Watching, Unfinished series, Your channels, **Favorites**, **Top
   rated you haven't seen**, **New films** and **New episodes**. Still no
   "Because you watched".
@@ -1299,7 +1770,7 @@ later, not 1.10.x.
 
 ## 1.4.0 (2026-11-30)
 
-- **Pairing follows the owner's rules:**
+- **Pairing has stricter rules:**
   - **A paired TV is never an admin,** whoever approved it. It watches,
     records and keeps its own settings; admin calls answer 403, and its
     `is_admin` is false.
@@ -1319,7 +1790,7 @@ later, not 1.10.x.
 - **Server, streamed episodes name their show too:** an AIOStreams episode
   in Continue Watching now carries its series and season (`series`,
   `series_title`, `season`), as Jellyfin and Emby ones do since 1.3.0, so the
-  apps show "Blade Runner 2099 · S1 · E3 · Hades" instead of "Hades" alone.
+  apps show "Harbor Lights · S1 · E3 · Low Tide" instead of "Low Tide" alone.
 
 ## 1.3.0 (2026-11-30)
 
@@ -1331,7 +1802,7 @@ later, not 1.10.x.
 - **Server, episodes name their show in Continue Watching:** a Jellyfin or
   Emby episode on Home's Continue Watching now carries its series and
   season (`series`, `series_title`, `season`), as Up Next's do. The apps can
-  then show "Blade Runner 2099 · S1 · E3 · Hades" instead of "Hades" alone.
+  then show "Harbor Lights · S1 · E3 · Low Tide" instead of "Low Tide" alone.
 - **Server, live window in the ticket:** a channel's ticket says how far back
   its playlist reaches (`live_window_seconds`), so the apps size their rewind
   to the server's `REELTINEE_LIVE_WINDOW` instead of assuming 3 minutes.

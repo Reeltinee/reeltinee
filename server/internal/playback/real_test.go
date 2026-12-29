@@ -30,9 +30,8 @@ import (
 
 // The TestReal tests run live sessions through the real FFmpeg and
 // ffprobe: the production ingest, split-audio and copy paths, against a
-// channel served at real time. They run only with REELTINEE_TEST_FFMPEG=1
-// (CI runs them in the production FFmpeg image), so plain go test needs
-// no FFmpeg.
+// channel served at real time. They run only with REELTINEE_TEST_FFMPEG=1,
+// so plain go test needs no FFmpeg.
 
 // realTools returns ffmpeg and ffprobe, or skips the test.
 func realTools(t *testing.T) (ffmpeg, ffprobe string) {
@@ -48,6 +47,13 @@ func realTools(t *testing.T) (ffmpeg, ffprobe string) {
 	out, _ := exec.Command(ffmpeg, "-hide_banner", "-version").Output()
 	t.Logf("%s", strings.SplitN(string(out), "\n", 2)[0])
 	return ffmpeg, ffprobe
+}
+
+// relayEnv is the environment the API gives FFmpeg and ffprobe for its
+// relay at base (api.Relay.Env): the server they read is their HTTP proxy
+// for every other host.
+func relayEnv(base string) []string {
+	return []string{"http_proxy=" + base, "no_proxy="}
 }
 
 // Source kinds for makeChannel.
@@ -365,7 +371,7 @@ func runReal(t *testing.T, c realCase) {
 	policy := source.URLPolicy{AllowHosts: []string{u.Hostname()}}
 	stream := source.Stream{URL: srv.URL + "/live.ts", Container: "mpegts", Live: true}
 
-	m, err := (&Prober{FFprobe: ffprobe, Policy: policy}).Probe(context.Background(), stream)
+	m, err := (&Prober{FFprobe: ffprobe, Policy: policy, Env: relayEnv(srv.URL)}).Probe(context.Background(), stream)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +388,7 @@ func runReal(t *testing.T, c realCase) {
 	}
 
 	logs := &syncBuffer{}
-	mgr, err := NewManager(Config{FFmpeg: ffmpeg, WorkDir: t.TempDir(), Policy: policy,
+	mgr, err := NewManager(Config{FFmpeg: ffmpeg, WorkDir: t.TempDir(), Policy: policy, Env: relayEnv(srv.URL),
 		Encoder: Encoder{Accel: Accel(cmp.Or(os.Getenv("REELTINEE_TEST_ACCEL"), string(Software)))}, SegmentDuration: 2 * time.Second, StartTimeout: 40 * time.Second,
 		Log: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
 	if err != nil {
@@ -524,7 +530,7 @@ func TestRealLiveTimestampJump(t *testing.T) {
 
 // Halfway, the upstream switches to another provider whose clock is
 // 335 s behind, and the reconnect replays the seconds before the switch
-// (Dispatcharr's fail-back on 2026-12-12): one restart, not two, and the
+// (as Dispatcharr's fail-back does): one restart, not two, and the
 // channel carries on.
 func TestRealLiveSourceSwitchBack(t *testing.T) {
 	runReal(t, realCase{kind: mpeg2Interlaced, clip: 25 * time.Second, jump: true, switchBack: true,
@@ -823,8 +829,8 @@ func TestRealLiveRungAAC(t *testing.T) {
 // TestRealProbeSequentialArchive probes a catch-up archive the way a
 // provider (through Dispatcharr) answers one: a whole MPEG-TS file with
 // Content-Length and Accept-Ranges. Seekable, ffprobe opens it again for
-// its end and its start (three to eight opens of a second or more each
-// on production, 2026-12-10); a source.Stream.Sequential probe opens it
+// its end and its start (several opens, each of which can take a second
+// or more); a source.Stream.Sequential probe opens it
 // once, from its start with no Range, which the relay's held read answers.
 func TestRealProbeSequentialArchive(t *testing.T) {
 	ffmpeg, ffprobe := realTools(t)

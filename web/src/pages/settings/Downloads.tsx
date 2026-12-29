@@ -176,7 +176,7 @@ function DownloadsForm({
         </h2>
         <p class="text-[13px] leading-snug text-gray-400 mb-2">
           {state.available
-            ? `Members save films and episodes from your own library for offline in the iPhone and iPad app. Reeltinee supplies no content: live TV, IPTV and streamed titles can't be saved. ${state.downloads} saved, ${bytes(state.bytes)} on the server.`
+            ? `Members save movies and episodes from your own library for offline in the iPhone and iPad app. Reeltinee supplies no content: live TV, IPTV and streamed titles can't be saved. ${state.downloads} saved, ${bytes(state.bytes)} on the server.`
             : "This server has no FFmpeg, so it can’t make offline copies."}
         </p>
         <AdminError err={failure} />

@@ -153,6 +153,8 @@ type Service struct {
 	// loginRights and onReplaced: see OnLoginRights and OnSessionReplaced.
 	loginRights func(ctx context.Context, userID string, isAdmin bool) LoginRights
 	onReplaced  func(sessionID string)
+	// onNewLogin: see OnNewLogin.
+	onNewLogin func(ctx context.Context, tx *sql.Tx, userID string) error
 }
 
 // New makes the service. It doesn't contact the OIDC provider; that waits
@@ -324,12 +326,14 @@ func (s *Service) cleanup(ctx context.Context) error {
 			// Kept an hour past expiry, so entering a code that ran out (or
 			// was canceled) says it expired rather than "no such code".
 			`DELETE FROM pairings WHERE expires_at <= ?1 - 3600`,
+			// Kept a while, so a late cancel says what became of the switch.
+			`DELETE FROM profile_switches WHERE expires_at <= ?4`,
 			// A rotated token older than RefreshTTL couldn't be used anyway.
 			`DELETE FROM refresh_tokens WHERE rotated_at <= ?2`,
 			// Shared sign-in buckets (Postgres) long since refilled.
 			`DELETE FROM rate_limits WHERE at_ms <= ?3`,
 		} {
-			if _, err := tx.ExecContext(ctx, q, now, now-int64(RefreshTTL/time.Second), s.now().Add(-sharedKeep).UnixMilli()); err != nil {
+			if _, err := tx.ExecContext(ctx, q, now, now-int64(RefreshTTL/time.Second), s.now().Add(-sharedKeep).UnixMilli(), now-int64(switchKept/time.Second)); err != nil {
 				return err
 			}
 		}
@@ -383,7 +387,7 @@ type Session struct {
 func (s *Session) Kids() bool { return s != nil && s.ProfileKind == ProfileKids }
 
 // Paired reports whether the session is a TV signed in by pairing: never
-// an admin, whoever approved it (owner).
+// an admin, whoever approved it.
 func (s *Session) Paired() bool { return s != nil && s.Method == MethodPairing }
 
 type ctxKey int
@@ -400,9 +404,11 @@ func UserFrom(ctx context.Context) *User {
 }
 
 // ProfileFrom returns the request's active profile: the session's, or for
-// a request without one (an agent token) the user's own default, which has
-// the user's id. "" outside RequireUser.
+// a request without one (an agent token) the login's current default. "" outside RequireUser.
 func ProfileFrom(ctx context.Context) string {
+	if profile, _ := ctx.Value(actingProfileKey{}).(string); profile != "" {
+		return profile
+	}
 	if sess := SessionFrom(ctx); sess != nil && sess.ProfileID != "" {
 		return sess.ProfileID
 	}

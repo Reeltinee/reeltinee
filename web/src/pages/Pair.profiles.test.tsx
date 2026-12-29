@@ -12,7 +12,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function setup(server: ServerInfo, profiles = fixtures.profiles()) {
+function setup(server: ServerInfo, profiles = fixtures.profiles(), me = fixtures.meGrownUp()) {
   const f = routedFetch({
     'GET /api/v1/profiles': () => json(200, profiles),
     'POST /api/v1/auth/pair/lookup': () => json(200, { device_name: 'Living room', device_kind: 'tv', expires_in: 300 }),
@@ -21,7 +21,7 @@ function setup(server: ServerInfo, profiles = fixtures.profiles()) {
   // The page uses the app's one client, which calls the global fetch.
   vi.stubGlobal('fetch', f.fetch);
   render(
-    <SessionContext.Provider value={{ server, me: fixtures.meGrownUp(), setMe: () => {}, signOut: async () => {} }}>
+    <SessionContext.Provider value={{ server, me, setMe: () => {}, signOut: async () => {} }}>
       <Pair initialCode="K7M2QX" />
     </SessionContext.Provider>,
   );
@@ -56,6 +56,31 @@ describe('Pair with profiles', () => {
     expect(screen.getByText('Add a kids profile in Settings, Profiles first.')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
     await waitFor(() => expect(approved(calls)).toEqual({ code: 'K7M2QX', grant: 'household' }));
+  });
+
+  it.each([
+    [true, 'It starts on Sam without asking for Sam’s PIN.'],
+    [false, 'It starts on Sam.'],
+  ])('says which profile the TV opens as, from the household as it is now (PIN set: %s)', async (pin, text) => {
+    // The page's own sign-in says the opposite: the PIN changed on another device since.
+    const me = fixtures.meGrownUp();
+    me.profile!.pin_set = !pin;
+    const list = fixtures.profiles();
+    list.profiles.find((p) => p.id === list.active_profile_id)!.pin_set = pin;
+    setup(fixtures.server(), list, me);
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    const household = await screen.findByRole('radio', { name: /Everyone in the household/ });
+    expect(household.closest('label')!.textContent).toContain(text);
+  });
+
+  it('approves nothing once another tab has switched this browser’s profile', async () => {
+    const list = fixtures.profiles();
+    list.active_profile_id = MIA;
+    const { calls } = setup(fixtures.server(), list);
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(await screen.findByText(/switched to another profile/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull();
+    expect(approved(calls)).toBeUndefined();
   });
 
   it('asks nothing new, and sends no grant, with the capability off', async () => {

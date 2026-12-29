@@ -4,8 +4,7 @@ import { chromium, defineConfig } from '@playwright/test';
 // The playback matrix (e2e/playback.spec.ts): the server's playback fixtures
 // through the web app's player in headless Chromium, in hls.js ("video") and
 // in the Reeltinee engine on SwiftShader's software WebGPU ("engine"; the
-// engine unpacked in public/webgpu). `npm run e2e`; CI runs it in the
-// Playwright image (server-ci.yml's web-playback job). CHROMIUM_PATH picks
+// engine unpacked in public/webgpu). `npm run e2e`. CHROMIUM_PATH picks
 // another Playwright's browser.
 const port = Number(process.env.E2E_PORT ?? 5199);
 const executablePath = process.env.CHROMIUM_PATH ?? chromium.executablePath();

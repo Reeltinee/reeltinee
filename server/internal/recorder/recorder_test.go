@@ -86,6 +86,11 @@ type env struct {
 
 func newEnv(t *testing.T, url string, dir bool, opts ...func(*Options)) *env {
 	t.Helper()
+	return newEnvAt(t, url, dir, time.Now, opts...)
+}
+
+func newEnvAt(t *testing.T, url string, dir bool, now func() time.Time, opts ...func(*Options)) *env {
+	t.Helper()
 	ctx := context.Background()
 	st, err := store.Open(ctx, storetest.Path(t))
 	if err != nil {
@@ -127,6 +132,7 @@ func newEnv(t *testing.T, url string, dir bool, opts ...func(*Options)) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	r.now = now
 	r.retry = 200 * time.Millisecond
 	e.rec = r
 	rctx, cancel := context.WithCancel(ctx)
@@ -163,7 +169,7 @@ func (e *env) waitState(t *testing.T, id string, want func(source.RecordingState
 
 func schedule(t *testing.T, e *env, d time.Duration) source.Recording {
 	t.Helper()
-	now := time.Now()
+	now := e.rec.now()
 	got, err := e.rec.For("iptv").Schedule(context.Background(), source.RecordRequest{ChannelID: "ch1", Start: now.Add(-time.Minute),
 		Stop: now.Add(d), Programme: source.Programme{EPGID: "ch1.epg", Title: "News", Start: now.Add(-time.Minute)}})
 	if err != nil {
@@ -189,28 +195,65 @@ func ffprobeDuration(t *testing.T, url string) float64 {
 	return f
 }
 
-func TestRecordToBucket(t *testing.T) {
-	ts := channelTS(t, 15)
-	srv, opens := paced(t, ts, 15, 0)
-	e := newEnv(t, srv.URL, false)
-	got := schedule(t, e, 7*time.Second)
-	// It records, and plays while it does.
-	e.waitState(t, got.ID, func(s source.RecordingState) bool { return s == source.RecordingActive }, 5*time.Second)
-	deadline := time.Now().Add(6 * time.Second)
-	for {
-		body, live, err := e.rec.For("iptv").Playlist(context.Background(), got.ID, time.Hour, nil)
-		if err == nil {
-			if !live || strings.Contains(body, "#EXT-X-ENDLIST") || !strings.Contains(body, "EVENT") {
-				t.Fatalf("a recording being written: live %v\n%s", live, body)
+// Pause the uploader at the first playlist, after its segment is
+// committed but before the next one can be listed.
+type firstPlaylist struct {
+	Storage
+	once          sync.Once
+	ready, resume chan struct{}
+}
+
+func (s *firstPlaylist) Put(ctx context.Context, key string, body []byte, typ string) error {
+	if strings.HasSuffix(key, "/"+playlistName) {
+		s.once.Do(func() {
+			close(s.ready)
+			select {
+			case <-s.resume:
+			case <-ctx.Done():
 			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("no playlist while recording: %v", err)
-		}
-		time.Sleep(200 * time.Millisecond)
+		})
 	}
+	return s.Storage.Put(ctx, key, body, typ)
+}
+
+func TestRecordToBucket(t *testing.T) {
+	// Give FFmpeg the same 15 seconds of input without pacing it by the
+	// runner's clock. Its -t still has to cut the recording at seven seconds.
+	ts := channelTS(t, 15)
+	const duration = 7 * time.Second
+	start := time.Now().Truncate(time.Second)
+	var opens atomic.Int32
+	now := func() time.Time {
+		if opens.Load() > 0 {
+			return start.Add(duration)
+		}
+		return start
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		opens.Add(1)
+		w.Header().Set("Content-Type", "video/mp2t")
+		w.Write(ts)
+	}))
+	t.Cleanup(srv.Close)
+	gate := &firstPlaylist{ready: make(chan struct{}), resume: make(chan struct{})}
+	e := newEnvAt(t, srv.URL, false, now, func(o *Options) { gate.Storage = o.Storage; o.Storage = gate })
+	resume := sync.OnceFunc(func() { close(gate.resume) })
+	defer resume()
+	got := schedule(t, e, duration)
+	select {
+	case <-gate.ready:
+	case <-time.After(time.Minute):
+		t.Fatal("no first playlist")
+	}
+	e.waitState(t, got.ID, func(s source.RecordingState) bool { return s == source.RecordingActive }, 5*time.Second)
+	body, live, err := e.rec.For("iptv").Playlist(context.Background(), got.ID, time.Hour, nil)
+	if err != nil || !live || strings.Contains(body, "#EXT-X-ENDLIST") || !strings.Contains(body, "EVENT") || !strings.Contains(body, "#EXTINF:") {
+		t.Fatalf("a recording being written: live %v, %v\n%s", live, err, body)
+	}
+	resume()
 	x := e.waitState(t, got.ID, source.RecordingState.Ended, 20*time.Second)
+	// The final bucket playlist is written after the database state changes.
+	e.shutdown()
 	if x.State != source.RecordingCompleted || x.Bytes == 0 {
 		t.Fatalf("finished %+v", x)
 	}
@@ -234,7 +277,7 @@ func TestRecordToBucket(t *testing.T) {
 	if !strings.Contains(mirror, "#EXT-X-ENDLIST") || !strings.Contains(mirror, "\nr1-000000.ts\n") {
 		t.Errorf("bucket playlist:\n%s", mirror)
 	}
-	body, live, err := e.rec.For("iptv").Playlist(context.Background(), got.ID, time.Hour, nil)
+	body, live, err = e.rec.For("iptv").Playlist(context.Background(), got.ID, time.Hour, nil)
 	if err != nil || live || !strings.Contains(body, "#EXT-X-ENDLIST") || !strings.Contains(body, "X-Amz-Signature=") {
 		t.Fatalf("device playlist (live %v, %v):\n%s", live, err, body)
 	}
@@ -366,6 +409,9 @@ func TestStreamBreaksOff(t *testing.T) {
 }
 
 func TestRecordToDirectoryAndStop(t *testing.T) {
+	// The server's own proxy, which would answer nothing, isn't FFmpeg's.
+	t.Setenv("http_proxy", "http://127.0.0.1:1")
+	t.Setenv("no_proxy", "")
 	ts := channelTS(t, 15)
 	srv, _ := paced(t, ts, 15, 0)
 	e := newEnv(t, srv.URL, true)
@@ -849,6 +895,7 @@ func TestFinishStoppedEndsThePlaylist(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.rec.finishStopped(context.Background(), store.Term{}, x)
+	e.rec.cleanup(t.Context(), store.Term{})
 	body, err := os.ReadFile(filepath.Join(e.dir, "recordings", got.ID, playlistName))
 	if err != nil || !strings.Contains(string(body), "#EXT-X-ENDLIST") {
 		t.Fatalf("playlist %q %v", body, err)
@@ -875,6 +922,31 @@ func TestLaunchLosesToADelete(t *testing.T) {
 	var state string
 	if err := e.st.R.QueryRow(`SELECT state FROM native_recordings WHERE id = ?`, got.ID).Scan(&state); err != nil || state != "failed" {
 		t.Fatalf("state %q %v", state, err)
+	}
+}
+
+// TestLaunchLosingFreesAStop: a stop that finds a recording listed as
+// running while its launch loses to a delete doesn't wait forever.
+func TestLaunchLosingFreesAStop(t *testing.T) {
+	e := newEnv(t, "http://127.0.0.1:1", true)
+	got := laterRow(t, e)
+	x, err := e.rec.get(context.Background(), "iptv", got.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.W.Exec(`UPDATE native_recordings SET state = 'failed', error = 'being deleted' WHERE id = ?`, got.ID); err != nil {
+		t.Fatal(err)
+	}
+	var done <-chan struct{}
+	e.rec.launched = func(id string) { done = e.rec.stopSignal(id, source.RecordingStopped, true) }
+	e.rec.launch(context.Background(), x, store.Term{})
+	if done == nil {
+		t.Fatal("the stop didn't find the recording listed")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a stop waits forever on a launch that lost")
 	}
 }
 

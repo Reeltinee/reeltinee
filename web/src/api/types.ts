@@ -40,7 +40,18 @@ export interface Me {
   permissions?: ProfilePermissions;
   /** A paired device's grant; absent in a browser. */
   grant?: ProfileGrant;
+  kids_pin_exempt?: boolean;
 }
+
+/** A switch the server allowed and hasn't made: switch_token confirms or cancels it, for expires_in seconds. */
+export interface SwitchPrepared {
+  switch_token: string;
+  expires_in: number;
+  profile: Profile;
+}
+
+/** What became of a switch: it can't happen anymore, it has, or none such waits (so it can't). */
+export type SwitchFate = 'canceled' | 'committed' | 'unknown';
 
 export type ProfileKind = 'grown_up' | 'kids';
 export type ProfileGrant = 'household' | 'kids';
@@ -50,7 +61,7 @@ export interface Household {
   name: string;
 }
 
-/** A kids profile's limits: the rules of a group's kids policy, but an empty live_categories means no live TV. */
+/** A kids profile follows the same rules as a group's kids policy. An empty list blocks live TV. */
 export interface KidsLimits {
   max_age: number;
   allow_unrated: boolean;
@@ -87,6 +98,7 @@ export interface ProfileList {
   profiles: Profile[];
   active_profile_id: string;
   grant?: ProfileGrant;
+  kids_pin_exempt?: boolean;
 }
 
 /** POST /profiles. */
@@ -429,6 +441,55 @@ export interface Items {
   more?: ItemKind[];
 }
 
+/** One line of GET /api/v1/search/dialogue (with the server's dialogue_search capability). */
+export interface DialogueHit {
+  /** The film or episode; an episode names its series, season and number. */
+  item: Item & { series?: string; series_title?: string; season?: number };
+  /** When the line is spoken, in milliseconds from the start. */
+  start_ms: number;
+  end_ms: number;
+  /** The line, without markup; before and after are those either side of it. */
+  line: string;
+  before?: string;
+  after?: string;
+  /** The line has the words as typed, in order. */
+  phrase: boolean;
+}
+
+export interface DialogueHits {
+  hits: DialogueHit[];
+}
+
+/** An action POST /api/v1/assistant offers (with the server's assistant capability). */
+export interface AssistantAction {
+  /** play a film or episode (from start_ms if set); open a title's page. */
+  type: 'play' | 'open';
+  item: {
+    ref: string;
+    kind: 'movie' | 'series' | 'episode';
+    title: string;
+    year?: number;
+    image?: string;
+    /** An episode's series ref, series title, season and number. */
+    series?: string;
+    series_title?: string;
+    season?: number;
+    episode?: number;
+  };
+  /** Where to start, in ms: a found line's moment. */
+  start_ms?: number;
+}
+
+/** POST /api/v1/assistant's answer: "Describe it". */
+export interface AssistantResponse {
+  reply: string;
+  actions: AssistantAction[];
+  /** Send with a follow-up; empty when the conversation can't go on. */
+  conversation: string;
+  /** The month's spending has reached the server's cap. */
+  resting?: boolean;
+}
+
 export interface Category {
   id: string;
   kind: ItemKind;
@@ -554,7 +615,7 @@ export interface KidsPolicy {
   /** Highest allowed age, 0 (all ages) to 18. */
   max_age: number;
   allow_unrated: boolean;
-  /** Allowed live TV category names; empty means every category. */
+  /** Allowed live TV category names. An empty list blocks live TV. */
   live_categories: string[];
 }
 
@@ -669,6 +730,8 @@ export interface AdminServer extends PlaybackSettingsState {
     image_cache_limit_bytes: number;
     image_cache_bytes?: number;
   };
+  /** "Describe it": its month's spending and cap, in US dollars (absent from an older server). */
+  assistant?: { on: boolean; month: string; spent_usd: number; cap_usd: number; calls: number; resting: boolean };
 }
 
 /** A play under way, as admins see it (GET /admin/sessions). */
@@ -973,6 +1036,8 @@ export interface Ticket {
    * version playing (Jellyfin 10.9+). In item time, like segments.
    */
   trickplay?: Trickplay;
+  /** GET /playback/{id}/on-screen may say who is on screen (Jellyfin with the X-Ray plugin). */
+  on_screen?: boolean;
   /**
    * The picture sizes below the source's a player may offer besides Auto,
    * tallest first; a play asks for one with max_height, converted on the
@@ -1006,6 +1071,10 @@ export interface Segment {
   type: 'intro' | 'recap' | 'preview' | 'credits';
   start_ms: number;
   end_ms: number;
+  /** The community database the marker came from ("IntroDB", "SkipDB"), when the library had none. */
+  credit?: string;
+  /** The attribution that database's license asks for, shown with the button. */
+  credit_text?: string;
 }
 
 /**
@@ -1022,6 +1091,27 @@ export interface Trickplay {
   count: number;
   interval_ms: number;
   sheets: number;
+}
+
+/** Someone in an item's cast; image is a path on this server. */
+export interface Person {
+  name: string;
+  role?: string;
+  kind: string;
+  image?: string;
+}
+
+/**
+ * Who is on screen, and when, in item time: the people of the scene where
+ * start_ms <= t < end_ms, by their place in people, leading roles first.
+ */
+export interface OnScreen {
+  /** A rough first result, better at a later play. */
+  preview?: boolean;
+  people: Person[];
+  scenes: { start_ms: number; end_ms: number; people: number[] }[];
+  /** Without scenes: the title's leading actors, on screen or not. */
+  cast?: Person[];
 }
 
 /** One of an item's versions, e.g. "2160p HEVC HDR10 · TrueHD 7.1 · 31 Mbps". */

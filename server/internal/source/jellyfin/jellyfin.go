@@ -200,6 +200,27 @@ func clientVersion() string {
 	return "dev"
 }
 
+// ImageWidth asks this server for one of its images at most width pixels
+// wide: Jellyfin and Emby scale to maxWidth, keeping the picture's shape
+// and the URL's other limits (a poster's maxHeight, its quality).
+func (s *Source) ImageWidth(raw string, width int) string {
+	rest, ok := strings.CutPrefix(raw, s.c.base+"/Items/")
+	if !ok || width <= 0 || !strings.Contains(rest, "/Images/") {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil {
+		return raw
+	}
+	q := u.Query()
+	if mw, err := strconv.Atoi(q.Get("maxWidth")); err == nil && mw <= width {
+		return raw
+	}
+	q.Set("maxWidth", strconv.Itoa(width))
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 func (s *Source) ID() string                { return s.id }
 func (s *Source) Kind() string              { return s.c.flavor.name }
 func (s *Source) Identity() source.Identity { return source.PerUser }
@@ -554,6 +575,7 @@ func (s *Source) OpenVersion(ctx context.Context, v source.Viewer, itemID, versi
 		Duration:  fromTicks(ms.RunTimeTicks),
 		DirectOK:  false, // the stream needs the key
 		Remote:    ms.remote(),
+		VersionID: firstNonEmpty(ms.ID, id),
 	}
 	if st.Remote {
 		// A plugin's container is a guess from its URL, if anything; the
@@ -800,7 +822,11 @@ func (s *Source) ReportProgress(ctx context.Context, v source.Viewer, itemID str
 	}
 	at := max(p.At, 0)
 	played := p.Played || (p.Duration > 0 && float64(at) >= playedAt*float64(p.Duration))
-	return s.c.flavor.progress(ctx, s.c, v, id, played, ticks(at), p.Idle)
+	var watched string
+	if !p.WatchedAt.IsZero() {
+		watched = p.WatchedAt.UTC().Format(time.RFC3339Nano)
+	}
+	return s.c.flavor.progress(ctx, s.c, v, id, played, ticks(at), p.Idle, watched)
 }
 
 // MarkUnplayed clears the viewer's played mark. Jellyfin and Emby both
@@ -815,7 +841,7 @@ func (s *Source) MarkUnplayed(ctx context.Context, v source.Viewer, itemID strin
 
 // jellyfinProgress writes Jellyfin's UpdateUserItemDataDto, which changes
 // only the fields present: an idle write leaves LastPlayedDate out.
-func jellyfinProgress(ctx context.Context, c *client, v source.Viewer, item string, played bool, at int64, idle bool) error {
+func jellyfinProgress(ctx context.Context, c *client, v source.Viewer, item string, played bool, at int64, idle bool, watched string) error {
 	var body updateUserData
 	if played {
 		zero, played := int64(0), true
@@ -824,8 +850,10 @@ func jellyfinProgress(ctx context.Context, c *client, v source.Viewer, item stri
 		body = updateUserData{PlaybackPositionTicks: &at}
 	}
 	if !idle {
-		now := lastPlayedNow()
-		body.LastPlayedDate = &now
+		if watched == "" {
+			watched = lastPlayedNow()
+		}
+		body.LastPlayedDate = &watched
 	}
 	return c.call(ctx, http.MethodPost, epUserData, v, item, nil, body, nil)
 }
@@ -861,4 +889,22 @@ func (s *Source) SetFavorite(ctx context.Context, v source.Viewer, itemID string
 		method = http.MethodDelete
 	}
 	return s.c.call(ctx, method, epFavorite, v, id, nil, nil, nil)
+}
+
+// LastPlayed checks an item absent from the bounded recent-history list.
+// The boolean distinguishes undated progress from an unwatched item.
+func (s *Source) LastPlayed(ctx context.Context, v source.Viewer, id string) (time.Time, bool, error) {
+	d, err := s.item(ctx, v, id)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	u := d.UserData
+	if u == nil {
+		return time.Time{}, false, source.ErrUnavailable
+	}
+	if u.LastPlayedDate == "" {
+		return time.Time{}, u.Played || u.PlaybackPositionTicks != 0, nil
+	}
+	at, err := time.Parse(time.RFC3339Nano, u.LastPlayedDate)
+	return at, true, err
 }

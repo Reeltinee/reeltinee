@@ -75,6 +75,8 @@ type env struct {
 	api   *httpapi.Server
 	clock *clock
 	logs  *syncBuffer
+	path  string // the database's, for replica
+	edit  []func(*config.Config)
 }
 
 func newEnv(t *testing.T, edit ...func(*config.Config)) *env {
@@ -84,8 +86,24 @@ func newEnv(t *testing.T, edit ...func(*config.Config)) *env {
 
 func buildEnv(t *testing.T, c *clock, edit ...func(*config.Config)) *env {
 	t.Helper()
+	return serveEnv(t, c, storetest.Path(t), edit...)
+}
+
+// replica is another server on e's Postgres database, as a cluster runs
+// them. A server writes on one connection, so only between two can one
+// write meet another half done. On SQLite, which has one server, it is e.
+func (e *env) replica() *env {
+	e.t.Helper()
+	if !storetest.Postgres() {
+		return e
+	}
+	return serveEnv(e.t, e.clock, e.path, e.edit...)
+}
+
+func serveEnv(t *testing.T, c *clock, path string, edit ...func(*config.Config)) *env {
+	t.Helper()
 	ctx := context.Background()
-	st, err := store.Open(ctx, storetest.Path(t))
+	st, err := store.Open(ctx, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +134,7 @@ func buildEnv(t *testing.T, c *clock, edit ...func(*config.Config)) *env {
 	api.Handle("GET /api/v1/test/user", svc.RequireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		httpapi.JSON(w, 200, map[string]string{"user": UserFrom(r.Context()).Username})
 	})))
-	return &env{t: t, st: st, svc: svc, api: api, clock: c, logs: logs}
+	return &env{t: t, st: st, svc: svc, api: api, clock: c, logs: logs, path: path, edit: edit}
 }
 
 // req is one request to the server.

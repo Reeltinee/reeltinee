@@ -71,9 +71,10 @@ func parseKey(path string, b []byte) ([]byte, error) {
 // keys are the purpose-specific keys derived from the server key, so no two
 // uses share one.
 type keys struct {
-	refresh []byte // refresh-token successors
-	code    []byte // pairing-code hashes
-	aead    cipher.AEAD
+	refresh  []byte // refresh-token successors
+	code     []byte // pairing-code hashes
+	switches []byte // the first refresh token of a profile switch
+	aead     cipher.AEAD
 }
 
 func deriveKeys(master []byte) (keys, error) {
@@ -94,7 +95,7 @@ func deriveKeys(master []byte) (keys, error) {
 	if err != nil {
 		return keys{}, err
 	}
-	return keys{refresh: derive("refresh"), code: derive("pairing code"), aead: aead}, nil
+	return keys{refresh: derive("refresh"), code: derive("pairing code"), switches: derive("profile switch"), aead: aead}, nil
 }
 
 // seal encrypts plaintext, bound to context (e.g. a session ID) so a sealed

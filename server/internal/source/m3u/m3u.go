@@ -406,7 +406,10 @@ func (s *Source) fetchAndParsePlaylist(ctx context.Context) ([]channel, string, 
 		}
 		return nil, "", fmt.Errorf("m3u: reading playlist %s: %w", redact(s.url), source.ErrUnavailable)
 	}
-	chs, epg := parseM3U(body)
+	chs, epg, ok := parsePlaylist(body, 500_000)
+	if !ok {
+		return nil, "", fmt.Errorf("m3u: too many channels: %w", source.ErrUnavailable)
+	}
 	return chs, epg, nil
 }
 

@@ -3,6 +3,13 @@
 import type { AnchorHTMLAttributes, ComponentChildren } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 
+import { canGoBack, popPage, pushPage, type Origin } from './passage';
+
+export function back() {
+  if (canGoBack()) history.back();
+  else navigate('/', { replace: true });
+}
+
 const EVENT = 'reeltinee:navigate';
 
 export interface Location {
@@ -50,15 +57,16 @@ export function scrollAfter(fromPath: string, fromSearch: string, toPath: string
 
 // Registered before any useLocation listener, so the place is known when the page renders.
 window.addEventListener('popstate', () => {
+  popPage();
   restore = scrolls.get(here()) ?? null;
   replaced = false;
 });
 
-export function navigate(to: string, opts: { replace?: boolean } = {}): void {
+export function navigate(to: string, opts: { replace?: boolean; link?: HTMLElement; origin?: Origin } = {}): void {
   restore = null;
   replaced = !!opts.replace;
-  if (opts.replace) window.history.replaceState(null, '', to);
-  else window.history.pushState(null, '', to);
+  if (opts.replace) window.history.replaceState(history.state, '', to);
+  else pushPage(to, opts.link, opts.origin);
   window.dispatchEvent(new Event(EVENT));
 }
 
@@ -118,7 +126,7 @@ export function Link({ href, onClick, ...rest }: LinkProps) {
         if (onClick) (onClick as (e: MouseEvent) => void)(e);
         if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
         e.preventDefault();
-        navigate(href);
+        navigate(href, { link: e.currentTarget });
       }}
       {...rest}
     />

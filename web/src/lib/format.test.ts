@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { ago, bytes, comingLabel, episodeCode, rating, ratingLabels, runtime, span, timeOfDay, when, youtubeID } from './format';
+import { ago, bytes, comingLabel, episodeCode, rating, ratingLabels, runtime, span, timeLeft, timeOfDay, when, youtubeID } from './format';
 
 describe('format', () => {
+  it('rounds live time up and omits zero minutes on whole hours', () => {
+    const left = (ms: number) => timeLeft(new Date(ms).toISOString(), 0);
+    expect(left(1)).toBe('1 min left');
+    expect(left(3599999)).toBe('1 h left');
+    expect(left(3600001)).toBe('1 h 1 min left');
+    expect(span(60001, true)).toBe('2m');
+  });
+
   it('comingLabel: the day a title comes out, if it is yet to', () => {
     const now = new Date(2026, 10, 18, 23, 30); // Nov 18, 2026, late evening
     expect(comingLabel({ released: '2026-12-12' }, now)).toBe('Dec 12');

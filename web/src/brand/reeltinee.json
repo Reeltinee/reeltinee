@@ -1,5 +1,5 @@
 {
-  "$comment": "Reeltinee design tokens. Apps are dark-only (owner, 2026-11-25). 'light' is for web pages and marketing only. Contrast checked by tools/contrast.py; see UI-MOTIF.md.",
+  "$comment": "Reeltinee design tokens. Apps are dark-only. 'light' is for web pages and marketing only. Contrast checked by tools/contrast.py; see UI-MOTIF.md.",
   "brand": {
     "coral": "#D94A3A",
     "cream": "#F7E9DB",
@@ -9,8 +9,32 @@
     "plum": "#5A2A6C"
   },
   "themes": {
-    "midCenturyModern": {
+    "colorTiles": {
       "default": true,
+      "background": "#17140F",
+      "surface": "#2B2720",
+      "surfaceRaised": "#3A352C",
+      "text": "#F8ECDD",
+      "textMuted": "#D9CBB8",
+      "accentText": "#F8ECDD",
+      "action": "#F8ECDD",
+      "actionText": "#17140F",
+      "progress": "#F8ECDD",
+      "highlight": "#F6B347",
+      "focus": "#F8ECDD",
+      "live": "#C03A2A",
+      "liveText": "#F8ECDD",
+      "tileLive": "#C03A2A",
+      "tileContinue": "#5B2C4C",
+      "tileSuggestions": "#294A85",
+      "tileMovies": "#8D2F22",
+      "tileShows": "#1C584B",
+      "tileSaved": "#835210",
+      "tileSearch": "#F8ECDD",
+      "tileSearchText": "#17140F",
+      "guideNow": "#24594E"
+    },
+    "midCenturyModern": {
       "background": "#102B2D",
       "surface": "#15484A",
       "surfaceRaised": "#1D5A5C",
@@ -23,7 +47,16 @@
       "highlight": "#F6B347",
       "focus": "#F7E9DB",
       "live": "#E9705C",
-      "liveText": "#102B2D"
+      "liveText": "#102B2D",
+      "tileLive": "#B23A2C",
+      "tileContinue": "#5A2A6C",
+      "tileSuggestions": "#1F4A7C",
+      "tileMovies": "#8A3527",
+      "tileShows": "#1D5A5C",
+      "tileSaved": "#7A4F12",
+      "tileSearch": "#F7E9DB",
+      "tileSearchText": "#102B2D",
+      "guideNow": "#1D5A5C"
     },
     "sunsetMatinee": {
       "background": "#201521",
@@ -38,7 +71,16 @@
       "highlight": "#F6B347",
       "focus": "#F6E8D6",
       "live": "#F6B347",
-      "liveText": "#201521"
+      "liveText": "#201521",
+      "tileLive": "#A8384A",
+      "tileContinue": "#5A2A6C",
+      "tileSuggestions": "#34427E",
+      "tileMovies": "#8C2F45",
+      "tileShows": "#2A5650",
+      "tileSaved": "#85500F",
+      "tileSearch": "#F6E8D6",
+      "tileSearchText": "#201521",
+      "guideNow": "#2A5650"
     }
   },
   "light": {
@@ -53,11 +95,11 @@
     "focus": "#0E7C7B"
   },
   "type": {
-    "display": {"family": "Barlow Condensed", "weights": [500, 600, 700], "licence": "OFL-1.1"},
-    "ui": {"family": "DM Sans", "weights": [400, 500, 700], "licence": "OFL-1.1"},
+    "display": {"family": "Bricolage Grotesque", "weights": [760], "width": 88, "licence": "OFL-1.1"},
+    "ui": {"family": "Bricolage Grotesque", "weights": [500, 650, 750], "width": 100, "licence": "OFL-1.1"},
     "logo": {"family": "Lobster Two", "licence": "OFL-1.1", "note": "outlined inside the logo artwork only; never set live text in it"}
   },
-  "space": {"xxs": 4, "xs": 8, "s": 12, "m": 16, "l": 24, "xl": 32, "xxl": 48, "tvGutter": 90, "tvShelfGap": 48},
-  "radius": {"chip": 999, "button": 14, "card": 12, "poster": 10, "sheet": 24, "tvCard": 16, "tvFocusRing": 24, "icon": "OS mask"},
-  "focus": {"tvScale": 1.1, "tvRingWidth": 5, "tvRingGap": 7, "iosRingWidth": 2.5}
+  "space": {"xxs": 4, "xs": 8, "s": 12, "m": 16, "l": 24, "xl": 32, "xxl": 48, "tvGutter": 72, "tvShelfGap": 20, "tileGapTV": 20, "tileGapPhone": 10},
+  "radius": {"chip": 999, "button": 14, "card": 12, "poster": 10, "sheet": 24, "tvCard": 12, "tvFocusRing": 18, "tileTV": 24, "tilePhone": 20, "icon": "OS mask"},
+  "focus": {"tvScale": 1, "tvRingWidth": 6, "tvRingGap": 7, "iosRingWidth": 2.5}
 }

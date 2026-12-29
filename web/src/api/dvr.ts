@@ -35,9 +35,10 @@ export function scheduleRecording(req: ScheduleRequest, c: Client = api): Promis
   return c.post<ScheduleResult>('/recordings', req);
 }
 
-/** DELETE /recordings/{id}: cancels a scheduled recording, stops one under way, or deletes a finished one. */
-export function deleteRecording(id: string, c: Client = api): Promise<void> {
-  return c.delete<void>('/recordings/' + enc(id));
+/** A cancellation must never turn into deleting a file if the airing starts while the question is open. */
+export function deleteRecording(id: string, state: Recording['state'], c: Client = api): Promise<void> {
+  const query = state === 'scheduled' ? { only: 'scheduled' } : undefined;
+  return c.delete<void>('/recordings/' + enc(id), { query });
 }
 
 /** POST /recordings/{id}/stop: ends a recording under way and keeps what was recorded (when DVRInfo.stop). */

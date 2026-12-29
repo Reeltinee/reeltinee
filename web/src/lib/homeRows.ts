@@ -7,12 +7,15 @@
 import type { HomeRowPref } from '../api/types';
 
 export type HomeRowId =
+  | 'recent_channels'
+  | 'favorite_channels'
+  | 'trending_movies'
+  | 'trending_shows'
   | 'continue_watching'
   | 'ready_for_you'
   | 'unfinished_series'
   | 'your_channels'
   | 'sports_now'
-  | 'favorites'
   | 'top_rated'
   | 'new_films'
   | 'new_episodes'
@@ -21,33 +24,25 @@ export type HomeRowId =
   | 'collections'
   | 'todays_pick';
 
-/** Every row, in the default order, with its name in Settings. */
+// Saved is a destination, not an editable row. Preserve its legacy
+// entry in the server's full list, just like rows this app doesn't draw.
 export const HOME_ROWS: readonly { id: HomeRowId; label: string }[] = [
+  { id: 'recent_channels', label: 'Recent channels' },
+  { id: 'favorite_channels', label: 'Saved channels' },
+  { id: 'trending_movies', label: 'Trending movies' },
+  { id: 'trending_shows', label: 'Trending shows' },
   { id: 'continue_watching', label: 'Continue watching' },
   { id: 'ready_for_you', label: 'Ready for you' },
-  { id: 'unfinished_series', label: 'Unfinished series' },
+  { id: 'unfinished_series', label: 'Unfinished shows' },
   { id: 'your_channels', label: 'Your channels' },
   { id: 'sports_now', label: 'Games on now' },
-  { id: 'favorites', label: 'Favorites' },
   { id: 'top_rated', label: "Top rated you haven't seen" },
-  { id: 'new_films', label: 'New films' },
+  { id: 'new_films', label: 'New movies' },
   { id: 'new_episodes', label: 'New episodes' },
   { id: 'because_you_watched', label: 'Because you watched' },
   { id: 'featured_lists', label: 'Featured lists' },
   { id: 'collections', label: 'Collections' },
   { id: 'todays_pick', label: "Today's pick" },
-];
-
-/**
- * Rows the Apple TV and iPhone apps draw and this app doesn't yet. Settings
- * lists them, so a person can order and hide them here too, and saving keeps
- * what was chosen for them on those devices.
- */
-export const APP_ONLY_ROWS: readonly { id: string; label: string }[] = [
-  { id: 'recent_channels', label: 'Recent channels' },
-  { id: 'favorite_channels', label: 'Favorite channels' },
-  { id: 'trending_movies', label: 'Trending movies' },
-  { id: 'trending_shows', label: 'Trending shows' },
 ];
 
 /** The default list, the server's canonical order (server home_rows.go): every row, none hidden. */
@@ -72,16 +67,8 @@ export const DEFAULT_HOME_ROWS: HomeRowPref[] = [
 ].map((id) => ({ id, hidden: false }));
 
 const known = new Set<string>(HOME_ROWS.map((r) => r.id));
-const appOnly = new Set<string>(APP_ONLY_ROWS.map((r) => r.id));
-
-/** Whether Settings lists the row: one this app draws, or one only the apps draw. */
 export function homeRowListed(id: string): boolean {
-  return known.has(id) || appOnly.has(id);
-}
-
-/** Whether only the Apple TV and iPhone apps draw the row. */
-export function homeRowAppOnly(id: string): boolean {
-  return appOnly.has(id);
+  return known.has(id);
 }
 
 /**
@@ -124,7 +111,7 @@ export function homeRowOrder(rows: readonly HomeRowPref[]): HomeRowId[] {
 
 /** The label Settings shows for a row. */
 export function homeRowLabel(id: string): string {
-  return (HOME_ROWS.find((r) => r.id === id) ?? APP_ONLY_ROWS.find((r) => r.id === id))?.label ?? id;
+  return HOME_ROWS.find((r) => r.id === id)?.label ?? id;
 }
 
 /**

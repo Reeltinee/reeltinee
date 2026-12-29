@@ -195,8 +195,13 @@ func (o dvrOverrides) keys() []string {
 }
 
 func (s *Service) dvrOverrides(ctx context.Context) (dvrOverrides, error) {
+	return s.dvrOverridesIn(ctx, s.st.R)
+}
+
+// dvrOverridesIn is dvrOverrides read through q, for a transaction.
+func (s *Service) dvrOverridesIn(ctx context.Context, q policyReader) (dvrOverrides, error) {
 	var raw string
-	err := s.st.R.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, dvrSettingsKey).Scan(&raw)
+	err := q.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, dvrSettingsKey).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return dvrOverrides{}, nil
 	}

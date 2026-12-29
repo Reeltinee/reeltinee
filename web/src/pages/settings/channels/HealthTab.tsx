@@ -21,8 +21,8 @@ function pct(n: number | undefined, of: number | undefined): string {
 
 function Tile({ label, value, sub, tone = '', subTone = 'text-gray-400' }: { label: string; value: string; sub?: string; tone?: string; subTone?: string }) {
   return (
-    <div class="panel p-4">
-      <div class="text-xs font-semibold uppercase tracking-wide text-gray-400">{label}</div>
+    <div class="panel p-4 wrap-anywhere">
+      <div class="text-xs font-semibold text-gray-400">{label}</div>
       <div class={'text-3xl font-semibold tabular-nums mt-1 ' + tone}>{value}</div>
       {sub && <div class={'text-xs mt-1 ' + subTone}>{sub}</div>}
     </div>
@@ -103,7 +103,7 @@ export function HealthTab({ now = Date.now() }: { now?: number }) {
     <div>
       <AdminError err={err} />
       <Notice class="mb-3">{note}</Notice>
-      <div class="grid gap-3 grid-cols-2 md:grid-cols-5 mb-6">
+      <div class="grid gap-3 grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] mb-6">
         <Tile label="Channels shown" value={formatCount(c.shown)} sub={`of ${formatCount(c.total)} from ${plural(c.sources, 'source')}`} />
         <Tile label="With a guide" value={pct(c.with_guide, c.shown)} sub={`${formatCount(c.with_guide)} of those shown`} tone="text-green-300" />
         <Tile label="Placeholders" value={formatCount(c.placeholder)} sub="the channel's name in blocks" />
@@ -120,7 +120,7 @@ export function HealthTab({ now = Date.now() }: { now?: number }) {
               <span class="w-20 flex justify-center shrink-0">
                 <Badge tone={i.kind === 'guide_failing' ? 'red' : i.kind === 'review' ? 'gray' : 'yellow'}>{i.kind === 'guide_failing' ? 'Problem' : i.kind === 'review' ? 'New' : 'Check'}</Badge>
               </span>
-              <div class="flex-1 min-w-[14rem]">
+              <div class="flex-1 min-w-[min(100%,14rem)]">
                 <div class="font-medium">{i.title}</div>
                 <div class="text-sm text-gray-400">{i.detail}</div>
               </div>
@@ -144,7 +144,7 @@ export function HealthTab({ now = Date.now() }: { now?: number }) {
                 {g.channels.map((c) => (
                   <li key={c.ref} class="flex flex-wrap items-center gap-3 text-sm">
                     <span class="tabular-nums w-12 text-gray-300">{c.number || ''}</span>
-                    <span class="flex-1 min-w-[10rem]">
+                    <span class="flex-1 min-w-[min(100%,10rem)]">
                       {c.name} <span class="text-gray-400">· {c.source}</span>
                       {c.hidden && <Badge tone="gray" class="ml-2">Hidden</Badge>}
                       {c.backups.length > 0 && <span class="text-gray-400"> · {plural(c.backups.length, 'backup')}</span>}
@@ -165,7 +165,7 @@ export function HealthTab({ now = Date.now() }: { now?: number }) {
         <div class="overflow-x-auto">
           <table class="w-full text-sm">
             <thead>
-              <tr class="text-left text-xs uppercase tracking-wide text-gray-400 border-b border-white/8">
+              <tr class="text-left text-xs text-gray-400 border-b border-white/8">
                 <th class="py-2 pr-3">Guide</th>
                 <th class="py-2 pr-3">State</th>
                 <th class="py-2 pr-3">Last read</th>

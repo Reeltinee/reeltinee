@@ -1,0 +1,13 @@
+{
+  "switch_token": "st_example",
+  "expires_in": 120,
+  "profile": {
+    "id": "pr_01JF3QA",
+    "name": "Sam",
+    "kind": "grown_up",
+    "avatar": "owl",
+    "color": "teal",
+    "pin_set": true,
+    "created_at": "2026-11-02T18:04:11Z"
+  }
+}

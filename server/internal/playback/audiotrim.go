@@ -6,8 +6,7 @@ package playback
 // ahead of it: a mux interleaves by decode time and packs AAC several
 // frames to a PES, so the first audio after the keyframe packet begins up
 // to a PES (about 200 ms of 96 kb/s AAC) before the picture. The rung's
-// first segment then began with sound and no picture (sound 223 ms ahead
-// in v0.25.0's staging rehearsal). audioTrim holds back each
+// first segment then began with sound and no picture. audioTrim holds back each
 // audio PES that begins before the keyframe and, once one begins at or
 // after it, sends whichever of the two begins nearer it, dropping the
 // earlier ones; every other packet passes as it is, and from then on so

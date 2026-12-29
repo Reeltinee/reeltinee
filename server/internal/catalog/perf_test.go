@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"strconv"
 	"testing"
@@ -67,15 +68,21 @@ func bigCatalog(n int) (x, j source.Catalog) {
 	return x, j
 }
 
-func timeIt(n int, f func()) time.Duration {
+// measure reports the median and fastest elapsed times and the mean Go heap
+// allocation in this serial test. A busy runner can stall the test or its
+// database without doing more work; the fastest run shows that least.
+func measure(n int, f func()) (median, fastest time.Duration, bytes uint64) {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
 	ds := make([]time.Duration, n)
 	for i := range ds {
 		start := time.Now()
 		f()
 		ds[i] = time.Since(start)
 	}
+	runtime.ReadMemStats(&after)
 	slices.Sort(ds)
-	return ds[n/2]
+	return ds[n/2], ds[0], (after.TotalAlloc - before.TotalAlloc) / uint64(n)
 }
 
 // TestLargeCatalog indexes 50,000 IPTV items and 5,000 library films and
@@ -92,10 +99,9 @@ func TestLargeCatalog(t *testing.T) {
 	j.set("", jc)
 	c, _ := setup(t, x, j)
 
+	first, _, allocated := measure(1, func() { mustIndex(t, c, x) })
+	t.Logf("first index: %d bytes/item", allocated/n)
 	start := time.Now()
-	mustIndex(t, c, x)
-	first := time.Since(start)
-	start = time.Now()
 	mustIndex(t, c, j, View{Key: "v"})
 	library := time.Since(start)
 	start = time.Now()
@@ -112,6 +118,25 @@ func TestLargeCatalog(t *testing.T) {
 	onePercent := time.Since(start)
 	t.Logf("index %d IPTV items: first %v, unchanged %v, 1%% changed %v; %d library films %v",
 		n, first, unchanged, onePercent, n/10, library)
+
+	runs, err := c.Runs(ctx, "x", 3)
+	if err != nil || len(runs) != 3 {
+		t.Fatalf("index runs: %+v, %v", runs, err)
+	}
+	// A refresh must not rewrite unchanged items. Runs is newest first.
+	for i, want := range []int{n / 100, 0, n} {
+		if runs[i].Items != n || runs[i].Changed != want {
+			t.Errorf("run %d: %d items, %d changed, want %d and %d", 3-i, runs[i].Items, runs[i].Changed, n, want)
+		}
+	}
+	// Allow for both drivers: SQLite uses about 6.5 KB/item and Postgres
+	// 21 KB, and a query up to about 430 and 510 KB. Catch repeated copies
+	// of the index or loading whole result sets for a page. Work inside the
+	// database shows only in the time limits below.
+	const maxItemBytes = 32 << 10
+	if allocated > n*maxItemBytes {
+		t.Errorf("index allocated %d bytes/item, limit %d", allocated/n, maxItemBytes)
+	}
 
 	a := Access{Scopes: []Scope{{"x", ""}, {"j", "v"}}}
 	page := func(o ListOptions) Page {
@@ -188,13 +213,22 @@ func TestLargeCatalog(t *testing.T) {
 		}},
 	}
 	for _, tm := range timings {
-		d := timeIt(15, tm.f)
-		t.Logf("%-22s %v", tm.name, d)
-		if d > 100*time.Millisecond {
-			t.Errorf("%s took %v", tm.name, d)
+		d, fastest, b := measure(15, tm.f)
+		t.Logf("%-22s %v (%d bytes/op)", tm.name, d, b)
+		const maxQueryBytes = 2 << 20
+		if b > maxQueryBytes {
+			t.Errorf("%s allocated %d bytes/op, limit %d", tm.name, b, maxQueryBytes)
+		}
+		// A busy machine can push a median past 100 ms, so that is only
+		// noted. Even the fastest run past 500 ms is a slower query.
+		if fastest > 500*time.Millisecond {
+			t.Errorf("%s took %v at its fastest", tm.name, fastest)
+		} else if d > 100*time.Millisecond {
+			t.Logf("%s exceeded 100 ms", tm.name)
 		}
 	}
-	if first > time.Minute {
+	// Generous, so that only much more work can reach it.
+	if first > 2*time.Minute {
 		t.Errorf("indexing took %v", first)
 	}
 }

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { type Box, arrowNav, candidates, pick } from './spatial';
+import { type Box, arrowNav, candidates, pick, remoteKeys } from './spatial';
 
 const box = (left: number, top: number, w = 100, h = 150): Box => ({ left, top, right: left + w, bottom: top + h });
 
@@ -47,7 +47,7 @@ describe('candidates', () => {
   };
 
   // Panels stacked in one place, all but the current one inert. Not Home:
-  // Home has no rotating hero (owner).
+  // Home has no rotating hero.
   const stackedPanels = () => {
     document.body.innerHTML = `
       <div id="root">
@@ -58,6 +58,45 @@ describe('candidates', () => {
       </div>`;
     return document.getElementById('root')!;
   };
+
+  it.each(['poster-grid', 'channel-list'])('bounds layout reads entering, moving through and leaving a long %s', (cls) => {
+    layOut();
+    const root = document.createElement('main');
+    const poster = cls === 'poster-grid';
+    const cells = Array.from({ length: 1001 }, (_, i) => {
+      const xy = `data-x="${i % 3 * 110}" data-y="${Math.floor(i / 3) * 60 + 60}"`;
+      const card = `<a class="card" href="/" data-nav ${xy}>${i}</a>`;
+      return poster ? `<li ${xy}>${card}</li>` : card;
+    });
+    root.innerHTML = `<button data-nav>Top</button><div class="${cls}" style="grid-template-columns:100px 100px 100px">${cells.join('')}</div>`;
+    document.body.append(root);
+    root.addEventListener('keydown', (poster ? arrowNav : remoteKeys) as EventListener);
+    const key = (key: string) => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    const top = root.querySelector('button')!;
+    top.focus();
+    key('ArrowDown');
+    expect(document.activeElement?.textContent).toBe('0');
+    key('ArrowUp');
+    expect(document.activeElement).toBe(top);
+    root.querySelectorAll('a')[998]!.focus();
+    key('ArrowDown');
+    expect(document.activeElement?.textContent).toBe('1000');
+    key('ArrowLeft');
+    expect(document.activeElement?.textContent).toBe('999');
+    expect(vi.mocked(HTMLElement.prototype.getBoundingClientRect).mock.calls.length).toBeLessThan(40);
+    expect(vi.mocked(HTMLElement.prototype.getClientRects).mock.calls.length).toBeLessThan(20);
+  });
+
+  it('moves directly between tiles past shortcuts nested inside a tile', () => {
+    layOut();
+    document.body.innerHTML = `
+      <a href="/" data-tile="live" data-x="0" data-y="0">Live TV</a>
+      <nav class="live-places"><a href="/channels" data-x="50" data-y="0">Guide</a></nav>
+      <a href="/continue" data-tile="continue" data-x="120" data-y="0">Continue watching</a>`;
+    document.querySelector<HTMLElement>('[data-tile]')!.focus();
+    remoteKeys(new KeyboardEvent('keydown', { key: 'ArrowRight', cancelable: true }));
+    expect(document.activeElement?.getAttribute('data-tile')).toBe('continue');
+  });
 
   it('leaves out elements in an inert subtree and elements not laid out', () => {
     layOut();

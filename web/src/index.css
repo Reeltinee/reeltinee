@@ -1,13 +1,12 @@
 @import "tailwindcss";
 @import "./brand/tokens.css";
-/* The brand's two typefaces (SIL OFL 1.1), served from this server: their
-   licenses are public/licenses/, linked from Settings > Appearance. */
-@import "@fontsource/dm-sans/400.css";
-@import "@fontsource/dm-sans/500.css";
-@import "@fontsource/dm-sans/700.css";
-@import "@fontsource/barlow-condensed/500.css";
-@import "@fontsource/barlow-condensed/600.css";
-@import "@fontsource/barlow-condensed/700.css";
+@font-face {
+  font-family: "Bricolage Grotesque";
+  src: url("/brand/bricolage.woff2") format("woff2");
+  font-weight: 200 800;
+  font-stretch: 75% 100%;
+  font-display: swap;
+}
 
 /* The Reeltinee motif (reeltinee-ios Branding/UI-MOTIF.md): Tailwind's names
    point at the brand's tokens (brand/tokens.css, one block per theme), so
@@ -16,16 +15,19 @@
    are its text and muted text. The accent is the theme's accent text;
    action, progress, highlight and focus are the motif's own. */
 @theme inline {
-  --font-sans: "DM Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --font-display: "Barlow Condensed", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-sans: "Bricolage Grotesque", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-display: "Bricolage Grotesque", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 
+  --font-weight-medium: 500;
+  --font-weight-semibold: 650;
+  --font-weight-bold: 750;
   --color-ink: var(--rt-background);
   --color-ink-raised: var(--rt-surface-raised);
   --color-surface: var(--rt-surface);
   --color-surface-raised: var(--rt-surface-raised);
   /* The Live TV guide's: channel cards, program cells on now and later. */
   --color-card: var(--rt-surface);
-  --color-cell-now: var(--rt-surface);
+  --color-cell-now: var(--rt-guide-now);
   --color-cell: color-mix(in oklab, var(--rt-surface) 55%, var(--rt-background));
   --color-accent: var(--rt-accent-text);
   --color-muted: var(--rt-text-muted);
@@ -36,9 +38,7 @@
   --color-focus: var(--rt-focus);
   --color-live: var(--rt-live);
   --color-live-text: var(--rt-live-text);
-  /* The web's own, until the brand's tokens have one: the YOURS badge, a
-     deep emerald that keeps either theme's cream text at 5.4:1 (AA). */
-  --color-owned: #0f6b4c;
+  --color-owned: var(--rt-tile-shows);
   --color-owned-text: var(--rt-text);
 
   --color-white: var(--rt-text);
@@ -61,13 +61,16 @@
   }
   html {
     font-family: var(--font-sans);
+    font-weight: 500;
   }
   /* Titles and section headers: the display face. */
   h1,
-  h2 {
+  h2,
+  .font-display {
     font-family: var(--font-display);
-    font-weight: 600;
-    letter-spacing: 0.01em;
+    font-weight: 760;
+    font-stretch: 88%;
+    letter-spacing: -0.015em;
   }
   button:not(:disabled),
   [role="button"]:not(:disabled) {
@@ -113,11 +116,15 @@
     outline: 2px solid color-mix(in oklab, var(--rt-focus) 60%, transparent);
     outline-offset: 2px;
   }
+  /* While the keyboard is on a card, drop the pointer's hover ring. */
+  :root:has(.card:focus-visible) .card:hover:not(:focus-visible) {
+    outline: none;
+  }
 }
-/* One card looks selected at a time: while the keyboard is on a card, the
-   pointer's hover ring is dropped. */
-:root:has(.card:focus-visible) .card:hover:not(:focus-visible) {
-  outline: none;
+/* A tap can leave :hover behind on a phone. Only show feedback for
+   the duration of the press, separately from focus and selection. */
+[data-touch-pressed] {
+  opacity: .7;
 }
 @media (min-width: 40rem) {
   .card {
@@ -145,28 +152,6 @@
   }
 }
 
-.detail-shade {
-  background: linear-gradient(180deg, color-mix(in srgb, var(--rt-background) 50%, transparent) 0%, color-mix(in srgb, var(--rt-background) 0%, transparent) 30%, color-mix(in srgb, var(--rt-background) 0%, transparent) 55%, var(--rt-background) 100%);
-}
-@media (min-width: 40rem) {
-  .detail-shade {
-    background:
-      linear-gradient(90deg, color-mix(in srgb, var(--rt-background) 80%, transparent) 0%, color-mix(in srgb, var(--rt-background) 20%, transparent) 50%, color-mix(in srgb, var(--rt-background) 0%, transparent) 75%),
-      linear-gradient(180deg, color-mix(in srgb, var(--rt-background) 60%, transparent) 0%, color-mix(in srgb, var(--rt-background) 0%, transparent) 20%, color-mix(in srgb, var(--rt-background) 20%, transparent) 50%, var(--rt-background) 100%);
-  }
-}
-/* The guide's hero: dark at the top for the title, into the page at the
-   bottom; on a wide screen also from the left, under its text. */
-.guide-hero-shade {
-  background: linear-gradient(180deg, color-mix(in srgb, var(--rt-background) 55%, transparent) 0%, color-mix(in srgb, var(--rt-background) 10%, transparent) 30%, color-mix(in srgb, var(--rt-background) 75%, transparent) 70%, var(--rt-background) 100%);
-}
-@media (min-width: 40rem) {
-  .guide-hero-shade {
-    background:
-      linear-gradient(90deg, color-mix(in srgb, var(--rt-background) 90%, transparent) 0%, color-mix(in srgb, var(--rt-background) 45%, transparent) 45%, color-mix(in srgb, var(--rt-background) 0%, transparent) 75%),
-      linear-gradient(180deg, color-mix(in srgb, var(--rt-background) 50%, transparent) 0%, color-mix(in srgb, var(--rt-background) 0%, transparent) 30%, color-mix(in srgb, var(--rt-background) 30%, transparent) 65%, var(--rt-background) 100%);
-  }
-}
 /* The one set of controls every page is built from (components/ui.tsx
    names them): buttons 40px tall, the primary one filled in the theme's
    action color; inputs and selects on translucent cream; panels the
@@ -244,7 +229,7 @@
   }
 
   .field {
-    @apply w-full min-w-0 h-10 px-3 rounded-lg bg-white/10 text-[15px] text-gray-100 transition-colors;
+    @apply w-full min-w-0 h-10 px-3 rounded-lg bg-white/10 text-base text-gray-100 transition-colors;
   }
   textarea.field {
     @apply h-auto py-2;
@@ -254,7 +239,7 @@
   }
   /* A native select, drawn as the other controls with its own chevron. */
   .select {
-    @apply h-10 max-w-full pl-3 pr-9 rounded-lg bg-white/10 text-sm text-gray-100 transition-colors;
+    @apply h-10 max-w-full pl-3 pr-9 rounded-lg bg-white/10 text-base text-gray-100 transition-colors;
     appearance: none;
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23d1d5db' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
     background-repeat: no-repeat;
@@ -315,7 +300,7 @@
     @apply rounded-xl bg-ink/95 border border-white/10 shadow-lg shadow-black/40 backdrop-blur;
   }
   .badge {
-    @apply inline-flex items-center h-5 px-2 rounded-full text-[11px] font-semibold whitespace-nowrap align-middle;
+    @apply inline-flex items-center min-h-5 px-2 rounded-full text-[11px] font-semibold whitespace-nowrap align-middle;
   }
 }
 
@@ -561,26 +546,11 @@
   to { opacity: 0; }
 }
 
-/* Sign-in: the drive-in at dusk behind the panel (the motif's scenery for a
-   first run), its own picture per theme. */
-.drive-in {
-  background-color: var(--rt-background);
-  background-image: url("/brand/drive-in-mid-century.svg");
-  background-size: cover;
-  background-position: center bottom;
-}
-[data-theme="sunsetMatinee"] .drive-in {
-  background-image: url("/brand/drive-in-sunset.svg");
-}
-
-/* "NOW SHOWING" and its kind: the display face's medium, in caps, tracked,
-   in the theme's highlight. */
+/* Short labels above a title or beneath the wordmark. */
 .eyebrow {
   font-family: var(--font-display);
-  font-weight: 500;
-  text-transform: uppercase;
-  letter-spacing: 0.2em;
-  color: var(--rt-highlight);
+  font-weight: 650;
+  color: var(--rt-text);
 }
 
 
@@ -616,3 +586,47 @@ video[data-sub-size="small"]::cue { font-size: 75%; }
 video[data-sub-size="large"]::cue { font-size: 135%; }
 video[data-sub-size="xlarge"]::cue { font-size: 175%; }
 video[data-sub-bg="solid"]::cue { background-color: black; color: white; }
+
+/* Artwork fades in once it has decoded (Artwork in components/ui.tsx). */
+.art-fade {
+  animation: art-fade 300ms ease-out both;
+}
+@keyframes art-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+/*
+ * Skeletons hold back for their first 180 ms, so a quick load never
+ * flashes one; their boxes are laid out from the start, so nothing moves
+ * when they show or when what they stand for arrives.
+ */
+.appear-late {
+  animation: appear-late 180ms step-end;
+}
+.skeleton {
+  background-color: rgb(255 255 255 / 5%);
+  animation:
+    appear-late 180ms step-end,
+    skeleton-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) 180ms infinite;
+}
+@keyframes appear-late {
+  from,
+  to {
+    opacity: 0;
+  }
+}
+@keyframes skeleton-pulse {
+  50% {
+    opacity: 0.5;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .art-fade {
+    animation: none;
+  }
+  .skeleton {
+    animation: appear-late 180ms step-end;
+  }
+}

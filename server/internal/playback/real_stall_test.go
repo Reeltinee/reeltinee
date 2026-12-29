@@ -23,12 +23,12 @@ import (
 )
 
 // stallingChannel is a channel whose upstream drops part way, as
-// Dispatcharr's did at 01:11Z on 2026-11-26: clip a
+// Dispatcharr's can when it changes providers: clip a
 // airs until at, then nothing comes for gap with the connection held
 // open, then clip b, whose timestamps start over (Dispatcharr's new FFmpeg
 // for the same request). b airs from at, as if the source had gone on
 // during the gap: a connection open across it gets b from its start in one
-// burst, as Dispatcharr's catch-up did, and a new one joins b where it is.
+// burst, as Dispatcharr's catch-up does, and a new one joins b where it is.
 type stallingChannel struct {
 	a, b       []byte
 	aDur, bDur time.Duration
