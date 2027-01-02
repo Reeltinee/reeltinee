@@ -3,7 +3,7 @@ module github.com/reeltinee/reeltinee
 go 1.27
 
 require (
-	github.com/anthropics/anthropic-sdk-go/v2 v2.24.0
+	github.com/anthropics/anthropic-sdk-go/v2 v2.27.0
 	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/go-jose/go-jose/v4 v4.1.9
 	github.com/jackc/pgx/v5 v5.13.0
